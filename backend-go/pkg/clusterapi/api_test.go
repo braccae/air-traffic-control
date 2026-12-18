@@ -216,6 +216,40 @@ func TestTasksAndResticSnapshot(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
-	// Wait briefly for background goroutine in restic snapshot to finish
-	time.Sleep(100 * time.Millisecond)
+
+	// The response must be the immutable initial snapshot, returned without
+	// waiting for the background goroutine.
+	var snapshotRes struct {
+		Success bool           `json:"success"`
+		Task    hostcache.Task `json:"task"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &snapshotRes); err != nil {
+		t.Fatalf("unmarshal restic snapshot response: %v", err)
+	}
+	if !snapshotRes.Success || snapshotRes.Task.ID == "" {
+		t.Fatalf("unexpected restic snapshot response: %+v", snapshotRes)
+	}
+	if snapshotRes.Task.Status != "RUNNING" || snapshotRes.Task.Progress != 20 {
+		t.Fatalf("expected response to carry the initial RUNNING snapshot, got %+v", snapshotRes.Task)
+	}
+
+	// The goroutine later persists the final status; poll so both the response
+	// path and the background mutation path are exercised deterministically.
+	taskID := snapshotRes.Task.ID
+	deadline := time.Now().Add(5 * time.Second)
+	var finalTask *hostcache.Task
+	for time.Now().Before(deadline) {
+		tk, err := store.GetTask(taskID)
+		if err == nil && tk != nil && tk.Status != "RUNNING" {
+			finalTask = tk
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if finalTask == nil {
+		t.Fatalf("expected background goroutine to persist final task %s", taskID)
+	}
+	if finalTask.Progress != 100 || (finalTask.Status != "OK" && finalTask.Status != "FAILED") {
+		t.Fatalf("unexpected final task state: %+v", finalTask)
+	}
 }
