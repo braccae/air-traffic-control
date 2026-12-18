@@ -39,13 +39,25 @@ You are an `opencode` worker executing inside an isolated Orca git worktree for 
 ---
 
 ## Local Verification Gate (Must Pass Before Push)
-Run and confirm exit code 0:
-1. `gofmt -w .`
-2. `go vet ./...`
-3. `go build ./...`
-4. `go test -race ./...`
-5. `golangci-lint run` (if installed/configured in the repo)
-6. Any frontend build/test step defined in `.github/workflows/` (if frontend files changed)
+
+Only one compile/test runs on this host at a time: every worker shares one lock file, so wait your turn instead of competing for CPU.
+
+```bash
+LOCK=/home/developer/Projects/go_projects/air-traffic-control/.agent/build.lock
+flock -w 3600 "$LOCK" bash -c '
+  set -e
+  gofmt -w .
+  go vet ./...
+  go build ./...
+  go test -race ./...
+  if command -v golangci-lint >/dev/null 2>&1; then golangci-lint run; fi
+'
+```
+
+Rules:
+- Confirm exit code 0. If the lock times out (60 minutes), do not push: report blocked.
+- While waiting for the lock, finish non-conflicting edits or documentation; never touch another worker's packages.
+- If frontend files changed, run the frontend build/test step defined in `.github/workflows/` under the same lock.
 
 ---
 
