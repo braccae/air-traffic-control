@@ -2156,7 +2156,8 @@ func (a *API) handlePackagesApply(w http.ResponseWriter, r *http.Request, nodeID
 		defer cancel()
 		out, runErr := a.runCommand(ctx, targetNode, applyCmd, 5*time.Minute)
 
-		pkgTask.Progress = 100
+		taskUpdate := pkgTask
+		taskUpdate.Progress = 100
 		logLines := []string{initLog}
 		if trimmedOut := strings.TrimSpace(out); trimmedOut != "" {
 			for _, line := range strings.Split(trimmedOut, "\n") {
@@ -2171,21 +2172,21 @@ func (a *API) handlePackagesApply(w http.ResponseWriter, r *http.Request, nodeID
 			if errMsg == "" {
 				errMsg = runErr.Error()
 			}
-			pkgTask.Status = "FAILED"
-			pkgTask.ProgressEta = fmt.Sprintf("Failed: %s", errMsg)
+			taskUpdate.Status = "FAILED"
+			taskUpdate.ProgressEta = fmt.Sprintf("Failed: %s", errMsg)
 			logLines = append(logLines, fmt.Sprintf("[error] Package upgrade failed: %s", errMsg))
 		} else {
-			pkgTask.Status = "OK"
-			pkgTask.ProgressEta = "Updates complete"
+			taskUpdate.Status = "OK"
+			taskUpdate.ProgressEta = "Updates complete"
 			logLines = append(logLines, "[packageManager] Package upgrade finished successfully.")
 		}
 		if b, err := json.Marshal(logLines); err == nil {
-			pkgTask.Logs = json.RawMessage(b)
+			taskUpdate.Logs = json.RawMessage(b)
 		}
 		if a.store != nil {
-			_ = a.store.SaveTask(pkgTask)
+			_ = a.store.SaveTask(taskUpdate)
 		}
-		a.emit(map[string]any{"type": "task_updated", "task": pkgTask})
+		a.emit(map[string]any{"type": "task_updated", "task": taskUpdate})
 	}()
 
 	writeJSON(w, http.StatusOK, map[string]any{

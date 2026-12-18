@@ -41,6 +41,12 @@ func (m *mutationStubRunner) RunNodeCommand(ctx context.Context, node *nodeapi.O
 	return "ok", nil
 }
 
+func (m *mutationStubRunner) setRunFn(fn func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.runFn = fn
+}
+
 type testHarness struct {
 	ts       *httptest.Server
 	store    *hostcache.Store
@@ -159,21 +165,21 @@ func TestMutationRoutes_16RoutesParityAndQueueStaging(t *testing.T) {
 
 	// 1. POST /api/nodes/:id/interfaces/:name/toggle
 	t.Run("Route1_InterfaceToggle", func(t *testing.T) {
-		h.runner.runFn = func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
+		h.runner.setRunFn(func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
 			if !strings.Contains(cmd, "ip link set eth0 down") {
 				return "", fmt.Errorf("bad cmd: %s", cmd)
 			}
 			return "", nil
-		}
+		})
 		resp, data := doJSONRequest(t, h.ts.URL+"/api/nodes/node-1/interfaces/eth0/toggle", http.MethodPost, map[string]any{"state": "down"})
 		if resp.StatusCode != http.StatusOK || data["success"] != true || data["state"] != "down" || data["interface"] != "eth0" {
 			t.Errorf("Toggle failed: %d, %+v", resp.StatusCode, data)
 		}
 
 		// Error path
-		h.runner.runFn = func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
+		h.runner.setRunFn(func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
 			return "", errors.New("device busy")
-		}
+		})
 		respErr, dataErr := doJSONRequest(t, h.ts.URL+"/api/nodes/node-1/interfaces/eth0/toggle", http.MethodPost, map[string]any{"state": "up"})
 		if respErr.StatusCode != http.StatusInternalServerError || dataErr["success"] != false {
 			t.Errorf("expected 500 on error: %d, %+v", respErr.StatusCode, dataErr)
@@ -182,9 +188,9 @@ func TestMutationRoutes_16RoutesParityAndQueueStaging(t *testing.T) {
 
 	// 2. POST /api/nodes/:id/interfaces/connect
 	t.Run("Route2_InterfaceConnect", func(t *testing.T) {
-		h.runner.runFn = func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
+		h.runner.setRunFn(func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
 			return "Interface connected", nil
-		}
+		})
 		resp, data := doJSONRequest(t, h.ts.URL+"/api/nodes/node-1/interfaces/connect", http.MethodPost, map[string]any{
 			"type": "wireguard",
 			"name": "wg0",
@@ -206,9 +212,9 @@ func TestMutationRoutes_16RoutesParityAndQueueStaging(t *testing.T) {
 
 	// 3. POST /api/nodes/:id/firewall/rules
 	t.Run("Route3_FirewallAddRule", func(t *testing.T) {
-		h.runner.runFn = func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
+		h.runner.setRunFn(func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
 			return "success", nil
-		}
+		})
 		resp, data := doJSONRequest(t, h.ts.URL+"/api/nodes/node-1/firewall/rules", http.MethodPost, map[string]any{
 			"port":     "8080",
 			"protocol": "tcp",
@@ -226,12 +232,12 @@ func TestMutationRoutes_16RoutesParityAndQueueStaging(t *testing.T) {
 
 	// 4. DELETE /api/nodes/:id/firewall/rules/:ruleId
 	t.Run("Route4_FirewallDeleteRule", func(t *testing.T) {
-		h.runner.runFn = func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
+		h.runner.setRunFn(func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
 			if !strings.Contains(cmd, "--remove-port=8080/tcp") {
 				return "", fmt.Errorf("unexpected cmd: %s", cmd)
 			}
 			return "success", nil
-		}
+		})
 		// ruleId containing slash
 		resp, data := doJSONRequest(t, h.ts.URL+"/api/nodes/node-1/firewall/rules/8080/tcp", http.MethodDelete, nil)
 		if resp.StatusCode != http.StatusOK || data["success"] != true {
@@ -241,9 +247,9 @@ func TestMutationRoutes_16RoutesParityAndQueueStaging(t *testing.T) {
 
 	// 5. POST /api/nodes/:id/disks/:name/smart-test
 	t.Run("Route5_DiskSmartTest", func(t *testing.T) {
-		h.runner.runFn = func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
+		h.runner.setRunFn(func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
 			return "Testing has begun", nil
-		}
+		})
 		resp, data := doJSONRequest(t, h.ts.URL+"/api/nodes/node-1/disks/sda/smart-test", http.MethodPost, nil)
 		if resp.StatusCode != http.StatusOK || data["success"] != true || data["disk"] != "sda" {
 			t.Errorf("Smart test failed: %d, %+v", resp.StatusCode, data)
@@ -252,9 +258,9 @@ func TestMutationRoutes_16RoutesParityAndQueueStaging(t *testing.T) {
 
 	// 6. POST /api/nodes/:id/zfs/:pool/scrub
 	t.Run("Route6_ZfsScrub", func(t *testing.T) {
-		h.runner.runFn = func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
+		h.runner.setRunFn(func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
 			return "", nil
-		}
+		})
 		resp, data := doJSONRequest(t, h.ts.URL+"/api/nodes/node-1/zfs/tank/scrub", http.MethodPost, nil)
 		if resp.StatusCode != http.StatusOK || data["success"] != true || data["pool"] != "tank" {
 			t.Errorf("ZFS scrub failed: %d, %+v", resp.StatusCode, data)
@@ -263,9 +269,9 @@ func TestMutationRoutes_16RoutesParityAndQueueStaging(t *testing.T) {
 
 	// 7. POST /api/nodes/:id/vms/:name/action
 	t.Run("Route7_VmAction", func(t *testing.T) {
-		h.runner.runFn = func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
+		h.runner.setRunFn(func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
 			return "Domain started", nil
-		}
+		})
 		resp, data := doJSONRequest(t, h.ts.URL+"/api/nodes/node-1/vms/my-vm/action", http.MethodPost, map[string]any{"action": "start"})
 		if resp.StatusCode != http.StatusOK || data["success"] != true || data["vm"] != "my-vm" || data["action"] != "start" {
 			t.Errorf("VM action failed: %d, %+v", resp.StatusCode, data)
@@ -286,9 +292,9 @@ func TestMutationRoutes_16RoutesParityAndQueueStaging(t *testing.T) {
 
 	// 8. POST /api/nodes/:id/vms/create
 	t.Run("Route8_VmCreate", func(t *testing.T) {
-		h.runner.runFn = func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
+		h.runner.setRunFn(func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
 			return "Domain defined", nil
-		}
+		})
 		resp, data := doJSONRequest(t, h.ts.URL+"/api/nodes/node-1/vms/create", http.MethodPost, map[string]any{
 			"name":   "test-vm",
 			"vcpus":  2,
@@ -307,9 +313,9 @@ func TestMutationRoutes_16RoutesParityAndQueueStaging(t *testing.T) {
 
 	// 9. POST /api/nodes/:id/shares/reload
 	t.Run("Route9_SharesReload", func(t *testing.T) {
-		h.runner.runFn = func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
+		h.runner.setRunFn(func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
 			return "Reloaded", nil
-		}
+		})
 		resp, data := doJSONRequest(t, h.ts.URL+"/api/nodes/node-1/shares/reload", http.MethodPost, nil)
 		if resp.StatusCode != http.StatusOK || data["success"] != true {
 			t.Errorf("Shares reload failed: %d, %+v", resp.StatusCode, data)
@@ -318,9 +324,9 @@ func TestMutationRoutes_16RoutesParityAndQueueStaging(t *testing.T) {
 
 	// 10. POST /api/nodes/:id/shares/nfs
 	t.Run("Route10_SharesNfs", func(t *testing.T) {
-		h.runner.runFn = func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
+		h.runner.setRunFn(func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
 			return "Exported", nil
-		}
+		})
 		resp, data := doJSONRequest(t, h.ts.URL+"/api/nodes/node-1/shares/nfs", http.MethodPost, map[string]any{
 			"path":   "/srv/nfs/data",
 			"client": "192.168.1.0/24",
@@ -338,9 +344,9 @@ func TestMutationRoutes_16RoutesParityAndQueueStaging(t *testing.T) {
 
 	// 11. POST /api/nodes/:id/shares/smb
 	t.Run("Route11_SharesSmb", func(t *testing.T) {
-		h.runner.runFn = func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
+		h.runner.setRunFn(func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
 			return "Configured", nil
-		}
+		})
 		resp, data := doJSONRequest(t, h.ts.URL+"/api/nodes/node-1/shares/smb", http.MethodPost, map[string]any{
 			"name": "media",
 			"path": "/srv/smb/media",
@@ -358,9 +364,9 @@ func TestMutationRoutes_16RoutesParityAndQueueStaging(t *testing.T) {
 
 	// 12. POST /api/nodes/:id/users/create
 	t.Run("Route12_UsersCreate", func(t *testing.T) {
-		h.runner.runFn = func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
+		h.runner.setRunFn(func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
 			return "", nil
-		}
+		})
 		resp, data := doJSONRequest(t, h.ts.URL+"/api/nodes/node-1/users/create", http.MethodPost, map[string]any{"username": "testuser"})
 		if resp.StatusCode != http.StatusOK || data["success"] != true || data["username"] != "testuser" {
 			t.Errorf("Users create failed: %d, %+v", resp.StatusCode, data)
@@ -375,9 +381,9 @@ func TestMutationRoutes_16RoutesParityAndQueueStaging(t *testing.T) {
 
 	// 13. POST /api/nodes/:id/users/:user/password
 	t.Run("Route13_UsersPassword_SecretMasking", func(t *testing.T) {
-		h.runner.runFn = func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
+		h.runner.setRunFn(func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
 			return "password changed", nil
-		}
+		})
 		plainPassword := "sUpErS3cr3tP@ssword!"
 		resp, data := doJSONRequest(t, h.ts.URL+"/api/nodes/node-1/users/testuser/password", http.MethodPost, map[string]any{
 			"password": plainPassword,
@@ -415,9 +421,9 @@ func TestMutationRoutes_16RoutesParityAndQueueStaging(t *testing.T) {
 
 	// 14. POST /api/nodes/:id/users/:user/smbpassword
 	t.Run("Route14_UsersSmbPassword_SecretMasking", func(t *testing.T) {
-		h.runner.runFn = func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
+		h.runner.setRunFn(func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
 			return "smb password changed", nil
-		}
+		})
 		plainPassword := "sambaP@ssword999!"
 		resp, data := doJSONRequest(t, h.ts.URL+"/api/nodes/node-1/users/testuser/smbpassword", http.MethodPost, map[string]any{
 			"password": plainPassword,
@@ -455,9 +461,9 @@ func TestMutationRoutes_16RoutesParityAndQueueStaging(t *testing.T) {
 
 	// 15. POST /api/nodes/:id/reboot
 	t.Run("Route15_Reboot", func(t *testing.T) {
-		h.runner.runFn = func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
+		h.runner.setRunFn(func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
 			return "", nil
-		}
+		})
 		resp, data := doJSONRequest(t, h.ts.URL+"/api/nodes/node-1/reboot", http.MethodPost, nil)
 		if resp.StatusCode != http.StatusOK || data["success"] != true || data["task"] == nil {
 			t.Errorf("Reboot failed: %d, %+v", resp.StatusCode, data)
@@ -466,12 +472,12 @@ func TestMutationRoutes_16RoutesParityAndQueueStaging(t *testing.T) {
 
 	// 16. POST /api/podman/action
 	t.Run("Route16_PodmanAction", func(t *testing.T) {
-		h.runner.runFn = func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
+		h.runner.setRunFn(func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
 			if !strings.Contains(cmd, "podman restart my-container") {
 				return "", fmt.Errorf("unexpected cmd: %s", cmd)
 			}
 			return "Container restarted", nil
-		}
+		})
 		resp, data := doJSONRequest(t, h.ts.URL+"/api/podman/action", http.MethodPost, map[string]any{
 			"host":      "node-1",
 			"container": "my-container",
@@ -482,13 +488,13 @@ func TestMutationRoutes_16RoutesParityAndQueueStaging(t *testing.T) {
 		}
 
 		// Rootless user command construction
-		h.runner.runFn = func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
+		h.runner.setRunFn(func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
 			if !strings.Contains(cmd, "run0 --background=no --user apps podman stop app-box") ||
 				!strings.Contains(cmd, "XDG_RUNTIME_DIR=/run/user/1001") {
 				return "", fmt.Errorf("unexpected rootless cmd: %s", cmd)
 			}
 			return "Stopped", nil
-		}
+		})
 		uid := 1001
 		resp2, data2 := doJSONRequest(t, h.ts.URL+"/api/podman/action", http.MethodPost, map[string]any{
 			"host":      "node-1",
@@ -502,9 +508,9 @@ func TestMutationRoutes_16RoutesParityAndQueueStaging(t *testing.T) {
 		}
 
 		// Error path returns status 200 with {success: false, error: ...} (matching Express server.ts:1295)
-		h.runner.runFn = func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
+		h.runner.setRunFn(func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
 			return "", errors.New("container not found")
-		}
+		})
 		respErr, dataErr := doJSONRequest(t, h.ts.URL+"/api/podman/action", http.MethodPost, map[string]any{
 			"host":      "node-1",
 			"container": "missing",
@@ -634,7 +640,7 @@ func TestMutationRoutes_16RoutesParityAndQueueStaging(t *testing.T) {
 	t.Run("Route19_PackagesCheckAndApply", func(t *testing.T) {
 		// The shared stub runner may still hold a runFn from a previous subtest;
 		// reset it to a realistic bootc host for this route.
-		h.runner.runFn = func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
+		h.runner.setRunFn(func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
 			if strings.Contains(cmd, "which bootc") {
 				return "/usr/bin/bootc", nil
 			}
@@ -642,7 +648,7 @@ func TestMutationRoutes_16RoutesParityAndQueueStaging(t *testing.T) {
 				return `{"status":{"booted":{"image":{"image":{"image":"quay.io/org/os:latest"},"version":"1.0"}},"staged":null,"rollback":null}}`, nil
 			}
 			return "ok", nil
-		}
+		})
 
 		// GET check
 		resp, chkRes := doJSONRequest(t, h.ts.URL+"/api/nodes/node-1/packages/check", http.MethodGet, nil)
@@ -663,10 +669,10 @@ func TestMutationRoutes_16RoutesParityAndQueueStaging(t *testing.T) {
 
 func TestPackagesCheck_TimeoutReturnsOffline(t *testing.T) {
 	h := setupMutationTestHarness(t)
-	h.runner.runFn = func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
+	h.runner.setRunFn(func(ctx context.Context, node *nodeapi.Object, cmd string, timeout time.Duration) (string, error) {
 		<-ctx.Done()
 		return "", ctx.Err()
-	}
+	})
 
 	resp, data := doJSONRequest(t, h.ts.URL+"/api/nodes/node-1/packages/check?timeout=1", http.MethodGet, nil)
 	if resp.StatusCode != http.StatusOK {
