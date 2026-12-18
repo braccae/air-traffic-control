@@ -33,6 +33,7 @@ data/.rclone-key
 
 # Agent scratch / skill working copies (like .superpowers/, never commit).
 .agents/
+.agent/
 
 # Editor config.
 .vscode/
