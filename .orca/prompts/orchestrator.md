@@ -14,6 +14,8 @@ Abort immediately and record the reason in `.agent/history.log` if ANY condition
 3. PRs merged today (`gh pr list --state merged --search "merged:>=$(date -I)" --json number --jq length`) >= `MAX_DAILY_MERGES`.
 4. Pending Orca human decision gates >= `MAX_OPEN_GATES`.
 
+For an abort from a cap (not `.agent/STOP`), add one line to `.agent/reflections.md` naming the cap and whether it should change, then exit.
+
 ---
 
 ## Phase 1: Bootstrap & Orient (Read-Only)
@@ -27,6 +29,7 @@ Abort immediately and record the reason in `.agent/history.log` if ANY condition
    - `go test -race ./...` and `go vet ./...`
    - `gh pr list --state open --json number,title,isDraft,headRefName`
    - `gh issue list --state open --limit 30 --json number,title,labels`
+5. Read the last 10 entries of `.agent/reflections.md` (if present) and apply their lessons to this cycle's plan: repeat what caught problems, avoid what failed, tighten scopes that overran.
 
 ---
 
@@ -96,3 +99,18 @@ When woken for a PR whose CI checks are all passing:
      *(This emits `github.pr_merged`, which triggers the next automation cycle automatically.)*
 4. Append a one-line summary to `.agent/history.log`:
    `YYYY-MM-DDTHH:MM:SSZ | PR #<pr> | <merged|gated|draft> | <short summary> | next: <1-2 follow-up ideas>`
+
+---
+
+## Phase 5: Reflect & Feed Back (End of Every Cycle)
+
+Run this before ending the turn, including aborts and early exits. Append one entry to `.agent/reflections.md` (create it if missing):
+
+`YYYY-MM-DDTHH:MM:SSZ | run <runId> | <merged|gated|aborted|blocked> | <what happened> | <lesson> | <proposed change>`
+
+Rules:
+- Only actionable lessons: a check that caught something, a flaky package, a worker that overran its scope, a flag that failed, a cap that throttled real work. Skip "everything went fine" entries.
+- Never edit `.orca/prompts/*` or `.agent/config.env` from a run; propose the change in the entry instead.
+- Keep the file short: after appending, keep only the last 100 entries (`tail -n 100`).
+- If the same lesson appears 3+ times, open ONE GitHub issue labeled `agent-ready` describing the fix, and note its number in the entry.
+- Phase 1 of the next cycle reads these entries, so write them as instructions to your future self.

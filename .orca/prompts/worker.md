@@ -72,3 +72,4 @@ Rules:
    - **Risk:** `Risk: Low` or `Risk: High` (justify if High)
 4. Report completion via Orca `worker_done`, including **both** `taskId` (`{{TASK_ID}}`) and `dispatchId` (`{{DISPATCH_ID}}`), the PR URL, and a concise summary of checks run.
 5. If blocked by an architectural ambiguity or missing credential/spec, do not guess—call Orca's `ask` flow and wait for Coordinator guidance.
+6. In your final report, include one line `Friction: <what slowed you down or what you would change>` (scope, missing test helper, flaky package, tool timeout). The Coordinator folds it into the loop's reflections.

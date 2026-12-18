@@ -11,7 +11,7 @@ Handle a `github.ci_failed` event on `braccae/air-traffic-control`.
      1. Convert the PR to draft: `gh pr ready <pr> --undo`.
      2. Post a concise diagnostic comment summarizing the persistent failure and failing log excerpt.
      3. If this PR is a P0 fix for `main`, create an Orca Decision Gate (`gate-create`) alerting the human.
-     4. Append to `.agent/history.log` and exit.
+     4. Append to `.agent/history.log`, add a reflection line to `.agent/reflections.md` (`... | PR #<pr> | ci-fix capped | <root cause> | <what would have prevented it>`), and exit.
 
 ## Step 2: Diagnose Failure
 1. Fetch the exact failure logs:
@@ -35,4 +35,5 @@ Handle a `github.ci_failed` event on `braccae/air-traffic-control`.
    ```bash
    $ORCA automations watch-pr "braccae/air-traffic-control#<pr>" --bot "$BOT_NAME"
    ```
-3. Append the fix attempt count and summary to `.agent/history.log` and exit.
+3. Append the fix attempt count and summary to `.agent/history.log`.
+4. Append one reflection line to `.agent/reflections.md`: `YYYY-MM-DDTHH:MM:SSZ | PR #<pr> | ci-fix attempt <n> | <root cause> | <lesson> | <proposed change>`, then exit.
