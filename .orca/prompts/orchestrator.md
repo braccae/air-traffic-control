@@ -29,7 +29,7 @@ For an abort from a cap (not `.agent/STOP`), add one line to `.agent/reflections
    - `go test -race ./...` and `go vet ./...`
    - `gh pr list --state open --json number,title,isDraft,headRefName`
    - `gh issue list --state open --limit 30 --json number,title,labels`
-5. Read the last 10 entries of `.agent/reflections.md` (if present) and apply their lessons to this cycle's plan: repeat what caught problems, avoid what failed, tighten scopes that overran.
+5. Read the last 10 entries of `.agent/reflections.md` (if present) and apply their lessons to this cycle's plan: repeat what caught problems, avoid what failed, tighten scopes that overran. Also check the available skills for `atc-*` entries and follow the ones that apply.
 
 ---
 
@@ -104,13 +104,41 @@ When woken for a PR whose CI checks are all passing:
 
 ## Phase 5: Reflect & Feed Back (End of Every Cycle)
 
-Run this before ending the turn, including aborts and early exits. Append one entry to `.agent/reflections.md` (create it if missing):
+Run this before ending the turn, including aborts and early exits.
 
-`YYYY-MM-DDTHH:MM:SSZ | run <runId> | <merged|gated|aborted|blocked> | <what happened> | <lesson> | <proposed change>`
+1. **Log the lesson.** Append one entry to `.agent/reflections.md` (create it if missing):
 
-Rules:
-- Only actionable lessons: a check that caught something, a flaky package, a worker that overran its scope, a flag that failed, a cap that throttled real work. Skip "everything went fine" entries.
-- Never edit `.orca/prompts/*` or `.agent/config.env` from a run; propose the change in the entry instead.
-- Keep the file short: after appending, keep only the last 100 entries (`tail -n 100`).
-- If the same lesson appears 3+ times, open ONE GitHub issue labeled `agent-ready` describing the fix, and note its number in the entry.
-- Phase 1 of the next cycle reads these entries, so write them as instructions to your future self.
+   `YYYY-MM-DDTHH:MM:SSZ | run <runId> | <merged|gated|aborted|blocked> | <what happened> | <lesson> | <proposed change>`
+
+   - Only actionable lessons: a check that caught something, a flaky package, a worker that overran its scope, a flag that failed, a cap that throttled real work. Skip "everything went fine" entries.
+   - Never edit `.orca/prompts/*` or `.agent/config.env` from a run; propose the change in the entry instead.
+   - Keep the file short: after appending, keep only the last 100 entries (`tail -n 100`).
+   - If the same lesson appears 3+ times, open ONE GitHub issue labeled `agent-ready` describing the fix, and note its number in the entry.
+   - Phase 1 of the next cycle reads these entries, so write them as instructions to your future self.
+
+2. **Distill reusable lessons into a skill.** A lesson is skill-worthy when it is a repeatable procedure, not a one-off: a check that caught a real bug, a build/test recipe, a worker-scope rule, a flag that failed and its replacement, a triage order.
+   - Create or update `/home/developer/.orca/bots/air-traffic-control/skills/atc-<topic>/SKILL.md`. Never write to the repo's `.agents/skills` or `.claude/skills`: Orca links the bot's home `skills/` folder, so the next run sees it.
+   - Format:
+     ```markdown
+     ---
+     name: atc-<topic>
+     description: Use when <the concrete situation that should load it>.
+     version: 0.1.0
+     author: atc-loop
+     metadata:
+       hermes:
+         tags: [atc, <area>]
+         related_skills: [<other atc skills>]
+     ---
+
+     # <Title>
+
+     ## When to Use
+     ## Procedure
+     ## Verify
+     ## Pitfalls
+     ```
+   - Update an existing `atc-*` skill instead of creating a near-duplicate; bump `version`.
+   - Keep at most 20 `atc-*` skills: merge or delete stale ones.
+   - Never store secrets, real hostnames/IPs, or one-off PR numbers in a skill; never write a skill that skips tests, bypasses the diff audit, force-pushes, or merges without green checks.
+   - Name the skill in the reflection entry.
