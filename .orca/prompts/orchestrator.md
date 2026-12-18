@@ -6,7 +6,7 @@ Execute **ONE** bounded, event-driven engineering cycle for `braccae/air-traffic
 
 ## Phase 0: Circuit Breakers (Run Before Anything Else)
 
-Load `.agent/config.env` (defaults: `BOT_NAME`, `REPO=braccae/air-traffic-control`, `EXEC_HOST=local`, `MAX_DAILY_MERGES=5`, `MAX_OPEN_PRS=2`, `MAX_OPEN_GATES=3`).
+Load `.agent/config.env` (defaults: `BOT_NAME`, `REPO=braccae/air-traffic-control`, `EXEC_HOST=local`, `MAX_DAILY_MERGES=5`, `MAX_WORKERS=6`, `MAX_OPEN_PRS=2`, `MAX_OPEN_GATES=3`).
 
 Abort immediately and record the reason in `.agent/history.log` if ANY condition is true:
 1. `.agent/STOP` exists.
@@ -32,7 +32,7 @@ Abort immediately and record the reason in `.agent/history.log` if ANY condition
 
 ## Phase 2: Plan ONE Atomic Run
 
-Create a single Orca **Run** and decompose **1–2 non-overlapping tasks** using strict priority order:
+Create a single Orca **Run** and decompose **1–6 non-overlapping tasks** using strict priority order:
 
 1. **P0 — Fix `main`:** If `main` fails build, `go test -race ./...`, or CI, schedule 1 task solely to restore `main`. Do not schedule parallel tasks.
 2. **P1 — Unblock Open PRs:** If an open non-draft PR has review comments, conflicts, or unaddressed issues, dispatch 1 worker to its existing branch.
@@ -42,8 +42,9 @@ Create a single Orca **Run** and decompose **1–2 non-overlapping tasks** using
 6. **P5 — New Modular Plugins & Capabilities:** Build one self-contained host/device plugin with dynamic capability detection, or extend telemetry/actions on an existing plugin.
 
 **Concurrency & Scope Limits:**
-- Max **2 concurrent workers** total; drop to **1 worker** if touching core plugin interfaces, shared registries, routing, or `go.mod`.
-- Parallel workers must modify strictly disjoint packages/files.
+- Max `MAX_WORKERS` (default **6**) concurrent workers total; drop to **2 workers** if touching core plugin interfaces, shared registries, routing, or `go.mod`.
+- Compiles and race tests are serialized by the shared `.agent/build.lock` (see `worker.md`), so worker count does not multiply build load.
+- Parallel workers must modify strictly disjoint packages/files; give each worker an explicit package ownership list.
 - Target <= 400–600 lines of non-generated code per PR. Split larger work into incremental PRs and record follow-ups in `.agent/history.log`.
 
 ---
