@@ -663,6 +663,12 @@ func (a *API) handleResticSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 	a.emit(map[string]any{"type": "task_started", "task": task})
 
+	// Snapshot the initial task for the HTTP response before the background
+	// goroutine takes ownership of the mutable task value. The handler must
+	// return immediately without waiting for (or sharing state with) the
+	// goroutine that later persists and broadcasts the final status.
+	responseTask := task
+
 	// Execute restic version or check
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -700,6 +706,6 @@ func (a *API) handleResticSnapshot(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success": true,
 		"message": "Restic snapshot verified",
-		"task":    task,
+		"task":    responseTask,
 	})
 }
