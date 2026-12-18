@@ -1,0 +1,62 @@
+# Worker Contract: braccae/air-traffic-control
+
+You are an `opencode` worker executing inside an isolated Orca git worktree for `braccae/air-traffic-control`.
+
+## Task Assignment (Filled by Coordinator)
+- **Task ID:** `{{TASK_ID}}`
+- **Dispatch ID:** `{{DISPATCH_ID}}`
+- **Mode:** `{{MODE}}` (`feature` | `fix` | `ci-fix`)
+- **Branch:** `{{BRANCH_NAME}}`
+- **Scope / Target Files:** `{{FILE_SCOPE}}`
+- **Objective & Acceptance Criteria:**
+  {{OBJECTIVE}}
+
+---
+
+## Setup
+1. If `MODE` is `feature` or `fix` (new PR): create `{{BRANCH_NAME}}` from up-to-date `origin/main`.
+2. If `MODE` is `ci-fix` or PR-update: checkout existing branch `{{BRANCH_NAME}}` and pull latest commits.
+3. Read existing code in `{{FILE_SCOPE}}` and matching repo conventions before editing anything. Never invent conflicting patterns.
+
+---
+
+## Mandatory Engineering & Security Standards
+1. **Dynamic Plugin Contract:**
+   - Capability detection must be fast and strictly bound by `context.Context` timeouts.
+   - When a binary, daemon, OS interface, or network device feature is missing on a host, the plugin must cleanly report itself inactive—never panic, hang, or emit error-level log spam.
+   - Register through the project's standard plugin registry without coupling plugins to unrelated core internals.
+2. **Host & Command Safety (Non-Negotiable):**
+   - Never concatenate untrusted input into shell strings (`sh -c ...`). Use `exec.CommandContext` with explicit argument slices and strict input validation/allowlists (hostnames, unit names, paths, flags).
+   - Apply timeouts to every subprocess, SSH/SNMP/API call, and network probe. Close all HTTP bodies, files, sockets, and tickers cleanly.
+   - Never hardcode credentials, tokens, private keys, or real host IPs.
+3. **Deterministic Testing:**
+   - Every bug fix must add a regression test that fails without the fix.
+   - Every new plugin or feature must test: (a) positive capability detection, (b) graceful deactivation when absent, (c) core happy-path behavior, and (d) timeout/error handling.
+   - Abstract OS command execution, filesystem probes, and network calls behind small interfaces so `go test -race ./...` passes rootless, offline, and without real target devices.
+   - Test HTTP/web handlers with `net/http/httptest`.
+   - Never delete, skip, or loosen existing tests to make CI pass.
+
+---
+
+## Local Verification Gate (Must Pass Before Push)
+Run and confirm exit code 0:
+1. `gofmt -w .`
+2. `go vet ./...`
+3. `go build ./...`
+4. `go test -race ./...`
+5. `golangci-lint run` (if installed/configured in the repo)
+6. Any frontend build/test step defined in `.github/workflows/` (if frontend files changed)
+
+---
+
+## Delivery & Reporting
+1. Review `git diff` to remove dead code, debug logs, or out-of-scope edits.
+2. Commit with a conventional commit message (`feat(plugin): ...`, `fix(core): ...`, `test(detector): ...`; prefix `[auto-ci-fix]` in `ci-fix` mode) and push to `origin`.
+3. If opening a new PR, run `gh pr create` with:
+   - Conventional PR title
+   - **Summary:** what changed and why
+   - **Dynamic Detection & Host Impact:** how availability is probed and how it behaves when absent
+   - **Verification:** exact commands run and results
+   - **Risk:** `Risk: Low` or `Risk: High` (justify if High)
+4. Report completion via Orca `worker_done`, including **both** `taskId` (`{{TASK_ID}}`) and `dispatchId` (`{{DISPATCH_ID}}`), the PR URL, and a concise summary of checks run.
+5. If blocked by an architectural ambiguity or missing credential/spec, do not guess—call Orca's `ask` flow and wait for Coordinator guidance.
