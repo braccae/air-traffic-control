@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,10 +21,32 @@ type testEnv struct {
 	store        *hostcache.Store
 	queueStore   *ansqueue.Store
 	api          *API
-	events       *[]map[string]any
+	events       *eventCollector
 	tempDir      string
 	cfgPath      string
 	playbooksDir string
+}
+
+// eventCollector records broadcast events from runner goroutines. Access is
+// mutex-protected so tests can read a consistent snapshot while background
+// playbook runners are still appending.
+type eventCollector struct {
+	mu     sync.Mutex
+	events []map[string]any
+}
+
+func (c *eventCollector) broadcast(ev map[string]any) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.events = append(c.events, ev)
+}
+
+func (c *eventCollector) snapshot() []map[string]any {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]map[string]any, len(c.events))
+	copy(out, c.events)
+	return out
 }
 
 func setupAnsibleTestEnv(t *testing.T) *testEnv {
@@ -37,10 +60,8 @@ func setupAnsibleTestEnv(t *testing.T) *testEnv {
 
 	qStore := ansqueue.New(store.SQLDB())
 
-	events := &[]map[string]any{}
-	broadcast := func(ev map[string]any) {
-		*events = append(*events, ev)
-	}
+	events := &eventCollector{}
+	broadcast := events.broadcast
 
 	cfgPath := filepath.Join(tempDir, "ansible.cfg")
 	playbooksDir := filepath.Join(tempDir, "playbooks")
@@ -414,7 +435,7 @@ func TestPlaybookRunnerAndQueueMode(t *testing.T) {
 	}
 
 	var taskOutputCount int
-	for _, ev := range *env.events {
+	for _, ev := range env.events.snapshot() {
 		if ev["type"] == "task_output" && ev["taskId"] == taskId {
 			taskOutputCount++
 		}
