@@ -1,0 +1,97 @@
+# Orchestrator Cycle: braccae/air-traffic-control
+
+Execute **ONE** bounded, event-driven engineering cycle for `braccae/air-traffic-control`.
+
+---
+
+## Phase 0: Circuit Breakers (Run Before Anything Else)
+
+Load `.agent/config.env` (defaults: `BOT_NAME`, `REPO=braccae/air-traffic-control`, `EXEC_HOST=local`, `MAX_DAILY_MERGES=5`, `MAX_OPEN_PRS=2`, `MAX_OPEN_GATES=3`).
+
+Abort immediately and record the reason in `.agent/history.log` if ANY condition is true:
+1. `.agent/STOP` exists.
+2. Open PRs (`gh pr list --state open --json number --jq length`) >= `MAX_OPEN_PRS`.
+3. PRs merged today (`gh pr list --state merged --search "merged:>=$(date -I)" --json number --jq length`) >= `MAX_DAILY_MERGES`.
+4. Pending Orca human decision gates >= `MAX_OPEN_GATES`.
+
+---
+
+## Phase 1: Bootstrap & Orient (Read-Only)
+
+1. Resolve `$ORCA` per `bot-instructions.md`, confirm `$ORCA status --json`, and load `$ORCA skills get orchestration --full`.
+2. Sync `main` cleanly (`git fetch origin && git checkout main && git pull --ff-only origin main`). Verify `git status --short` is empty.
+3. Read repo ground truth:
+   - `README.md`, `go.mod`, `.github/workflows/`, `ROADMAP.md` (if present), and the last 20 lines of `.agent/history.log` (if present).
+   - Locate the core plugin interface, plugin registration mechanism, host capability-detection logic, and 2–3 existing plugins.
+4. Check baseline health and work queue:
+   - `go test -race ./...` and `go vet ./...`
+   - `gh pr list --state open --json number,title,isDraft,headRefName`
+   - `gh issue list --state open --limit 30 --json number,title,labels`
+
+---
+
+## Phase 2: Plan ONE Atomic Run
+
+Create a single Orca **Run** and decompose **1–2 non-overlapping tasks** using strict priority order:
+
+1. **P0 — Fix `main`:** If `main` fails build, `go test -race ./...`, or CI, schedule 1 task solely to restore `main`. Do not schedule parallel tasks.
+2. **P1 — Unblock Open PRs:** If an open non-draft PR has review comments, conflicts, or unaddressed issues, dispatch 1 worker to its existing branch.
+3. **P2 — Bugs, Races, & Host Security:** Fix real bugs, data races, goroutine/FD/socket leaks, missing `context.Context` timeouts, panics on missing host binaries, or command-injection/path-traversal flaws.
+4. **P3 — Test Coverage & Determinism:** Add fast, rootless, offline unit/integration tests for the plugin loader, dynamic host detector, HTTP handlers, or untested plugins.
+5. **P4 — Open Issues & `ROADMAP.md`:** Pick the highest-priority scoped GitHub issue (prefer `agent-ready`) or next roadmap item.
+6. **P5 — New Modular Plugins & Capabilities:** Build one self-contained host/device plugin with dynamic capability detection, or extend telemetry/actions on an existing plugin.
+
+**Concurrency & Scope Limits:**
+- Max **2 concurrent workers** total; drop to **1 worker** if touching core plugin interfaces, shared registries, routing, or `go.mod`.
+- Parallel workers must modify strictly disjoint packages/files.
+- Target <= 400–600 lines of non-generated code per PR. Split larger work into incremental PRs and record follow-ups in `.agent/history.log`.
+
+---
+
+## Phase 3: Dispatch Workers & Hand Off to Event Loop
+
+For each planned task:
+1. Start an `opencode` worker in an isolated Orca git worktree (passing `--host "$EXEC_HOST"` if `EXEC_HOST != local`).
+2. Build the worker prompt from `.orca/prompts/worker.md`, filling in:
+   - `TASK_ID`, `DISPATCH_ID`, `MODE=feature|fix`, `BRANCH_NAME`
+   - Exact objective, file/package boundaries, and acceptance criteria
+   - Relevant existing plugin/interface file paths discovered in Phase 1
+3. **End your turn cleanly.** Do not poll in a loop.
+4. When Orca wakes you with `worker_done`:
+   - Inspect the worker result and immediately call `worker-release` to free the terminal.
+   - Verify the PR exists (`gh pr view <pr>`).
+   - Register an event watch so Orca wakes you when CI finishes or a review arrives:
+     ```bash
+     $ORCA automations watch-pr "$REPO#<pr>" --bot "$BOT_NAME"
+     ```
+   - End your turn until woken by `watch-pr` or `ci_failed`.
+
+---
+
+## Phase 4: Audit, Merge, or Gate (On Green `watch-pr` Wake)
+
+When woken for a PR whose CI checks are all passing:
+1. Verify current check state via `gh pr checks <pr>` (must be green; if pending, re-watch and exit; if failed, defer to `ci-fixer.md`).
+2. Audit the full diff (`gh pr diff <pr>`) adversarially for:
+   - Shell-string construction (`sh -c`) with untrusted input, missing input allowlisting, or path traversal
+   - Missing `context.Context` timeouts on subprocesses, SSH, SNMP, or HTTP calls
+   - Panics, hangs, or noisy error logs when a probed tool/daemon is absent on a host
+   - Unclosed bodies/files/connections or leaked goroutines
+   - Weakened/skipped tests, hardcoded secrets/IPs, or unrelated formatting churn
+   - If any defect is found, dispatch a fix worker to that branch with exact file/line feedback, re-register `watch-pr`, and exit.
+3. **Classify Risk & Finalize:**
+   - **High Risk** if the PR modifies any of:
+     - Authentication, authorization, sessions, or credential/secret storage
+     - Destructive host actions (reboot/shutdown, disk/partition/filesystem writes, firewall mutations, arbitrary remote exec)
+     - Breaking changes to core plugin interfaces, public API contracts, config schemas, or DB migrations
+     - `.github/workflows/*` permissions or CI gates
+     - Major new external dependencies
+     -> Action: Add label `needs-human-review` (`gh pr edit <pr> --add-label needs-human-review`), create an Orca Decision Gate (`gate-create`) summarizing the diff and risk, and leave the PR open.
+   - **Low Risk** (all checks green, clean diff audit, no High Risk triggers):
+     -> Action: Squash-merge and delete the branch:
+     ```bash
+     gh pr merge <pr> --squash --delete-branch
+     ```
+     *(This emits `github.pr_merged`, which triggers the next automation cycle automatically.)*
+4. Append a one-line summary to `.agent/history.log`:
+   `YYYY-MM-DDTHH:MM:SSZ | PR #<pr> | <merged|gated|draft> | <short summary> | next: <1-2 follow-up ideas>`
