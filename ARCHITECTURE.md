@@ -22,6 +22,18 @@ Rather than forcing custom agent installations or requiring continuous daemon ma
 
 ### Windows Hosts: WinRM Instead of SSH
 Windows nodes use the same agentless philosophy with a Windows-native transport: the `connection/winrm` plugin speaks WinRM (HTTP 5985 / HTTPS 5986) with Basic, NTLM, Kerberos or CredSSP authentication and executes PowerShell as UTF-16LE encoded commands. No agent is installed. Windows services are managed through the Service Control Manager (`ansible.windows.win_service`) and Hyper-V through `microsoft.hyperv.hv_vm_state`, both staged on the Ansible mutation queue. Configuration, credential resolution and the administrator check are documented in [`docs/WINDOWS_NODES.md`](docs/WINDOWS_NODES.md).
+### Decision: Opt-in Agent Transport (Deliberate Exception)
+For hosts where SSH is unwanted, ATC offers an **opt-in** exception: the small
+`atc-agent` daemon dials OUT to ATC over mutual TLS gRPC (no inbound port or
+firewall change on the host), and ATC multiplexes command execution and file
+operations over that reverse connection. It is never the default: only hosts
+explicitly configured for `connection/agent` use it, SSH remains the transport
+for everything else, and mutations still flow through the Ansible mutation
+queue (the agent is a transport, not a mutation path). Certificates are
+short-lived per-host credentials from the ATC agent CA, renewed over the live
+stream and revocable host-wide; sessions are rate limited, audited, and the
+agent runs least-privilege. See [`docs/agent-daemon.md`](docs/agent-daemon.md)
+and `AGENTS.md` §3.1.
 
 ---
 

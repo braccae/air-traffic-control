@@ -2,6 +2,7 @@ package all
 
 import (
 	// Connection plugins
+	_ "air-traffic-control/backend/plugins/connection/agent"
 	_ "air-traffic-control/backend/plugins/connection/cloudflaremesh"
 	_ "air-traffic-control/backend/plugins/connection/local"
 	_ "air-traffic-control/backend/plugins/connection/snmp"

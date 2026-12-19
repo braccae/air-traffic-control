@@ -35,6 +35,7 @@ The system runs a **dual-stack architecture**:
 
 - **Universal SSH Transport (Agentless Architecture):**
   - All communication with remote nodes operates strictly over non-interactive SSH with agent forwarding (`SSH_AUTH_SOCK` / `/run/user/<uid>/ssh-agent.socket`).
+  - **The one deliberate exception** is the opt-in agent transport (`connection/agent`, `atc-agent`): a small agent daemon that dials OUT to ATC over mTLS gRPC for hosts where SSH is unwanted. It is never the default and is used only for hosts explicitly configured for it (see §3.1).
   - **Testing vs Production Invariant:** `ssh-agent forwarding` is strictly for local testing and developer workstations. In production environments, credentials must be secured via keyless PAM (`tailscale-ssh`) or Tiered Ansible Vault encrypted credentials.
   - Target nodes require **zero custom agent software** or persistent background daemons installed.
   - Failover routing automatically navigates Tailscale mesh (`100.x.y.z`), LAN IP (`192.168.x.y`), and local loopback.
@@ -48,6 +49,24 @@ The system runs a **dual-stack architecture**:
   - **Container Runtimes:** Probe both rootful and rootless Podman across active user sessions (`/run/user/<uid>`), falling back to Docker daemon (`docker ps`).
   - **Storage Engines:** Dynamically probe OpenZFS (`zpool`, `zfs list`), Btrfs (`btrfs filesystem show`), and LVM/ext4/XFS (`findmnt`).
   - **Package Managers:** Autodetect image/immutable systems (`bootc`, `rpm-ostree`) before traditional managers (`dnf`, `apt`, `apk`).
+
+### 3.1 Deliberate Opt-In Exception: Agent Transport
+
+> [!IMPORTANT]
+> **When the agent is allowed:** only for hosts explicitly configured for it
+> (`connection/agent` in the node's connection override, or an
+> `agent_managed=true` override). It is **opt-in, never the default**, and SSH
+> remains the transport for every other host. The agent does not run Ansible:
+> mutations still go through the Ansible mutation queue; the agent is only a
+> transport for command execution and file operations.
+
+- **Reverse connection:** the `atc-agent` daemon always dials OUT to ATC over mTLS gRPC, so no inbound port or firewall change is needed on the host.
+- **Package:** `backend-go/pkg/agent` (server, CA, sessions, audit), `backend-go/cmd/atc-agent` (agent binary), `backend-go/plugins/connection/agent` (connection plugin).
+- **Identity:** short-lived per-host certificates from the ATC agent CA, bound to `atc://host/<hostId>`, renewed over the live stream and revocable host-wide. Never trust a host ID that the certificate does not prove.
+- **Least privilege:** the agent runs as an unprivileged service user; optional executable allowlist, direct-argv execution, file-root jail and write gating.
+- **Audit and limits:** every agent action is written to the JSONL audit trail, and each session is rate limited and capped in-flight.
+- Full configuration, certificate lifecycle and security model: [`docs/agent-daemon.md`](docs/agent-daemon.md).
+
 - **Command Execution:** Always invoke `runNodeCommand(node, command)` or the Go `ssh.ClientPool`.
 - **SSH Isolation:** Pass `-F /dev/null -o StrictHostKeyChecking=accept-new -o BatchMode=yes` to avoid hanging on host prompts or conflicting with user configs.
 - **Rootless Podman:** Access containers through unprivileged user directories (`/run/user/<uid>/podman/podman.sock` or `runuser -u <user> -- podman ps --format json`).
