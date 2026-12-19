@@ -1,10 +1,11 @@
 package ansibleapi
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -117,8 +118,7 @@ func ListAnsibleModules(repoRoot string, force bool) ([]ModuleCatalogEntry, erro
 		return nil, err
 	}
 
-	cmd := exec.Command(docBin, "-t", "module", "-l")
-	out, err := cmd.CombinedOutput()
+	out, err := runBoundedCombined(mediumCommandTimeout, docBin, "-t", "module", "-l")
 	if err != nil {
 		return nil, fmt.Errorf("ansible-doc failed (%w): %s", err, string(out))
 	}
@@ -249,9 +249,11 @@ func GetAnsibleModuleSpec(repoRoot string, moduleName string, force bool) (Ansib
 		return AnsibleModuleSpec{}, err
 	}
 
-	cmd := exec.Command(docBin, "-j", moduleName)
-	out, err := cmd.CombinedOutput()
+	out, err := runBoundedCombined(mediumCommandTimeout, docBin, "-j", moduleName)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return AnsibleModuleSpec{}, err
+		}
 		return AnsibleModuleSpec{}, fmt.Errorf("%s", strings.TrimSpace(string(out)))
 	}
 

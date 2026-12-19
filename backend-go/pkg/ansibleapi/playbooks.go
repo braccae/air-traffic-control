@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -313,9 +314,11 @@ func CheckPlaybookSyntax(repoRoot, playbooksDir, playbookName, content string) (
 
 	inventoryScript := filepath.Join(repoRoot, "inventory", "tailscale_inventory.py")
 	args := []string{"-i", inventoryScript, targetPath, "--syntax-check"}
-	cmd := exec.Command(playbookBin, args...)
-	out, err := cmd.CombinedOutput()
+	out, err := runBoundedCombined(mediumCommandTimeout, playbookBin, args...)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return "", err
+		}
 		return "", fmt.Errorf("%s", strings.TrimSpace(string(out)))
 	}
 	return strings.TrimSpace(string(out)), nil

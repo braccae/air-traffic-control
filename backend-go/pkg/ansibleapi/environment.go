@@ -1,13 +1,11 @@
 package ansibleapi
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"air-traffic-control/backend/pkg/ansiblebin"
 )
@@ -31,17 +29,17 @@ var RequiredGalaxyCollections = []string{
 
 // EnvironmentInfo describes the Ansible runtime environment.
 type EnvironmentInfo struct {
-	Success          bool     `json:"success"`
-	VenvPath         string   `json:"venvPath"`
-	UvPath           string   `json:"uvPath"`
-	Installed        bool     `json:"installed"`
-	Packages         []string `json:"packages"`
-	PythonVersion    string   `json:"pythonVersion,omitempty"`
-	AnsibleVersion   string   `json:"ansibleVersion,omitempty"`
-	Collections      []string `json:"collections,omitempty"`
-	AnsibleBinary    string   `json:"ansibleBinary,omitempty"`
-	PlaybookBinary   string   `json:"ansiblePlaybookBinary,omitempty"`
-	VaultBinary      string   `json:"ansibleVaultBinary,omitempty"`
+	Success        bool     `json:"success"`
+	VenvPath       string   `json:"venvPath"`
+	UvPath         string   `json:"uvPath"`
+	Installed      bool     `json:"installed"`
+	Packages       []string `json:"packages"`
+	PythonVersion  string   `json:"pythonVersion,omitempty"`
+	AnsibleVersion string   `json:"ansibleVersion,omitempty"`
+	Collections    []string `json:"collections,omitempty"`
+	AnsibleBinary  string   `json:"ansibleBinary,omitempty"`
+	PlaybookBinary string   `json:"ansiblePlaybookBinary,omitempty"`
+	VaultBinary    string   `json:"ansibleVaultBinary,omitempty"`
 }
 
 // GetAnsibleVenvPath returns the path to the persistent Ansible virtualenv.
@@ -101,9 +99,9 @@ func venvHealthy(venvDir string) bool {
 		return false
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	cmd, _, cancel := runBounded(shortCommandTimeout, ansibleBin, "--version")
 	defer cancel()
-	return exec.CommandContext(ctx, ansibleBin, "--version").Run() == nil
+	return cmd.Run() == nil
 }
 
 // EnsureAnsibleVenv checks if the virtualenv exists and is runnable; if missing
@@ -123,16 +121,14 @@ func EnsureAnsibleVenv(repoRoot string) (string, error) {
 
 	// --clear rebuilds in place, which is what heals a stale venv: the old
 	// bin/python symlink and script shebangs are replaced with this host's paths.
-	cmd := exec.Command(uvPath, "venv", "--clear", venvDir)
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err := runBoundedCombined(mediumCommandTimeout, uvPath, "venv", "--clear", venvDir); err != nil {
 		return "", fmt.Errorf("uv venv failed (%w): %s", err, string(out))
 	}
 
 	// Install required packages
 	pythonBin := filepath.Join(venvDir, "bin", "python")
 	args := append([]string{"pip", "install", "--python", pythonBin}, RequiredVenvPackages...)
-	installCmd := exec.Command(uvPath, args...)
-	if out, err := installCmd.CombinedOutput(); err != nil {
+	if out, err := runBoundedCombined(longCommandTimeout, uvPath, args...); err != nil {
 		return "", fmt.Errorf("uv pip install failed (%w): %s", err, string(out))
 	}
 
@@ -195,7 +191,7 @@ func InspectEnvironment(repoRoot string) EnvironmentInfo {
 			pyToRun = p
 		}
 	}
-	if out, err := exec.Command(pyToRun, "--version").CombinedOutput(); err == nil {
+	if out, err := runBoundedCombined(shortCommandTimeout, pyToRun, "--version"); err == nil {
 		info.PythonVersion = strings.TrimSpace(string(out))
 	}
 
@@ -205,7 +201,7 @@ func InspectEnvironment(repoRoot string) EnvironmentInfo {
 		ansToRun, _ = exec.LookPath("ansible-playbook")
 	}
 	if ansToRun != "" {
-		if out, err := exec.Command(ansToRun, "--version").CombinedOutput(); err == nil {
+		if out, err := runBoundedCombined(shortCommandTimeout, ansToRun, "--version"); err == nil {
 			firstLine := strings.Split(string(out), "\n")[0]
 			info.AnsibleVersion = strings.TrimSpace(firstLine)
 		}
@@ -217,7 +213,7 @@ func InspectEnvironment(repoRoot string) EnvironmentInfo {
 		galaxyToRun, _ = exec.LookPath("ansible-galaxy")
 	}
 	if galaxyToRun != "" {
-		if out, err := exec.Command(galaxyToRun, "collection", "list").CombinedOutput(); err == nil {
+		if out, err := runBoundedCombined(mediumCommandTimeout, galaxyToRun, "collection", "list"); err == nil {
 			var collections []string
 			for _, line := range strings.Split(string(out), "\n") {
 				trimmed := strings.TrimSpace(line)
