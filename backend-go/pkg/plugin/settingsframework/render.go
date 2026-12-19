@@ -3,6 +3,7 @@ package settingsframework
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -327,6 +328,11 @@ func RenderCategoryGroups(pages []newapi.CategorizedSettingsPage, store Store, s
 	return groups, nil
 }
 
+// maxSettingsBodyBytes caps inbound settings request bodies at 1 MiB. Settings
+// payloads are small JSON maps of scalar values, and this matches the ceiling
+// used by the other API packages.
+const maxSettingsBodyBytes = 1 << 20
+
 // Handler serves datacenter and categorized settings HTTP endpoints against a
 // plugin.Registry and a settings Store.
 type Handler struct {
@@ -441,8 +447,16 @@ func (h *Handler) HandleDatacenterPageRoute(w http.ResponseWriter, r *http.Reque
 			http.Error(w, "settings store unavailable", http.StatusServiceUnavailable)
 			return
 		}
+		// Bound the body before decoding so oversized payloads are rejected at
+		// the HTTP layer (413) instead of being buffered in full.
+		r.Body = http.MaxBytesReader(w, r.Body, maxSettingsBodyBytes)
 		values, err := decodeValuesPayload(r.Body)
 		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
 			http.Error(w, fmt.Sprintf("invalid request body: %v", err), http.StatusBadRequest)
 			return
 		}
