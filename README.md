@@ -123,3 +123,4 @@ npm run build
 - [docs/alerts.md](docs/alerts.md): Read-only alert evaluation over cached host state (disk/pool usage, UPS) exposed at `GET /api/alerts`.
 - [docs/kubernetes.md](docs/kubernetes.md): Read-only Kubernetes/K3s inventory (`system/kubernetes`): nodes, workloads, versions and kubeconfig expectations.
 - [docs/proxmox-cluster.md](docs/proxmox-cluster.md): Read-only Proxmox VE cluster overview: quorum, node health, HA resource state and recent migrations.
+- [docs/metrics.md](docs/metrics.md): Time-series metrics history: sampled telemetry, SQLite store, retention, and the read-only series/summary endpoints.
