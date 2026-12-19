@@ -286,6 +286,51 @@ func TestParseContainerLinesJSONRecords(t *testing.T) {
 	}
 }
 
+func TestParseContainerLinesFiltersPauseAndInfra(t *testing.T) {
+	out := strings.Join([]string{
+		`{"ID":"pause0000001","Names":"/k8s_POD_coredns","Image":"registry.k8s.io/pause:3.9","State":"running"}`,
+		`{"ID":"infra0000001","Names":"/worker-infra","Image":"busybox","State":"running"}`,
+		`{"ID":"real00000001","Names":"/web","Image":"nginx:latest","State":"running","Status":"Up 2 hours","Ports":[{"PrivatePort":80,"Type":"tcp"}],"Labels":{"com.docker.compose.project":"shop","com.docker.compose.service":"web"}}`,
+	}, "\n")
+
+	containers := parseContainerLines(out, "root", 0)
+	if len(containers) != 1 {
+		t.Fatalf("expected only the real container, got %d: %+v", len(containers), containers)
+	}
+	got := containers[0]
+	if got.ID != "real00000001" || got.Name != "web" || got.Image != "nginx:latest" ||
+		got.Status != "Up 2 hours" || got.Ports != "80/tcp" ||
+		got.ComposeProject != "shop" || got.ComposeService != "web" {
+		t.Errorf("unexpected real container: %+v", got)
+	}
+}
+
+func TestParseDockerContainersJSONFiltersPauseAndInfra(t *testing.T) {
+	t.Run("api array", func(t *testing.T) {
+		out := `[
+			{"Id":"pause0000001","Names":["/k8s_POD_pause"],"Image":"registry.k8s.io/pause:3.9"},
+			{"Id":"infra0000001","Names":["/worker-infra"],"Image":"busybox"},
+			{"Id":"real00000001","Names":["/web"],"Image":"nginx:latest"}
+		]`
+		containers := ParseDockerContainersJSON(out, "root", 0)
+		if len(containers) != 1 || containers[0].Name != "web" {
+			t.Fatalf("expected only the real container, got %+v", containers)
+		}
+	})
+
+	t.Run("delimited lines", func(t *testing.T) {
+		out := strings.Join([]string{
+			"pause0000001::: k8s_POD_pause ::: registry.k8s.io/pause:3.9 ::: running",
+			"infra0000001::: worker-infra ::: busybox ::: running",
+			"real00000001::: web ::: nginx:latest ::: running",
+		}, "\n")
+		containers := parseContainerLines(out, "root", 0)
+		if len(containers) != 1 || containers[0].Name != "web" {
+			t.Fatalf("expected only the real container, got %+v", containers)
+		}
+	})
+}
+
 func TestParseContainerLinesDelimitedRecords(t *testing.T) {
 	out := strings.Join([]string{
 		"abc123def456789::: /web ::: nginx:latest ::: Up 2 hours ::: shop ::: web ::: /srv/shop/compose.yml",
