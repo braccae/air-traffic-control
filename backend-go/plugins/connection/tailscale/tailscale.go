@@ -886,6 +886,17 @@ func shouldUseHostSocket(cfg tsnetSettings) bool {
 }
 
 func (p *Plugin) ensureTsnet() (plugin.Dialer, error) {
+	// An explicitly injected dialer wins over tsnet entirely: resolve it
+	// before touching settings or node state so a test/alternate transport
+	// never migrates a state dir or starts a tsnet node as a dial side effect.
+	p.mu.Lock()
+	if p.dialer != nil {
+		d := p.dialer
+		p.mu.Unlock()
+		return d, nil
+	}
+	p.mu.Unlock()
+
 	// Resolve settings before taking the lock: the settings store has its own
 	// locking and must never be held while dialing.
 	cfg := p.effectiveSettings()
@@ -897,10 +908,6 @@ func (p *Plugin) ensureTsnet() (plugin.Dialer, error) {
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
-
-	if p.dialer != nil {
-		return p.dialer, nil
-	}
 
 	// Host-socket fallback is opt-in and intended for local development only.
 	// When enabled it wins over the auth key: the operator explicitly asked ATC

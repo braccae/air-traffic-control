@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -52,6 +53,46 @@ func (r *testSSHRunner) RunCommand(cfg ssh.Config, cmd string) (string, error) {
 	default:
 		return `[]`, nil
 	}
+}
+
+// recordingDialer records every dial target and refuses the connection. Tests
+// pin the connection/tailscale plugin to it so a tailnet route exercises the
+// real plugin resolution without starting tsnet or dialing the control plane.
+type recordingDialer struct {
+	mu        sync.Mutex
+	addresses []string
+}
+
+func (d *recordingDialer) Dial(_ context.Context, _, address string) (net.Conn, error) {
+	d.mu.Lock()
+	d.addresses = append(d.addresses, address)
+	d.mu.Unlock()
+	return nil, errors.New("main test: network access disabled")
+}
+
+func (d *recordingDialer) Addresses() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]string(nil), d.addresses...)
+}
+
+// pinTailscaleDialer replaces the process-wide tailscale connection plugin's
+// dialer for the duration of the test. Every tailnet route then resolves
+// through the returned recording dialer instead of bringing up tsnet.
+func pinTailscaleDialer(t *testing.T) *recordingDialer {
+	t.Helper()
+	p, ok := plugin.Get("connection/tailscale")
+	if !ok {
+		t.Fatal("connection/tailscale plugin is not registered; cannot make the test hermetic")
+	}
+	setter, ok := p.(interface{ SetDialer(plugin.Dialer) })
+	if !ok {
+		t.Fatal("connection/tailscale plugin does not expose SetDialer; cannot make the test hermetic")
+	}
+	d := &recordingDialer{}
+	setter.SetDialer(d)
+	t.Cleanup(func() { setter.SetDialer(nil) })
+	return d
 }
 
 func TestPodmanProbeEndpoint_ReturnsUnprivilegedUsers(t *testing.T) {
@@ -345,6 +386,11 @@ func TestNewAPIsWiredInServerMux(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("seed host: %v", err)
 	}
+	// The seeded node is a tailnet host, so task execution and terminal exec
+	// would otherwise resolve connection/tailscale and bring up a real tsnet
+	// node. Pin the plugin to a recording offline dialer: the route is still
+	// exercised, but nothing starts tsnet or dials the control plane.
+	tsDialer := pinTailscaleDialer(t)
 	mux, _ := newServerMux(nil, nil, dbPath, store)
 
 	// 1. Verify all 29 registered plugins via GET /api/plugins
@@ -526,6 +572,19 @@ func TestNewAPIsWiredInServerMux(t *testing.T) {
 			t.Fatalf("expected storeless terminal output 'mux-terminal-verified', got %+v", storelessResp)
 		}
 	})
+
+	// Prove the tailnet route went through the injected dialer rather than a
+	// real tsnet node: at least one dial must be recorded, and every recorded
+	// target must be the seeded node's tailnet address.
+	addrs := tsDialer.Addresses()
+	if len(addrs) == 0 {
+		t.Fatal("tailnet node was never dialed through the injected dialer; tsnet may still be starting")
+	}
+	for _, addr := range addrs {
+		if addr != "100.105.71.49:22" {
+			t.Errorf("unexpected dial target %q, want %q", addr, "100.105.71.49:22")
+		}
+	}
 }
 
 type mockBackupStore struct {
