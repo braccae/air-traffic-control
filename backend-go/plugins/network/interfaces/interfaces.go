@@ -415,7 +415,8 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 			return plugin.TaskSpec{}, fmt.Errorf("interface name is required")
 		}
 		state, _ := opts["state"].(string)
-		if strings.ToLower(state) != "down" {
+		state = strings.ToLower(strings.TrimSpace(state))
+		if state != "down" {
 			state = "up"
 		}
 		return plugin.TaskSpec{
