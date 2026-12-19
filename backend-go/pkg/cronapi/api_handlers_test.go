@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"air-traffic-control/backend/pkg/hostcache"
 )
@@ -158,6 +159,70 @@ func TestHandleSchedules_PostStoreError(t *testing.T) {
 		`{"name":"n","cronExpression":"* * * * *","scope":{"kind":"host","target":"n1"},"taskKind":"playbook"}`)
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d, want 500: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandleSchedules_GetEmptyPayload(t *testing.T) {
+	api, store, _ := setupTestCronAPI(t)
+	mux := http.NewServeMux()
+	api.Register(mux)
+	now := time.Now().UnixMilli()
+	if err := store.UpsertCronSchedule(hostcache.CronSchedule{
+		ID:             "empty-payload",
+		Name:           "No payload",
+		CronExpression: "* * * * *",
+		Enabled:        true,
+		ScopeKind:      "host",
+		ScopeTarget:    "node-1",
+		TaskKind:       "playbook",
+		PayloadJSON:    json.RawMessage(""),
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}); err != nil {
+		t.Fatalf("insert schedule: %v", err)
+	}
+
+	rec := doRequest(t, mux, http.MethodGet, "/api/cron/schedules", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Success   bool                     `json:"success"`
+		Schedules []hostcache.CronSchedule `json:"schedules"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("response is not valid JSON: %v (body %q)", err, rec.Body.String())
+	}
+	if !body.Success || len(body.Schedules) != 1 {
+		t.Fatalf("unexpected response: %+v", body)
+	}
+	if got := string(body.Schedules[0].PayloadJSON); got != "null" {
+		t.Fatalf("payload = %q, want null", got)
+	}
+}
+
+func TestWriteJSON_EncodeError(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writeJSON(rec, http.StatusOK, struct {
+		A string   `json:"a"`
+		B chan int `json:"b"`
+	}{A: "partial", B: make(chan int)})
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500: %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "partial") {
+		t.Fatalf("partial output leaked into error response: %q", rec.Body.String())
+	}
+	var body struct {
+		Success bool   `json:"success"`
+		Error   string `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("error body is not valid JSON: %v (body %q)", err, rec.Body.String())
+	}
+	if body.Success || body.Error == "" {
+		t.Fatalf("error body = %+v, want success=false and a message", body)
 	}
 }
 

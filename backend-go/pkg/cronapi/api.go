@@ -1,6 +1,7 @@
 package cronapi
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -43,12 +44,47 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/api/cron/preview", a.handlePreview)
 }
 
+// writeJSON encodes v before writing anything so an encoding failure can never
+// produce a success status with an empty or partial body.
 func writeJSON(w http.ResponseWriter, status int, v any) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		body, _ := json.Marshal(map[string]any{
+			"success": false,
+			"error":   fmt.Sprintf("Failed to encode response: %v", err),
+		})
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write(body)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	enc := json.NewEncoder(w)
-	enc.SetEscapeHTML(false)
-	_ = enc.Encode(v)
+	_, _ = w.Write(buf.Bytes())
+}
+
+// normalizePayload replaces an empty payload with JSON null. Schedules created
+// without a payload come back from the store as an empty RawMessage, which
+// json.Marshal rejects instead of serializing as valid JSON.
+func normalizePayload(payload json.RawMessage) json.RawMessage {
+	if len(bytes.TrimSpace(payload)) == 0 {
+		return json.RawMessage("null")
+	}
+	return payload
+}
+
+func normalizeSchedule(schedule hostcache.CronSchedule) hostcache.CronSchedule {
+	schedule.PayloadJSON = normalizePayload(schedule.PayloadJSON)
+	return schedule
+}
+
+func normalizeSchedules(schedules []hostcache.CronSchedule) []hostcache.CronSchedule {
+	for i := range schedules {
+		schedules[i] = normalizeSchedule(schedules[i])
+	}
+	return schedules
 }
 
 func (a *API) emit(event map[string]any) {
@@ -70,6 +106,7 @@ func (a *API) handleSchedules(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 			return
 		}
+		schedules = normalizeSchedules(schedules)
 		isRunning := false
 		if a.scheduler != nil {
 			isRunning = a.scheduler.IsRunning()
@@ -147,7 +184,7 @@ func (a *API) handleSchedules(w http.ResponseWriter, r *http.Request) {
 			ScopeKind:      req.Scope.Kind,
 			ScopeTarget:    req.Scope.Target,
 			TaskKind:       req.TaskKind,
-			PayloadJSON:    req.Payload,
+			PayloadJSON:    normalizePayload(req.Payload),
 			CreatedAt:      now,
 			UpdatedAt:      now,
 			NextRunAt:      nextRun,
@@ -159,6 +196,7 @@ func (a *API) handleSchedules(w http.ResponseWriter, r *http.Request) {
 		}
 
 		allSchedules, _ := a.store.GetAllCronSchedules()
+		allSchedules = normalizeSchedules(allSchedules)
 		a.emit(map[string]any{"type": "cron_schedules_updated", "schedules": allSchedules})
 		writeJSON(w, http.StatusOK, map[string]any{"success": true, "schedule": schedule})
 
@@ -184,6 +222,7 @@ func (a *API) handleScheduleSubtree(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": fmt.Sprintf("Schedule %s not found", id)})
 				return
 			}
+			schedule = normalizeSchedule(schedule)
 			writeJSON(w, http.StatusOK, map[string]any{"success": true, "schedule": schedule})
 
 		case http.MethodPut:
@@ -192,6 +231,7 @@ func (a *API) handleScheduleSubtree(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": fmt.Sprintf("Schedule %s not found", id)})
 				return
 			}
+			existing = normalizeSchedule(existing)
 
 			var req struct {
 				Name           *string `json:"name"`
@@ -233,7 +273,7 @@ func (a *API) handleScheduleSubtree(w http.ResponseWriter, r *http.Request) {
 				existing.TaskKind = *req.TaskKind
 			}
 			if req.Payload != nil {
-				existing.PayloadJSON = *req.Payload
+				existing.PayloadJSON = normalizePayload(*req.Payload)
 			}
 
 			now := time.Now().UnixMilli()
@@ -251,6 +291,7 @@ func (a *API) handleScheduleSubtree(w http.ResponseWriter, r *http.Request) {
 			}
 
 			allSchedules, _ := a.store.GetAllCronSchedules()
+			allSchedules = normalizeSchedules(allSchedules)
 			a.emit(map[string]any{"type": "cron_schedules_updated", "schedules": allSchedules})
 			writeJSON(w, http.StatusOK, map[string]any{"success": true, "schedule": existing})
 
@@ -261,6 +302,7 @@ func (a *API) handleScheduleSubtree(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			allSchedules, _ := a.store.GetAllCronSchedules()
+			allSchedules = normalizeSchedules(allSchedules)
 			a.emit(map[string]any{"type": "cron_schedules_updated", "schedules": allSchedules})
 			writeJSON(w, http.StatusOK, map[string]any{"success": true})
 
@@ -277,6 +319,7 @@ func (a *API) handleScheduleSubtree(w http.ResponseWriter, r *http.Request) {
 		}
 		taskID, err := a.scheduler.RunNow(r.Context(), id)
 		schedule, _, _ := a.store.GetCronSchedule(id)
+		schedule = normalizeSchedule(schedule)
 		success := err == nil
 		writeJSON(w, http.StatusOK, map[string]any{
 			"success":  success,
