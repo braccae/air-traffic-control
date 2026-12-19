@@ -111,3 +111,4 @@ npm run build
 - [AGENTS.md](AGENTS.md): Coding rules, Zero-Mock policy, and pair-programming guidelines.
 - [ARCHITECTURE.md](ARCHITECTURE.md): Architectural design, Ansible mutation queue, and telemetry hierarchy.
 - [GUIDELINES.md](GUIDELINES.md): Tailscale cluster topology, host inventory, and port map.
+- [docs/wireguard.md](docs/wireguard.md): WireGuard plugin read path, settings, queued mutations, and secret handling.
