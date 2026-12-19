@@ -1,0 +1,697 @@
+package alertsapi
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"math"
+	"sort"
+	"strconv"
+	"strings"
+
+	"air-traffic-control/backend/pkg/hostcache"
+)
+
+// Severities emitted by the rules, in display order.
+const (
+	SeverityCritical = "critical"
+	SeverityWarning  = "warning"
+)
+
+// Alert kinds. Each kind names the rule that fired.
+const (
+	KindDiskUsage     = "disk_usage"
+	KindPoolUsage     = "pool_usage"
+	KindUPSOnBattery  = "ups_on_battery"
+	KindUPSLowBattery = "ups_low_battery"
+	KindUPSOverloaded = "ups_overloaded"
+)
+
+// Usage thresholds shared by the disk and pool rules: a resource at or above
+// the warning threshold is a warning, at or above the critical one critical.
+const (
+	UsageWarningPercent  = 90.0
+	UsageCriticalPercent = 95.0
+)
+
+// Cached host_section_cache sections evaluated by the rules.
+const (
+	sectionStorage = "storage"
+	sectionUPS     = "ups"
+)
+
+// Alert is one rule violation for one host resource. Source names the mount
+// point, pool or UPS device the alert is about.
+type Alert struct {
+	HostID     string `json:"hostId"`
+	Hostname   string `json:"hostname"`
+	Datacenter string `json:"datacenter"`
+	Severity   string `json:"severity"`
+	Kind       string `json:"kind"`
+	Source     string `json:"source"`
+	Message    string `json:"message"`
+}
+
+// hostMeta is the host identity copied into every alert it produces.
+type hostMeta struct {
+	hostID     string
+	hostname   string
+	datacenter string
+}
+
+func (m hostMeta) alert(severity, kind, source, message string) Alert {
+	return Alert{
+		HostID:     m.hostID,
+		Hostname:   m.hostname,
+		Datacenter: m.datacenter,
+		Severity:   severity,
+		Kind:       kind,
+		Source:     source,
+		Message:    message,
+	}
+}
+
+// Evaluate inspects one host's cached sections and returns its alerts and
+// decode warnings.
+//
+// A section absent from sections is skipped silently. A malformed or partial
+// payload yields a warning, never an error, so one bad host cannot take the
+// whole snapshot down. Unknown fields are ignored. The returned slices are
+// always non-nil and sorted (alerts by severity, then host, kind and source;
+// warnings lexicographically).
+func Evaluate(host hostcache.NodeRecord, sections map[string]json.RawMessage) ([]Alert, []string) {
+	meta := hostMeta{
+		hostID:     host.ID,
+		hostname:   hostDisplayName(host),
+		datacenter: hostDatacenter(host.NodeJSON),
+	}
+
+	alerts := []Alert{}
+	warnings := []string{}
+
+	if raw, ok := sections[sectionStorage]; ok {
+		a, w := evaluateStorage(meta, raw)
+		alerts = append(alerts, a...)
+		warnings = append(warnings, w...)
+	}
+	if raw, ok := sections[sectionUPS]; ok {
+		a, w := evaluateUPS(meta, raw)
+		alerts = append(alerts, a...)
+		warnings = append(warnings, w...)
+	}
+
+	sortAlerts(alerts)
+	warnings = sortedUnique(warnings)
+	return alerts, warnings
+}
+
+// severityRank orders severities for output: critical first, then warning.
+func severityRank(severity string) int {
+	switch severity {
+	case SeverityCritical:
+		return 0
+	case SeverityWarning:
+		return 1
+	default:
+		return 2
+	}
+}
+
+// sortAlerts puts alerts in their deterministic wire order: severity rank,
+// then hostname, kind, source, host id and message.
+func sortAlerts(alerts []Alert) {
+	sort.SliceStable(alerts, func(i, j int) bool {
+		a, b := alerts[i], alerts[j]
+		if ra, rb := severityRank(a.Severity), severityRank(b.Severity); ra != rb {
+			return ra < rb
+		}
+		if a.Hostname != b.Hostname {
+			return a.Hostname < b.Hostname
+		}
+		if a.Kind != b.Kind {
+			return a.Kind < b.Kind
+		}
+		if a.Source != b.Source {
+			return a.Source < b.Source
+		}
+		if a.HostID != b.HostID {
+			return a.HostID < b.HostID
+		}
+		return a.Message < b.Message
+	})
+}
+
+// sortedUnique sorts values and drops duplicates.
+func sortedUnique(values []string) []string {
+	sort.Strings(values)
+	out := values[:0]
+	for i, value := range values {
+		if i == 0 || value != values[i-1] {
+			out = append(out, value)
+		}
+	}
+	return out
+}
+
+// usageSeverity maps a usage percentage onto a severity, or "" below the
+// warning threshold.
+func usageSeverity(percent float64) string {
+	switch {
+	case percent >= UsageCriticalPercent:
+		return SeverityCritical
+	case percent >= UsageWarningPercent:
+		return SeverityWarning
+	default:
+		return ""
+	}
+}
+
+// thresholdFor returns the percentage that triggered severity.
+func thresholdFor(severity string) float64 {
+	if severity == SeverityCritical {
+		return UsageCriticalPercent
+	}
+	return UsageWarningPercent
+}
+
+// clampPercent clamps a percentage to [0,100] and rounds it to two decimals so
+// threshold comparisons are not decided by floating point noise.
+func clampPercent(value float64) float64 {
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0
+	}
+	value = math.Max(0, math.Min(100, value))
+	return math.Round(value*100) / 100
+}
+
+// percentOf returns used/size as a clamped percentage.
+func percentOf(used, size float64) float64 {
+	if size <= 0 {
+		return 0
+	}
+	return clampPercent(used / size * 100)
+}
+
+// sizeUnits maps the suffix findmnt and zpool use for human-readable sizes
+// onto binary multipliers ("1.8T" is 1.8 TiB).
+var sizeUnits = map[string]float64{
+	"":  1,
+	"B": 1,
+	"K": 1 << 10,
+	"M": 1 << 20,
+	"G": 1 << 30,
+	"T": 1 << 40,
+	"P": 1 << 50,
+	"E": 1 << 60,
+}
+
+// parseSizeBytes parses a human-readable size such as "1.8T", "512M", "1.5GiB"
+// or "1024" into bytes. It reports false for anything it cannot read.
+func parseSizeBytes(text string) (float64, bool) {
+	text = strings.TrimSpace(text)
+	end := 0
+	for end < len(text) && ((text[end] >= '0' && text[end] <= '9') || text[end] == '.') {
+		end++
+	}
+	if end == 0 {
+		return 0, false
+	}
+	value, err := strconv.ParseFloat(text[:end], 64)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
+		return 0, false
+	}
+	unit := strings.ToUpper(strings.TrimSpace(text[end:]))
+	unit = strings.TrimSuffix(unit, "B")
+	unit = strings.TrimSuffix(unit, "I")
+	multiplier, ok := sizeUnits[unit]
+	if !ok {
+		return 0, false
+	}
+	return value * multiplier, true
+}
+
+// parsePercentText parses "53%" or "53" into a percentage.
+func parsePercentText(text string) (float64, bool) {
+	text = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(text), "%"))
+	if text == "" {
+		return 0, false
+	}
+	value, err := strconv.ParseFloat(text, 64)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0, false
+	}
+	return value, true
+}
+
+// ---------------------------------------------------------------------------
+// host metadata
+// ---------------------------------------------------------------------------
+
+// hostDisplayName is the display name used in alerts, falling back from the
+// human name to the short name and finally the id.
+func hostDisplayName(host hostcache.NodeRecord) string {
+	for _, candidate := range []string{host.Name, host.ShortName, host.ID} {
+		if trimmed := strings.TrimSpace(candidate); trimmed != "" {
+			return trimmed
+		}
+	}
+	return "unknown"
+}
+
+// hostDatacenter extracts the datacenter from node_json. A malformed blob
+// falls back to an empty field instead of failing the host.
+func hostDatacenter(nodeJSON json.RawMessage) string {
+	var meta struct {
+		Datacenter string `json:"datacenter"`
+	}
+	if len(nodeJSON) > 0 {
+		_ = json.Unmarshal(nodeJSON, &meta)
+	}
+	return strings.TrimSpace(meta.Datacenter)
+}
+
+// ---------------------------------------------------------------------------
+// storage section
+// ---------------------------------------------------------------------------
+
+// storagePayload is the cached "storage" section written by the read-only
+// storage handler: raw command output kept as strings.
+type storagePayload struct {
+	Findmnt   json.RawMessage `json:"findmnt"`
+	ZpoolList json.RawMessage `json:"zpoolList"`
+}
+
+func evaluateStorage(meta hostMeta, raw json.RawMessage) ([]Alert, []string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, []string{"storage section is empty"}
+	}
+	// The store writes [] for an empty blob; it carries no storage data.
+	if bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("[]")) {
+		return nil, nil
+	}
+	var payload storagePayload
+	if err := json.Unmarshal(trimmed, &payload); err != nil {
+		return nil, []string{fmt.Sprintf("storage section: %v", err)}
+	}
+
+	alerts := []Alert{}
+	warnings := []string{}
+
+	a, w := evaluateMountUsage(meta, payload.Findmnt)
+	alerts = append(alerts, a...)
+	warnings = append(warnings, w...)
+
+	a, w = evaluatePoolUsage(meta, payload.ZpoolList)
+	alerts = append(alerts, a...)
+	warnings = append(warnings, w...)
+
+	return alerts, warnings
+}
+
+// decodeStringField decodes a cached command-output field. It reports whether
+// the field was present, and a warning when it was present with a wrong type.
+func decodeStringField(raw json.RawMessage) (value string, present bool, warning string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", false, ""
+	}
+	if err := json.Unmarshal(trimmed, &value); err != nil {
+		return "", true, "expected a string"
+	}
+	return value, true, ""
+}
+
+// decodeScalarText decodes a string or number field into its text form.
+func decodeScalarText(raw json.RawMessage) (string, bool, string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", false, ""
+	}
+	var text string
+	if err := json.Unmarshal(trimmed, &text); err == nil {
+		return text, true, ""
+	}
+	var number json.Number
+	if err := json.Unmarshal(trimmed, &number); err == nil {
+		return number.String(), true, ""
+	}
+	return "", false, "expected a string or number"
+}
+
+// findmntEntry is one filesystem mount from `findmnt -J -l`. Capacity fields
+// are kept raw so one malformed value only costs that mount.
+type findmntEntry struct {
+	Target string          `json:"target"`
+	Source string          `json:"source"`
+	FSType string          `json:"fstype"`
+	Size   json.RawMessage `json:"size"`
+	Used   json.RawMessage `json:"used"`
+	UsePct json.RawMessage `json:"use%"`
+}
+
+func evaluateMountUsage(meta hostMeta, raw json.RawMessage) ([]Alert, []string) {
+	text, present, warning := decodeStringField(raw)
+	if warning != "" {
+		return nil, []string{"storage findmnt: " + warning}
+	}
+	if !present || strings.TrimSpace(text) == "" {
+		return nil, nil
+	}
+
+	entries, err := decodeFindmnt(text)
+	if err != nil {
+		return nil, []string{"storage findmnt: " + err.Error()}
+	}
+
+	alerts := []Alert{}
+	warnings := []string{}
+	for i, entryRaw := range entries {
+		var entry findmntEntry
+		if err := json.Unmarshal(entryRaw, &entry); err != nil {
+			warnings = append(warnings, fmt.Sprintf("storage findmnt entry %d: %v", i, err))
+			continue
+		}
+		source := strings.TrimSpace(entry.Target)
+		if source == "" {
+			source = strings.TrimSpace(entry.Source)
+		}
+		if source == "" {
+			warnings = append(warnings, fmt.Sprintf("storage findmnt entry %d: missing target and source", i))
+			continue
+		}
+
+		percent, ok, warning := mountUsagePercent(entry)
+		if warning != "" {
+			warnings = append(warnings, fmt.Sprintf("storage findmnt %s: %s", source, warning))
+			continue
+		}
+		if !ok {
+			continue
+		}
+		severity := usageSeverity(percent)
+		if severity == "" {
+			continue
+		}
+		alerts = append(alerts, meta.alert(severity, KindDiskUsage, source,
+			fmt.Sprintf("mount %s is %.1f%% full (%s threshold %.0f%%)", source, percent, severity, thresholdFor(severity))))
+	}
+	return alerts, warnings
+}
+
+// decodeFindmnt accepts both `findmnt -J` shapes: {"filesystems":[...]} and a
+// bare array of mount entries.
+func decodeFindmnt(text string) ([]json.RawMessage, error) {
+	trimmed := []byte(strings.TrimSpace(text))
+	var entries []json.RawMessage
+	if err := json.Unmarshal(trimmed, &entries); err == nil {
+		return entries, nil
+	}
+	var doc struct {
+		Filesystems []json.RawMessage `json:"filesystems"`
+	}
+	if err := json.Unmarshal(trimmed, &doc); err != nil {
+		return nil, fmt.Errorf("not valid findmnt JSON")
+	}
+	return doc.Filesystems, nil
+}
+
+// mountUsagePercent derives one mount's used percentage, preferring the
+// used/size pair and falling back to findmnt's use% string. A mount without
+// capacity fields is skipped silently; a malformed one is a warning.
+func mountUsagePercent(entry findmntEntry) (float64, bool, string) {
+	size, sizeOK, sizeWarning := parseSizeField(entry.Size)
+	if sizeWarning != "" {
+		return 0, false, "malformed size: " + sizeWarning
+	}
+	used, usedOK, usedWarning := parseSizeField(entry.Used)
+	if usedWarning != "" {
+		return 0, false, "malformed used: " + usedWarning
+	}
+	if sizeOK && usedOK {
+		if size <= 0 {
+			return 0, false, ""
+		}
+		return percentOf(used, size), true, ""
+	}
+
+	text, pctOK, pctWarning := decodeScalarText(entry.UsePct)
+	if pctWarning != "" {
+		return 0, false, "malformed use%: " + pctWarning
+	}
+	if pctOK {
+		if percent, ok := parsePercentText(text); ok {
+			return clampPercent(percent), true, ""
+		}
+		return 0, false, fmt.Sprintf("unreadable use%% value %q", text)
+	}
+	return 0, false, ""
+}
+
+// parseSizeField decodes a raw size field into bytes.
+func parseSizeField(raw json.RawMessage) (float64, bool, string) {
+	text, present, warning := decodeScalarText(raw)
+	if warning != "" {
+		return 0, false, warning
+	}
+	if !present {
+		return 0, false, ""
+	}
+	value, ok := parseSizeBytes(text)
+	if !ok {
+		return 0, false, fmt.Sprintf("unreadable size %q", text)
+	}
+	return value, true, ""
+}
+
+func evaluatePoolUsage(meta hostMeta, raw json.RawMessage) ([]Alert, []string) {
+	text, present, warning := decodeStringField(raw)
+	if warning != "" {
+		return nil, []string{"storage zpoolList: " + warning}
+	}
+	if !present {
+		return nil, nil
+	}
+	text = strings.TrimSpace(text)
+	lower := strings.ToLower(text)
+	if text == "" || strings.Contains(text, "NO_ZPOOL_LIST") || strings.Contains(lower, "no pools available") {
+		return nil, nil
+	}
+
+	alerts := []Alert{}
+	warnings := []string{}
+	for _, line := range strings.Split(text, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 4 {
+			// Header fragments and notes carry no pool row.
+			continue
+		}
+		name := fields[0]
+		if name == "NAME" || name == "-" {
+			continue
+		}
+		if fields[1] == "-" || fields[2] == "-" {
+			// Unavailable capacity columns are partial data, not garbage.
+			continue
+		}
+		size, ok := parseSizeBytes(fields[1])
+		if !ok {
+			warnings = append(warnings, fmt.Sprintf("storage zpoolList: pool %q has unreadable size %q", name, fields[1]))
+			continue
+		}
+		if size <= 0 {
+			continue
+		}
+		allocated, ok := parseSizeBytes(fields[2])
+		if !ok {
+			warnings = append(warnings, fmt.Sprintf("storage zpoolList: pool %q has unreadable allocated %q", name, fields[2]))
+			continue
+		}
+		percent := percentOf(allocated, size)
+		severity := usageSeverity(percent)
+		if severity == "" {
+			continue
+		}
+		alerts = append(alerts, meta.alert(severity, KindPoolUsage, name,
+			fmt.Sprintf("pool %s is %.1f%% full (%s threshold %.0f%%)", name, percent, severity, thresholdFor(severity))))
+	}
+	return alerts, warnings
+}
+
+// ---------------------------------------------------------------------------
+// ups section
+// ---------------------------------------------------------------------------
+
+// upsDevice is the subset of one cached UPS device the rules need.
+type upsDevice struct {
+	Name       string
+	OnBattery  bool
+	LowBattery bool
+	Overloaded bool
+}
+
+func evaluateUPS(meta hostMeta, raw json.RawMessage) ([]Alert, []string) {
+	devices, warnings := decodeUPSDevices(raw)
+
+	alerts := []Alert{}
+	for _, device := range devices {
+		if device.OnBattery {
+			alerts = append(alerts, meta.alert(SeverityWarning, KindUPSOnBattery, device.Name,
+				fmt.Sprintf("UPS %s is running on battery", device.Name)))
+		}
+		if device.LowBattery {
+			alerts = append(alerts, meta.alert(SeverityCritical, KindUPSLowBattery, device.Name,
+				fmt.Sprintf("UPS %s reports a low battery", device.Name)))
+		}
+		if device.Overloaded {
+			alerts = append(alerts, meta.alert(SeverityCritical, KindUPSOverloaded, device.Name,
+				fmt.Sprintf("UPS %s is overloaded", device.Name)))
+		}
+	}
+	return alerts, warnings
+}
+
+// decodeUPSDevices tolerantly decodes a cached ups section. Accepted shapes,
+// matching the system/ups plugin and the UPS overview API:
+//   - the plugin payload {"devices":[...],"source":"upsc","warnings":[...]}
+//   - an envelope {"ups":{...}} or {"data":{...}}
+//   - a bare array of devices
+//
+// Unknown fields are ignored; a malformed entry is skipped with a warning.
+func decodeUPSDevices(raw json.RawMessage) ([]upsDevice, []string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, []string{"ups section is empty"}
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+
+	var entries []json.RawMessage
+	switch trimmed[0] {
+	case '[':
+		if err := json.Unmarshal(trimmed, &entries); err != nil {
+			return nil, []string{fmt.Sprintf("ups section: %v", err)}
+		}
+	case '{':
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &obj); err != nil {
+			return nil, []string{fmt.Sprintf("ups section: %v", err)}
+		}
+		// Unwrap a RootKey/CollectionEnvelope wrapper first, one level only.
+		for _, key := range []string{"ups", "data"} {
+			inner, ok := obj[key]
+			if !ok {
+				continue
+			}
+			inner = bytes.TrimSpace(inner)
+			if len(inner) == 0 || inner[0] != '{' {
+				continue
+			}
+			var innerObj map[string]json.RawMessage
+			if err := json.Unmarshal(inner, &innerObj); err == nil {
+				obj = innerObj
+				break
+			}
+		}
+		devicesRaw, ok := obj["devices"]
+		if !ok {
+			return nil, []string{"ups section has no devices list"}
+		}
+		if err := json.Unmarshal(devicesRaw, &entries); err != nil {
+			return nil, []string{"ups devices field is not a list"}
+		}
+	default:
+		return nil, []string{"ups section is not a JSON object or device list"}
+	}
+
+	devices := []upsDevice{}
+	warnings := []string{}
+	for i, entryRaw := range entries {
+		device, deviceWarnings := decodeUPSDevice(i, entryRaw)
+		warnings = append(warnings, deviceWarnings...)
+		if device.Name == "" {
+			warnings = append(warnings, fmt.Sprintf("ups device %d: missing name, skipped", i))
+			continue
+		}
+		devices = append(devices, device)
+	}
+	return devices, warnings
+}
+
+// decodeUPSDevice reads one device entry field by field so a wrong-typed
+// field costs only that field instead of the whole device.
+func decodeUPSDevice(index int, raw json.RawMessage) (upsDevice, []string) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return upsDevice{}, []string{fmt.Sprintf("ups device %d: %v", index, err)}
+	}
+
+	device := upsDevice{}
+	warnings := []string{}
+
+	if field, ok := fields["name"]; ok {
+		if err := json.Unmarshal(field, &device.Name); err != nil {
+			warnings = append(warnings, fmt.Sprintf("ups device %d: name is not a string", index))
+		}
+		device.Name = strings.TrimSpace(device.Name)
+	}
+
+	label := fmt.Sprintf("ups device %d", index)
+	if device.Name != "" {
+		label = "ups device " + device.Name
+	}
+
+	readBool := func(key string, dst *bool) {
+		field, ok := fields[key]
+		if !ok {
+			return
+		}
+		var value bool
+		if err := json.Unmarshal(field, &value); err != nil {
+			warnings = append(warnings, fmt.Sprintf("%s: %s is not a boolean", label, key))
+			return
+		}
+		*dst = value
+	}
+	readBool("onBattery", &device.OnBattery)
+	readBool("lowBattery", &device.LowBattery)
+	readBool("overloaded", &device.Overloaded)
+
+	// Derive the flags from the status words too, so a partial payload that
+	// only carries ups.status still surfaces battery/overload conditions.
+	if field, ok := fields["status"]; ok {
+		words, warning := decodeStatusWords(field)
+		if warning != "" {
+			warnings = append(warnings, fmt.Sprintf("%s: %s", label, warning))
+		}
+		for _, word := range words {
+			switch strings.ToUpper(word) {
+			case "OB":
+				device.OnBattery = true
+			case "LB":
+				device.LowBattery = true
+			case "OVER":
+				device.Overloaded = true
+			}
+		}
+	}
+
+	return device, warnings
+}
+
+// decodeStatusWords accepts a JSON array of strings or one whitespace/comma
+// separated string ("OL CHRG").
+func decodeStatusWords(raw json.RawMessage) ([]string, string) {
+	var list []string
+	if err := json.Unmarshal(raw, &list); err == nil {
+		return list, ""
+	}
+	var one string
+	if err := json.Unmarshal(raw, &one); err == nil {
+		return strings.FieldsFunc(one, func(r rune) bool {
+			return r == ' ' || r == '\t' || r == ','
+		}), ""
+	}
+	return nil, "status is not a string or a list of strings"
+}
