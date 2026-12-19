@@ -220,11 +220,97 @@ test('parseConsoleTimestamp and formatRelativeTime handle real and absent timest
   assert.equal(typeof parsed, 'number');
   assert.equal(parseConsoleTimestamp(''), null);
   assert.equal(parseConsoleTimestamp(undefined), null);
+  assert.equal(parseConsoleTimestamp('not-a-date'), null);
 
   const now = parsed as number;
   assert.equal(formatRelativeTime(null), 'time unavailable');
+  assert.equal(formatRelativeTime(Number.NaN, now), 'time unavailable');
   assert.equal(formatRelativeTime(now, now), 'just now');
+  assert.equal(formatRelativeTime(now + 5_000, now), 'just now');
   assert.equal(formatRelativeTime(now - 5 * 60_000, now), '5m ago');
   assert.equal(formatRelativeTime(now - 3 * 3600_000, now), '3h ago');
   assert.equal(formatRelativeTime(now - 2 * 86400_000, now), '2d ago');
+});
+
+test('parseSizeToBytes rejects negative, non-finite and unknown-unit sizes', () => {
+  assert.equal(parseSizeToBytes(-1), undefined);
+  assert.equal(parseSizeToBytes(Number.NaN), undefined);
+  assert.equal(parseSizeToBytes(Number.POSITIVE_INFINITY), undefined);
+  assert.equal(parseSizeToBytes('none'), undefined);
+  assert.equal(parseSizeToBytes('12XB'), undefined);
+  assert.equal(parseSizeToBytes('9'.repeat(400)), undefined);
+});
+
+test('summarizeStorageProbes de-duplicates repeated pools and reports a bare failure', () => {
+  const repeated: NodeStorageProbe[] = [
+    { nodeId: 'node-a', nodeName: 'dev-pc', payload: { success: true, zpoolList: ZPOOL_LIST, findmnt: FINDMNT_JSON } },
+    { nodeId: 'node-a', nodeName: 'dev-pc', payload: { success: true, zpoolList: ZPOOL_LIST, findmnt: FINDMNT_JSON } },
+  ];
+  const summary = summarizeStorageProbes(repeated);
+  assert.equal(summary.pools.length, 2);
+  assert.equal(summary.filesystemCount, 2);
+  assert.equal(summary.poolCapacityBytes, Math.round(1.81 * TI) + 465 * GI);
+
+  const bareFailure = summarizeStorageProbes([{ nodeId: 'n2', nodeName: 'beta', payload: { success: false } }]);
+  assert.equal(bareFailure.hasData, false);
+  assert.equal(bareFailure.unavailableHosts[0].error, 'Storage probe returned no data');
+});
+
+test('summarizeStorageProbes keys source-less mounts by target and treats missing capacity as zero', () => {
+  const findmnt = JSON.stringify({
+    filesystems: [
+      { target: '/data', source: '', fstype: 'ext4', size: '100G' },
+      { target: '/data', source: '', fstype: 'ext4', size: '100G' },
+    ],
+  });
+
+  const summary = summarizeStorageProbes([
+    { nodeId: 'n3', nodeName: 'gamma', payload: { success: true, findmnt } },
+  ]);
+
+  assert.equal(summary.filesystemCount, 1);
+  assert.equal(summary.filesystemsMeasured, 1);
+  assert.equal(summary.filesystemSizeBytes, 100 * GI);
+  assert.equal(summary.filesystemUsedBytes, 0);
+  assert.equal(summary.filesystemAvailBytes, 0);
+});
+
+test('summarizeRecentActivity handles missing queue metadata, ties and negative limits', () => {
+  const bareQueue = [
+    {
+      id: 'q9',
+      title: 'no metadata',
+      targetNodeId: 'node-z',
+      category: 'network',
+      status: 'staged',
+      createdAt: Number.NaN,
+    },
+  ] as unknown as QueuedAnsibleTask[];
+
+  const unlimited = summarizeRecentActivity([], bareQueue, -1);
+  assert.equal(unlimited.length, 1);
+  assert.equal(unlimited[0].target, 'node-z');
+  assert.equal(unlimited[0].category, 'network');
+  assert.equal(unlimited[0].timestamp, null);
+
+  const withPrimary = summarizeRecentActivity([], [{ ...queuedTask, targetNodeName: '' }], 1);
+  assert.equal(withPrimary[0].target, 'node-a');
+  assert.equal(withPrimary[0].category, 'ansible.builtin.systemd');
+
+  const untimedA = { ...consoleTasks[0], id: 'u1', startTime: '' } as GlobalTaskItem;
+  const untimedB = { ...consoleTasks[0], id: 'u2', startTime: '' } as GlobalTaskItem;
+  assert.deepEqual(
+    summarizeRecentActivity([untimedA, untimedB], [], 10).map(a => a.id),
+    ['console:u1', 'console:u2']
+  );
+
+  assert.deepEqual(
+    summarizeRecentActivity([untimedA, consoleTasks[0]], [], 10).map(a => a.id),
+    ['console:t1', 'console:u1']
+  );
+});
+
+test('countQueueStatuses ignores unknown mutation states', () => {
+  const counts = countQueueStatuses([{ ...queuedTask, id: 'qx', status: 'mystery' } as unknown as QueuedAnsibleTask]);
+  assert.deepEqual(counts, { staged: 0, running: 0, completed: 0, failed: 0, cancelled: 0 });
 });

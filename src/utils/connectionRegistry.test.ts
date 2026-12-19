@@ -40,6 +40,49 @@ test('release is idempotent and never underflows', () => {
   assert.equal(snapshot.total, 0);
 });
 
+test('caps displayed labels but keeps exact per-kind counts', () => {
+  __resetConnectionRegistryForTests();
+
+  const releases: Array<() => void> = [];
+  for (let i = 0; i < 25; i += 1) {
+    releases.push(beginConnection('ssh', `host-${i}:22`));
+  }
+
+  const snapshot = getConnectionSnapshot();
+  assert.equal(snapshot.byKind.ssh, 25);
+  assert.equal(snapshot.details.ssh.length, 20);
+  assert.equal(snapshot.details.ssh[0], 'host-0:22');
+  assert.equal(snapshot.details.ssh[19], 'host-19:22');
+
+  for (const release of releases) release();
+  assert.equal(getConnectionSnapshot().total, 0);
+});
+
+test('falls back to the connection kind for blank labels', () => {
+  __resetConnectionRegistryForTests();
+
+  const release = beginConnection('winrm', '   ');
+  assert.deepEqual(getConnectionSnapshot().details.winrm, ['winrm']);
+  release();
+});
+
+test('a throwing subscriber never breaks connection accounting', () => {
+  __resetConnectionRegistryForTests();
+
+  const seen: number[] = [];
+  onConnectionChange(() => {
+    throw new Error('subscriber boom');
+  });
+  const unsubscribe = onConnectionChange(snapshot => seen.push(snapshot.total));
+
+  const release = beginConnection('local', 'dev-pc');
+  release();
+
+  assert.deepEqual(seen, [1, 0]);
+  assert.equal(getConnectionSnapshot().total, 0);
+  unsubscribe();
+});
+
 test('groups repeated labels and notifies subscribers on change', () => {
   __resetConnectionRegistryForTests();
 
