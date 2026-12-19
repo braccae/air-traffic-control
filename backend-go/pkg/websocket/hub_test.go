@@ -199,7 +199,7 @@ func TestHub_TerminalPTYLifecycle(t *testing.T) {
 	for {
 		_, msgBytes, err := ws.ReadMessage()
 		if err != nil {
-			break
+			t.Fatalf("reading init frames: %v", err)
 		}
 		var frame map[string]any
 		if err := json.Unmarshal(msgBytes, &frame); err == nil {
@@ -222,22 +222,53 @@ func TestHub_TerminalPTYLifecycle(t *testing.T) {
 		t.Fatalf("failed to send terminal_init: %v", err)
 	}
 
-	// 2. Read output from spawned PTY shell
-	gotOutput := false
-	_ = ws.SetReadDeadline(time.Now().Add(5 * time.Second))
-	for i := 0; i < 20; i++ {
-		_, msgBytes, err := ws.ReadMessage()
-		if err != nil {
-			t.Logf("ReadMessage err: %v", err)
-			break
-		}
-		var frame map[string]any
-		if err := json.Unmarshal(msgBytes, &frame); err == nil {
-			t.Logf("Got frame: type=%v", frame["type"])
-			if frame["type"] == "terminal_data" || frame["type"] == "terminal_output" {
-				gotOutput = true
-				break
+	// 2. Read output from spawned PTY shell. A real zsh PTY can take a while to
+	// start under load, so wait (bounded) for frames instead of relying on one
+	// fixed read deadline: reads run on a helper goroutine and the test stops
+	// waiting at the overall deadline. A genuinely missing PTY output still
+	// fails the test.
+	_ = ws.SetReadDeadline(time.Time{}) // clear the init drain deadline
+	type readResult struct {
+		data []byte
+		err  error
+	}
+	reads := make(chan readResult, 16)
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		for {
+			_, data, err := ws.ReadMessage()
+			select {
+			case reads <- readResult{data: data, err: err}:
+			case <-stop:
+				return
 			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	gotOutput := false
+	deadline := time.After(30 * time.Second)
+waitLoop:
+	for {
+		select {
+		case res := <-reads:
+			if res.err != nil {
+				t.Logf("ReadMessage err: %v", res.err)
+				break waitLoop
+			}
+			var frame map[string]any
+			if err := json.Unmarshal(res.data, &frame); err == nil {
+				t.Logf("Got frame: type=%v", frame["type"])
+				if frame["type"] == "terminal_data" || frame["type"] == "terminal_output" {
+					gotOutput = true
+					break waitLoop
+				}
+			}
+		case <-deadline:
+			break waitLoop
 		}
 	}
 	if !gotOutput {
