@@ -62,6 +62,7 @@ import (
 	_ "air-traffic-control/backend/plugins/firewall/iptables"
 	_ "air-traffic-control/backend/plugins/firewall/nftables"
 	_ "air-traffic-control/backend/plugins/firewall/ufw"
+	_ "air-traffic-control/backend/plugins/network/dhcpdns"
 	_ "air-traffic-control/backend/plugins/network/interfaces"
 	_ "air-traffic-control/backend/plugins/network/tailscale"
 	_ "air-traffic-control/backend/plugins/network/wireguard"
