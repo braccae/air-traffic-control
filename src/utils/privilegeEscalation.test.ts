@@ -12,6 +12,7 @@ import {
   buildPrivilegeProbeCommand,
   registerPrivilegeRoutes,
   type PrivilegeMethod,
+  type PrivilegeRouteOptions,
   type PrivilegeStatus,
 } from './privilegeEscalation.ts';
 
@@ -90,6 +91,11 @@ describe('Privilege Escalation Helper - Command Wrapping', () => {
     assert.strictEqual(stripLeadingPrivilege('doas -n zpool list'), 'zpool list');
     assert.strictEqual(stripLeadingPrivilege('doas apk upgrade'), 'apk upgrade');
     assert.strictEqual(stripLeadingPrivilege('uptime'), 'uptime');
+  });
+
+  it('does not wrap when the method is not a known PrivilegeMethod at runtime', () => {
+    const wrapped = wrapElevatedCommand('uname -a', 'bogus' as PrivilegeMethod, 'core');
+    assert.strictEqual(wrapped, 'uname -a');
   });
 });
 
@@ -213,6 +219,147 @@ describe('Privilege Escalation Helper - Privilege Evaluation', () => {
     assert.strictEqual(status.canElevate, true);
     assert.strictEqual(status.user, 'root');
   });
+
+  it('defaults the user to core when none is supplied', () => {
+    const status = evaluatePrivilege({ run0Success: true });
+
+    assert.strictEqual(status.user, 'core');
+    assert.strictEqual(status.method, 'run0');
+    assert.strictEqual(status.active, true);
+  });
+
+  it('reports every probed tool as active for root', () => {
+    const status = evaluatePrivilege({
+      user: 'root',
+      run0Available: true,
+      sudoAvailable: true,
+      doasAvailable: true,
+    });
+
+    assert.strictEqual(status.method, 'none');
+    assert.strictEqual(status.active, true);
+    assert.strictEqual(status.canElevate, true);
+    assert.deepStrictEqual(status.details, {
+      hasRun0: true,
+      run0Active: true,
+      hasSudo: true,
+      sudoActive: true,
+      hasDoas: true,
+      doasActive: true,
+    });
+  });
+
+  it('falls back to success flags for tools not reported as available while run0 is active', () => {
+    const status = evaluatePrivilege({
+      user: 'core',
+      run0Success: true,
+      sudoSuccess: true,
+      doasSuccess: true,
+    });
+
+    assert.strictEqual(status.method, 'run0');
+    assert.deepStrictEqual(status.details, {
+      hasRun0: true,
+      run0Active: true,
+      hasSudo: true,
+      sudoActive: true,
+      hasDoas: true,
+      doasActive: true,
+    });
+  });
+
+  it('reports doas availability while run0 is active', () => {
+    const status = evaluatePrivilege({
+      user: 'core',
+      run0Success: true,
+      doasAvailable: true,
+      doasSuccess: false,
+    });
+
+    assert.strictEqual(status.method, 'run0');
+    assert.strictEqual(status.details?.hasDoas, true);
+    assert.strictEqual(status.details?.doasActive, false);
+  });
+
+  it('reports sudo active when run0 is unavailable but doas is available', () => {
+    const status = evaluatePrivilege({
+      user: 'core',
+      sudoSuccess: true,
+      run0Available: false,
+      doasAvailable: true,
+    });
+
+    assert.strictEqual(status.method, 'sudo');
+    assert.strictEqual(status.active, true);
+    assert.deepStrictEqual(status.details, {
+      hasRun0: false,
+      run0Active: false,
+      hasSudo: true,
+      sudoActive: true,
+      hasDoas: true,
+      doasActive: false,
+    });
+  });
+
+  it('reports doas active while run0 and sudo are merely available', () => {
+    const status = evaluatePrivilege({
+      user: 'alpine-user',
+      doasSuccess: true,
+      run0Available: true,
+      sudoAvailable: true,
+    });
+
+    assert.strictEqual(status.method, 'doas');
+    assert.strictEqual(status.active, true);
+    assert.deepStrictEqual(status.details, {
+      hasRun0: true,
+      run0Active: false,
+      hasSudo: true,
+      sudoActive: false,
+      hasDoas: true,
+      doasActive: true,
+    });
+  });
+
+  it('reports run0 available for elevation when doas is also available', () => {
+    const status = evaluatePrivilege({
+      user: 'apps',
+      run0Available: true,
+      doasAvailable: true,
+    });
+
+    assert.strictEqual(status.method, 'run0');
+    assert.strictEqual(status.active, false);
+    assert.strictEqual(status.canElevate, true);
+    assert.deepStrictEqual(status.details, {
+      hasRun0: true,
+      run0Active: false,
+      hasSudo: false,
+      sudoActive: false,
+      hasDoas: true,
+      doasActive: false,
+    });
+  });
+
+  it('reports sudo available for elevation when doas is also available', () => {
+    const status = evaluatePrivilege({
+      user: 'apps',
+      sudoAvailable: true,
+      doasAvailable: true,
+    });
+
+    assert.strictEqual(status.method, 'sudo');
+    assert.strictEqual(status.active, false);
+    assert.strictEqual(status.canElevate, true);
+    assert.deepStrictEqual(status.details, {
+      hasRun0: false,
+      run0Active: false,
+      hasSudo: true,
+      sudoActive: false,
+      hasDoas: true,
+      doasActive: false,
+    });
+  });
 });
 
 describe('Privilege Escalation Helper - Output Parsing', () => {
@@ -297,6 +444,49 @@ describe('Privilege Escalation Helper - Output Parsing', () => {
     assert.strictEqual(status.active, true);
     assert.strictEqual(status.canElevate, true);
   });
+
+  it('parses doas as available but inactive', () => {
+    const output = [
+      'USER:alpine',
+      'RUN0:NONE',
+      'SUDO:NONE',
+      'DOAS:AVAILABLE',
+    ].join('\n');
+
+    const status = parsePrivilegeProbeOutput(output, 'alpine');
+    assert.strictEqual(status.method, 'doas');
+    assert.strictEqual(status.active, false);
+    assert.strictEqual(status.canElevate, true);
+    assert.strictEqual(status.details?.hasDoas, true);
+    assert.strictEqual(status.details?.doasActive, false);
+  });
+
+  it('parses doas as absent', () => {
+    const output = [
+      'USER:nobody',
+      'RUN0:NONE',
+      'SUDO:NONE',
+      'DOAS:NONE',
+    ].join('\n');
+
+    const status = parsePrivilegeProbeOutput(output, 'nobody');
+    assert.strictEqual(status.method, 'none');
+    assert.strictEqual(status.active, false);
+    assert.strictEqual(status.canElevate, false);
+    assert.strictEqual(status.details?.hasDoas, false);
+  });
+
+  it('keeps the default user when the probe reports an empty USER line', () => {
+    const status = parsePrivilegeProbeOutput(['USER:', 'RUN0:NONE'].join('\n'), 'fallback-user');
+    assert.strictEqual(status.user, 'fallback-user');
+    assert.strictEqual(status.method, 'none');
+  });
+
+  it('defaults to core when no default user is supplied', () => {
+    const status = parsePrivilegeProbeOutput('RUN0:NONE');
+    assert.strictEqual(status.user, 'core');
+    assert.strictEqual(status.method, 'none');
+  });
 });
 
 describe('Privilege Escalation Helper - Badge Formatting', () => {
@@ -359,6 +549,20 @@ describe('Privilege Escalation Helper - Badge Formatting', () => {
     assert.strictEqual(badge.label, 'Unprivileged (core)');
     assert.strictEqual(badge.icon, 'lock');
   });
+
+  it('formats badge for inactive methods that can still be elevated', () => {
+    for (const method of ['run0', 'sudo', 'doas'] as PrivilegeMethod[]) {
+      const badge = formatPrivilegeBadge({
+        method,
+        active: false,
+        user: 'core',
+        canElevate: true,
+      });
+      assert.strictEqual(badge.label, `${method} (Inactive)`);
+      assert.strictEqual(badge.icon, 'lock_open');
+      assert.ok(badge.description.includes(method));
+    }
+  });
 });
 
 describe('Privilege Escalation Helper - Probe Command Generation', () => {
@@ -420,7 +624,35 @@ describe('Privilege Escalation Express Routes', () => {
     error: undefined as string | undefined,
   };
 
+  let nodeLookup: (id?: string) => NodeItem | null | undefined;
+  let probeImpl: (node: NodeItem) => Promise<PrivilegeStatus>;
+  let testImpl: (
+    node: NodeItem,
+    method?: PrivilegeMethod
+  ) => Promise<{ success: boolean; method: PrivilegeMethod; output: string; error?: string }>;
+  let hostCacheImpl: PrivilegeRouteOptions['hostCache'];
+
   beforeEach(async () => {
+    mockProbeResult = {
+      method: 'run0',
+      active: true,
+      user: 'core',
+      canElevate: true,
+    };
+    mockTestResult = {
+      success: true,
+      method: 'run0',
+      output: '0',
+      error: undefined,
+    };
+    nodeLookup = (id) => (id === 'node-test-1' ? mockNode : null);
+    probeImpl = async () => mockProbeResult;
+    testImpl = async (_node, method) => ({
+      ...mockTestResult,
+      method: method || mockTestResult.method,
+    });
+    hostCacheImpl = undefined;
+
     const routes: Array<{ method: string; path: string; handler: Function }> = [];
     const app = {
       get: (p: string, h: Function) => routes.push({ method: 'GET', path: p, handler: h }),
@@ -430,12 +662,12 @@ describe('Privilege Escalation Express Routes', () => {
     };
 
     registerPrivilegeRoutes(app, {
-      findNode: (id) => (id === 'node-test-1' ? mockNode : null),
-      probeNodePrivilege: async () => mockProbeResult,
-      testNodePrivilege: async (_node, method) => ({
-        ...mockTestResult,
-        method: method || mockTestResult.method,
-      }),
+      findNode: (id) => nodeLookup(id),
+      probeNodePrivilege: (node) => probeImpl(node),
+      testNodePrivilege: (node, method) => testImpl(node, method),
+      get hostCache() {
+        return hostCacheImpl;
+      },
     });
 
     server = http.createServer((req, res) => {
@@ -561,5 +793,153 @@ describe('Privilege Escalation Express Routes', () => {
       body: JSON.stringify({ method: 'run0' }),
     });
     assert.strictEqual(res.status, 404);
+  });
+
+  it('GET /api/nodes/:id/privilege caches the probe result when a host cache is configured', async () => {
+    const cached: Array<{ hostId: string; section: string; data: unknown }> = [];
+    hostCacheImpl = {
+      upsertHostSection: (hostId, section, data) => {
+        cached.push({ hostId, section, data });
+      },
+    };
+
+    const res = await fetch(`${baseUrl}/api/nodes/node-test-1/privilege`);
+    assert.strictEqual(res.status, 200);
+    const data = (await res.json()) as PrivilegeStatus;
+    assert.strictEqual(data.method, 'run0');
+    assert.strictEqual(cached.length, 1);
+    assert.strictEqual(cached[0].hostId, 'node-test-1');
+    assert.strictEqual(cached[0].section, 'privilege');
+    assert.deepStrictEqual(cached[0].data, mockProbeResult);
+  });
+
+  it('GET /api/nodes/:id/privilege still responds when the host cache write throws', async () => {
+    hostCacheImpl = {
+      upsertHostSection: () => {
+        throw new Error('cache unavailable');
+      },
+    };
+
+    const res = await fetch(`${baseUrl}/api/nodes/node-test-1/privilege`);
+    assert.strictEqual(res.status, 200);
+    const data = (await res.json()) as PrivilegeStatus;
+    assert.strictEqual(data.method, 'run0');
+    assert.strictEqual(data.active, true);
+    assert.strictEqual(data.user, 'core');
+  });
+
+  it('GET /api/nodes/:id/privilege returns 500 when the probe throws', async () => {
+    probeImpl = async () => {
+      throw new Error('ssh connect failed');
+    };
+
+    const res = await fetch(`${baseUrl}/api/nodes/node-test-1/privilege`);
+    assert.strictEqual(res.status, 500);
+    const data = (await res.json()) as any;
+    assert.strictEqual(data.method, 'none');
+    assert.strictEqual(data.active, false);
+    assert.strictEqual(data.user, 'core');
+    assert.strictEqual(data.canElevate, false);
+    assert.strictEqual(data.error, 'ssh connect failed');
+  });
+
+  it('GET /api/nodes/:id/privilege falls back to core and a generic error for non-Error failures', async () => {
+    nodeLookup = () => ({ ...mockNode, sshUser: undefined });
+    probeImpl = async () => {
+      throw { code: 'EAI_AGAIN' };
+    };
+
+    const res = await fetch(`${baseUrl}/api/nodes/node-test-1/privilege`);
+    assert.strictEqual(res.status, 500);
+    const data = (await res.json()) as any;
+    assert.strictEqual(data.user, 'core');
+    assert.strictEqual(data.error, 'Privilege probe failed');
+  });
+
+  it('POST /api/nodes/:id/privilege/test caches the test result when a host cache is configured', async () => {
+    const cached: Array<{ hostId: string; section: string; data: unknown }> = [];
+    hostCacheImpl = {
+      upsertHostSection: (hostId, section, data) => {
+        cached.push({ hostId, section, data });
+      },
+    };
+
+    const res = await fetch(`${baseUrl}/api/nodes/node-test-1/privilege/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ method: 'sudo' }),
+    });
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(cached.length, 1);
+    assert.strictEqual(cached[0].hostId, 'node-test-1');
+    assert.strictEqual(cached[0].section, 'privilege');
+    assert.deepStrictEqual(cached[0].data, {
+      method: 'sudo',
+      active: true,
+      user: 'core',
+      canElevate: true,
+    });
+  });
+
+  it('POST /api/nodes/:id/privilege/test still responds when the host cache write throws', async () => {
+    hostCacheImpl = {
+      upsertHostSection: () => {
+        throw new Error('cache unavailable');
+      },
+    };
+
+    const res = await fetch(`${baseUrl}/api/nodes/node-test-1/privilege/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ method: 'run0' }),
+    });
+    assert.strictEqual(res.status, 200);
+    const data = (await res.json()) as any;
+    assert.strictEqual(data.success, true);
+    assert.strictEqual(data.method, 'run0');
+  });
+
+  it('POST /api/nodes/:id/privilege/test returns 500 with the requested method when the test throws', async () => {
+    testImpl = async () => {
+      throw new Error('privilege test timed out');
+    };
+
+    const res = await fetch(`${baseUrl}/api/nodes/node-test-1/privilege/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ method: 'sudo' }),
+    });
+    assert.strictEqual(res.status, 500);
+    const data = (await res.json()) as any;
+    assert.strictEqual(data.success, false);
+    assert.strictEqual(data.method, 'sudo');
+    assert.strictEqual(data.active, false);
+    assert.strictEqual(data.error, 'privilege test timed out');
+  });
+
+  it('POST /api/nodes/:id/privilege/test falls back to the node method and a generic error', async () => {
+    nodeLookup = () => ({ ...mockNode, privilegeMethod: 'doas' });
+    testImpl = async () => {
+      throw {};
+    };
+
+    const res = await fetch(`${baseUrl}/api/nodes/node-test-1/privilege/test`, { method: 'POST' });
+    assert.strictEqual(res.status, 500);
+    const data = (await res.json()) as any;
+    assert.strictEqual(data.method, 'doas');
+    assert.strictEqual(data.error, 'Elevation test failed');
+  });
+
+  it('POST /api/nodes/:id/privilege/test falls back to run0 when no method is known', async () => {
+    nodeLookup = () => ({ ...mockNode, privilegeMethod: undefined });
+    testImpl = async () => {
+      throw new Error('cannot elevate');
+    };
+
+    const res = await fetch(`${baseUrl}/api/nodes/node-test-1/privilege/test`, { method: 'POST' });
+    assert.strictEqual(res.status, 500);
+    const data = (await res.json()) as any;
+    assert.strictEqual(data.method, 'run0');
+    assert.strictEqual(data.error, 'cannot elevate');
   });
 });
