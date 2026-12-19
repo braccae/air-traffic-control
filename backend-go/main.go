@@ -20,6 +20,7 @@ import (
 	"air-traffic-control/backend/cmd/proxy"
 	"air-traffic-control/backend/pkg/ansibleapi"
 	"air-traffic-control/backend/pkg/ansqueue"
+	"air-traffic-control/backend/pkg/auth"
 	"air-traffic-control/backend/pkg/cache"
 	"air-traffic-control/backend/pkg/clusterapi"
 	"air-traffic-control/backend/pkg/collections"
@@ -122,7 +123,14 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 
 	if hub != nil {
 		mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
-			hub.ServeWS(w, r)
+			// The auth middleware (when mounted) attaches the principal to
+			// the request; forward it so individual websocket actions such
+			// as opening a terminal are role-checked.
+			var access websocket.AccessControl
+			if principal, ok := auth.PrincipalFromContext(r.Context()); ok {
+				access = principal
+			}
+			hub.ServeWSWithAccess(w, r, access)
 		})
 	}
 
@@ -744,6 +752,31 @@ func main() {
 	services.updater = updater
 	services.hostStore = hostStore
 
+	// Authentication & RBAC. Sessions and local accounts live next to the
+	// host cache; OIDC/RBAC configuration comes from the auth/oidc settings
+	// page and the client secret from the vault (or environment). The
+	// middleware wraps every /api and /ws request but leaves the SPA assets
+	// reachable so the login screen always loads.
+	authAPI, err := auth.New(auth.Options{
+		DB:       hostStore.SQLDB(),
+		Settings: settingsframework.NewStoreAdapter(pluginAPI.SettingsStore()),
+		ResolveSecret: func(ctx context.Context, name string) (string, error) {
+			secret, err := secrets.Resolve(ctx, name)
+			if err != nil {
+				return "", err
+			}
+			return secret.Value, nil
+		},
+	})
+	if err != nil {
+		log.Fatalf("Failed to initialize authentication: %v", err)
+	}
+	if err := authAPI.BootstrapFromEnv(shutdownCtx); err != nil {
+		log.Printf("auth bootstrap failed: %v", err)
+	}
+	authAPI.Register(mux)
+	authAPI.Start(shutdownCtx)
+
 	// Collections work is derived from the shutdown context (through its own
 	// cancellable child) so SIGINT/SIGTERM aborts ansible-galaxy subprocesses
 	// instead of letting them outlive the daemon.
@@ -790,7 +823,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:    fmt.Sprintf(":%d", *port),
-		Handler: httplimit.BodyLimit(mux, maxRequestBodyBytes),
+		Handler: authAPI.Middleware(httplimit.BodyLimit(mux, maxRequestBodyBytes)),
 	}
 	if err := serveAndShutdown(shutdownCtx, srv, hub, services); err != nil {
 		log.Fatalf("Server stopped: %v", err)

@@ -355,7 +355,7 @@ export function getDatacenterNavSections(playbooksCount = 4, tasksCount = 0): Da
  *   #/datacenter/settings/automation/ansible-forks -> single setting page
  * ------------------------------------------------------------------ */
 
-export type DatacenterSettingCategoryId = 'playbooks' | 'automation' | 'variables' | 'storage' | 'terminal' | 'connection' | 'system';
+export type DatacenterSettingCategoryId = 'playbooks' | 'automation' | 'variables' | 'storage' | 'terminal' | 'connection' | 'system' | 'security';
 
 export type DatacenterSettingPageId =
   | 'playbook-editor'
@@ -371,6 +371,7 @@ export type DatacenterSettingPageId =
   | 'quick-commands'
   | 'connection/tailscale'
   | 'system/clock'
+  | 'auth/oidc'
   | 'ssh-vault';
 
 export interface DatacenterSettingPage {
@@ -560,6 +561,22 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'schedule',
         description: 'Timezone default and the manual clock-change guard',
         slug: 'clock',
+      },
+    ],
+  },
+  {
+    id: 'security',
+    title: 'Security & Access',
+    icon: 'admin_panel_settings',
+    description: 'Authentication, role mapping and local accounts',
+    pages: [
+      {
+        id: 'auth/oidc',
+        category: 'security',
+        title: 'Authentication & RBAC',
+        icon: 'admin_panel_settings',
+        description: 'OIDC single sign-on, local fallback login and role mapping',
+        slug: 'auth',
       },
     ],
   },

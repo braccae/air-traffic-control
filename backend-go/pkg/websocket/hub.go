@@ -140,6 +140,7 @@ type Client struct {
 	conn        *websocket.Conn
 	send        chan []byte
 	ptySessions map[string]terminal.PTYSession
+	access      AccessControl
 	closed      bool
 	released    bool
 	ctx         context.Context
@@ -522,6 +523,12 @@ func (h *Hub) sendInitialState(c *Client) {
 }
 
 func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
+	h.ServeWSWithAccess(w, r, AccessControlFrom(r.Context()))
+}
+
+// ServeWSWithAccess upgrades the connection like ServeWS and gates privileged
+// frames (terminal PTYs) through ac. A nil ac allows every action.
+func (h *Hub) ServeWSWithAccess(w http.ResponseWriter, r *http.Request, ac AccessControl) {
 	if h.isClosed() {
 		http.Error(w, "websocket hub is shutting down", http.StatusServiceUnavailable)
 		return
@@ -552,6 +559,7 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		conn:        conn,
 		send:        make(chan []byte, 256),
 		ptySessions: make(map[string]terminal.PTYSession),
+		access:      ac,
 		ctx:         ctx,
 		cancel:      cancel,
 	}
@@ -623,6 +631,11 @@ func (c *Client) handleMessage(data []byte) {
 		return
 	}
 
+	if isTerminalAction(msg.Type) && c.access != nil && !c.access.Can(ActionTerminal) {
+		c.denyTerminal(msg)
+		return
+	}
+
 	switch msg.Type {
 	case "terminal_start", "terminal_init":
 		c.handleTerminalStart(msg)
@@ -639,6 +652,32 @@ func (c *Client) handleMessage(data []byte) {
 	case "terminal_close":
 		c.handleTerminalClose(msg)
 	}
+}
+
+// isTerminalAction reports whether a frame drives a PTY.
+func isTerminalAction(msgType string) bool {
+	switch msgType {
+	case "terminal_start", "terminal_init", "terminal_data", "terminal_input",
+		"terminal_resize", "terminal_close":
+		return true
+	}
+	return false
+}
+
+// denyTerminal tells the client its action was refused, in the same frame
+// shape a PTY error uses so the terminal UI renders it.
+func (c *Client) denyTerminal(msg ClientWSMessage) {
+	log.Printf("websocket action denied: session=%s type=%s", msg.SessionID, msg.Type)
+	c.sendJSON(map[string]any{
+		"type":      "terminal_data",
+		"sessionId": msg.SessionID,
+		"data":      "\r\n[permission denied: terminal access requires the operator role]\r\n",
+	})
+	c.sendJSON(map[string]any{
+		"type":      "terminal_exit",
+		"sessionId": msg.SessionID,
+		"code":      1,
+	})
 }
 
 // ptySpawnResult is the outcome of resolving a terminal target and opening a

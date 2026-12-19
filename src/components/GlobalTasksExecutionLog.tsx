@@ -6,6 +6,7 @@ import { TaskQueueTab } from './TaskQueueTab.tsx';
 import { ClusterSyslogTab } from './ClusterSyslogTab.tsx';
 import { VaultAuditPanel } from './VaultAuditPanel.tsx';
 import { TaskStdoutModal } from './modals/TaskStdoutModal.tsx';
+import { useAuth } from '../hooks/useAuth.tsx';
 
 interface GlobalTasksExecutionLogProps {
   tasks: GlobalTaskItem[];
@@ -40,6 +41,7 @@ export const GlobalTasksExecutionLog: React.FC<GlobalTasksExecutionLogProps> = (
   onMinimizeWindow,
   onCloseWindow,
 }) => {
+  const { can } = useAuth();
   const [activeTab, setActiveTab] = useState<ConsoleDrawerTab>(activeDrawerTab || 'active');
   const [isExpanded, setIsExpanded] = useState(false);
   const [isCollapsed, setIsCollapsed] = useState(false);
@@ -563,6 +565,7 @@ export const GlobalTasksExecutionLog: React.FC<GlobalTasksExecutionLogProps> = (
               onExecuteAll={handleExecuteAll}
               onDeleteTask={handleDeleteTask}
               onClearQueue={handleClearQueue}
+              readOnly={!can('operator')}
             />
           )}
 
