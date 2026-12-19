@@ -82,10 +82,10 @@ func (a *API) handleSchedules(w http.ResponseWriter, r *http.Request) {
 
 	case http.MethodPost:
 		var req struct {
-			ID             string          `json:"id"`
-			Name           string          `json:"name"`
-			CronExpression string          `json:"cronExpression"`
-			Enabled        *bool           `json:"enabled"`
+			ID             string `json:"id"`
+			Name           string `json:"name"`
+			CronExpression string `json:"cronExpression"`
+			Enabled        *bool  `json:"enabled"`
 			Scope          struct {
 				Kind   string `json:"kind"`
 				Target string `json:"target"`
