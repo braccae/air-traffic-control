@@ -394,6 +394,12 @@ export interface QueuedAnsibleTask {
     becomeMethod?: string;
     extraArgs?: string[];
     proxyCommand?: string;
+    /** WinRM authentication transport (ntlm/basic/kerberos/credssp). */
+    transport?: string;
+    /** WinRM URL scheme selector; port 5986 implies HTTPS when omitted. */
+    https?: boolean;
+    /** WinRM server certificate validation (false emits cert validation "ignore"). */
+    tlsVerify?: boolean;
   };
   category: AnsibleModuleCategory;
   primaryModule: string;

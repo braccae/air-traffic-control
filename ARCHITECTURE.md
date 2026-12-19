@@ -20,6 +20,9 @@ Rather than forcing custom agent installations or requiring continuous daemon ma
   `-F /dev/null -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=4`
   preventing interactive password prompts or hung pseudo-terminals during automated orchestration sweeps.
 
+### Windows Hosts: WinRM Instead of SSH
+Windows nodes use the same agentless philosophy with a Windows-native transport: the `connection/winrm` plugin speaks WinRM (HTTP 5985 / HTTPS 5986) with Basic, NTLM, Kerberos or CredSSP authentication and executes PowerShell as UTF-16LE encoded commands. No agent is installed. Windows services are managed through the Service Control Manager (`ansible.windows.win_service`) and Hyper-V through `microsoft.hyperv.hv_vm_state`, both staged on the Ansible mutation queue. Configuration, credential resolution and the administrator check are documented in [`docs/WINDOWS_NODES.md`](docs/WINDOWS_NODES.md).
+
 ---
 
 ## 2. Modular Capability Autodetection Matrix
@@ -96,6 +99,13 @@ The system inspects package managers by prioritizing modern immutable container-
 3. `dnf`: Fedora / RHEL / Rocky (`dnf check-update -q`).
 4. `apt`: Debian / Ubuntu / Proxmox (`apt-get -s upgrade`).
 5. `apk`: Alpine Linux (`apk version -v -l '<'`).
+
+### 2.6 Windows Host Management
+Windows nodes are detected by their node type / OS family and use Windows-native capability probes instead of the POSIX matrix:
+- **Transport:** `connection/winrm` (WinRM over HTTP 5985 or HTTPS 5986) with the Service Control Manager and Hyper-V PowerShell modules probed over it. The POSIX escalation ladder does not apply; WinRM authorizes the account, and the read view reports whether it is a local administrator.
+- **Services:** `system/service` reads `Win32_Service` and compiles `ansible.windows.win_service` tasks.
+- **Virtualization:** `vm/hyperv` reads `Get-VM` and compiles `microsoft.hyperv.hv_vm_state` tasks.
+- Full configuration and limitations: [`docs/WINDOWS_NODES.md`](docs/WINDOWS_NODES.md).
 
 ---
 

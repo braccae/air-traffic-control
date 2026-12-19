@@ -853,6 +853,7 @@ export const EditNodeModal: React.FC<EditNodeModalProps> = ({
                     <option value="">Auto-Detect ({routes.primary})</option>
                     <option value="connection/ssh">connection/ssh (SSH / Agent)</option>
                     <option value="connection/tailscale">connection/tailscale (Tailscale SSH)</option>
+                    <option value="connection/winrm">connection/winrm (WinRM / Windows)</option>
                     <option value="connection/local">connection/local (Local Loopback)</option>
                     <option value="connection/snmp">connection/snmp (SNMP appliance)</option>
                   </select>

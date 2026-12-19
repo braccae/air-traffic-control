@@ -1020,9 +1020,9 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
                     <span className="text-[#ffd580] font-bold text-[11px]">WinRM onboarding is not implemented</span>
                   </div>
                   <p className="text-[10px] text-[#c3c6d2]">
-                    No WinRM transport exists in the daemon yet, so this form cannot verify or save a
-                    Windows host. Add Node is disabled for this tab to avoid recording metadata for a
-                    host that is not actually managed.
+                    The daemon can reach Windows hosts over WinRM, but this form still cannot verify or
+                    save a Windows host end-to-end. Add Node is disabled for this tab so no metadata is
+                    recorded for a host that was not actually probed.
                   </p>
                 </div>
               </div>

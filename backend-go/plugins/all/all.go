@@ -7,6 +7,7 @@ import (
 	_ "air-traffic-control/backend/plugins/connection/snmp"
 	_ "air-traffic-control/backend/plugins/connection/ssh"
 	_ "air-traffic-control/backend/plugins/connection/tailscale"
+	_ "air-traffic-control/backend/plugins/connection/winrm"
 
 	// Elevation plugins
 	_ "air-traffic-control/backend/plugins/elevation/doas"
@@ -22,6 +23,7 @@ import (
 	_ "air-traffic-control/backend/plugins/package/rpmostree"
 
 	// System service plugins
+	_ "air-traffic-control/backend/plugins/system/auth"
 	_ "air-traffic-control/backend/plugins/system/clock"
 	_ "air-traffic-control/backend/plugins/system/service"
 
@@ -51,6 +53,7 @@ import (
 	_ "air-traffic-control/backend/plugins/disk/smart"
 
 	// Virtual machine plugins
+	_ "air-traffic-control/backend/plugins/vm/hyperv"
 	_ "air-traffic-control/backend/plugins/vm/libvirt"
 	_ "air-traffic-control/backend/plugins/vm/lxc"
 	_ "air-traffic-control/backend/plugins/vm/proxmox"
@@ -63,6 +66,7 @@ import (
 	_ "air-traffic-control/backend/plugins/firewall/iptables"
 	_ "air-traffic-control/backend/plugins/firewall/nftables"
 	_ "air-traffic-control/backend/plugins/firewall/ufw"
+	_ "air-traffic-control/backend/plugins/network/dhcpdns"
 	_ "air-traffic-control/backend/plugins/network/interfaces"
 	_ "air-traffic-control/backend/plugins/network/snmp"
 	_ "air-traffic-control/backend/plugins/network/tailscale"

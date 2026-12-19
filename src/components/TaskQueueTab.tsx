@@ -9,6 +9,8 @@ export interface TaskQueueTabProps {
   onDeleteTask: (id: string) => void;
   onClearQueue: () => void;
   defaultExpandedIds?: string[];
+  /** Disables every mutation control (viewer role). */
+  readOnly?: boolean;
 }
 
 /**
@@ -65,6 +67,7 @@ export const TaskQueueTab: React.FC<TaskQueueTabProps> = ({
   onDeleteTask,
   onClearQueue,
   defaultExpandedIds = [],
+  readOnly = false,
 }) => {
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set(defaultExpandedIds));
 
@@ -109,13 +112,13 @@ export const TaskQueueTab: React.FC<TaskQueueTabProps> = ({
           <button
             type="button"
             onClick={onRunNextTask}
-            disabled={isRunning || stagedCount === 0}
+            disabled={readOnly || isRunning || stagedCount === 0}
             className={`px-2.5 py-1 rounded text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer border ${
-              isRunning || stagedCount === 0
+              readOnly || isRunning || stagedCount === 0
                 ? 'bg-[#1e2238] text-[#8d909b] border-[#26293c] cursor-not-allowed opacity-50'
                 : 'bg-[#26293c] hover:bg-[#35384c] text-[#8cd6cb] border-[#8cd6cb]/30 shadow-xs'
             }`}
-            title="Execute the next staged Ansible task"
+            title={readOnly ? 'Operator role required to execute tasks' : 'Execute the next staged Ansible task'}
           >
             <span className="material-symbols-outlined text-[14px]">play_arrow</span>
             <span>Run Next Task</span>
@@ -125,13 +128,13 @@ export const TaskQueueTab: React.FC<TaskQueueTabProps> = ({
           <button
             type="button"
             onClick={onExecuteAll}
-            disabled={isRunning || stagedCount === 0}
+            disabled={readOnly || isRunning || stagedCount === 0}
             className={`px-2.5 py-1 rounded text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer border ${
-              isRunning || stagedCount === 0
+              readOnly || isRunning || stagedCount === 0
                 ? 'bg-[#1e2238] text-[#8d909b] border-[#26293c] cursor-not-allowed opacity-50'
                 : 'bg-[#1f6feb]/20 hover:bg-[#1f6feb]/35 text-[#58a6ff] border-[#58a6ff]/40 shadow-xs'
             }`}
-            title="Execute all staged tasks in queue one-by-one"
+            title={readOnly ? 'Operator role required to execute tasks' : 'Execute all staged tasks in queue one-by-one'}
           >
             <span className="material-symbols-outlined text-[14px]">fast_forward</span>
             <span>Execute Queue (One-by-One)</span>
@@ -141,7 +144,7 @@ export const TaskQueueTab: React.FC<TaskQueueTabProps> = ({
           <button
             type="button"
             onClick={onClearQueue}
-            disabled={isRunning || queue.length === 0}
+            disabled={readOnly || isRunning || queue.length === 0}
             className={`px-2 py-1 rounded text-[11px] flex items-center gap-1 transition-colors cursor-pointer border ${
               isRunning || queue.length === 0
                 ? 'bg-[#1e2238] text-[#8d909b] border-[#26293c] cursor-not-allowed opacity-50'
@@ -237,7 +240,7 @@ export const TaskQueueTab: React.FC<TaskQueueTabProps> = ({
                         e.stopPropagation();
                         onDeleteTask(task.id);
                       }}
-                      disabled={isRunning && task.status === 'running'}
+                      disabled={readOnly || (isRunning && task.status === 'running')}
                       className="p-1 rounded text-[#8d909b] hover:text-rose-400 hover:bg-rose-500/20 transition-colors cursor-pointer"
                       title="Remove task from queue"
                     >

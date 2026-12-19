@@ -43,6 +43,7 @@ const (
 	CommunityLibvirt   = "community.libvirt"
 	AnsiblePosix       = "ansible.posix"
 	AnsibleWindows     = "ansible.windows"
+	MicrosoftHyperV    = "microsoft.hyperv"
 	ContainersPodman   = "containers.podman"
 	extraInstallTTL    = 10 * time.Minute
 	galaxyInstallLimit = 8 * time.Minute
@@ -70,6 +71,7 @@ var pluginCollections = map[string][]string{
 	"container/podman": {ContainersPodman},
 	"vm/proxmox":       {CommunityProxmox},
 	"vm/libvirt":       {CommunityLibvirt},
+	"vm/hyperv":        {MicrosoftHyperV},
 }
 
 // engineCollections maps a database engine reported by a probe to its modules.

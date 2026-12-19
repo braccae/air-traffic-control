@@ -9,6 +9,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"air-traffic-control/backend/pkg/types"
+	"air-traffic-control/backend/pkg/winshell"
 )
 
 func TestRunCommandOnceNilClient(t *testing.T) {
@@ -53,12 +54,20 @@ func TestRunCommandWindowsWrapsCommand(t *testing.T) {
 	cfg := fakeConfig("windows", d)
 	cfg.NodeType = types.NodeTypeWindows
 
-	if _, err := p.RunCommand(context.Background(), cfg, "Get-Process"); err != nil {
+	if _, err := p.RunCommand(context.Background(), cfg, "Get-Process | Where-Object { $_.Name -eq 'vmms' }"); err != nil {
 		t.Fatalf("RunCommand: %v", err)
 	}
-	want := `powershell.exe -NoProfile -NonInteractive -Command "Get-Process"`
-	if got := <-seen; got != want {
-		t.Fatalf("exec command = %q, want %q", got, want)
+	got := <-seen
+	decoded, err := winshell.DecodeCommand(got)
+	if err != nil {
+		t.Fatalf("Windows command is not an encoded PowerShell invocation: %v (%q)", err, got)
+	}
+	want := "Get-Process | Where-Object { $_.Name -eq 'vmms' }"
+	if decoded != want {
+		t.Fatalf("decoded command = %q, want %q", decoded, want)
+	}
+	if strings.Contains(got, "Where-Object") {
+		t.Fatalf("raw script leaked into the command line: %q", got)
 	}
 }
 
