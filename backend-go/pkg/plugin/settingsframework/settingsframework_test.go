@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"air-traffic-control/backend/pkg/plugin"
@@ -367,4 +368,67 @@ func TestHandler_CategoriesAndDatacenterRoutes(t *testing.T) {
 	if rawSecret, ok := memStore.Value("connection/tailscale", "authKey"); !ok || rawSecret != "tskey-auth-secret-999" {
 		t.Fatalf("stored secret was overwritten or lost: %q (ok=%v)", rawSecret, ok)
 	}
+}
+
+// TestHandler_PUTBodySizeLimit verifies that the PUT settings handler caps the
+// request body: an oversized payload is rejected with 413 and never persisted,
+// while an in-limit payload still succeeds.
+func TestHandler_PUTBodySizeLimit(t *testing.T) {
+	const pageID = "connection/tailscale"
+	const maxSettingsBodyBytes = 1 << 20
+
+	reg := plugin.NewRegistry()
+	page := settingsframework.NewPageBuilder(pageID, "ATC Tailscale").
+		WithCategory("connection").
+		StringField("hostname", "Hostname", "atc-tsnet").
+		BuildCategorized()
+	if err := reg.Register(&testCategorizedPlugin{
+		id:   pageID,
+		kind: plugin.KindConnection,
+		name: "tailscale",
+		page: page,
+	}); err != nil {
+		t.Fatalf("register plugin: %v", err)
+	}
+
+	memStore := settingsframework.NewMemoryStore()
+	handler := settingsframework.NewHandler(reg, memStore)
+	mux := http.NewServeMux()
+	handler.RegisterRoutes(mux)
+	route := "/api/settings/datacenter/" + pageID
+
+	t.Run("oversized", func(t *testing.T) {
+		body := `{"values":{"hostname":"` + strings.Repeat("x", maxSettingsBodyBytes) + `"}}`
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, route, strings.NewReader(body)))
+
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status = %d, want 413: %s", rec.Code, rec.Body.String())
+		}
+		if _, ok := memStore.Value(pageID, "hostname"); ok {
+			t.Fatalf("oversized payload must not be persisted")
+		}
+	})
+
+	t.Run("in-limit", func(t *testing.T) {
+		body := `{"values":{"hostname":"in-limit-host"}}`
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, route, strings.NewReader(body)))
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+		}
+		if got, ok := memStore.Value(pageID, "hostname"); !ok || got != "in-limit-host" {
+			t.Fatalf("hostname = %q (ok=%v), want in-limit-host", got, ok)
+		}
+	})
+
+	t.Run("malformed under limit still 400", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, route, strings.NewReader(`{"values":`)))
+
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+		}
+	})
 }
