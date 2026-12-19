@@ -30,6 +30,7 @@ import (
 	"air-traffic-control/backend/pkg/glances"
 	"air-traffic-control/backend/pkg/hostcache"
 	"air-traffic-control/backend/pkg/httplimit"
+	"air-traffic-control/backend/pkg/ipamapi"
 	"air-traffic-control/backend/pkg/nodeapi"
 	"air-traffic-control/backend/pkg/plugin"
 	"air-traffic-control/backend/pkg/plugin/newapi"
@@ -541,6 +542,15 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 			log.Printf("assistant API disabled: %v", err)
 		} else {
 			aAPI.Register(mux)
+		}
+
+		// Mount the read-only IPAM address map. It aggregates only state that
+		// is already cached (hosts, interfaces/vms sections, container lists)
+		// and never probes a host or runs a command.
+		if iAPI, err := ipamapi.NewAPI(ipamapi.Options{Store: store}); err != nil {
+			log.Printf("ipam API disabled: %v", err)
+		} else {
+			iAPI.Register(mux)
 		}
 
 		// Mount the node lifecycle and hardware probe API (CRUD, testSsh, probes).
