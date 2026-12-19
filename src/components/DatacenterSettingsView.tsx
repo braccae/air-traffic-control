@@ -31,6 +31,7 @@ import { IpamView } from './IpamView.tsx';
 import { IngressView } from './IngressView.tsx';
 import { TopologyView } from './TopologyView.tsx';
 import { KubernetesView } from './KubernetesView.tsx';
+import { HardwareView } from './HardwareView.tsx';
 import { AlertsView } from './AlertsView.tsx';
 import { UpsView } from './UpsView.tsx';
 
@@ -2210,6 +2211,13 @@ export const DatacenterSettingsView: React.FC<DatacenterSettingsViewProps> = ({
     return (
       <SettingsPageFrame page={meta.id}>
         <KubernetesView />
+      </SettingsPageFrame>
+    );
+  }
+  if (meta.id === 'hardware') {
+    return (
+      <SettingsPageFrame page={meta.id}>
+        <HardwareView />
       </SettingsPageFrame>
     );
   }

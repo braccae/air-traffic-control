@@ -122,7 +122,128 @@ faked:
 
 ---
 
-## 6. Tests
+## 6. Aggregation API (`GET /api/hardware`)
+
+`backend-go/pkg/hardwareapi` exposes a read-only cross-host inventory of the
+cached payloads from section 1, so the whole fleet's hardware can be inspected
+once instead of host by host.
+
+| Piece | Location |
+| --- | --- |
+| API | `backend-go/pkg/hardwareapi/api.go` |
+| Tests | `backend-go/pkg/hardwareapi/api_test.go` |
+| Route | `GET /api/hardware` (registered in `backend-go/main.go`) |
+
+It reads **only** existing state through `hostcache`: the `hosts` table
+(`GetAllHosts`) and `host_section_cache` rows with `section = hardware`
+(`GetHostSection`). It never probes a host, runs a command, opens SSH, executes
+a shell snippet or mutates anything. The handler bounds the request with a 5
+second context and checks it before and after every store call (the store reads
+are synchronous SQLite and take no context).
+
+Response shape:
+
+```json
+{
+  "success": true,
+  "generatedAt": "2026-12-19T12:00:00Z",
+  "readOnly": true,
+  "summary": {
+    "hosts": 1,
+    "components": 5,
+    "cpu": 1,
+    "memory": 1,
+    "gpu": 1,
+    "disk": 1,
+    "system": 1,
+    "memoryTotal": "16 GiB"
+  },
+  "hosts": [
+    {
+      "hostId": "node-a",
+      "hostname": "alpha",
+      "collectedAt": "2026-12-19T11:59:30Z",
+      "source": "procfs + sysfs + lsblk + lspci",
+      "readOnly": true,
+      "components": {
+        "cpu": [
+          { "kind": "cpu", "name": "Intel(R) Xeon(R) CPU E5-2670 0 @ 2.60GHz", "detail": "2 socket(s), 8 core(s), 16 thread(s)", "extra": "x86_64" }
+        ],
+        "memory": [{ "kind": "memory", "name": "System memory", "size": "16 GiB" }],
+        "gpu": [
+          { "kind": "gpu", "name": "NVIDIA GeForce RTX 3080", "detail": "nvidia-smi", "serial": "1234567890", "size": "10240 MiB" }
+        ],
+        "disk": [
+          { "kind": "disk", "name": "/dev/nvme0n1", "detail": "Samsung SSD 970 EVO Plus", "serial": "S4EWNX0M123456", "size": "931.5G", "extra": "solid-state (SSD)" }
+        ],
+        "system": [{ "kind": "system", "name": "PowerEdge R740", "detail": "Dell Inc.", "serial": "7XKQ1Z2" }]
+      },
+      "warnings": []
+    }
+  ],
+  "warnings": []
+}
+```
+
+Parsing and aggregation rules:
+
+- **Cached-only, tolerant decode.** Each section is decoded into local structs
+  owned by the API (not the plugin package), so unknown fields are ignored and
+  the API keeps working when the plugin payload evolves. Accepted shapes are
+  the plugin's direct payload, a `{"hardware":{...}}` / `{"data":{...}}`
+  envelope (RootKey / CollectionEnvelope) and a bare component array.
+- **Per-host isolation.** A host with no cached section is skipped silently. A
+  malformed section becomes a per-host `warnings` entry with empty component
+  groups; a partial section keeps the fields that did parse (for example the
+  components survive when only `source` is malformed). A host whose section has
+  no components is still a valid entry with `[]` in every group. Neither case
+  can turn the whole response into an error.
+- **Grouping.** Components are grouped by the plugin's real kinds - `cpu`,
+  `memory`, `gpu`, `disk`, `system` - with the plugin's fields (`name`,
+  `detail`, `serial`, `size`, `extra`). Each group is sorted by name (then the
+  remaining fields). A component with an unknown kind or no name is skipped
+  with a warning instead of being silently dropped.
+- **Summary.** `hosts` counts the host entries (those with a cached section,
+  even a malformed one), the per-kind fields are component counts (`gpu` and
+  `disk` double as the GPU and disk counts) and `memoryTotal` is the summed
+  memory size, rendered like the plugin does. It is omitted when any memory
+  component has no parseable size, because a partial total would be
+  misleading.
+- **Deterministic output.** Hosts are sorted by hostname (case-insensitive)
+  then host id, every component group is sorted, and warnings are sorted, so
+  the same cache contents produce byte-identical responses apart from
+  `generatedAt`.
+- **Errors.** A store failure returns `500` with a JSON
+  `{success:false, error}` body; a non-`GET` request returns `405`.
+
+---
+
+## 7. Datacenter view
+
+`src/components/HardwareView.tsx` is the datacenter-level page for the API
+above, reachable from **Datacenter Settings → System & Clock → Hardware
+Inventory** (`#/datacenter/settings/system/hardware`).
+
+- **Summary cards:** hosts reporting, CPUs, memory (the summed total with the
+  module count as hint), GPUs and disks.
+- **Per-host cards:** hostname, host id, source, collection time and a
+  read-only badge, then one table per component group with name, detail,
+  serial, size and extra, plus the host's own warnings.
+- **Warnings:** the flattened inventory-level warnings are shown above the host
+  list.
+- **States:** loading, error, empty (no cached inventory) and populated are
+  distinct.
+- **SSR-safe:** the fetch happens in an effect and the presentational
+  `HardwareOverview` plus the pure `parseHardwareResponse`,
+  `computeHardwareSummary` and size helpers are exported for tests that render
+  with `renderToString` and never touch `window`/`document`.
+
+The view is strictly read-only: it displays cached state and offers no host
+action.
+
+---
+
+## 8. Tests
 
 Offline and rootless, with a fake runner (no host, no shell, no `lscpu`):
 
@@ -135,3 +256,21 @@ lookup error, the happy path with representative lscpu/meminfo/lspci/lsblk/
 nvidia-smi/DMI fixtures (models with spaces and quotes, empty serials, loop
 devices skipped), partial failures producing warnings, an all-empty payload
 returning an error, deterministic ordering, and table-driven parse helpers.
+
+The aggregation API is tested over a seeded SQLite store in a temp directory
+(empty store, sorted hosts, envelope and bare-array payloads, malformed and
+partial sections, a host without a section, a host with no components,
+405/500 paths, context cancellation, byte-identical repeated responses, sorted
+and prefixed warnings, and the no-host-probing import check):
+
+```bash
+cd backend-go && go test -race -count=1 -cover ./pkg/hardwareapi/
+```
+
+The datacenter view is tested with `renderToString` fixtures (loading shell,
+full inventory, empty, error, a host with no components, the parser tolerance
+and the summary/size helpers):
+
+```bash
+node --import tsx --test src/components/HardwareView.test.tsx
+```

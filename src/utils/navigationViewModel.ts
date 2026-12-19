@@ -374,6 +374,7 @@ export type DatacenterSettingPageId =
   | 'ingress'
   | 'topology'
   | 'kubernetes'
+  | 'hardware'
   | 'alerts'
   | 'system/clock'
   | 'system/ups'
@@ -608,6 +609,14 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'hub',
         description: 'Read-only cluster nodes, workloads and versions aggregated from cached host sections',
         slug: 'kubernetes',
+      },
+      {
+        id: 'hardware',
+        category: 'system',
+        title: 'Hardware Inventory',
+        icon: 'memory',
+        description: 'Read-only CPU, memory, GPU, disk and system identity aggregated from cached host sections',
+        slug: 'hardware',
       },
       {
         id: 'alerts',
