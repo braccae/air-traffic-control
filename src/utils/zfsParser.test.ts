@@ -8,6 +8,7 @@ import {
   parseBtrfsFilesystems,
   parseStorageMounts,
   detectStorageEngine,
+  formatScrubStatus,
 } from './zfsParser.ts';
 
 const SAMPLE_ZPOOL_LIST = `tank\t7.27T\t4.22T\t3.05T\t-\t-\t18%\t58%\t1.00x\tONLINE\t-
@@ -371,3 +372,445 @@ test('detectStorageEngine correctly identifies zfs, btrfs, lvm_ext, or none', ()
   assert.equal(engineNone, 'none');
 });
 
+
+test('formatScrubStatus covers in-progress variants without full progress details', () => {
+  assert.equal(formatScrubStatus('scrub in progress since Sun Oct 18 20:00:00 2026'), 'Scrub in progress');
+  assert.equal(formatScrubStatus('scrub in progress since Sun Oct 18 20:00:00 2026, 01:00:00 to go'), 'Scrub in progress');
+  assert.equal(formatScrubStatus('scrub in progress since Sun Oct 18 20:00:00 2026, 10.5% done'), 'In progress (10.5% done)');
+  assert.equal(
+    formatScrubStatus('scrub in progress since Sun Oct 18 20:00:00 2026, 10.5% done, 01:00:00 to go'),
+    'In progress (10.5% done, 01:00:00 to go)'
+  );
+});
+
+test('parseZpoolStatus marks an empty config as a plain storage pool', () => {
+  const raw = `  pool: empty-pool
+ state: ONLINE
+config:
+
+	NAME        STATE     READ WRITE CKSUM
+	empty-pool  ONLINE       0     0     0
+
+errors: No known data errors`;
+  const pool = parseZpoolStatus(raw).get('empty-pool')!;
+  assert.equal(pool.vdevType, 'ZFS Storage Pool');
+  assert.deepEqual(pool.devices, []);
+});
+
+test('parseZpoolStatus summarizes two ungrouped disks as a stripe', () => {
+  const raw = `  pool: stripe-pool
+ state: ONLINE
+config:
+
+	NAME         STATE     READ WRITE CKSUM
+	stripe-pool  ONLINE       0     0     0
+	  sda        ONLINE       0     0     0
+	  sdb        ONLINE       0     0     0
+
+errors: No known data errors`;
+  const pool = parseZpoolStatus(raw).get('stripe-pool')!;
+  assert.equal(pool.vdevType, 'stripe (sda, sdb)');
+});
+
+test('parseZpoolList parses the 9-column format', () => {
+  const pools = parseZpoolList('tank9\t10.0T\t6.0T\t4.0T\t12%\t60%\t1.25x\tDEGRADED\t/rpool');
+  assert.deepEqual(pools, [
+    {
+      name: 'tank9',
+      size: '10.0T',
+      allocated: '6.0T',
+      free: '4.0T',
+      frag: '12%',
+      cap: '60%',
+      dedup: '1.25x',
+      health: 'DEGRADED',
+      altroot: '/rpool',
+      vdevType: 'ZFS Storage Pool',
+      scrubStatus: 'None requested',
+    },
+  ]);
+});
+
+test('parseZpoolList handles short legacy rows with and without a health token', () => {
+  const withHealth = parseZpoolList('legacy\t2.0T\t1.0T\t1.0T\t-\tdegraded\t-');
+  assert.deepEqual(withHealth, [
+    {
+      name: 'legacy',
+      size: '2.0T',
+      allocated: '1.0T',
+      free: '1.0T',
+      frag: '-',
+      cap: '-',
+      dedup: '1.00x',
+      health: 'DEGRADED',
+      altroot: '-',
+      vdevType: 'ZFS Storage Pool',
+      scrubStatus: 'None requested',
+    },
+  ]);
+
+  const withoutHealth = parseZpoolList('legacy2\t2.0T\t1.0T\t1.0T\t-');
+  assert.equal(withoutHealth.length, 1);
+  assert.equal(withoutHealth[0].health, 'ONLINE');
+  assert.equal(withoutHealth[0].altroot, '-');
+});
+
+test('parseZpoolStatus ignores see: lines inside status prose', () => {
+  const raw = `  pool: seepool
+ state: ONLINE
+status: One or more devices could not be used.
+	see: https://openzfs.github.io/openzfs-docs/msg/ZFS-8000-4J for details
+	Sufficient replicas exist for the pool to continue functioning.
+action: Replace the faulted device.
+config:
+
+	NAME        STATE     READ WRITE CKSUM
+	seepool     ONLINE       0     0     0
+	  sda       ONLINE       0     0     0
+`;
+  const pool = parseZpoolStatus(raw).get('seepool')!;
+  assert.equal(
+    pool.statusProse,
+    'One or more devices could not be used. Sufficient replicas exist for the pool to continue functioning.'
+  );
+  assert.equal(pool.actionProse, 'Replace the faulted device.');
+});
+
+test('parseZpoolStatus strips /dev/ prefixes from device names', () => {
+  const raw = `  pool: devpool
+ state: ONLINE
+config:
+
+	NAME        STATE     READ WRITE CKSUM
+	devpool     ONLINE       0     0     0
+	  /dev/sdb1 ONLINE       0     0     0
+	  sdc       ONLINE       1     2     3
+`;
+  const pool = parseZpoolStatus(raw).get('devpool')!;
+  assert.equal(pool.devices[0].name, 'sdb1');
+  assert.deepEqual(pool.devices[1], {
+    name: 'sdc',
+    state: 'ONLINE',
+    role: 'stripe',
+    read: '1',
+    write: '2',
+    cksum: '3',
+  });
+});
+
+test('parseZfsPools falls back to status-only pools when zpool list is empty', () => {
+  const statusRaw = `  pool: fallback
+ state: DEGRADED
+status: One or more devices are faulted.
+action: Replace the faulted device.
+  scan: scrub repaired 0B in 04:12:30 with 0 errors on Sun Oct 11 04:36:31 2026
+config:
+
+	NAME        STATE     READ WRITE CKSUM
+	fallback    DEGRADED     0     0     0
+	  mirror-0  DEGRADED     0     0     0
+	    sda     ONLINE       0     0     1
+	    sdb     FAULTED      0     0     1  too many errors
+
+errors: No known data errors`;
+  const pools = parseZfsPools('', statusRaw);
+  assert.equal(pools.length, 1);
+  const pool = pools[0];
+  assert.deepEqual(
+    {
+      name: pool.name,
+      size: pool.size,
+      allocated: pool.allocated,
+      free: pool.free,
+      frag: pool.frag,
+      cap: pool.cap,
+      dedup: pool.dedup,
+      health: pool.health,
+      altroot: pool.altroot,
+      vdevType: pool.vdevType,
+      scrubStatus: pool.scrubStatus,
+      errors: pool.errors,
+      statusProse: pool.statusProse,
+      actionProse: pool.actionProse,
+    },
+    {
+      name: 'fallback',
+      size: '-',
+      allocated: '-',
+      free: '-',
+      frag: '-',
+      cap: '-',
+      dedup: '1.00x',
+      health: 'DEGRADED',
+      altroot: '-',
+      vdevType: 'mirror-0 (sda, sdb)',
+      scrubStatus: 'repaired 0B, 0 errors',
+      errors: 'No known data errors',
+      statusProse: 'One or more devices are faulted.',
+      actionProse: 'Replace the faulted device.',
+    }
+  );
+  assert.equal(pool.devices!.length, 2);
+  assert.equal(pool.devices![1].state, 'FAULTED');
+});
+
+test('parseStorageMounts falls back to text parsing for malformed JSON', () => {
+  const raw = `{not json
+/ /dev/sda2 ext4 rw,relatime 70G 15G 55G
+/home /dev/mapper/vg-home xfs rw 150G 42G 108G`;
+  const mounts = parseStorageMounts(raw);
+  assert.equal(mounts.length, 2);
+  assert.deepEqual(mounts[0], {
+    target: '/',
+    source: '/dev/sda2',
+    fstype: 'ext4',
+    options: 'rw,relatime',
+    size: '70G',
+    used: '15G',
+    avail: '55G',
+  });
+  assert.equal(mounts[1].fstype, 'xfs');
+});
+
+test('parseBtrfsFilesystems leaves mountpoints empty when findmnt output is missing', () => {
+  const filesystems = parseBtrfsFilesystems(SAMPLE_BTRFS_SHOW, '');
+  assert.equal(filesystems.length, 2);
+  assert.deepEqual(
+    filesystems.map(f => f.mountpoints),
+    [[], []]
+  );
+});
+
+test('detectStorageEngine detects LVM and device-mapper sources independently', () => {
+  const mapperFindmnt = JSON.stringify({
+    filesystems: [{ target: '/data', source: '/dev/mapper/vg-data', fstype: 'swap' }],
+  });
+  assert.equal(detectStorageEngine('', 'NO_BTRFS', mapperFindmnt), 'lvm_ext');
+
+  const dmFindmnt = JSON.stringify({
+    filesystems: [{ target: '/data', source: '/dev/dm-0', fstype: 'swap' }],
+  });
+  assert.equal(detectStorageEngine('', 'NO_BTRFS', dmFindmnt), 'lvm_ext');
+
+  const extFindmnt = JSON.stringify({
+    filesystems: [{ target: '/', source: '/dev/sda1', fstype: 'ext4' }],
+  });
+  assert.equal(detectStorageEngine('', 'NO_BTRFS', extFindmnt), 'lvm_ext');
+});
+
+test('formatScrubStatus handles empty, none requested and unrecognized scans', () => {
+  assert.equal(formatScrubStatus(''), 'None requested');
+  assert.equal(formatScrubStatus('none requested'), 'None requested');
+  assert.equal(formatScrubStatus('resilver in progress since Sun Oct 18 20:00:00 2026'), 'resilver in progress since Sun Oct 18 20:00:00 2026');
+  assert.equal(formatScrubStatus('scrub repaired something odd'), 'scrub repaired something odd');
+});
+
+test('parseZpoolList skips headers, blanks, short rows and invalid names', () => {
+  const raw = `NAME  SIZE  ALLOC  FREE
+tiny line
+see: 1 2 3
+tank\t1.0T\t500G\t500G\t-\t-\t1%\t2%\t1.00x\tONLINE\t-`;
+  const pools = parseZpoolList(raw);
+  assert.equal(pools.length, 1);
+  assert.equal(pools[0].name, 'tank');
+
+  assert.deepEqual(parseZpoolList(42 as any), []);
+  assert.deepEqual(parseZpoolList('command not found'), []);
+});
+
+test('parseZpoolStatus handles non-string input and command-not-found output', () => {
+  assert.equal(parseZpoolStatus(42 as any).size, 0);
+  assert.equal(parseZpoolStatus('command not found').size, 0);
+});
+
+test('parseZpoolStatus handles dedup and special vdevs, raidz groups and stateless devices', () => {
+  const raw = `junk before pool header
+  pool: roles-pool
+ state: ONLINE
+status: first line
+ second line without colon
+ with: colon line
+action: do something
+ more action
+config:
+
+	NAME          STATE     READ WRITE CKSUM
+	roles-pool    ONLINE       0     0     0
+	  raidz1-0    ONLINE       0     0     0
+	    sda       ONLINE       0     0     0
+	  dedup
+	    sdd       ONLINE       0     0     0
+	  special
+	    sde       ONLINE       0     0     0
+	  sdf
+`;
+  const pool = parseZpoolStatus(raw).get('roles-pool')!;
+  assert.equal(pool.state, 'ONLINE');
+  assert.equal(pool.statusProse, 'first line second line without colon');
+  assert.equal(pool.actionProse, 'do something more action');
+  assert.match(pool.vdevType, /raidz1-0 \(sda\)/);
+  assert.match(pool.vdevType, /dedup \(sdd\)/);
+  assert.match(pool.vdevType, /special \(sde, sdf\)/);
+  const stateless = pool.devices.find(d => d.name === 'sdf')!;
+  assert.equal(stateless.state, 'ONLINE');
+});
+
+test('parseZfsPools keeps list defaults when status output is empty', () => {
+  const pools = parseZfsPools(SAMPLE_ZPOOL_LIST, '');
+  assert.equal(pools.length, 2);
+  assert.equal(pools[0].scrubStatus, 'None requested');
+  assert.equal(pools[0].vdevType, 'ZFS Storage Pool');
+});
+
+test('parseZfsPools keeps the default vdev type for a pool with an empty config', () => {
+  const emptyConfig = `  pool: tank
+ state: ONLINE
+config:
+
+	NAME        STATE     READ WRITE CKSUM
+	tank        ONLINE       0     0     0
+`;
+  const pools = parseZfsPools(SAMPLE_ZPOOL_LIST, emptyConfig);
+  assert.equal(pools.find(p => p.name === 'tank')!.vdevType, 'ZFS Storage Pool');
+});
+
+test('parseZfsDatasets skips short rows and invalid root names', () => {
+  assert.deepEqual(parseZfsDatasets(42 as any), []);
+  assert.deepEqual(parseZfsDatasets('command not found'), []);
+  assert.deepEqual(parseZfsDatasets('tank 1T 2T'), []);
+  assert.deepEqual(parseZfsDatasets('123bad/child 1T 2T 3T /mnt'), []);
+});
+
+test('parseStorageMounts handles arrays, uppercase keys, empty objects and filtered entries', () => {
+  const fromArray = parseStorageMounts(
+    JSON.stringify([{ target: '/', source: '/dev/sda1', fstype: 'ext4' }])
+  );
+  assert.equal(fromArray.length, 1);
+  assert.equal(fromArray[0].target, '/');
+  assert.equal(fromArray[0].size, undefined);
+
+  const upper = parseStorageMounts(
+    JSON.stringify({
+      filesystems: [
+        { TARGET: '/x', SOURCE: '/dev/x', FSTYPE: 'xfs', SIZE: '1G', USED: '2G', AVAIL: '3G', OPTIONS: 'rw' },
+      ],
+    })
+  );
+  assert.equal(upper.length, 1);
+  assert.deepEqual(upper[0], {
+    target: '/x',
+    source: '/dev/x',
+    fstype: 'xfs',
+    size: '1G',
+    used: '2G',
+    avail: '3G',
+    options: 'rw',
+  });
+
+  assert.deepEqual(parseStorageMounts('{}'), []);
+
+  const filtered = parseStorageMounts(
+    JSON.stringify({
+      filesystems: [
+        { target: '', source: '', fstype: 'xfs' },
+        { target: '/ok', source: '/dev/ok', fstype: 'ext4' },
+      ],
+    })
+  );
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0].target, '/ok');
+
+  assert.deepEqual(parseStorageMounts(42 as any), []);
+  assert.deepEqual(parseStorageMounts('NO_FINDMNT'), []);
+  assert.deepEqual(parseStorageMounts('command not found'), []);
+});
+
+test('parseStorageMounts text fallback skips separators and short rows', () => {
+  const text = `TARGET SOURCE FSTYPE
+---
+/ /dev/sda2 ext4
+short line`;
+  const mounts = parseStorageMounts(text);
+  assert.equal(mounts.length, 1);
+  assert.equal(mounts[0].target, '/');
+  assert.equal(mounts[0].options, undefined);
+});
+
+test('parseBtrfsFilesystems handles non-string input and ERROR output', () => {
+  assert.deepEqual(parseBtrfsFilesystems(42 as any, ''), []);
+  assert.deepEqual(parseBtrfsFilesystems('ERROR: not a btrfs filesystem', ''), []);
+  assert.deepEqual(parseBtrfsFilesystems('   ', ''), []);
+});
+
+test('parseBtrfsFilesystems parses quoted and bare labels and dedupes mountpoints', () => {
+  const labeled = `junk line before any filesystem
+Label: "quoted-label"  uuid: 11111111-1111-1111-1111-111111111111
+	devid    1 size 1.00TiB used 1.00GiB path /dev/sdx1
+Label: barelabel  uuid: 22222222-2222-2222-2222-222222222222
+	Total devices 1
+	devid    1 size 1.00TiB used 1.00GiB path /dev/sdy1
+`;
+  const mounts = JSON.stringify({
+    filesystems: [
+      { target: '/mnt/quoted', source: '/mnt/quoted-label-source', fstype: 'btrfs' },
+      { target: '/mnt/uuid', source: '/dev/disk/by-uuid/22222222-2222-2222-2222-222222222222', fstype: 'btrfs' },
+    ],
+  });
+  const filesystems = parseBtrfsFilesystems(labeled, mounts);
+  assert.equal(filesystems.length, 2);
+  const quoted = filesystems.find(f => f.label === 'quoted-label')!;
+  assert.equal(quoted.uuid, '11111111-1111-1111-1111-111111111111');
+  assert.deepEqual(quoted.mountpoints, ['/mnt/quoted']);
+  const bare = filesystems.find(f => f.label === 'barelabel')!;
+  assert.equal(bare.totalDevices, 1);
+  assert.equal(bare.fsBytesUsed, undefined);
+  assert.deepEqual(bare.mountpoints, ['/mnt/uuid']);
+
+  const dupMounts = JSON.stringify({
+    filesystems: [
+      { target: '/mnt/dup', source: '/dev/sdb1[/@a]', fstype: 'btrfs' },
+      { target: '/mnt/dup', source: '/dev/sdb1[/@b]', fstype: 'btrfs' },
+    ],
+  });
+  const dupFs = parseBtrfsFilesystems(SAMPLE_BTRFS_SHOW, dupMounts);
+  assert.deepEqual(dupFs.find(f => f.label === 'data-vault')!.mountpoints, ['/mnt/dup']);
+  assert.deepEqual(dupFs.find(f => f.label === 'none')!.mountpoints, []);
+});
+
+test('parseBtrfsFilesystems assigns every btrfs mount to a single filesystem', () => {
+  const single = `Label: 'solo'  uuid: aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeffff
+	Total devices 1
+	devid    1 size 100.00GiB used 30.00GiB path /dev/nvme0n1p3
+`;
+  const mounts = JSON.stringify({
+    filesystems: [{ target: '/solo', source: '/dev/other', fstype: 'btrfs' }],
+  });
+  const filesystems = parseBtrfsFilesystems(single, mounts);
+  assert.equal(filesystems.length, 1);
+  assert.deepEqual(filesystems[0].mountpoints, ['/solo']);
+});
+
+test('parseZpoolList skips blank lines between rows', () => {
+  const raw = `tank\t1.0T\t500G\t500G\t-\t-\t1%\t2%\t1.00x\tONLINE\t-
+
+boot\t100G\t10G\t90G\t-\t-\t1%\t10%\t1.00x\tONLINE\t-`;
+  const pools = parseZpoolList(raw);
+  assert.deepEqual(pools.map(p => p.name), ['tank', 'boot']);
+});
+
+test('parseZfsDatasets skips blank lines and empty root names', () => {
+  const raw = `tank 1T 2T 3T /tank
+
+/leading-slash 1T 2T 3T /mnt`;
+  assert.deepEqual(parseZfsDatasets(raw), [
+    { name: 'tank', used: '1T', avail: '2T', refer: '3T', mount: '/tank' },
+  ]);
+});
+
+test('parseStorageMounts leaves fstype empty when JSON omits it', () => {
+  const mounts = parseStorageMounts(
+    JSON.stringify({ filesystems: [{ target: '/nofs', source: '/dev/nofs' }] })
+  );
+  assert.equal(mounts.length, 1);
+  assert.equal(mounts[0].fstype, '');
+});
