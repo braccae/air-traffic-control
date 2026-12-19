@@ -5,12 +5,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"os/exec"
+	"os"
 	"strings"
 	"time"
 
 	"air-traffic-control/backend/pkg/hostcache"
 )
+
+// hostnameFn resolves the local hostname. It is a package-level variable so
+// tests can stub it without spawning a subprocess.
+var hostnameFn = os.Hostname
 
 // EnsureLocalhostNode detects the local host running ATC and automatically
 // provisions or registers it as a managed node in the inventory with appropriate
@@ -42,8 +46,8 @@ func EnsureLocalhostNode(opts Options) error {
 	probed := ParseHardwareProbeOutput(out)
 
 	hostname := "localhost"
-	if h, err := exec.Command("hostname").Output(); err == nil {
-		if hStr := strings.TrimSpace(string(h)); hStr != "" {
+	if h, err := hostnameFn(); err == nil {
+		if hStr := strings.TrimSpace(h); hStr != "" {
 			hostname = hStr
 		}
 	}
