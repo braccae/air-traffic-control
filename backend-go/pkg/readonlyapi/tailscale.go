@@ -10,12 +10,19 @@ import (
 	"time"
 )
 
+// execLocalCommand runs a local command and returns its combined output. It is
+// a package-level seam so the Tailscale handlers can be exercised without the
+// real tailscale CLI; production always uses exec.CommandContext.
+var execLocalCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+}
+
 // runLocalCommand runs a command on the daemon host (the coordinator), matching
 // the Express handlers that use execSync locally rather than over SSH.
 func runLocalCommand(ctx context.Context, timeout time.Duration, name string, args ...string) (string, error) {
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	out, err := exec.CommandContext(cctx, name, args...).CombinedOutput()
+	out, err := execLocalCommand(cctx, name, args...)
 	return string(out), err
 }
 
