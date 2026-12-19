@@ -74,6 +74,12 @@ For each planned task:
 
 ## Phase 4: Audit, Merge, or Gate (On Green `watch-pr` Wake)
 
+**No-CI branch (check first, on `worker_done` or any `watch-pr` wake):** if `gh workflow list --all` prints no workflows (or there is no `.github/workflows`), the repo has no CI signal:
+1. Do not wait for checks and do not register a `watch-pr` for CI completion. A `watch-pr` for review/conflict wakes may still be registered; if you register one, say so explicitly.
+2. Run the independent local gate on the PR head under the shared build lock (see `worker.md`; use a separate worktree of the PR, or the main checkout with the PR applied): `gofmt -l` on the PR's changed `*.go` files must print nothing, then `cd backend-go && go vet ./... && go build ./... && go test -race ./...` must exit 0.
+3. Gate fails -> dispatch one fix worker to that branch with the failing output, re-register whatever watch fits, and exit.
+4. Gate passes -> run the adversarial diff audit below, classify risk, then merge or gate in the same turn; do not wait.
+
 When woken for a PR whose CI checks are all passing:
 1. Verify current check state via `gh pr checks <pr>` (must be green; if pending, re-watch and exit; if failed, defer to `ci-fixer.md`).
 2. Audit the full diff (`gh pr diff <pr>`) adversarially for:
