@@ -42,17 +42,30 @@ You are an `opencode` worker executing inside an isolated Orca git worktree for 
 
 Only one compile/test runs on this host at a time: every worker shares one lock file, so wait your turn instead of competing for CPU.
 
+Run from the **worktree root**. Format only the Go files this task changes. `git diff` paths are repo-root-relative (the Go module lives in `backend-go/`), so do this before changing directory:
+
 ```bash
-LOCK=/home/developer/Projects/go_projects/air-traffic-control/.agent/build.lock
-flock -w 3600 "$LOCK" bash -c '
+files=$(git diff --name-only --diff-filter=ACM origin/main -- '*.go')
+if [ -n "$files" ]; then
+  gofmt -w $files
+  gofmt -l $files   # must print nothing
+fi
+```
+
+Then vet, build and race-test from the module directory under the shared lock:
+
+```bash
+cd backend-go
+flock -w 3600 ../.agent/build.lock bash -c '
   set -e
-  gofmt -w .
   go vet ./...
   go build ./...
   go test -race ./...
   if command -v golangci-lint >/dev/null 2>&1; then golangci-lint run; fi
 '
 ```
+
+Informational only, never part of the pass/fail gate: from the worktree root, `gofmt -l . || true` lists the tree's pre-existing drift. Do not reformat files that are outside your task's diff.
 
 Rules:
 - Confirm exit code 0. If the lock times out (60 minutes), do not push: report blocked.
