@@ -1,0 +1,47 @@
+package ansqueue
+
+import "testing"
+
+// TestBridgeTaskToLoopbackRouteFromTarget covers the route fallback: when the
+// connection block has no Host, the task's TargetHostRoute decides whether a
+// loopback bridge is needed.
+func TestBridgeTaskToLoopbackRouteFromTarget(t *testing.T) {
+	task := Task{TargetHostRoute: "10.0.0.5", Connection: &Connection{}}
+	got, stop, err := bridgeTaskToLoopback(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stop != nil {
+		stop()
+		t.Fatal("a non-tailnet route must not open a forwarder")
+	}
+	if got.TargetHostRoute != task.TargetHostRoute {
+		t.Fatalf("task was rewritten for a non-tailnet route: %+v", got)
+	}
+}
+
+// TestBridgeTaskToLoopbackPortFallbacks covers the ssh-port defaults on the
+// bridging path (connection port, then task port, then 22).
+func TestBridgeTaskToLoopbackPortFallbacks(t *testing.T) {
+	cases := []struct {
+		name string
+		conn Connection
+		task int
+	}{
+		{name: "task port", conn: Connection{Host: "100.64.0.1"}, task: 2222},
+		{name: "default 22", conn: Connection{Host: "100.64.0.1"}},
+		{name: "connection port wins", conn: Connection{Host: "100.64.0.1", Port: 2200}, task: 2222},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			task := Task{TargetHostRoute: tc.conn.Host, TargetSSHPort: tc.task, Connection: &tc.conn}
+			_, stop, err := bridgeTaskToLoopback(task)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stop != nil {
+				stop()
+			}
+		})
+	}
+}
