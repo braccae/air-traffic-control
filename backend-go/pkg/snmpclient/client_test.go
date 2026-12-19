@@ -44,6 +44,39 @@ func TestMsgFlags(t *testing.T) {
 	}
 }
 
+func TestUSMProtocolsOnlyWiresUsedLevels(t *testing.T) {
+	auth, priv, err := usmProtocols("noAuthNoPriv", "SHA", "AES")
+	if err != nil {
+		t.Fatalf("usmProtocols: %v", err)
+	}
+	if auth != gosnmp.NoAuth || priv != gosnmp.NoPriv {
+		t.Errorf("noAuthNoPriv protocols = %v/%v, want NoAuth/NoPriv", auth, priv)
+	}
+
+	auth, priv, err = usmProtocols("authNoPriv", "SHA256", "AES")
+	if err != nil {
+		t.Fatalf("usmProtocols: %v", err)
+	}
+	if auth != gosnmp.SHA256 || priv != gosnmp.NoPriv {
+		t.Errorf("authNoPriv protocols = %v/%v, want SHA256/NoPriv", auth, priv)
+	}
+
+	auth, priv, err = usmProtocols("authPriv", "SHA", "AES256")
+	if err != nil {
+		t.Fatalf("usmProtocols: %v", err)
+	}
+	if auth != gosnmp.SHA || priv != gosnmp.AES256 {
+		t.Errorf("authPriv protocols = %v/%v, want SHA/AES256", auth, priv)
+	}
+
+	if _, _, err := usmProtocols("authPriv", "ROT13", "AES"); err == nil {
+		t.Error("expected an error for an unsupported auth protocol")
+	}
+	if _, _, err := usmProtocols("authPriv", "SHA", "ROT13"); err == nil {
+		t.Error("expected an error for an unsupported privacy protocol")
+	}
+}
+
 func TestOpenRejectsInvalidConfigWithoutDialing(t *testing.T) {
 	cases := []struct {
 		name string

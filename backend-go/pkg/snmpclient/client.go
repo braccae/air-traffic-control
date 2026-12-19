@@ -94,6 +94,29 @@ func msgFlags(level string) gosnmp.SnmpV3MsgFlags {
 	}
 }
 
+// usmProtocols returns the USM protocol constants for a security level.
+// gosnmp validates any configured protocol even when the level does not use it
+// (a SHA protocol with no passphrase fails at NoAuthNoPriv), so unused
+// protocols must stay NoAuth/NoPriv.
+func usmProtocols(level, authName, privName string) (gosnmp.SnmpV3AuthProtocol, gosnmp.SnmpV3PrivProtocol, error) {
+	authProto, err := NormalizeAuthProtocol(authName)
+	if err != nil {
+		return gosnmp.NoAuth, gosnmp.NoPriv, err
+	}
+	privProto, err := NormalizePrivProtocol(privName)
+	if err != nil {
+		return gosnmp.NoAuth, gosnmp.NoPriv, err
+	}
+	switch level {
+	case "authPriv":
+		return authProtocolNames[authProto], privProtocolNames[privProto], nil
+	case "authNoPriv":
+		return authProtocolNames[authProto], gosnmp.NoPriv, nil
+	default:
+		return gosnmp.NoAuth, gosnmp.NoPriv, nil
+	}
+}
+
 // Open dials the target over UDP and returns a read-only session. The context
 // bounds the whole session (per-request timeouts are additionally applied by
 // gosnmp).
@@ -137,11 +160,7 @@ func Open(ctx context.Context, cfg Config) (Client, error) {
 		if cfg.V3.User == "" {
 			return nil, fmt.Errorf("SNMPv3 user is required")
 		}
-		authProto, err := NormalizeAuthProtocol(cfg.V3.AuthProtocol)
-		if err != nil {
-			return nil, err
-		}
-		privProto, err := NormalizePrivProtocol(cfg.V3.PrivProtocol)
+		authProto, privProto, err := usmProtocols(cfg.V3.SecurityLevel, cfg.V3.AuthProtocol, cfg.V3.PrivProtocol)
 		if err != nil {
 			return nil, err
 		}
@@ -151,9 +170,9 @@ func Open(ctx context.Context, cfg Config) (Client, error) {
 		g.ContextName = cfg.V3.ContextName
 		g.SecurityParameters = &gosnmp.UsmSecurityParameters{
 			UserName:                 cfg.V3.User,
-			AuthenticationProtocol:   authProtocolNames[authProto],
+			AuthenticationProtocol:   authProto,
 			AuthenticationPassphrase: cfg.V3.AuthPassphrase,
-			PrivacyProtocol:          privProtocolNames[privProto],
+			PrivacyProtocol:          privProto,
 			PrivacyPassphrase:        cfg.V3.PrivPassphrase,
 		}
 	default:
