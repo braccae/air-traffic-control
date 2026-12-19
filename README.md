@@ -119,3 +119,4 @@ npm run build
 - [docs/topology.md](docs/topology.md): Read-only topology map: cached host/VM/container/network-link graph and what is out of scope.
 - [docs/os-updates.md](docs/os-updates.md): Read-only cross-host OS update plan with drain, update, reboot and verify steps.
 - [docs/bmc.md](docs/bmc.md): Read-only BMC/IPMI inventory (`system/bmc`): chassis power, controller firmware, sensors and FRU.
+- [docs/ups.md](docs/ups.md): Read-only NUT UPS status (battery, runtime, load) with no shutdown path.
