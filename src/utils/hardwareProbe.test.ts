@@ -48,6 +48,14 @@ ID=debian
       assert.equal(parseOsRelease(''), 'Linux (Generic)');
       assert.equal(parseOsRelease('foo bar baz'), 'Linux (Generic)');
     });
+
+    test('returns just NAME when VERSION is missing', () => {
+      assert.equal(parseOsRelease('NAME="Alpine Linux"'), 'Alpine Linux');
+    });
+
+    test('ignores blank PRETTY_NAME and NAME values', () => {
+      assert.equal(parseOsRelease('PRETTY_NAME="   "\nNAME="   "\nVERSION="1"'), 'Linux (Generic)');
+    });
   });
 
   describe('parseCpuInfo', () => {
@@ -105,6 +113,38 @@ Model		: OrangePi Zero 3
       assert.equal(result.cpuModel, 'x86_64 / Generic Processor');
       assert.equal(result.vcpus, 1);
     });
+
+    test('parses ARM64 Hardware line when no Model is present', () => {
+      const cpuinfo = 'processor\t: 0\nprocessor\t: 1\nHardware\t: BCM2711\n';
+      const result = parseCpuInfo(cpuinfo);
+      assert.equal(result.cpuModel, 'BCM2711 (ARM64)');
+      assert.equal(result.vcpus, 2);
+    });
+
+    test('falls back to generic processor when Hardware is blank', () => {
+      const result = parseCpuInfo('processor\t: 0\nHardware\t:  \n');
+      assert.equal(result.cpuModel, 'x86_64 / Generic Processor');
+      assert.equal(result.vcpus, 1);
+    });
+
+    test('ignores a blank Model line and keeps the Hardware model', () => {
+      const result = parseCpuInfo('processor\t: 0\nHardware\t: BCM2711\nModel\t\t:  \n');
+      assert.equal(result.cpuModel, 'BCM2711 (ARM64)');
+      assert.equal(result.vcpus, 1);
+    });
+
+    test('prefers a non-blank Model over Hardware on ARM', () => {
+      const cpuinfo = 'processor\t: 0\nHardware\t: BCM2711\nModel\t\t: Raspberry Pi 4 Model B\n';
+      const result = parseCpuInfo(cpuinfo);
+      assert.equal(result.cpuModel, 'Raspberry Pi 4 Model B');
+      assert.ok(!result.cpuModel.includes('ARM64'));
+    });
+
+    test('returns generic processor with counted vcpus when no model lines exist', () => {
+      const result = parseCpuInfo('processor\t: 0\nprocessor\t: 1\n');
+      assert.equal(result.cpuModel, 'x86_64 / Generic Processor');
+      assert.equal(result.vcpus, 2);
+    });
   });
 
   describe('parseMemInfo', () => {
@@ -132,6 +172,15 @@ Swap:           4096           0        4096
     test('returns minimum 1 GiB for zero or tiny memory', () => {
       assert.equal(parseMemInfo('MemTotal: 512000 kB'), 1);
       assert.equal(parseMemInfo(''), 1);
+    });
+
+    test('returns 1 GiB when memory info is unrecognized', () => {
+      assert.equal(parseMemInfo('no memory info here'), 1);
+    });
+
+    test('clamps tiny free -m and sub-GiB MemTotal values to 1 GiB', () => {
+      assert.equal(parseMemInfo('Mem: 100'), 1);
+      assert.equal(parseMemInfo('MemTotal: 1024 kB'), 1);
     });
   });
 
@@ -162,6 +211,29 @@ Swap:           4096           0        4096
       assert.ok(result.motherboard.length > 0);
       assert.ok(result.bios.length > 0);
       assert.notEqual(result.motherboard, 'Permission denied');
+    });
+
+    test('cleans placeholder DMI values and falls back to homelab defaults', () => {
+      const placeholders = ['None', '---', 'System Product Name', '---', '---', '---', '---'].join('\n');
+      const cleaned = parseDmiInfo(placeholders);
+      assert.equal(cleaned.motherboard, 'Homelab Host Platform');
+      assert.equal(cleaned.bios, 'UEFI / SeaBIOS');
+
+      assert.deepEqual(parseDmiInfo(''), { motherboard: 'Homelab Host Platform', bios: 'UEFI / SeaBIOS' });
+      assert.deepEqual(parseDmiInfo('AB'), { motherboard: 'Homelab Host Platform', bios: 'UEFI / SeaBIOS' });
+    });
+
+    test('does not duplicate product name when it matches board name or vendor', () => {
+      const sameAsBoard = ['ASUS', '---', 'PRIME B550-PLUS', '---', 'PRIME B550-PLUS'].join('\n');
+      assert.equal(parseDmiInfo(sameAsBoard).motherboard, 'ASUS PRIME B550-PLUS');
+
+      const sameAsVendor = ['ASUS', '---', 'PRIME B550-PLUS', '---', 'ASUS'].join('\n');
+      assert.equal(parseDmiInfo(sameAsVendor).motherboard, 'ASUS PRIME B550-PLUS');
+    });
+
+    test('uses UEFI as BIOS version when only a BIOS date is present', () => {
+      const dmi = '---\n---\n---\n---\n---\n2024-01-01';
+      assert.equal(parseDmiInfo(dmi).bios, 'UEFI (2024-01-01)');
     });
   });
 
@@ -259,6 +331,83 @@ rel-1.16.2-0-gea1b7a073390-prebuilt.qemu.org
       assert.ok(hardware.motherboard.includes('QEMU Standard PC') || hardware.motherboard.includes('Standard PC'));
       assert.ok(hardware.bios.includes('SeaBIOS'));
     });
+
+    test('returns documented defaults for empty probe output', () => {
+      assert.deepEqual(parseHardwareProbeOutput(''), {
+        cpu: 'x86_64 Host Processor',
+        vcpus: 4,
+        ramGiB: 8,
+        motherboard: 'Standard Homelab Platform',
+        bios: 'UEFI 2.8',
+        osDescription: 'Linux (Generic)',
+        arch: 'x86_64',
+        secureBoot: 'Disabled',
+        iommu: 'Disabled',
+      });
+    });
+
+    test('parses out-of-order sections and skips markers that are absent', () => {
+      const raw = [
+        '===CPUINFO===',
+        'processor\t: 0',
+        'model name\t: Intel Xeon E-2288G',
+        '===ARCH===',
+        'aarch64',
+        '===OS_RELEASE===',
+        'NAME="Fedora Linux"',
+        '===MEMINFO===',
+        'MemTotal: 8388608 kB',
+        '===DMI===',
+        'Supermicro',
+        '---',
+        'X11DPH-T',
+        '---',
+        '',
+        '---',
+        'American Megatrends Inc.',
+        '---',
+        '3.3',
+        '---',
+        '01/01/2024',
+      ].join('\n');
+
+      const hardware = parseHardwareProbeOutput(raw);
+      assert.equal(hardware.arch, 'aarch64');
+      assert.equal(hardware.cpu, 'Intel Xeon E-2288G');
+      assert.equal(hardware.vcpus, 1);
+      assert.equal(hardware.osDescription, 'Fedora Linux');
+      assert.equal(hardware.ramGiB, 8);
+      assert.equal(hardware.motherboard, 'Supermicro X11DPH-T');
+      assert.equal(hardware.bios, 'American Megatrends Inc. 3.3 (01/01/2024)');
+      assert.equal(hardware.secureBoot, 'Disabled');
+      assert.equal(hardware.iommu, 'Disabled');
+    });
+
+    test('defaults arch to x86_64 when the ARCH section is empty', () => {
+      const hardware = parseHardwareProbeOutput('===ARCH===\n\n===OS_RELEASE===\nPRETTY_NAME="Debian GNU/Linux 12"\n');
+      assert.equal(hardware.arch, 'x86_64');
+    });
+
+    test('enables secure boot only when the EFI section reports efi', () => {
+      assert.equal(parseHardwareProbeOutput('===EFI===\nefi\n').secureBoot, 'Enabled');
+      assert.equal(parseHardwareProbeOutput('===EFI===\nlegacy\n').secureBoot, 'Disabled');
+    });
+
+    test('labels IOMMU by CPU vendor and disables it when empty', () => {
+      const intelProbe = [
+        '===CPUINFO===',
+        'processor\t: 0',
+        'model name\t: Intel Xeon E-2288G',
+        '===IOMMU===',
+        'iommu_group',
+      ].join('\n');
+      assert.equal(parseHardwareProbeOutput(intelProbe).iommu, 'Enabled (VT-d)');
+
+      const amdProbe = intelProbe.replace('Intel Xeon E-2288G', 'AMD EPYC 7002');
+      assert.equal(parseHardwareProbeOutput(amdProbe).iommu, 'Enabled (AMD-Vi)');
+
+      assert.equal(parseHardwareProbeOutput('===IOMMU===\n   \n').iommu, 'Disabled');
+    });
   });
 
   describe('resolveConnectionRoute', () => {
@@ -349,6 +498,31 @@ rel-1.16.2-0-gea1b7a073390-prebuilt.qemu.org
       assert.equal(routes.primary, 'eta.leo-banjo.ts.net');
       assert.equal(routes.fallback, 'eta-lan.local');
     });
+
+    test('uses fallbackIp when fallbackHost matches the primary route', () => {
+      const node: any = {
+        id: 'node-theta',
+        name: 'Theta Host',
+        tailscaleHost: 'theta.leo-banjo.ts.net',
+        fallbackHost: 'theta.leo-banjo.ts.net',
+        fallbackIp: '10.0.0.9',
+      };
+      const routes = resolveConnectionRoute(node);
+      assert.equal(routes.primary, 'theta.leo-banjo.ts.net');
+      assert.equal(routes.fallback, '10.0.0.9');
+    });
+
+    test('returns no fallback when none is configured', () => {
+      const routes = resolveConnectionRoute({ id: 'node-iota', name: 'Iota Host', tailscaleHost: 'iota.leo-banjo.ts.net' } as any);
+      assert.equal(routes.primary, 'iota.leo-banjo.ts.net');
+      assert.equal(routes.fallback, undefined);
+    });
+
+    test('defaults an empty node to localhost', () => {
+      const routes = resolveConnectionRoute({} as any);
+      assert.equal(routes.primary, 'localhost');
+      assert.equal(routes.fallback, undefined);
+    });
   });
 
   describe('applyHardwareProbeToNode', () => {
@@ -423,6 +597,20 @@ rel-1.16.2-0-gea1b7a073390-prebuilt.qemu.org
       assert.equal(updated.specs.iommu, 'Enabled (VT-d)');
       assert.equal(updated.specs.ipmi, '10.0.1.5');
       assert.equal(updated.specs.ecc, 'ECC Unbuffered');
+    });
+
+    test('applies documented defaults for a node without specs and an empty probe', () => {
+      const updated = applyHardwareProbeToNode({ id: 'node-empty', name: 'Empty Node', osDescription: '' } as any, {});
+      assert.equal(updated.osDescription, '');
+      assert.equal(updated.specs.cpu, '');
+      assert.equal(updated.specs.vcpus, 1);
+      assert.equal(updated.specs.ramGiB, 1);
+      assert.equal(updated.specs.motherboard, '');
+      assert.equal(updated.specs.bios, '');
+      assert.equal(updated.specs.secureBoot, 'Disabled');
+      assert.equal(updated.specs.iommu, 'Disabled');
+      assert.equal(updated.specs.ipmi, 'DHCP');
+      assert.equal(updated.specs.ecc, 'Non-ECC');
     });
   });
 });

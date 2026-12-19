@@ -36,17 +36,24 @@ const CONNECTION_LABELS: Record<ConnectionKind, string> = {
 
 const MAX_DISPLAYED_ENTRIES = 500;
 
-function formatClock(ts: number): string {
+export function formatClock(ts: number): string {
   return new Date(ts).toLocaleTimeString('en-GB', { hour12: false });
 }
 
-function mergeEntries(previous: ClusterLogEntry[], incoming: ClusterLogEntry[]): ClusterLogEntry[] {
+export function mergeEntries(previous: ClusterLogEntry[], incoming: ClusterLogEntry[]): ClusterLogEntry[] {
   const byId = new Map<number, ClusterLogEntry>();
   for (const entry of previous) byId.set(entry.id, entry);
   for (const entry of incoming) byId.set(entry.id, entry);
   return Array.from(byId.values())
     .sort((a, b) => a.id - b.id)
     .slice(-MAX_DISPLAYED_ENTRIES);
+}
+
+export function filterVisibleEntries(entries: ClusterLogEntry[], filter: SyslogFilter): ClusterLogEntry[] {
+  if (filter === 'app') return entries.filter(entry => entry.kind === 'app');
+  if (filter === 'poll') return entries.filter(entry => entry.kind === 'poll');
+  if (filter === 'all') return entries.filter(entry => entry.kind === 'app' || entry.kind === 'poll');
+  return [];
 }
 
 export const ClusterSyslogTab: React.FC<ClusterSyslogTabProps> = ({ nodes = [] }) => {
@@ -174,12 +181,7 @@ export const ClusterSyslogTab: React.FC<ClusterSyslogTabProps> = ({ nodes = [] }
     };
   }, [filter, selectedNode, nodeLogRequest]);
 
-  const visibleEntries = useMemo(() => {
-    if (filter === 'app') return entries.filter(entry => entry.kind === 'app');
-    if (filter === 'poll') return entries.filter(entry => entry.kind === 'poll');
-    if (filter === 'all') return entries.filter(entry => entry.kind === 'app' || entry.kind === 'poll');
-    return [];
-  }, [entries, filter]);
+  const visibleEntries = useMemo(() => filterVisibleEntries(entries, filter), [entries, filter]);
 
   return (
     <div className="flex flex-col h-full bg-[#0a0d1f] font-mono text-xs">
