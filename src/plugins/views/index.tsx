@@ -19,6 +19,7 @@ import { FirewallView } from '../../components/FirewallView.tsx';
 import { TailscaleExplorerView } from '../../components/TailscaleExplorerView.tsx';
 import { TailscaleMeshCard } from '../../components/TailscaleMeshCard.tsx';
 import { WireGuardView as WireGuardViewComponent } from '../../components/WireGuardView.tsx';
+import { SNMPDeviceView as SNMPDeviceViewComponent } from '../../components/SNMPDeviceView.tsx';
 import { VirtualMachinesKVM } from '../../components/VirtualMachinesKVM.tsx';
 import { LxcContainers } from '../../components/LxcContainers.tsx';
 import { ProxmoxView } from '../../components/ProxmoxView.tsx';
@@ -354,6 +355,10 @@ const WireGuardViewAdapter: React.FC<PluginViewProps> = ({ node, onRefresh }) =>
   <WireGuardViewComponent node={node} onRefresh={onRefresh} />
 );
 
+const SNMPDeviceViewAdapter: React.FC<PluginViewProps> = ({ node, onRefresh }) => (
+  <SNMPDeviceViewComponent node={node} onRefresh={onRefresh} />
+);
+
 const VirtualMachinesKVMAdapter: React.FC<PluginViewProps> = ({ node, onOpenExec }) => (
   <VirtualMachinesKVM
     node={node}
@@ -456,6 +461,7 @@ export const PLUGIN_VIEW_REGISTRY: Record<string, PluginViewComponent> = {
   'network/interfaces': NetworkInterfacesViewAdapter,
   'network/tailscale': TailscaleExplorerViewAdapter,
   'network/wireguard': WireGuardViewAdapter,
+  'network/snmp': SNMPDeviceViewAdapter,
   'network': NetworkInterfacesViewAdapter,
 
   // Firewall
@@ -516,6 +522,7 @@ export {
   TailscaleExplorerViewAdapter as TailscaleExplorerView,
   TailscaleMeshCardAdapter as TailscaleMeshCard,
   WireGuardViewAdapter as WireGuardView,
+  SNMPDeviceViewAdapter as SNMPDeviceView,
   VirtualMachinesKVMAdapter as VirtualMachinesKVM,
   LxcContainersAdapter as LxcContainers,
   ResticBackupPolicyAdapter as ResticBackupPolicy,

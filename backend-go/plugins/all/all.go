@@ -4,6 +4,7 @@ import (
 	// Connection plugins
 	_ "air-traffic-control/backend/plugins/connection/cloudflaremesh"
 	_ "air-traffic-control/backend/plugins/connection/local"
+	_ "air-traffic-control/backend/plugins/connection/snmp"
 	_ "air-traffic-control/backend/plugins/connection/ssh"
 	_ "air-traffic-control/backend/plugins/connection/tailscale"
 
@@ -63,6 +64,7 @@ import (
 	_ "air-traffic-control/backend/plugins/firewall/nftables"
 	_ "air-traffic-control/backend/plugins/firewall/ufw"
 	_ "air-traffic-control/backend/plugins/network/interfaces"
+	_ "air-traffic-control/backend/plugins/network/snmp"
 	_ "air-traffic-control/backend/plugins/network/tailscale"
 	_ "air-traffic-control/backend/plugins/network/wireguard"
 

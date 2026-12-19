@@ -112,3 +112,4 @@ npm run build
 - [ARCHITECTURE.md](ARCHITECTURE.md): Architectural design, Ansible mutation queue, and telemetry hierarchy.
 - [GUIDELINES.md](GUIDELINES.md): Tailscale cluster topology, host inventory, and port map.
 - [docs/wireguard.md](docs/wireguard.md): WireGuard plugin read path, settings, queued mutations, and secret handling.
+- [docs/snmp.md](docs/snmp.md): SNMP network-device support (`network/snmp` + `connection/snmp`), credential resolution, collected OIDs, and read-only policy.

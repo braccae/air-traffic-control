@@ -327,3 +327,13 @@ Inventory
 
 Schedules are **driven in-process by the coordinator** (`src/utils/cronScheduler.ts`) — ATC installs no systemd timer or crontab entry on target hosts. Rows persist in SQLite (`cron_schedules`), fire against a 5-field cron expression, and every run goes through the real execution paths (the shared playbook runner, or the Ansible mutation queue for declarative steps) so output lands in the existing console task stream. Full contract, API and behaviour: [`docs/CRON_SCHEDULES.md`](docs/CRON_SCHEDULES.md).
 
+
+## 15. Network Device Polling over SNMP
+
+Switches, access points and routers are first-class inventory nodes of type `router_switch`, but they are not SSH hosts: they have no shell, no package manager and no Ansible queue. ATC polls them over SNMP instead, using two compile-time Go plugins plus a shared client:
+
+- **`connection/snmp`** (`backend-go/plugins/connection/snmp`): marks a node as an SNMP appliance, provides a real SNMP probe and a UDP dialer. Its `Runner` deliberately refuses every shell command with an explicit error rather than pretending to execute.
+- **`network/snmp`** (`backend-go/plugins/network/snmp`): read-only collector for the system group, interface table and counters, VLANs, LLDP neighbours, ARP and MAC forwarding tables. It declares the standard 30 s network TTL tier and never issues SNMP SET requests.
+- **`pkg/snmpclient`**: gosnmp-backed v2c and v3/USM transport with protocol validation and a `Config` that always serializes masked.
+
+v2c communities and USM passphrases are referenced by Ansible Vault variable name (or the process environment) and are masked in every response and log; plaintext secrets are never stored on the node record. Network devices cannot run the Ansible mutation queue, so write support is a deliberate product decision, not a plugin detail. Full configuration, credential precedence, collected OIDs and failure behaviour: [`docs/snmp.md`](docs/snmp.md).
