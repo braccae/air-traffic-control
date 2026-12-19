@@ -373,6 +373,7 @@ export type DatacenterSettingPageId =
   | 'ipam'
   | 'ingress'
   | 'topology'
+  | 'kubernetes'
   | 'system/clock'
   | 'system/ups'
   | 'auth/oidc'
@@ -598,6 +599,14 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'schedule',
         description: 'Timezone default and the manual clock-change guard',
         slug: 'clock',
+      },
+      {
+        id: 'kubernetes',
+        category: 'system',
+        title: 'Kubernetes / K3s',
+        icon: 'hub',
+        description: 'Read-only cluster nodes, workloads and versions aggregated from cached host sections',
+        slug: 'kubernetes',
       },
       {
         id: 'system/ups',

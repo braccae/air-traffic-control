@@ -33,6 +33,7 @@ import (
 	"air-traffic-control/backend/pkg/httplimit"
 	"air-traffic-control/backend/pkg/ingressapi"
 	"air-traffic-control/backend/pkg/ipamapi"
+	"air-traffic-control/backend/pkg/kubernetesapi"
 	"air-traffic-control/backend/pkg/nodeapi"
 	"air-traffic-control/backend/pkg/plugin"
 	"air-traffic-control/backend/pkg/plugin/newapi"
@@ -575,6 +576,15 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 			log.Printf("topology API disabled: %v", err)
 		} else {
 			tAPI.Register(mux)
+		}
+
+		// Mount the read-only Kubernetes/K3s overview. It aggregates only the
+		// cached `kubernetes` host sections written by the system/kubernetes
+		// plugin and never probes a host, runs kubectl or mutates a cluster.
+		if kAPI, err := kubernetesapi.NewAPI(kubernetesapi.Options{Store: store}); err != nil {
+			log.Printf("kubernetes API disabled: %v", err)
+		} else {
+			kAPI.Register(mux)
 		}
 
 		// Mount the read-only certificate & ingress overview. Like IPAM it
