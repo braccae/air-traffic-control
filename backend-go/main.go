@@ -7,9 +7,11 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"runtime"
 	"sync"
 	"syscall"
@@ -671,27 +673,39 @@ func main() {
 
 	log.Printf("Starting Air Traffic Control Go Core Daemon on port %d...", *port)
 
+	// Trap SIGINT/SIGTERM once. Background loops that must stop with the
+	// daemon select on this context, and it drives the shutdown sequence at
+	// the end of main.
+	shutdownCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+
 	sshManager := ssh.NewClientManager()
 	runner := &sshWithLocalFallbackRunner{sshMgr: sshManager}
 	podmanMgr := podman.NewManager(runner, ssh.Config{Host: "127.0.0.1", Port: 22, User: "root"})
 	hub := websocket.NewHub()
 	go hub.Run()
 
-	// Ticker for live telemetry broadcasts based on authentic kernel load
+	// Ticker for live telemetry broadcasts based on authentic kernel load.
+	// It stops with the shutdown context instead of spinning after exit.
 	go func() {
 		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
 
-		for range ticker.C {
-			l1, _ := readProcLoadAvg()
-			telem := map[string]interface{}{
-				"type": "telemetry_tick",
-				"data": map[string]interface{}{
-					"cpuUsage":  fmt.Sprintf("%.1f%%", l1*10.0),
-					"timestamp": time.Now().Format(time.RFC3339),
-				},
+		for {
+			select {
+			case <-shutdownCtx.Done():
+				return
+			case <-ticker.C:
+				l1, _ := readProcLoadAvg()
+				telem := map[string]interface{}{
+					"type": "telemetry_tick",
+					"data": map[string]interface{}{
+						"cpuUsage":  fmt.Sprintf("%.1f%%", l1*10.0),
+						"timestamp": time.Now().Format(time.RFC3339),
+					},
+				}
+				hub.BroadcastJSON(telem)
 			}
-			hub.BroadcastJSON(telem)
 		}
 	}()
 
@@ -770,8 +784,89 @@ func main() {
 		log.Printf("background cache manager disabled: no node resolver available")
 	}
 
-	if err := http.ListenAndServe(fmt.Sprintf(":%d", *port), httplimit.BodyLimit(mux, maxRequestBodyBytes)); err != nil {
+	srv := &http.Server{
+		Addr:    fmt.Sprintf(":%d", *port),
+		Handler: httplimit.BodyLimit(mux, maxRequestBodyBytes),
+	}
+	if err := serveAndShutdown(shutdownCtx, srv, hub); err != nil {
 		log.Fatalf("Server stopped: %v", err)
+	}
+}
+
+// shutdownTimeout bounds the graceful shutdown sequence. http.Server.Shutdown
+// does not track hijacked websocket connections, so hub.Close must run as part
+// of it, but neither step may hang the daemon when a handler is stuck.
+const shutdownTimeout = 10 * time.Second
+
+// serveAndShutdown serves srv until ctx is done or the listener fails, then
+// runs a bounded shutdown. A signal-driven stop returns nil; only an
+// unexpected serve error (for example the port already being in use) is
+// reported.
+func serveAndShutdown(ctx context.Context, srv *http.Server, hub *websocket.Hub) error {
+	return serveAndShutdownListener(ctx, srv, nil, hub)
+}
+
+// serveAndShutdownListener is serveAndShutdown with an explicit listener so
+// tests can bind an ephemeral loopback port. A nil listener makes srv bind its
+// own Addr.
+func serveAndShutdownListener(ctx context.Context, srv *http.Server, ln net.Listener, hub *websocket.Hub) error {
+	serveErr := make(chan error, 1)
+	go func() {
+		if ln != nil {
+			serveErr <- srv.Serve(ln)
+			return
+		}
+		serveErr <- srv.ListenAndServe()
+	}()
+
+	select {
+	case err := <-serveErr:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case <-ctx.Done():
+	}
+
+	// Best-effort bounded shutdown: failures are logged rather than turned
+	// into a non-zero exit, because the process is going away anyway.
+	shutCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+
+	if err := closeHub(shutCtx, hub); err != nil {
+		log.Printf("graceful shutdown: websocket hub: %v", err)
+	}
+	if err := srv.Shutdown(shutCtx); err != nil {
+		log.Printf("graceful shutdown: http server: %v", err)
+	}
+
+	// Drain the serve goroutine so a clean stop is observed before returning.
+	select {
+	case err := <-serveErr:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+	case <-shutCtx.Done():
+	}
+	return nil
+}
+
+// closeHub closes the hub without letting a wedged Run block shutdown past
+// ctx. Hub.Close is idempotent, so an already-closed hub returns immediately.
+func closeHub(ctx context.Context, hub *websocket.Hub) error {
+	if hub == nil {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		hub.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
