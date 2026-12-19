@@ -113,3 +113,4 @@ npm run build
 - [docs/WINDOWS_NODES.md](docs/WINDOWS_NODES.md): Windows nodes over WinRM, Service Control Manager, and Hyper-V.
 - [GUIDELINES.md](GUIDELINES.md): Tailscale cluster topology, host inventory, and port map.
 - [docs/wireguard.md](docs/wireguard.md): WireGuard plugin read path, settings, queued mutations, and secret handling.
+- [docs/dhcp-dns.md](docs/dhcp-dns.md): DHCP & DNS plugin sources, Pi-hole API mutations, settings, and secret handling.
