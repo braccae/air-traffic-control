@@ -124,3 +124,4 @@ npm run build
 - [docs/kubernetes.md](docs/kubernetes.md): Read-only Kubernetes/K3s inventory (`system/kubernetes`): nodes, workloads, versions and kubeconfig expectations.
 - [docs/proxmox-cluster.md](docs/proxmox-cluster.md): Read-only Proxmox VE cluster overview: quorum, node health, HA resource state and recent migrations.
 - [docs/metrics.md](docs/metrics.md): Time-series metrics history: sampled telemetry, SQLite store, retention, and the read-only series/summary endpoints.
+- [docs/forecast.md](docs/forecast.md): Storage growth forecasting: least-squares fit, R², time-to-threshold ETA, and the read-only `GET /api/forecast` endpoint.

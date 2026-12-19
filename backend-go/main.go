@@ -30,6 +30,7 @@ import (
 	"air-traffic-control/backend/pkg/collections"
 	"air-traffic-control/backend/pkg/contextmenu"
 	"air-traffic-control/backend/pkg/cronapi"
+	"air-traffic-control/backend/pkg/forecast"
 	"air-traffic-control/backend/pkg/glances"
 	"air-traffic-control/backend/pkg/hardwareapi"
 	"air-traffic-control/backend/pkg/hostcache"
@@ -942,6 +943,16 @@ func main() {
 			log.Printf("metrics API disabled: %v", err)
 		} else {
 			metricsAPI.Register(mux)
+		}
+	}
+
+	// Capacity forecasts read the same metrics history; they are an optional
+	// add-on, so a construction error only disables the route.
+	if metricsStore != nil {
+		if forecastAPI, err := forecast.NewAPI(forecast.Options{Store: metricsStore}); err != nil {
+			log.Printf("forecast API disabled: %v", err)
+		} else {
+			forecastAPI.Register(mux)
 		}
 	}
 
