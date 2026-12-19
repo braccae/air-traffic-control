@@ -597,5 +597,644 @@ kernel.x86_64                               5.14.0-427.28.1.el9_4            bas
       await s.close();
     }
   });
+
+  it('GET /api/nodes/:id/packages/check serves a fresh cache and bypasses it on refresh', async () => {
+    const { app, server } = createApp();
+    const cachedResult = {
+      success: true,
+      manager: 'dnf' as const,
+      isImmutable: false,
+      updatesCount: 7,
+      updates: [],
+      lastChecked: 'cached',
+    };
+    let cacheReads = 0;
+    let probeCalls = 0;
+
+    registerPackageRoutes(app, {
+      findNode: () => mockNode,
+      runNodeCommand: async (_node, cmd) => {
+        if (cmd.includes('command -v bootc')) {
+          probeCalls++;
+          return 'dnf';
+        }
+        return '';
+      },
+      hostCache: {
+        getHostSection: (() => {
+          cacheReads++;
+          return { data: cachedResult, updatedAt: Date.now() };
+        }) as any,
+        upsertHostSection: () => {},
+        invalidateHostSections: () => {},
+      },
+    });
+
+    const s = await startServer(server);
+    try {
+      const cachedRes = await fetch(`${s.baseUrl}/api/nodes/node-alma/packages/check`);
+      assert.strictEqual(cachedRes.status, 200);
+      assert.deepStrictEqual(await cachedRes.json(), cachedResult);
+      assert.strictEqual(cacheReads, 1);
+      assert.strictEqual(probeCalls, 0);
+
+      const refreshRes = await fetch(`${s.baseUrl}/api/nodes/node-alma/packages/check?refresh=true`);
+      assert.strictEqual(refreshRes.status, 200);
+      const refreshed = (await refreshRes.json()) as any;
+      assert.strictEqual(refreshed.manager, 'dnf');
+      assert.strictEqual(refreshed.updatesCount, 0);
+      assert.strictEqual(cacheReads, 1);
+      assert.strictEqual(probeCalls, 1);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it('GET /api/nodes/:id/packages/check falls back to OS detection and surfaces exec errors', async () => {
+    const { app, server } = createApp();
+    let cacheReads = 0;
+
+    registerPackageRoutes(app, {
+      findNode: () => mockNode,
+      runNodeCommand: async (_node, cmd) => {
+        if (cmd.includes('command -v bootc')) throw new Error('probe failed');
+        throw new Error('check failed');
+      },
+      hostCache: {
+        getHostSection: (() => {
+          cacheReads++;
+          return { data: { updatesCount: 1 }, updatedAt: Date.now() - 120000 };
+        }) as any,
+        upsertHostSection: () => {},
+        invalidateHostSections: () => {},
+      },
+    });
+
+    const s = await startServer(server);
+    try {
+      const res = await fetch(`${s.baseUrl}/api/nodes/node-alma/packages/check`);
+      assert.strictEqual(res.status, 500);
+      const data = (await res.json()) as any;
+      assert.strictEqual(data.success, false);
+      assert.strictEqual(data.error, 'check failed');
+      assert.strictEqual(cacheReads, 1);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it('GET /api/nodes/:id/packages/check returns 400 when no manager is detected', async () => {
+    const { app, server } = createApp();
+    registerPackageRoutes(app, {
+      findNode: () => ({ ...mockNode, name: 'mystery-host', osDescription: undefined as any }),
+    });
+
+    const s = await startServer(server);
+    try {
+      const res = await fetch(`${s.baseUrl}/api/nodes/node-alma/packages/check`);
+      assert.strictEqual(res.status, 400);
+      const data = (await res.json()) as any;
+      assert.strictEqual(data.success, false);
+      assert.strictEqual(
+        data.error,
+        'No supported package manager detected on mystery-host (unknown OS)'
+      );
+    } finally {
+      await s.close();
+    }
+  });
+
+  it('GET /api/nodes/:id/packages/check succeeds with empty output when no runner is configured', async () => {
+    const { app, server } = createApp();
+    registerPackageRoutes(app, { findNode: () => mockNode });
+
+    const s = await startServer(server);
+    try {
+      const res = await fetch(`${s.baseUrl}/api/nodes/node-alma/packages/check`);
+      assert.strictEqual(res.status, 200);
+      const data = (await res.json()) as any;
+      assert.strictEqual(data.manager, 'dnf');
+      assert.strictEqual(data.updatesCount, 0);
+      assert.strictEqual(data.rebootRequired, false);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it('GET /api/nodes/:id/packages/check keeps stdout when dnf exits with code 100', async () => {
+    const { app, server } = createApp();
+    registerPackageRoutes(app, {
+      findNode: () => mockNode,
+      runNodeCommand: async () => 'dnf',
+      runNodeElevatedCommand: async () => {
+        const err: any = new Error('dnf exited 100');
+        err.stdout = sampleDnfOutput;
+        err.code = 100;
+        throw err;
+      },
+    });
+
+    const s = await startServer(server);
+    try {
+      const res = await fetch(`${s.baseUrl}/api/nodes/node-alma/packages/check`);
+      assert.strictEqual(res.status, 200);
+      const data = (await res.json()) as any;
+      assert.strictEqual(data.updatesCount, 2);
+      assert.strictEqual(data.rebootRequired, true);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it('GET /api/nodes/:id/packages/check keeps stdout for dnf failures with another exit code', async () => {
+    const { app, server } = createApp();
+    registerPackageRoutes(app, {
+      findNode: () => mockNode,
+      runNodeCommand: async () => 'dnf',
+      runNodeElevatedCommand: async () => {
+        const err: any = new Error('dnf failed');
+        err.stdout = 'curl.x86_64 7.76.1-29.el9 updates';
+        err.code = 1;
+        throw err;
+      },
+    });
+
+    const s = await startServer(server);
+    try {
+      const res = await fetch(`${s.baseUrl}/api/nodes/node-alma/packages/check`);
+      assert.strictEqual(res.status, 200);
+      const data = (await res.json()) as any;
+      assert.strictEqual(data.updatesCount, 1);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it('GET /api/nodes/:id/packages/check keeps non-empty stdout for apt failures', async () => {
+    const { app, server } = createApp();
+    registerPackageRoutes(app, {
+      findNode: () => mockNode,
+      runNodeCommand: async () => 'apt',
+      runNodeElevatedCommand: async () => {
+        const err: any = new Error('apt failed');
+        err.stdout = 'Inst curl [1.0] (2.0 jammy-security [amd64])';
+        err.code = 1;
+        throw err;
+      },
+    });
+
+    const s = await startServer(server);
+    try {
+      const res = await fetch(`${s.baseUrl}/api/nodes/node-alma/packages/check`);
+      assert.strictEqual(res.status, 200);
+      const data = (await res.json()) as any;
+      assert.strictEqual(data.manager, 'apt');
+      assert.strictEqual(data.updatesCount, 1);
+      assert.strictEqual(data.updates[0].security, true);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it('GET /api/nodes/:id/packages/check reports a fallback error for message-less failures', async () => {
+    const { app, server } = createApp();
+    registerPackageRoutes(app, {
+      findNode: () => mockNode,
+      runNodeCommand: async () => 'dnf',
+      runNodeElevatedCommand: async () => {
+        throw { code: 7 };
+      },
+    });
+
+    const s = await startServer(server);
+    try {
+      const res = await fetch(`${s.baseUrl}/api/nodes/node-alma/packages/check`);
+      assert.strictEqual(res.status, 500);
+      const data = (await res.json()) as any;
+      assert.strictEqual(data.error, 'Failed to check updates for likes-it-cold');
+    } finally {
+      await s.close();
+    }
+  });
+
+  it('POST /api/nodes/:id/packages/apply returns 404 for unknown host', async () => {
+    const { app, server } = createApp();
+    registerPackageRoutes(app, { findNode: () => null });
+
+    const s = await startServer(server);
+    try {
+      const res = await fetch(`${s.baseUrl}/api/nodes/non-existent/packages/apply`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.strictEqual(res.status, 404);
+      const data = (await res.json()) as any;
+      assert.strictEqual(data.success, false);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it('POST /api/nodes/:id/packages/apply probes for a manager, filters packages and defaults task fields', async () => {
+    const { app, server } = createApp();
+    const tasks: any[] = [];
+    const executed: string[] = [];
+    const minimalNode = { ...mockNode, tailscaleHost: undefined as any, sshUser: undefined as any };
+
+    registerPackageRoutes(app, {
+      findNode: () => minimalNode,
+      runNodeCommand: async (_node, cmd) => {
+        if (cmd.includes('command -v bootc')) return 'apt';
+        executed.push(cmd);
+        return '';
+      },
+      tasks,
+    });
+
+    const s = await startServer(server);
+    try {
+      const res = await fetch(`${s.baseUrl}/api/nodes/node-alma/packages/apply`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ packages: ['curl', 'bad name', '   '] }),
+      });
+      assert.strictEqual(res.status, 200);
+      const data = (await res.json()) as any;
+      assert.strictEqual(data.success, true);
+      assert.strictEqual(tasks.length, 1);
+      assert.strictEqual(tasks[0].nodeTarget, 'likes-it-cold');
+      assert.strictEqual(tasks[0].user, 'core@ssh-agent');
+      assert.strictEqual(
+        tasks[0].description,
+        'Package upgrade (apt): DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y curl'
+      );
+
+      await new Promise<void>((r) => setImmediate(r));
+      assert.deepStrictEqual(executed, [
+        'DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y curl',
+      ]);
+      assert.strictEqual(tasks[0].status, 'OK');
+      assert.strictEqual(tasks[0].progress, 100);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it('POST /api/nodes/:id/packages/apply falls back to OS detection when the probe throws', async () => {
+    const { app, server } = createApp();
+    const tasks: any[] = [];
+
+    registerPackageRoutes(app, {
+      findNode: () => mockNode,
+      runNodeCommand: async (_node, cmd) => {
+        if (cmd.includes('command -v bootc')) throw new Error('probe down');
+        return 'done';
+      },
+      tasks,
+    });
+
+    const s = await startServer(server);
+    try {
+      const res = await fetch(`${s.baseUrl}/api/nodes/node-alma/packages/apply`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual(tasks[0].description, 'Package upgrade (dnf): dnf upgrade -y');
+
+      await new Promise<void>((r) => setImmediate(r));
+      assert.strictEqual(tasks[0].status, 'OK');
+      assert.ok(tasks[0].logs.some((l: string) => l.includes('done')));
+    } finally {
+      await s.close();
+    }
+  });
+
+  it('POST /api/nodes/:id/packages/apply returns 400 when no manager can be determined', async () => {
+    const { app, server } = createApp();
+    registerPackageRoutes(app, {
+      findNode: () => ({ ...mockNode, osDescription: undefined as any }),
+    });
+
+    const s = await startServer(server);
+    try {
+      const res = await fetch(`${s.baseUrl}/api/nodes/node-alma/packages/apply`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.strictEqual(res.status, 400);
+      const data = (await res.json()) as any;
+      assert.strictEqual(data.success, false);
+      assert.match(data.error, /Could not determine package manager for likes-it-cold/);
+    } finally {
+      await s.close();
+    }
+  });
+
+  it('POST /api/nodes/:id/packages/apply marks the background task failed when execution rejects', async () => {
+    const { app, server } = createApp();
+    const tasks: any[] = [];
+    const saved: any[] = [];
+    const events: any[] = [];
+
+    registerPackageRoutes(app, {
+      findNode: () => mockNode,
+      runNodeElevatedCommand: async () => {
+        throw new Error('upgrade failed');
+      },
+      hostCache: {
+        getHostSection: () => null,
+        upsertHostSection: () => {},
+        invalidateHostSections: () => {},
+        saveTask: (task) => saved.push(task),
+      },
+      broadcast: (event) => events.push(event),
+      tasks,
+    });
+
+    const s = await startServer(server);
+    try {
+      const res = await fetch(`${s.baseUrl}/api/nodes/node-alma/packages/apply`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ manager: 'dnf' }),
+      });
+      assert.strictEqual(res.status, 200);
+
+      await new Promise<void>((r) => setImmediate(r));
+      assert.strictEqual(tasks[0].status, 'FAILED');
+      assert.strictEqual(tasks[0].progress, 100);
+      assert.strictEqual(tasks[0].progressEta, 'Failed: upgrade failed');
+      assert.ok(
+        tasks[0].logs.some((l: string) =>
+          l.includes('[error] Package upgrade failed: upgrade failed')
+        )
+      );
+      assert.strictEqual(saved.length, 2);
+      assert.ok(events.some((e) => e.type === 'task_started'));
+      assert.ok(events.some((e) => e.type === 'task_updated'));
+    } finally {
+      await s.close();
+    }
+  });
+
+  it('POST /api/nodes/:id/packages/apply responds without executing when no runner exists', async () => {
+    const { app, server } = createApp();
+    registerPackageRoutes(app, { findNode: () => mockNode });
+
+    const s = await startServer(server);
+    try {
+      const res = await fetch(`${s.baseUrl}/api/nodes/node-alma/packages/apply`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ manager: 'apk' }),
+      });
+      assert.strictEqual(res.status, 200);
+      const data = (await res.json()) as any;
+      assert.strictEqual(data.success, true);
+      assert.ok(data.taskId);
+      assert.match(data.message, /Applying updates on likes-it-cold via apk/);
+    } finally {
+      await s.close();
+    }
+  });
+});
+
+describe('packageManager - Detection Edge Cases', () => {
+  it('handles whitespace-only probe output and remaining OS description fallbacks', () => {
+    assert.strictEqual(parseDetectPackageManagerOutput('   \n\t'), null);
+    assert.strictEqual(detectPackageManagerFromOs('Fedora Ostree 41'), 'rpm-ostree');
+    assert.strictEqual(detectPackageManagerFromOs('Linux Mint 21'), 'apt');
+    assert.strictEqual(detectPackageManagerFromOs('Gentoo Linux'), null);
+    assert.strictEqual(detectPackageManagerFromOs(undefined), null);
+  });
+});
+
+describe('packageManager - Command Construction Edge Cases', () => {
+  it('throws for unsupported managers when building commands', () => {
+    assert.throws(
+      () => buildCheckUpdatesCommand('nope' as any),
+      /Unsupported package manager: nope/
+    );
+    assert.throws(
+      () => buildApplyUpdatesCommand('nope' as any),
+      /Unsupported package manager: nope/
+    );
+  });
+
+  it('filters empty, whitespace-only and unsafe package names', () => {
+    assert.strictEqual(buildApplyUpdatesCommand('dnf', []), 'dnf upgrade -y');
+    assert.strictEqual(buildApplyUpdatesCommand('dnf', ['   ']), 'dnf upgrade -y');
+    assert.strictEqual(
+      buildApplyUpdatesCommand('apt', ['ok-pkg', 'bad name', '']),
+      'DEBIAN_FRONTEND=noninteractive apt-get install --only-upgrade -y ok-pkg'
+    );
+  });
+
+  it('isRebootRequired handles staged-null and non-staged raw status', () => {
+    assert.strictEqual(isRebootRequired('bootc', [], 'staged: null'), false);
+    assert.strictEqual(isRebootRequired('bootc', [], '{"staged": null}'), false);
+    assert.strictEqual(isRebootRequired('bootc', [], 'no pending deployment'), false);
+    assert.strictEqual(isRebootRequired('rpm-ostree', [], 'Staged: 9.1 (pending)'), true);
+  });
+});
+
+describe('packageManager - Parser Edge Cases', () => {
+  it('returns no updates for an unsupported manager', () => {
+    assert.deepStrictEqual(parseCheckUpdatesOutput('nope' as any, 'anything'), []);
+  });
+
+  it('parses dnf security, wrapped, banner, arch-less and repo-less lines', () => {
+    const sample = [
+      'Security: kernel-5.14.0 x86_64',
+      '   orphan-continuation 1.0 updates',
+      'package 1.0 updates',
+      'last 1.0 updates',
+      '=================== 1.0 ===================',
+      'single-token',
+      'curl.x86_64 7.76.1-29.el9',
+      'weird.archname 1.0 updates',
+      'security-tools.noarch 2.0 updates',
+      'trailing. 1.0 updates',
+      'nodot 1.0 updates',
+      'tabbed.noarch',
+      '\t2.0 updates',
+    ].join('\n');
+
+    const updates = parseCheckUpdatesOutput('dnf', sample);
+    assert.strictEqual(updates.length, 6);
+
+    const byName = Object.fromEntries(updates.map((u) => [u.name, u]));
+    assert.deepStrictEqual(byName['curl'], {
+      name: 'curl',
+      newVersion: '7.76.1-29.el9',
+      arch: 'x86_64',
+      repository: undefined,
+      security: false,
+    });
+    assert.strictEqual(byName['weird.archname'].arch, undefined);
+    assert.strictEqual(byName['weird.archname'].repository, 'updates');
+    assert.strictEqual(byName['security-tools'].arch, 'noarch');
+    assert.strictEqual(byName['security-tools'].security, true);
+    assert.strictEqual(byName['trailing.'].arch, undefined);
+    assert.strictEqual(byName['nodot'].arch, undefined);
+    assert.strictEqual(byName['tabbed'].newVersion, '2.0');
+    assert.strictEqual(byName['tabbed'].arch, 'noarch');
+  });
+
+  it('parses apt Inst lines without versions and falls through malformed Inst lines', () => {
+    const sample = `
+Inst nginx (1.24.0-1 jammy-updates [amd64])
+Inst curl (7.81.0-1ubuntu1.16)
+Inst vim [9.0] (9.1)
+Inst broken-without-parens
+git/jammy-updates 1:2.34.1-1ubuntu1.10 amd64
+`;
+    const updates = parseCheckUpdatesOutput('apt', sample);
+    assert.strictEqual(updates.length, 4);
+
+    assert.strictEqual(updates[0].name, 'nginx');
+    assert.strictEqual(updates[0].currentVersion, undefined);
+    assert.strictEqual(updates[0].newVersion, '1.24.0-1');
+    assert.strictEqual(updates[0].repository, 'jammy-updates');
+    assert.strictEqual(updates[0].arch, 'amd64');
+    assert.strictEqual(updates[0].security, false);
+
+    assert.strictEqual(updates[1].name, 'curl');
+    assert.strictEqual(updates[1].repository, undefined);
+    assert.strictEqual(updates[1].arch, undefined);
+
+    assert.strictEqual(updates[2].name, 'vim');
+    assert.strictEqual(updates[2].currentVersion, '9.0');
+    assert.strictEqual(updates[2].newVersion, '9.1');
+
+    assert.strictEqual(updates[3].name, 'git');
+    assert.strictEqual(updates[3].currentVersion, undefined);
+    assert.strictEqual(updates[3].security, false);
+  });
+
+  it('parses apk lines without a version suffix and flags crypto packages', () => {
+    const sample = `
+WARNING: opening from cache
+musl < 1.2.4-r2
+libcrypto3-3.1.4-r1 < 3.1.4-r2
+`;
+    const updates = parseCheckUpdatesOutput('apk', sample);
+    assert.strictEqual(updates.length, 2);
+    assert.deepStrictEqual(updates[0], {
+      name: 'musl',
+      currentVersion: undefined,
+      newVersion: '1.2.4-r2',
+      security: true,
+    });
+    assert.deepStrictEqual(updates[1], {
+      name: 'libcrypto3',
+      currentVersion: '3.1.4-r1',
+      newVersion: '3.1.4-r2',
+      security: true,
+    });
+  });
+
+  it('parses rpm-ostree Upgrades sections and skips non-matching lines', () => {
+    const sample = `
+AvailableUpdate:
+  Version: 40.20240415.0 (2024-04-15T12:00:00Z)
+  Version: 41.20240501.0 (2024-05-01T12:00:00Z)
+  Upgrades:
+    vim 9.0-1.fc40 -> 9.1-1.fc40
+    note without arrow
+    foo 1 -> 2
+    Something: a -> b
+  Removed:
+    oldpkg 1.0
+`;
+    const updates = parseCheckUpdatesOutput('rpm-ostree', sample);
+    assert.strictEqual(updates.length, 3);
+
+    assert.strictEqual(updates[0].name, 'vim');
+    assert.strictEqual(updates[0].arch, undefined);
+    assert.strictEqual(updates[0].repository, 'ostree-deployment');
+
+    assert.strictEqual(updates[1].name, 'foo');
+    assert.strictEqual(updates[1].newVersion, '2');
+    assert.strictEqual(updates[1].arch, undefined);
+
+    assert.strictEqual(updates[2].name, 'Something:');
+    assert.strictEqual(updates[2].newVersion, 'b');
+
+    assert.deepStrictEqual(parseCheckUpdatesOutput('rpm-ostree', 'AvailableUpdate:\n  Commit: abc'), []);
+  });
+
+  it('parses bootc text lines with lowercase booted, empty update and staged image', () => {
+    const text = [
+      'booted: quay.io/old',
+      'Update available:',
+      'staged: quay.io/staged (2.0)',
+      'Version: 3.0',
+      'Image: quay.io/ignored',
+    ].join('\n');
+
+    const updates = parseCheckUpdatesOutput('bootc', text);
+    assert.strictEqual(updates.length, 1);
+    assert.strictEqual(updates[0].name, 'quay.io/staged');
+    assert.strictEqual(updates[0].currentVersion, undefined);
+    assert.strictEqual(updates[0].newVersion, '2.0');
+  });
+
+  it('uses bootc version/image fallbacks and returns empty without update info', () => {
+    const versionOnly = parseCheckUpdatesOutput('bootc', 'Version: 4.0');
+    assert.strictEqual(versionOnly.length, 1);
+    assert.strictEqual(versionOnly[0].name, 'bootc-container-image');
+    assert.strictEqual(versionOnly[0].newVersion, '4.0');
+
+    const imageOnly = parseCheckUpdatesOutput('bootc', 'Image: quay.io/img:1');
+    assert.strictEqual(imageOnly.length, 1);
+    assert.strictEqual(imageOnly[0].name, 'quay.io/img:1');
+    assert.strictEqual(imageOnly[0].newVersion, 'latest');
+
+    const stagedImageOnly = parseCheckUpdatesOutput('bootc', 'staged: quay.io/only-image');
+    assert.strictEqual(stagedImageOnly.length, 1);
+    assert.strictEqual(stagedImageOnly[0].name, 'quay.io/only-image');
+    assert.strictEqual(stagedImageOnly[0].newVersion, 'latest');
+
+    assert.deepStrictEqual(parseCheckUpdatesOutput('bootc', 'Booted: quay.io/x (1.0)'), []);
+  });
+
+  it('parses bootc JSON without staged versions and handles staged-only payloads', () => {
+    const bootedImageJson = JSON.stringify({
+      status: {
+        booted: { image: { image: { image: 'quay.io/booted:latest' } } },
+        staged: { image: {} },
+      },
+    });
+    const withBootedImage = parseCheckUpdatesOutput('bootc', bootedImageJson);
+    assert.strictEqual(withBootedImage.length, 1);
+    assert.strictEqual(withBootedImage[0].name, 'quay.io/booted:latest');
+    assert.strictEqual(withBootedImage[0].currentVersion, 'quay.io/booted:latest');
+    assert.strictEqual(withBootedImage[0].newVersion, 'staged-update');
+
+    const stagedOnlyJson = JSON.stringify({ status: { staged: { image: {} } } });
+    const stagedOnly = parseCheckUpdatesOutput('bootc', stagedOnlyJson);
+    assert.strictEqual(stagedOnly.length, 1);
+    assert.strictEqual(stagedOnly[0].name, 'bootc-container-image');
+    assert.strictEqual(stagedOnly[0].currentVersion, 'current');
+    assert.strictEqual(stagedOnly[0].newVersion, 'staged-update');
+
+    const noStagedJson = JSON.stringify({ status: { booted: {} } });
+    assert.deepStrictEqual(parseCheckUpdatesOutput('bootc', noStagedJson), []);
+  });
+
+  it('falls back to text parsing when bootc JSON is malformed', () => {
+    const updates = parseCheckUpdatesOutput(
+      'bootc',
+      '{ not valid json\nAvailableUpdate: quay.io/x (1.0)'
+    );
+    assert.strictEqual(updates.length, 1);
+    assert.strictEqual(updates[0].name, 'quay.io/x');
+    assert.strictEqual(updates[0].newVersion, '1.0');
+  });
 });
 
