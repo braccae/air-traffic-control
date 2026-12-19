@@ -118,3 +118,4 @@ npm run build
 - [docs/ipam.md](docs/ipam.md): Read-only IP address map (IPAM): data sources, conflict detection, and what is out of scope.
 - [docs/topology.md](docs/topology.md): Read-only topology map: cached host/VM/container/network-link graph and what is out of scope.
 - [docs/os-updates.md](docs/os-updates.md): Read-only cross-host OS update plan with drain, update, reboot and verify steps.
+- [docs/ups.md](docs/ups.md): Read-only NUT UPS status (battery, runtime, load) with no shutdown path.
