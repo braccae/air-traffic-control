@@ -1,0 +1,188 @@
+// Package ipamapi exposes the read-only IP address map over HTTP.
+//
+// It gathers input only from state the daemon already has: the hosts table,
+// cached interfaces/VM sections and cached container lists. It never probes a
+// host, opens SSH or runs a command, and it never fabricates an address: the
+// pure ipam.Build core skips unusable entries and counts them by reason.
+package ipamapi
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+
+	"air-traffic-control/backend/pkg/hostcache"
+	"air-traffic-control/backend/pkg/ipam"
+)
+
+// Options configures the IPAM API.
+type Options struct {
+	// Store is the shared hosts-cache.sqlite store.
+	Store *hostcache.Store
+}
+
+// API serves the read-only IP address map.
+type API struct {
+	store *hostcache.Store
+}
+
+// NewAPI builds the IPAM API. A nil store is a configuration error so the
+// daemon fails loudly at startup instead of serving an empty map.
+func NewAPI(opts Options) (*API, error) {
+	if opts.Store == nil {
+		return nil, fmt.Errorf("ipamapi: store is required")
+	}
+	return &API{store: opts.Store}, nil
+}
+
+// Register mounts the IPAM route on mux.
+func (a *API) Register(mux *http.ServeMux) {
+	mux.HandleFunc("/api/ipam", a.handleMap)
+}
+
+// Snapshot builds the address map from the current cache contents. It is the
+// same code path the HTTP handler serves, exported so tests and future
+// consumers can reuse it without going through the wire.
+func (a *API) Snapshot() (ipam.Result, error) {
+	hosts, err := a.store.GetAllHosts()
+	if err != nil {
+		return ipam.Result{}, fmt.Errorf("read hosts: %w", err)
+	}
+
+	in := ipam.Input{Nodes: make([]ipam.NodeRecord, 0, len(hosts))}
+	for _, h := range hosts {
+		// node_json carries the datacenter; a malformed blob must not take
+		// the whole map down, so decode failures fall back to empty fields.
+		var meta struct {
+			Datacenter string `json:"datacenter"`
+		}
+		if len(h.NodeJSON) > 0 {
+			_ = json.Unmarshal(h.NodeJSON, &meta)
+		}
+
+		in.Nodes = append(in.Nodes, ipam.NodeRecord{
+			ID:          h.ID,
+			Name:        h.Name,
+			ShortName:   h.ShortName,
+			IP:          h.IP,
+			TailscaleIP: h.TailscaleIP,
+			Datacenter:  meta.Datacenter,
+		})
+
+		if entry, ok, err := a.store.GetHostSection(h.ID, "interfaces"); err != nil {
+			return ipam.Result{}, fmt.Errorf("read interfaces section for %s: %w", h.ID, err)
+		} else if ok {
+			in.Interfaces = append(in.Interfaces, decodeInterfaces(h.ID, entry.DataJSON)...)
+		}
+
+		if entry, ok, err := a.store.GetHostSection(h.ID, "vms"); err != nil {
+			return ipam.Result{}, fmt.Errorf("read vms section for %s: %w", h.ID, err)
+		} else if ok {
+			in.VMs = append(in.VMs, decodeVMs(h.ID, entry.DataJSON)...)
+		}
+
+		if c, ok, err := a.store.GetHostContainers(h.ID); err != nil {
+			return ipam.Result{}, fmt.Errorf("read containers for %s: %w", h.ID, err)
+		} else if ok {
+			in.Containers = append(in.Containers, decodeContainers(h.ID, c.RootContainersJSON)...)
+			in.Containers = append(in.Containers, decodeContainers(h.ID, c.DockerContainersJSON)...)
+		}
+	}
+
+	return ipam.Build(in), nil
+}
+
+func (a *API) handleMap(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "error": "Method not allowed"})
+		return
+	}
+
+	result, err := a.Snapshot()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success":   true,
+		"addresses": result.Addresses,
+		"conflicts": result.Conflicts,
+		"summary":   result.Summary,
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// decodeInterfaces accepts the daemon's {"interfaces":[...]} envelope and, for
+// older/foreign writers, a bare array. Unknown fields and wrong types are
+// tolerated: a malformed blob yields no entries instead of an error.
+func decodeInterfaces(nodeID string, raw json.RawMessage) []ipam.InterfaceRecord {
+	if len(raw) == 0 {
+		return nil
+	}
+	var envelope struct {
+		Interfaces []ipam.InterfaceRecord `json:"interfaces"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err == nil && envelope.Interfaces != nil {
+		for i := range envelope.Interfaces {
+			envelope.Interfaces[i].NodeID = nodeID
+		}
+		return envelope.Interfaces
+	}
+
+	var list []ipam.InterfaceRecord
+	if err := json.Unmarshal(raw, &list); err == nil {
+		for i := range list {
+			list[i].NodeID = nodeID
+		}
+		return list
+	}
+	return nil
+}
+
+// decodeVMs accepts the vms section's {"vms":[...]} envelope or a bare array.
+func decodeVMs(nodeID string, raw json.RawMessage) []ipam.VMRecord {
+	if len(raw) == 0 {
+		return nil
+	}
+	var envelope struct {
+		VMs []ipam.VMRecord `json:"vms"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err == nil && envelope.VMs != nil {
+		for i := range envelope.VMs {
+			envelope.VMs[i].NodeID = nodeID
+		}
+		return envelope.VMs
+	}
+
+	var list []ipam.VMRecord
+	if err := json.Unmarshal(raw, &list); err == nil {
+		for i := range list {
+			list[i].NodeID = nodeID
+		}
+		return list
+	}
+	return nil
+}
+
+// decodeContainers decodes a cached container list (rootful, rootless or
+// docker). Container entries carry no address today, but the tolerant record
+// keeps ip/mac if a future writer adds them.
+func decodeContainers(nodeID string, raw json.RawMessage) []ipam.ContainerRecord {
+	if len(raw) == 0 {
+		return nil
+	}
+	var list []ipam.ContainerRecord
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return nil
+	}
+	for i := range list {
+		list[i].NodeID = nodeID
+	}
+	return list
+}
