@@ -2,12 +2,12 @@
 
 Read-only host/VM/container graph for the datacenter. `GET /api/topology` joins
 state the daemon already knows about into nodes and edges, and the **Topology
-Map** page under *Datacenter Settings → Network & Addressing* renders it as
-grouped host cards.
+Map** page under *Datacenter Settings → Network & Addressing* renders it as a
+deterministic SVG canvas or as grouped host cards, toggled with **Map | List**
+(Map is the default).
 
-This is visibility only: no canvas layout and no link management. Neighbor
-discovery comes from cached plugin reads; the topology endpoint itself never
-probes a host.
+This is visibility only: no link management. Neighbor discovery comes from
+cached plugin reads; the topology endpoint itself never probes a host.
 
 ## Data sources
 
@@ -101,10 +101,54 @@ Edges are undirected and canonicalized, so a sighting from both sides (or a
 repeated row) collapses into one edge. Discovery happens in the normal plugin
 collection cycle; the topology endpoint only reads the cache.
 
+## Canvas layout
+
+The map is a pure function plus a presentational SVG, both exported from
+`src/components/TopologyView.tsx`:
+
+```ts
+layoutTopologyGraph(data: TopologyData, options?: {
+  maxNodes?: number; maxEdges?: number; width?: number; height?: number;
+}): TopologyLayout
+```
+
+`TopologyLayout` carries `nodes` (`id`, `x`, `y`, `kind`, `label`), `edges`
+(`key`, `from`, `to`, `kind`, `label`, `x1`, `y1`, `x2`, `y2`), `width`,
+`height`, `truncated` and `droppedEdges`.
+
+- **Deterministic:** stable sorts only - no randomness, clock or
+  locale-dependent compare - so the same input returns a deep-equal layout.
+- **Hosts first:** hosts in the order `groupTopologyNodes` produces, on a
+  `ceil(sqrt(n))`-column grid (at least one column). Each host's VMs and
+  containers sit on a small ring around it, offset by child index so they never
+  overlap the host marker. A node without a group gets its own cell after the
+  hosts.
+- **Always finite:** every coordinate is a finite number inside
+  `[0, width] x [0, height]`; the default viewBox is `1200 x 800` with a 60px pad.
+  An empty graph returns empty arrays, never `NaN`.
+- **Edges:** only edges whose two endpoints are in the layout are drawn. An edge
+  with a missing/unknown endpoint is dropped and counted in `droppedEdges`.
+  Duplicate `(from, to, kind, label)` edges collapse to one and a self-loop is
+  kept as a small offset loop.
+- **Caps:** `maxNodes` 150 and `maxEdges` 300 by default. Beyond them the first
+  nodes/edges in stable priority order are kept (hosts, then their children, then
+  the rest) and `truncated` becomes true.
+- **Labels:** cut to 24 characters with an ellipsis.
+
+The **Map** view renders `<svg role="img" aria-label="Topology graph">` with a
+`<title>`/`<desc>`, edges first (dashed for `network-link`, an arrow marker for
+directed workload edges) and then nodes (kind tone, the kind glyph and the
+truncated label). A compact legend lists the node and link kinds present, and a
+truncation notice appears only when the caps were hit. The search, datacenter
+and node-kind filters apply to both views; the **List** view is the original
+grouped host cards, unchanged. Zoom is not implemented.
+
 ## Out of scope (follow-ups)
 
-- A force-directed or graphical canvas; the page is grouped cards only.
+- Cloudflare Mesh links in the graph.
 - Live refresh (the page fetches once when opened).
 - Mutation or link management of any kind.
 - Interface-level nodes: interfaces enrich their host address/MAC today; they
   do not become graph nodes.
+- A force-directed layout or interactive zoom/pan; the canvas is a fixed
+  deterministic grid.

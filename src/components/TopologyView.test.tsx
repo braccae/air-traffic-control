@@ -4,18 +4,24 @@ import React from 'react';
 import { renderToString } from 'react-dom/server';
 import {
   EMPTY_TOPOLOGY_DATA,
+  EMPTY_TOPOLOGY_SUMMARY,
+  TOPOLOGY_LAYOUT_LIMITS,
   TopologyMap,
   TopologyView,
   filterTopologyGroups,
   formatTopologyKind,
   formatTopologyReason,
   groupTopologyNodes,
+  layoutTopologyGraph,
   listTopologyDatacenters,
   listTopologyKinds,
   parseTopologyResponse,
   topologyKindTone,
   topologyLinkTone,
+  topologyNodeRadius,
+  truncateTopologyLabel,
   type TopologyData,
+  type TopologyLayout,
   type TopologyNode,
 } from './TopologyView.tsx';
 
@@ -94,7 +100,7 @@ const noLinkData: TopologyData = {
 };
 
 test('renders the full graph with host cards, children, links and aggregate stats', () => {
-  const html = text(renderToString(<TopologyMap data={fullData} />));
+  const html = text(renderToString(<TopologyMap data={fullData} initialView="list" />));
 
   assert.ok(html.includes('data-testid="topology-view"'));
   assert.ok(html.includes('Topology Map'));
@@ -124,7 +130,7 @@ test('renders the full graph with host cards, children, links and aggregate stat
 });
 
 test('renders partial data with em dashes and orphan roots instead of hiding or inventing', () => {
-  const html = text(renderToString(<TopologyMap data={partialData} />));
+  const html = text(renderToString(<TopologyMap data={partialData} initialView="list" />));
 
   assert.equal(count(html, 'topology-host-group'), 2);
   assert.ok(html.includes('>gamma<'));
@@ -141,7 +147,7 @@ test('renders partial data with em dashes and orphan roots instead of hiding or 
 });
 
 test('renders a host without links or workloads honestly', () => {
-  const html = text(renderToString(<TopologyMap data={noLinkData} />));
+  const html = text(renderToString(<TopologyMap data={noLinkData} initialView="list" />));
 
   assert.equal(count(html, 'topology-host-group'), 1);
   assert.equal(count(html, 'topology-link-badge'), 0);
@@ -284,4 +290,236 @@ test('TopologyView is SSR-safe: it renders the loading state without touching wi
   const html = text(renderToString(<TopologyView />));
   assert.ok(html.includes('data-testid="topology-view"'));
   assert.ok(html.includes('data-testid="topology-loading"'));
+});
+
+// ---------------------------------------------------------------------------
+// Canvas layout
+// ---------------------------------------------------------------------------
+
+/** Every coordinate is finite and inside the viewBox. */
+const assertInside = (layout: TopologyLayout): void => {
+  for (const node of layout.nodes) {
+    assert.ok(Number.isFinite(node.x) && Number.isFinite(node.y), `node ${node.id} has finite coordinates`);
+    assert.ok(node.x >= 0 && node.x <= layout.width, `node ${node.id} x is inside the viewBox`);
+    assert.ok(node.y >= 0 && node.y <= layout.height, `node ${node.id} y is inside the viewBox`);
+  }
+  for (const edge of layout.edges) {
+    for (const value of [edge.x1, edge.y1, edge.x2, edge.y2]) {
+      assert.ok(Number.isFinite(value), `edge ${edge.key} has finite coordinates`);
+    }
+    assert.ok(edge.x1 >= 0 && edge.x1 <= layout.width && edge.x2 >= 0 && edge.x2 <= layout.width);
+    assert.ok(edge.y1 >= 0 && edge.y1 <= layout.height && edge.y2 >= 0 && edge.y2 <= layout.height);
+  }
+};
+
+test('layoutTopologyGraph is deterministic for the same input', () => {
+  const first = layoutTopologyGraph(fullData);
+  const second = layoutTopologyGraph(fullData);
+  assert.deepEqual(first, second);
+  assert.equal(JSON.stringify(first), JSON.stringify(second));
+});
+
+test('layoutTopologyGraph returns an empty finite layout for an empty graph', () => {
+  const layout = layoutTopologyGraph(EMPTY_TOPOLOGY_DATA);
+  assert.deepEqual(layout.nodes, []);
+  assert.deepEqual(layout.edges, []);
+  assert.equal(layout.width, TOPOLOGY_LAYOUT_LIMITS.width);
+  assert.equal(layout.height, TOPOLOGY_LAYOUT_LIMITS.height);
+  assert.equal(layout.truncated, false);
+  assert.equal(layout.droppedEdges, 0);
+  assertInside(layout);
+});
+
+test('layoutTopologyGraph places a single node inside the viewBox', () => {
+  const layout = layoutTopologyGraph(noLinkData);
+  assert.equal(layout.nodes.length, 1);
+  assert.equal(layout.nodes[0].id, 'host:solo');
+  assert.equal(layout.nodes[0].kind, 'host');
+  assert.equal(layout.nodes[0].label, 'solo');
+  assert.deepEqual(layout.edges, []);
+  assert.equal(layout.droppedEdges, 0);
+  assertInside(layout);
+});
+
+test('layoutTopologyGraph puts hosts first and clusters their children around them', () => {
+  const layout = layoutTopologyGraph(fullData);
+  // Hosts in group order, then each host's children, each id exactly once.
+  assert.deepEqual(
+    layout.nodes.map(n => n.id),
+    ['host:node-a', 'host:node-b', 'vm:node-a:100', 'container:node-a:c1']
+  );
+
+  const host = layout.nodes.find(n => n.id === 'host:node-a');
+  assert.ok(host);
+  for (const childId of ['vm:node-a:100', 'container:node-a:c1']) {
+    const child = layout.nodes.find(n => n.id === childId);
+    assert.ok(child);
+    const distance = Math.hypot(child.x - host.x, child.y - host.y);
+    assert.ok(distance > topologyNodeRadius(host.kind), `${childId} does not overlap the host marker`);
+  }
+  assert.equal(layout.edges.length, 3);
+  assertInside(layout);
+});
+
+test('layoutTopologyGraph drops and counts edges with a missing endpoint', () => {
+  const layout = layoutTopologyGraph(partialData);
+  const ids = new Set(layout.nodes.map(n => n.id));
+  assert.ok(layout.edges.every(edge => ids.has(edge.from) && ids.has(edge.to)));
+  // The wireguard link points at host:missing, which is not in the layout.
+  assert.equal(layout.edges.length, 0);
+  assert.equal(layout.droppedEdges, 1);
+  assertInside(layout);
+});
+
+test('layoutTopologyGraph collapses duplicate edges', () => {
+  const layout = layoutTopologyGraph({
+    ...fullData,
+    edges: [...fullData.edges, fullData.edges[2], { ...fullData.edges[2] }],
+  });
+  assert.equal(layout.edges.filter(edge => edge.kind === 'network-link').length, 1);
+  assert.equal(layout.edges.length, fullData.edges.length);
+});
+
+test('layoutTopologyGraph keeps a self-loop as an offset loop', () => {
+  const loopData: TopologyData = {
+    nodes: [node({ id: 'host:solo', kind: 'host', name: 'solo' })],
+    edges: [{ from: 'host:solo', to: 'host:solo', kind: 'network-link', label: 'tailscale' }],
+    summary: { ...EMPTY_TOPOLOGY_SUMMARY, nodes: 1, edges: 1 },
+  };
+  const layout = layoutTopologyGraph(loopData);
+  assert.equal(layout.edges.length, 1);
+  const edge = layout.edges[0];
+  assert.equal(edge.from, edge.to);
+  assert.ok(edge.x1 !== edge.x2 && edge.y1 !== edge.y2, 'the self-loop is offset, not a zero-length segment');
+  assertInside(layout);
+});
+
+test('layoutTopologyGraph caps nodes and edges in stable priority order', () => {
+  const cappedNodes = layoutTopologyGraph(fullData, { maxNodes: 2 });
+  assert.deepEqual(cappedNodes.nodes.map(n => n.id), ['host:node-a', 'host:node-b']);
+  assert.equal(cappedNodes.truncated, true);
+  // Only the link between the two kept hosts survives; edges whose endpoints
+  // were cut are dropped and counted, never invented.
+  assert.equal(cappedNodes.edges.length, 1);
+  assert.equal(cappedNodes.edges[0].kind, 'network-link');
+  assert.equal(cappedNodes.droppedEdges, 2);
+
+  const cappedEdges = layoutTopologyGraph(fullData, { maxEdges: 1 });
+  assert.equal(cappedEdges.edges.length, 1);
+  assert.equal(cappedEdges.truncated, true);
+  // Stable priority: the edge between the two earliest nodes comes first.
+  assert.equal(cappedEdges.edges[0].kind, 'network-link');
+
+  const uncapped = layoutTopologyGraph(fullData);
+  assert.equal(uncapped.truncated, false);
+  assert.equal(uncapped.droppedEdges, 0);
+});
+
+test('layoutTopologyGraph node order does not depend on edge order', () => {
+  const forward = layoutTopologyGraph(fullData);
+  const reversed = layoutTopologyGraph({ ...fullData, edges: [...fullData.edges].reverse() });
+  assert.deepEqual(forward.nodes, reversed.nodes);
+});
+
+test('layoutTopologyGraph stays inside a custom small viewBox', () => {
+  const layout = layoutTopologyGraph(fullData, { width: 320, height: 240 });
+  assert.equal(layout.width, 320);
+  assert.equal(layout.height, 240);
+  assertInside(layout);
+
+  // Invalid dimensions fall back to the defaults instead of producing NaN.
+  const fallback = layoutTopologyGraph(fullData, { width: 0, height: Number.NaN });
+  assert.equal(fallback.width, TOPOLOGY_LAYOUT_LIMITS.width);
+  assert.equal(fallback.height, TOPOLOGY_LAYOUT_LIMITS.height);
+  assertInside(fallback);
+});
+
+test('truncateTopologyLabel cuts long labels with an ellipsis', () => {
+  const long = 'a-very-long-host-name-that-does-not-fit';
+  const truncated = truncateTopologyLabel(long);
+  assert.equal(truncated.length, 24);
+  assert.ok(truncated.endsWith('…'));
+  assert.equal(truncateTopologyLabel('short'), 'short');
+  assert.equal(truncateTopologyLabel(''), '');
+
+  const layout = layoutTopologyGraph({
+    ...noLinkData,
+    nodes: [node({ id: 'host:long', kind: 'host', name: long })],
+  });
+  assert.ok(layout.nodes[0].label.length <= 24);
+});
+
+// ---------------------------------------------------------------------------
+// Canvas rendering (SSR)
+// ---------------------------------------------------------------------------
+
+test('renders the SVG map by default with one element per layout node and edge', () => {
+  const html = text(renderToString(<TopologyMap data={fullData} />));
+
+  assert.ok(html.includes('data-testid="topology-canvas"'));
+  assert.ok(html.includes('role="img"'));
+  assert.ok(html.includes('aria-label="Topology graph"'));
+  assert.ok(html.includes('<title>Topology graph</title>'));
+  assert.ok(html.includes('<desc>'));
+  assert.equal(count(html, 'topology-canvas-node'), fullData.nodes.length);
+  assert.equal(count(html, 'topology-canvas-edge'), fullData.edges.length);
+  assert.ok(html.includes('data-node-id="host:node-a"'));
+  assert.ok(html.includes('data-testid="topology-canvas-legend"'));
+  // The list is not rendered while the map is active.
+  assert.equal(count(html, 'topology-host-group'), 0);
+});
+
+test('the Map/List toggle defaults to Map and switches to the list', () => {
+  const map = text(renderToString(<TopologyMap data={fullData} />));
+  assert.ok(map.includes('data-testid="topology-view-mode-map"'));
+  assert.ok(map.includes('data-testid="topology-view-mode-list"'));
+  assert.ok(map.includes('aria-pressed="true"'));
+  assert.ok(map.includes('data-testid="topology-canvas"'));
+
+  const list = text(renderToString(<TopologyMap data={fullData} initialView="list" />));
+  assert.equal(count(list, 'topology-host-group'), 2);
+  assert.equal(count(list, 'topology-canvas'), 0);
+  assert.equal(count(list, 'topology-canvas-legend'), 0);
+});
+
+test('filters apply to the map, not just the list', () => {
+  const html = text(renderToString(<TopologyMap data={fullData} initialFilters={{ query: 'web' }} />));
+  // Only alpha and its matching child survive the query.
+  assert.equal(count(html, 'topology-canvas-node'), 2);
+  assert.ok(html.includes('data-node-id="host:node-a"'));
+  assert.ok(html.includes('data-node-id="vm:node-a:100"'));
+  assert.ok(!html.includes('data-node-id="host:node-b"'));
+  assert.equal(count(html, 'topology-canvas-edge'), 1);
+});
+
+test('network links are dashed and workload links carry the arrow marker', () => {
+  const html = text(renderToString(<TopologyMap data={fullData} />));
+  assert.ok(html.includes('<marker'));
+  assert.ok(html.includes('marker-end="url(#topology-arrow)"'));
+  assert.ok(html.includes('stroke-dasharray="5 3"'));
+});
+
+test('the truncation notice appears only when the map is capped', () => {
+  const full = text(renderToString(<TopologyMap data={fullData} />));
+  assert.ok(!full.includes('data-testid="topology-truncation"'));
+
+  const hosts: TopologyNode[] = Array.from({ length: TOPOLOGY_LAYOUT_LIMITS.maxNodes + 1 }, (_, index) =>
+    node({ id: `host:h${index}`, kind: 'host', name: `host-${index}` })
+  );
+  const bigData: TopologyData = {
+    nodes: hosts,
+    edges: [],
+    summary: { ...EMPTY_TOPOLOGY_SUMMARY, nodes: hosts.length },
+  };
+  const capped = text(renderToString(<TopologyMap data={bigData} />));
+  assert.ok(capped.includes('data-testid="topology-truncation"'));
+  assert.ok(capped.includes(`Map capped at ${TOPOLOGY_LAYOUT_LIMITS.maxNodes} nodes`));
+  assert.equal(count(capped, 'topology-canvas-node'), TOPOLOGY_LAYOUT_LIMITS.maxNodes);
+});
+
+test('the empty state stays in place with no canvas or legend', () => {
+  const html = text(renderToString(<TopologyMap data={EMPTY_TOPOLOGY_DATA} />));
+  assert.ok(html.includes('data-testid="topology-empty"'));
+  assert.ok(!html.includes('data-testid="topology-canvas"'));
+  assert.ok(!html.includes('data-testid="topology-canvas-legend"'));
 });
