@@ -20,6 +20,7 @@ import (
 	"air-traffic-control/backend/cmd/proxy"
 	"air-traffic-control/backend/pkg/ansibleapi"
 	"air-traffic-control/backend/pkg/ansqueue"
+	"air-traffic-control/backend/pkg/assistant"
 	"air-traffic-control/backend/pkg/auth"
 	"air-traffic-control/backend/pkg/cache"
 	"air-traffic-control/backend/pkg/clusterapi"
@@ -500,6 +501,46 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 			log.Printf("cluster API disabled: %v", err)
 		} else {
 			clAPI.Register(mux)
+		}
+
+		// Mount the read-only AI assistant: model-provider proxy, the closed
+		// read-only tool registry and streaming chat. Its tools can only read
+		// through the host cache and plugin Reader implementations, so it can
+		// never mutate host state even when the model asks to.
+		if ds, err := assistant.NewCacheDataSource(assistant.CacheDataSourceOptions{
+			Store:          store,
+			Registry:       pluginAPI.Registry(),
+			NodeResolver:   pluginAPI.NodeResolver(),
+			RunnerResolver: pluginAPI.RunnerResolver(),
+		}); err != nil {
+			log.Printf("assistant API disabled: %v", err)
+		} else if aAPI, err := assistant.NewAPI(assistant.APIOptions{
+			ConfigStore: assistant.NewSQLConfigStore(store.SQLDB()),
+			DataSource:  ds,
+			Env:         os.Getenv,
+			Vault: assistant.SecretResolverFunc(func(ctx context.Context, name string) (string, error) {
+				secret, err := secrets.Resolve(ctx, name)
+				if err != nil {
+					return "", err
+				}
+				return secret.Value, nil
+			}),
+			ValidateRef: secrets.ValidateRef,
+			ContextProvider: func(ctx context.Context) (assistant.ContextSummary, error) {
+				hosts, err := store.GetAllHosts()
+				if err != nil {
+					return assistant.ContextSummary{}, err
+				}
+				names := make([]string, 0, len(hosts))
+				for _, h := range hosts {
+					names = append(names, h.Name)
+				}
+				return assistant.ContextSummary{HostCount: len(hosts), HostNames: names}, nil
+			},
+		}); err != nil {
+			log.Printf("assistant API disabled: %v", err)
+		} else {
+			aAPI.Register(mux)
 		}
 
 		// Mount the node lifecycle and hardware probe API (CRUD, testSsh, probes).
