@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"syscall"
@@ -34,6 +35,7 @@ import (
 	"air-traffic-control/backend/pkg/ingressapi"
 	"air-traffic-control/backend/pkg/ipamapi"
 	"air-traffic-control/backend/pkg/kubernetesapi"
+	"air-traffic-control/backend/pkg/metrics"
 	"air-traffic-control/backend/pkg/nodeapi"
 	"air-traffic-control/backend/pkg/plugin"
 	"air-traffic-control/backend/pkg/plugin/newapi"
@@ -784,6 +786,39 @@ func readProcLoadAvg() (float64, error) {
 	return l1, err
 }
 
+// startMetrics opens the metrics history store next to the host cache and
+// starts sampling the cached telemetry. It returns the store and a channel
+// closed when the sampler exits. On failure it logs and returns (nil, nil) so
+// the daemon keeps running without metrics history.
+func startMetrics(ctx context.Context, hosts *hostcache.Store) (*metrics.Store, <-chan struct{}) {
+	if hosts == nil {
+		return nil, nil
+	}
+	path := ":memory:"
+	if hostPath := hosts.Path(); hostPath != ":memory:" {
+		path = filepath.Join(filepath.Dir(hostPath), "metrics.sqlite")
+	}
+
+	store, err := metrics.Open(path)
+	if err != nil {
+		log.Printf("metrics history disabled: %v", err)
+		return nil, nil
+	}
+
+	sampler := &metrics.Sampler{
+		Store:  store,
+		Source: metrics.TelemetrySource{Store: hosts},
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sampler.Run(ctx)
+	}()
+	log.Printf("metrics history: sampling every %s into %s (retention %s)",
+		metrics.DefaultInterval, path, metrics.DefaultRetention)
+	return store, done
+}
+
 // maxRequestBodyBytes caps every inbound HTTP request body at the server
 // boundary. All ATC request bodies are small JSON; there are no uploads, so a
 // single server-wide limit is safe.
@@ -848,6 +883,12 @@ func main() {
 		log.Fatalf("Failed to open host cache: %v", err)
 	}
 
+	// Time-series metrics history. Samples live in their own SQLite file next
+	// to the host cache (or in memory when the host cache is) and are written
+	// by a sampler that only reads already-cached telemetry. A failure here is
+	// logged, never fatal: history is an add-on, not a startup requirement.
+	metricsStore, metricsDone := startMetrics(shutdownCtx, hostStore)
+
 	// Verify (and if necessary rebuild) the managed Ansible virtualenv before
 	// serving requests. Vault decryption and playbook runs exec ansible-vault /
 	// ansible-playbook out of data/ansible-venv, so a venv that was created on
@@ -871,6 +912,18 @@ func main() {
 	mux, pluginAPI, services := newServerMux(hub, podmanMgr, *dbFlag, hostStore)
 	services.updater = updater
 	services.hostStore = hostStore
+	services.metrics = metricsStore
+	services.metricsDone = metricsDone
+
+	// Mount the read-only metrics history API outside newServerMux so the
+	// metrics store stays an optional companion of the host cache.
+	if metricsStore != nil {
+		if metricsAPI, err := metrics.NewAPI(metrics.Options{Store: metricsStore}); err != nil {
+			log.Printf("metrics API disabled: %v", err)
+		} else {
+			metricsAPI.Register(mux)
+		}
+	}
 
 	// Authentication & RBAC. Sessions and local accounts live next to the
 	// host cache; OIDC/RBAC configuration comes from the auth/oidc settings
@@ -998,6 +1051,10 @@ type daemonServices struct {
 	sshPool     closer
 	collections context.CancelFunc
 	updater     stopper
+	metrics     closer
+	// metricsDone is closed when the metrics sampler goroutine exits. It is
+	// nil when metrics history is disabled.
+	metricsDone <-chan struct{}
 	hostStore   closer
 }
 
@@ -1077,13 +1134,27 @@ func (d *daemonServices) stopBackground(ctx context.Context) {
 	})
 }
 
-// closeStore closes the host cache. It runs only after HTTP handlers have
-// drained, so no in-flight request can observe a closed store.
+// closeStore closes the daemon's SQLite stores. It runs only after HTTP
+// handlers have drained, so no in-flight request can observe a closed store.
 func (d *daemonServices) closeStore(ctx context.Context) {
 	if d == nil {
 		return
 	}
+	// The sampler writes into the metrics store, so let it exit first (it
+	// stops on the cancelled shutdown context) before closing that store.
+	if d.metricsDone != nil {
+		select {
+		case <-d.metricsDone:
+		case <-ctx.Done():
+		}
+	}
 	runCleanupSteps(ctx, []cleanupStep{
+		{"metrics store", func() error {
+			if d.metrics != nil {
+				return d.metrics.Close()
+			}
+			return nil
+		}},
 		{"host cache", func() error {
 			if d.hostStore != nil {
 				return d.hostStore.Close()

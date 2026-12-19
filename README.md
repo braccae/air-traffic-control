@@ -122,3 +122,4 @@ npm run build
 - [docs/ups.md](docs/ups.md): Read-only NUT UPS status (battery, runtime, load) with no shutdown path.
 - [docs/kubernetes.md](docs/kubernetes.md): Read-only Kubernetes/K3s inventory (`system/kubernetes`): nodes, workloads, versions and kubeconfig expectations.
 - [docs/proxmox-cluster.md](docs/proxmox-cluster.md): Read-only Proxmox VE cluster overview: quorum, node health, HA resource state and recent migrations.
+- [docs/metrics.md](docs/metrics.md): Time-series metrics history: sampled telemetry, SQLite store, retention, and the read-only series/summary endpoints.
