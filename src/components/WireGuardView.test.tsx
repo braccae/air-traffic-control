@@ -178,7 +178,7 @@ test('renders the empty-state card when no node is selected', () => {
 test('renders the loading panel for a selected node during SSR', () => {
   const html = renderToStaticMarkup(React.createElement(WireGuardView, { node: makeNode() }));
   const text = textOf(html);
-  assert.ok(text.includes('WireGuard Tunnels'));
+  assert.ok(text.includes('WireGuard Links'));
   assert.ok(text.includes('Querying WireGuard interfaces and peers from host daemon'));
 });
 

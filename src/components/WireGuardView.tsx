@@ -342,13 +342,14 @@ const WireGuardViewContent: React.FC<{ node: NodeItem; onRefresh?: () => void }>
           </div>
           <div>
             <div className="flex items-center gap-2">
-              <h3 className="text-sm font-bold text-[#dfe1fa]">WireGuard Tunnels</h3>
+              <h3 className="text-sm font-bold text-[#dfe1fa]">WireGuard Links</h3>
               <span className="px-1.5 py-0.2 rounded text-[10px] uppercase font-bold bg-[#26293c] text-[#8cd6cb] border border-[#8cd6cb]/30">
                 network/wireguard
               </span>
             </div>
             <p className="text-[11px] text-[#8d909b]">
-              Target: <span className="text-[#dfe1fa] font-medium">{node.name}</span> (
+              Point-to-point host↔ATC links (hub-and-spoke, ATC as one peer) · Target:{' '}
+              <span className="text-[#dfe1fa] font-medium">{node.name}</span> (
               {node.tailscaleHost || node.ip})
             </p>
           </div>
@@ -435,6 +436,16 @@ const WireGuardViewContent: React.FC<{ node: NodeItem; onRefresh?: () => void }>
           >
             <span className="material-symbols-outlined text-[14px]">save</span>
             <span>Save Config</span>
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => stage('configure_atc_peer', { interface: ifaceName() })}
+            className={actionButton}
+            title="Add or update this host's peer to the ATC hub using the datacenter ATC settings"
+          >
+            <span className="material-symbols-outlined text-[14px]">hub</span>
+            <span>Configure ATC Peer</span>
           </button>
           <button
             type="button"

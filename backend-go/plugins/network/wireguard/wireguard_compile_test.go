@@ -2,6 +2,7 @@ package wireguard
 
 import (
 	"context"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -156,6 +157,63 @@ func TestCompilePeerActions(t *testing.T) {
 	}
 }
 
+func TestCompileConfigureATCPeer(t *testing.T) {
+	p := New()
+	key := fixturePublicKey
+
+	spec, err := p.Compile(plugin.HostFacts{}, "configure_atc_peer", map[string]any{
+		"interface":  "wg0",
+		"publicKey":  key,
+		"endpoint":   "atc.example.ts.net:51820",
+		"allowedIps": "10.99.0.0/24",
+	})
+	if err != nil {
+		t.Fatalf("configure_atc_peer: %v", err)
+	}
+	want := []string{"wg", "set", "wg0", "peer", key, "allowed-ips", "10.99.0.0/24", "endpoint", "atc.example.ts.net:51820", "persistent-keepalive", "25"}
+	if argv := argvOf(t, spec.Steps[0]); !reflect.DeepEqual(argv, want) {
+		t.Errorf("argv = %v, want %v", argv, want)
+	}
+
+	// Missing hub identity: the action fails loudly instead of guessing.
+	if _, err := p.Compile(plugin.HostFacts{}, "configure_atc_peer", map[string]any{"interface": "wg0"}); err == nil || !strings.Contains(err.Error(), "atcPublicKey") {
+		t.Errorf("expected missing ATC public key error, got %v", err)
+	}
+}
+
+func TestCompileConfigureATCPeerFromSettings(t *testing.T) {
+	store, err := plugin.NewSettingsStore(filepath.Join(t.TempDir(), "settings.sqlite"))
+	if err != nil {
+		t.Fatalf("NewSettingsStore: %v", err)
+	}
+	old := plugin.GlobalSettingsStore()
+	plugin.SetGlobalSettingsStore(store)
+	t.Cleanup(func() {
+		plugin.SetGlobalSettingsStore(old)
+		_ = store.Close()
+	})
+
+	if err := store.Save(SettingsPageID, map[string]any{
+		"atcPublicKey":  fixturePublicKey,
+		"atcEndpoint":   "hub.example.net:51821",
+		"atcAllowedIps": "10.50.0.0/16",
+	}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	spec, err := New().Compile(plugin.HostFacts{}, "configure_atc_peer", map[string]any{
+		"interface":           "wg2",
+		"persistentKeepalive": 0,
+	})
+	if err != nil {
+		t.Fatalf("configure_atc_peer from settings: %v", err)
+	}
+	want := []string{"wg", "set", "wg2", "peer", fixturePublicKey, "allowed-ips", "10.50.0.0/16", "endpoint", "hub.example.net:51821", "persistent-keepalive", "0"}
+	if argv := argvOf(t, spec.Steps[0]); !reflect.DeepEqual(argv, want) {
+		t.Errorf("argv = %v, want %v", argv, want)
+	}
+}
+
 func TestCompileListenPortAndSave(t *testing.T) {
 	p := New()
 
@@ -275,8 +333,8 @@ func TestManagementActionsMatchLegacyActions(t *testing.T) {
 	p := New()
 	mgmt := p.ManagementActions()
 	legacy := p.Actions()
-	if len(mgmt) != len(legacy) || len(mgmt) != 8 {
-		t.Fatalf("management actions = %d, legacy = %d, want 8", len(mgmt), len(legacy))
+	if len(mgmt) != len(legacy) || len(mgmt) != 9 {
+		t.Fatalf("management actions = %d, legacy = %d, want 9", len(mgmt), len(legacy))
 	}
 	for i, m := range mgmt {
 		if m.Name != legacy[i].Name {

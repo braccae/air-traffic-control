@@ -280,7 +280,7 @@ func TestSettingsPage(t *testing.T) {
 	for _, f := range p.SettingsPage().Fields {
 		names[f.Name] = true
 	}
-	for _, want := range []string{"defaultInterface", "defaultPersistentKeepalive", "handshakeStaleMinutes", "persistPeerChanges"} {
+	for _, want := range []string{"defaultInterface", "defaultPersistentKeepalive", "handshakeStaleMinutes", "persistPeerChanges", "atcPublicKey", "atcEndpoint", "atcAllowedIps"} {
 		if !names[want] {
 			t.Errorf("settings page is missing field %q", want)
 		}
@@ -290,8 +290,8 @@ func TestSettingsPage(t *testing.T) {
 func TestContextMenuEntries(t *testing.T) {
 	p := New()
 	entries := p.ContextMenuEntries(context.Background(), plugin.HostFacts{OSFamily: "linux"})
-	if len(entries) != 5 {
-		t.Fatalf("entries = %d, want 5", len(entries))
+	if len(entries) != 6 {
+		t.Fatalf("entries = %d, want 6", len(entries))
 	}
 	for _, e := range entries {
 		if e.PluginID != "network/wireguard" || e.Target != newapi.TargetNetwork || e.Action == "" {

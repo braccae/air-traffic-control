@@ -60,7 +60,7 @@ func (p *Plugin) Meta() plugin.Meta {
 		Name:        "wireguard",
 		Label:       "WireGuard VPN",
 		Icon:        "shield",
-		Description: "WireGuard interfaces, peers, latest handshakes and transfer counters with queued peer and link mutations",
+		Description: "WireGuard point-to-point links between managed hosts and Air Traffic Control (hub-and-spoke, ATC as one peer), with peers, handshakes, transfer counters and queued mutations",
 		Order:       30,
 	}
 }
@@ -106,9 +106,18 @@ func (p *Plugin) CategorizedSettingsPage() newapi.CategorizedSettingsPage {
 		WithCategory(string(meta.Kind)).
 		WithScope(newapi.SettingsScopeDatacenter).
 		WithOrder(meta.Order).
-		WithDescription("Datacenter-wide WireGuard interface, handshake staleness and peer persistence defaults.").
+		WithDescription("Datacenter-wide WireGuard interface, ATC hub peer, handshake staleness and peer persistence defaults.").
 		StringField("defaultInterface", "Default Interface", "wg0",
 			settingsframework.WithDescription("Interface used when a WireGuard action omits one.")).
+		StringField("atcPublicKey", "ATC Hub Public Key", "",
+			settingsframework.WithPlaceholder("base64 public key of the ATC WireGuard peer"),
+			settingsframework.WithDescription("Public key of the ATC hub peer used by Configure ATC Peer. Public keys are not secret.")).
+		StringField("atcEndpoint", "ATC Hub Endpoint", "",
+			settingsframework.WithPlaceholder("atc.example.ts.net:51820"),
+			settingsframework.WithDescription("host:port of the ATC hub WireGuard listener for host-to-ATC links.")).
+		StringField("atcAllowedIps", "ATC Hub Allowed IPs", "",
+			settingsframework.WithPlaceholder("10.99.0.0/24"),
+			settingsframework.WithDescription("Comma-separated CIDRs routed over the host-to-ATC link.")).
 		IntField("defaultPersistentKeepalive", "Default Persistent Keepalive (s)", 25,
 			settingsframework.WithMinMax(0, 65535),
 			settingsframework.WithDescription("Keepalive applied by Add Peer when the action does not specify one. 0 leaves the peer's keepalive untouched.")).
@@ -152,6 +161,15 @@ func persistPeerChangesByDefault() bool {
 	return settingsAdapter().BoolOrDefault(SettingsPageID, "persistPeerChanges", false)
 }
 
+// atcPeerDefaults returns the datacenter-wide ATC hub peer values used by
+// configure_atc_peer: ATC is the single hub peer every managed host links to.
+func atcPeerDefaults() (publicKey, endpoint, allowedIPs string) {
+	adapter := settingsAdapter()
+	return strings.TrimSpace(adapter.StringOrDefault(SettingsPageID, "atcPublicKey", "")),
+		strings.TrimSpace(adapter.StringOrDefault(SettingsPageID, "atcEndpoint", "")),
+		strings.TrimSpace(adapter.StringOrDefault(SettingsPageID, "atcAllowedIps", ""))
+}
+
 // ---------------------------------------------------------------------------
 // Context menu
 // ---------------------------------------------------------------------------
@@ -165,6 +183,7 @@ func (p *Plugin) ContextMenuEntries(ctx context.Context, h plugin.HostFacts) []n
 		WithTarget(newapi.TargetNetwork).
 		WithGroup(string(meta.Kind)).
 		AddAction("wg-add-peer", "Add Peer", "person_add", "add_peer", 10).
+		AddAction("wg-configure-atc-peer", "Configure ATC Peer", "hub", "configure_atc_peer", 15).
 		AddAction("wg-bring-up", "Bring Interface Up", "play_arrow", "bring_up", 20).
 		AddAction("wg-bring-down", "Bring Interface Down", "stop", "bring_down", 30).
 		AddAction("wg-save", "Save Configuration", "save", "save_config", 40).
@@ -374,6 +393,24 @@ func (p *Plugin) ManagementActions() []newapi.ManagementActionSpec {
 		},
 		{
 			ActionSpec: plugin.ActionSpec{
+				Name:        "configure_atc_peer",
+				Label:       "Configure ATC Peer",
+				Description: "Add or update this host's point-to-point peer to the ATC hub using the datacenter ATC settings (wg set; ATC is one peer in a hub-and-spoke topology)",
+				Options: []plugin.OptionSchema{
+					iface,
+					{Name: "publicKey", Type: "string", Required: false, Description: "Override the configured ATC hub public key"},
+					{Name: "endpoint", Type: "string", Required: false, Description: "Override the configured ATC hub host:port"},
+					{Name: "allowedIps", Type: "string", Required: false, Description: "Override the configured CIDRs routed over the host-to-ATC link"},
+					{Name: "persistentKeepalive", Type: "int", Required: false, Description: "Keepalive seconds 0-65535 (0 disables; omitted uses the datacenter default)"},
+					save,
+				},
+			},
+			Category:         newapi.ActionCategoryConfiguration,
+			Idempotent:       true,
+			InvalidatesKinds: []plugin.Kind{plugin.KindNetwork},
+		},
+		{
+			ActionSpec: plugin.ActionSpec{
 				Name:        "set_peer",
 				Label:       "Set Peer Endpoint / Allowed IPs",
 				Description: "Update an existing peer's allowed IPs, endpoint or keepalive (wg set; no native Ansible module exists)",
@@ -469,6 +506,9 @@ func (p *Plugin) ValidateAction(h plugin.HostFacts, action string, opts map[stri
 				return fmt.Errorf("invalid method %q: must be %q or %q", method, methodSystemd, methodWgQuick)
 			}
 			return nil
+		case "configure_atc_peer":
+			_, _, _, _, _, _, err := resolveATCPeer(opts)
+			return err
 		case "add_peer", "set_peer", "remove_peer":
 			if _, err := resolveInterfaceName(opts); err != nil {
 				return err
@@ -601,6 +641,31 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 			}},
 		}, nil
 
+	case "configure_atc_peer":
+		iface, pubKey, endpoint, allowed, keepalive, keepaliveSet, err := resolveATCPeer(opts)
+		if err != nil {
+			return plugin.TaskSpec{}, err
+		}
+		argv := []string{"wg", "set", iface, "peer", pubKey, "allowed-ips", allowed}
+		if endpoint != "" {
+			argv = append(argv, "endpoint", endpoint)
+		}
+		if keepaliveSet {
+			argv = append(argv, "persistent-keepalive", strconv.Itoa(keepalive))
+		}
+		steps := []plugin.TaskStep{{
+			Name:   strings.Join(argv, " "),
+			Module: "ansible.builtin.command",
+			Params: map[string]any{"argv": argv},
+		}}
+		if resolveSave(opts) {
+			steps = append(steps, saveConfigStep(iface))
+		}
+		return plugin.TaskSpec{
+			Name:  fmt.Sprintf("Configure ATC WireGuard peer on %s", iface),
+			Steps: steps,
+		}, nil
+
 	case "add_peer", "set_peer", "remove_peer":
 		iface, err := resolveInterfaceName(opts)
 		if err != nil {
@@ -723,6 +788,52 @@ func resolveKeepalive(opts map[string]any, applyDefault bool) (int, bool, error)
 		}
 	}
 	return 0, false, nil
+}
+
+// resolveATCPeer resolves configure_atc_peer options against the datacenter
+// ATC hub settings and validates the resulting peer configuration. ATC is the
+// single hub peer each managed host links to, so the link is point-to-point.
+func resolveATCPeer(opts map[string]any) (iface, publicKey, endpoint, allowedIPs string, keepalive int, keepaliveSet bool, err error) {
+	iface, err = resolveInterfaceName(opts)
+	if err != nil {
+		return
+	}
+
+	defaultPub, defaultEndpoint, defaultAllowed := atcPeerDefaults()
+	publicKey = strings.TrimSpace(optString(opts, "publicKey"))
+	if publicKey == "" {
+		publicKey = defaultPub
+	}
+	endpoint = strings.TrimSpace(optString(opts, "endpoint"))
+	if endpoint == "" {
+		endpoint = defaultEndpoint
+	}
+	allowedIPs = strings.TrimSpace(optString(opts, "allowedIps"))
+	if allowedIPs == "" {
+		allowedIPs = defaultAllowed
+	}
+
+	if publicKey == "" {
+		err = fmt.Errorf("ATC hub public key is not configured: set atcPublicKey in Datacenter Settings (WireGuard VPN Defaults) or pass publicKey")
+		return
+	}
+	if err = validateWireGuardKey(publicKey); err != nil {
+		return
+	}
+	if allowedIPs == "" {
+		err = fmt.Errorf("ATC hub allowed IPs are not configured: set atcAllowedIps in Datacenter Settings (WireGuard VPN Defaults) or pass allowedIps")
+		return
+	}
+	if _, err = normalizeAllowedIPs(allowedIPs); err != nil {
+		return
+	}
+	if endpoint != "" {
+		if err = validateEndpoint(endpoint); err != nil {
+			return
+		}
+	}
+	keepalive, keepaliveSet, err = resolveKeepalive(opts, true)
+	return
 }
 
 // resolveSave applies the explicit save option, else the datacenter default.

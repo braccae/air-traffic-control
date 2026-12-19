@@ -1,12 +1,22 @@
 # WireGuard plugin (`network/wireguard`)
 
-The `network/wireguard` compile-time Go plugin inspects WireGuard tunnels on a
+The `network/wireguard` compile-time Go plugin inspects WireGuard links on a
 managed host and stages WireGuard mutations through the Ansible mutation queue.
 It is registered in `backend-go/plugins/all/all.go`, appears as the
 **WireGuard VPN** tab in the host sub-sidebar (kind `network`, order 30), and
 renders through `src/components/WireGuardView.tsx` via the plugin view registry.
 
 Package: `backend-go/plugins/network/wireguard`.
+
+## Topology: point-to-point host ↔ ATC links
+
+ATC uses WireGuard as **point-to-point transport between each managed host and
+Air Traffic Control itself** - a hub-and-spoke topology where ATC is a single
+peer (the hub) and every host links to it. These are not mesh tunnels between
+managed hosts, and interfaces are not grouped into a peer mesh. Each host's
+WireGuard interface normally carries one peer: the ATC hub, configured through
+`configure_atc_peer` from the datacenter ATC settings (public key, endpoint,
+allowed IPs). MASQUE is out of scope for this plugin.
 
 ## Read path (real host state only)
 
@@ -51,7 +61,10 @@ never handshook are not marked stale; they render as `never`.
 | Field | Default | Used by |
 | --- | --- | --- |
 | `defaultInterface` | `wg0` | Actions that omit `interface` |
-| `defaultPersistentKeepalive` | `25` | `add_peer` when `persistentKeepalive` is omitted (0 leaves it untouched) |
+| `atcPublicKey` | (empty) | `configure_atc_peer` hub peer public key (public, not secret) |
+| `atcEndpoint` | (empty) | `configure_atc_peer` hub endpoint `host:port` |
+| `atcAllowedIps` | (empty) | `configure_atc_peer` CIDRs routed over the host↔ATC link |
+| `defaultPersistentKeepalive` | `25` | `add_peer` / `configure_atc_peer` when `persistentKeepalive` is omitted (0 leaves it untouched) |
 | `handshakeStaleMinutes` | `180` | `Read` handshake staleness flag |
 | `persistPeerChanges` | `false` | Default for the `save` option on peer/port actions |
 
@@ -67,6 +80,7 @@ queue, which executes tasks one by one and halts on the first failure with
 | `bring_up` | `ansible.builtin.systemd_service` | `wg-quick@<iface>` `state: started`, `enabled` from the `enable` option. `method: wg-quick` falls back to `wg-quick up <iface>`. |
 | `bring_down` | `ansible.builtin.systemd_service` | `state: stopped`; `enabled: false` only with `disable: true`. `method: wg-quick` runs `wg-quick down <iface>`. |
 | `add_peer` | `ansible.builtin.command` | `wg set <iface> peer <pub> allowed-ips ... [endpoint ...] [persistent-keepalive ...]`; optionally `wg-quick save`. |
+| `configure_atc_peer` | `ansible.builtin.command` | The standard hub-and-spoke link: `wg set` for the ATC hub peer using `atcPublicKey`/`atcEndpoint`/`atcAllowedIps` (per-action overrides win); optionally `wg-quick save`. |
 | `set_peer` (alias `update_peer`) | `ansible.builtin.command` | Same `wg set`, at least one of `allowedIps`, `endpoint`, `persistentKeepalive`; `allowedIps` accepts `+`/`-` prefixes for incremental updates. |
 | `remove_peer` | `ansible.builtin.command` | `wg set <iface> peer <pub> remove`; optionally `wg-quick save`. |
 | `set_listen_port` | `ansible.builtin.command` | `wg set <iface> listen-port <port>`; optionally `wg-quick save`. |

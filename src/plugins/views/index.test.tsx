@@ -209,7 +209,7 @@ test('representative registry entries render their own view content', () => {
     ['disk/smart', 'Physical Disks & SMART Health'],
     ['network/interfaces', 'Network Interfaces & Link Aggregation'],
     ['network/tailscale', 'Tailscale Mesh'],
-    ['network/wireguard', 'WireGuard Tunnels'],
+    ['network/wireguard', 'WireGuard Links'],
     ['firewall/firewalld', 'Firewall & Packet Filtering'],
     ['vm/proxmox', 'Querying Proxmox API'],
     ['vm/libvirt', 'Virtual Machines (KVM/QEMU)'],
