@@ -175,15 +175,30 @@ func TestMigrateLegacyStateDirPersistsNormalizedRelativePath(t *testing.T) {
 	if err := store.Save(SettingsPageID, map[string]any{FieldStateDir: "relative/tsnet"}); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
-	absolute := absoluteStateDir("relative/tsnet")
-	cfg := tsnetSettings{StateDir: absolute}
+
+	// Normalization is asserted directly. Under go test the cwd is the package
+	// directory, which may itself live under /tmp (a worktree or CI container),
+	// and migrateLegacyStateDir treats every /tmp path as a legacy directory.
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	absolute := filepath.Join(cwd, "relative", "tsnet")
+	if got := absoluteStateDir("relative/tsnet"); got != absolute {
+		t.Fatalf("absoluteStateDir(%q) = %q, want %q", "relative/tsnet", got, absolute)
+	}
+
+	// Persistence is exercised with an explicit non-/tmp absolute directory so
+	// the legacy migration branch cannot rewrite it from any checkout location.
+	stateDir := filepath.Join(string(filepath.Separator), "var", "lib", "atc", "tsnet")
+	cfg := tsnetSettings{StateDir: stateDir}
 
 	New().migrateLegacyStateDir(&cfg)
 
-	if persisted, _ := store.Value(SettingsPageID, FieldStateDir); persisted != absolute {
-		t.Fatalf("persisted state dir = %q, want the absolute %q", persisted, absolute)
+	if persisted, _ := store.Value(SettingsPageID, FieldStateDir); persisted != stateDir {
+		t.Fatalf("persisted state dir = %q, want the normalized absolute %q", persisted, stateDir)
 	}
-	if cfg.StateDir != absolute {
-		t.Fatalf("StateDir = %q, want %q", cfg.StateDir, absolute)
+	if cfg.StateDir != stateDir {
+		t.Fatalf("StateDir = %q, want %q", cfg.StateDir, stateDir)
 	}
 }
