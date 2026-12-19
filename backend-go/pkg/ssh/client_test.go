@@ -1,14 +1,57 @@
 package ssh
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh/agent"
 )
+
+func TestBoundedContext_DefaultDeadline(t *testing.T) {
+	for _, timeout := range []time.Duration{0, -time.Second} {
+		ctx, cancel := boundedContext(Config{Timeout: timeout})
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			cancel()
+			t.Fatalf("expected a deadline for Timeout=%s", timeout)
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 || remaining > defaultSSHTimeout {
+			cancel()
+			t.Fatalf("expected deadline within %s for Timeout=%s, got %s", defaultSSHTimeout, timeout, remaining)
+		}
+		cancel()
+	}
+}
+
+func TestBoundedContext_HonorsConfigTimeout(t *testing.T) {
+	configured := 20 * time.Millisecond
+	ctx, cancel := boundedContext(Config{Timeout: configured})
+	defer cancel()
+
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		t.Fatal("expected a deadline")
+	}
+	if remaining := time.Until(deadline); remaining > 500*time.Millisecond {
+		t.Fatalf("expected the configured %s timeout, got %s", configured, remaining)
+	}
+
+	select {
+	case <-ctx.Done():
+		if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded, got %v", ctx.Err())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("context with the configured timeout did not expire")
+	}
+}
 
 func TestResolveSSHAgentAuthMethod_ConnectsToAgentSocket(t *testing.T) {
 	tmpDir, err := os.MkdirTemp("/tmp", "ssh-agent-test-*")
