@@ -378,6 +378,7 @@ export type DatacenterSettingPageId =
   | 'alerts'
   | 'system/clock'
   | 'system/ups'
+  | 'system/metrics'
   | 'auth/oidc'
   | 'assistant-provider'
   | 'ssh-vault';
@@ -633,6 +634,14 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'battery_alert',
         description: 'Read-only UPS devices, battery charge, runtime and load across hosts',
         slug: 'ups',
+      },
+      {
+        id: 'system/metrics',
+        category: 'system',
+        title: 'Metrics History',
+        icon: 'show_chart',
+        description: 'Read-only time-series history of cached host telemetry with a per-metric chart',
+        slug: 'metrics',
       },
     ],
   },

@@ -1,9 +1,8 @@
 # Time-series metrics history
 
 ATC keeps a small time-series history of the numeric measurements it already
-caches per host, and serves that history read-only over HTTP. The feature is
-backend only in this increment: there is no UI, no settings page and no
-mutation path.
+caches per host, serves it read-only over HTTP and shows it in the read-only
+Metrics History view. There is no settings page and no mutation path.
 
 The package lives in `backend-go/pkg/metrics`.
 
@@ -151,9 +150,32 @@ curl 'http://localhost:8080/api/metrics/summary?host=host-1'
 }
 ```
 
+## Metrics view
+
+The Metrics History page lives under **Datacenter → Settings → System & Clock
+→ Metrics History** (`#/datacenter/settings/system/metrics`, component
+`src/components/MetricsView.tsx`).
+
+It is read-only and shows:
+
+- a host picker fed by `GET /api/nodes` (falling back to a free-text host id
+  when the list is empty or unavailable);
+- a metric picker from `GET /api/metrics/summary?host=<id>`, each name with its
+  newest value and the age of that sample;
+- a window picker - 1h, 6h, 24h or 7d - mapped to `from`/`to` unix seconds and
+  a `step` of 1m, 5m, 30m or 2h;
+- an inline SVG chart from `GET /api/metrics/series` plotting `avg` over `ts`
+  with a shaded `min`/`max` band, first/last time labels and min/max value
+  labels;
+- summary cards: the newest value per metric, and the selected window's min,
+  average, max and sample count.
+
+Every fetch has explicit loading, error and empty states, and a response that
+arrives after the host, metric or window changed is ignored. Nothing is
+written: no settings, no retention controls and no mutation calls.
+
 ## What this does not do
 
-- No UI graphs or views yet.
 - No settings: the interval, retention and database path are constants.
 - No downsampling or rollup policy - raw minute samples are kept for the whole
   retention window.
