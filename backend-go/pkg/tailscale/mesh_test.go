@@ -54,7 +54,11 @@ func TestMeshHelperProcess(t *testing.T) {
 		os.Exit(1)
 	case "block":
 		// Block until the context-aware exec kills this helper process.
-		select {}
+		// Sleep on a timer rather than select{}: with no runnable goroutines
+		// and no pending timers the runtime's deadlock detector would exit
+		// this helper with status 2 almost immediately, before the caller's
+		// context deadline fires.
+		time.Sleep(time.Minute)
 	}
 	os.Exit(0)
 }
