@@ -217,6 +217,7 @@ test('lists distinct datacenters and kinds deterministically', () => {
   assert.ok(topologyKindTone('host').includes('b0c9ff'));
   assert.ok(topologyKindTone('unknown-kind').includes('30363d'));
   assert.ok(topologyLinkTone('tailscale').includes('d9b9ff'));
+  assert.ok(topologyLinkTone('cloudflare-mesh').includes('ffb37a'));
   assert.ok(topologyLinkTone('unknown-link').includes('30363d'));
 });
 

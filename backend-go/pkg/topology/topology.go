@@ -39,7 +39,7 @@ const (
 	// EdgeNetworkLink links two hosts when a cached peer section explicitly
 	// reports they are mesh/tunnel peers, or when a cached neighbor section
 	// shows one host seeing the other on the network. The edge label names
-	// the source (tailscale, wireguard, arp, lldp).
+	// the source (tailscale, wireguard, cloudflare-mesh, arp, lldp).
 	EdgeNetworkLink EdgeKind = "network-link"
 )
 
@@ -53,8 +53,11 @@ const (
 	SourceInterface Source = "interface"
 	SourceTailscale Source = "tailscale"
 	SourceWireguard Source = "wireguard"
-	SourceARP       Source = "arp"
-	SourceLLDP      Source = "lldp"
+	// SourceCloudflareMesh is a peer reported by a host's cached Cloudflare
+	// Mesh section. Mesh peers carry no addresses, so they resolve by name.
+	SourceCloudflareMesh Source = "cloudflare-mesh"
+	SourceARP            Source = "arp"
+	SourceLLDP           Source = "lldp"
 )
 
 // Node is one vertex of the graph.
@@ -120,7 +123,8 @@ type ContainerRecord struct {
 }
 
 // PeerRecord is one decoded mesh/tunnel peer reported by a host's cached
-// section. Source is the section it came from (tailscale, wireguard).
+// section. Source is the section it came from (tailscale, wireguard,
+// cloudflare-mesh); a Cloudflare Mesh peer has no IPs and only a name.
 type PeerRecord struct {
 	NodeID   string
 	Source   Source
@@ -400,7 +404,9 @@ func (b *builder) addPeers(peers []PeerRecord) {
 			b.skip(SkipEmptyName)
 			continue
 		}
-		if peer.Source != SourceTailscale && peer.Source != SourceWireguard {
+		switch peer.Source {
+		case SourceTailscale, SourceWireguard, SourceCloudflareMesh:
+		default:
 			b.skip(SkipInvalidSource)
 			continue
 		}

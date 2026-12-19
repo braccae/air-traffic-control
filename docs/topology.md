@@ -23,6 +23,7 @@ command.
 | `container` | `host_containers_cache` (`root_containers_json`, `docker_containers_json`) | container inventory (`id`, `name`, optional `ip`/`mac`)                    |
 | `tailscale` | `host_section_cache` section `tailscale` (when cached)                     | peers (`HostName`, `DNSName`, `TailscaleIPs`)                              |
 | `wireguard` | `host_section_cache` section `wireguard` (when cached)                     | peers (`allowedIps`, `endpoint`, `publicKey`)                              |
+| `cloudflaremesh` | `host_section_cache` section `cloudflaremesh` (when cached)          | Cloudflare Mesh peers (`api.peers[].name`) from the `connection/cloudflaremesh` read payload |
 | `neighbors` | `host_section_cache` section `neighbors` (when cached)                     | ARP/NDP rows (`ip`, `mac`) and LLDP rows (`chassisId`, `mgmtIps`)           |
 
 Section and container blobs are opaque to the storage layer, so they are
@@ -36,12 +37,20 @@ network link is produced.
   the host that runs them). Node ids are stable across rebuilds:
   `host:<host id>`, `vm:<host id>:<vmid>`, `container:<host id>:<container id>`.
 - **Edges**: `host-vm`, `host-container`, and `network-link` between two hosts
-  when a cached peer section explicitly reports them as Tailscale/WireGuard
-  peers or a cached neighbor section shows one host seeing the other. The
-  network-link label is the source (`tailscale`, `wireguard`, `arp`, `lldp`).
+  when a cached peer section explicitly reports them as Tailscale, WireGuard or
+  Cloudflare Mesh peers or a cached neighbor section shows one host seeing the
+  other. The network-link label is the source (`tailscale`, `wireguard`,
+  `cloudflare-mesh`, `arp`, `lldp`).
 - **Summary**: node counts by kind, edge counts by kind, and skipped entries by
   reason.
 - Filters: free text, datacenter, node kind.
+
+Peer resolution uses the addresses and names a source actually reports. A
+Cloudflare Mesh peer carries no addresses at all: it resolves by Mesh node name
+only, where a host's Mesh node name defaults to its short hostname (a per-host
+`mesh_node_name` override wins). The same exactly-one-match rule applies, so a
+name matching no host is `unknown-peer` and one matching several hosts is
+`ambiguous-peer` - an IP is never guessed for a Mesh peer.
 
 Entries without a usable identity are skipped and counted, never invented:
 
@@ -55,7 +64,8 @@ Entries without a usable identity are skipped and counted, never invented:
   link is guessed.
 - `self-peer`: a peer or neighbor that resolves to the reporting host itself.
 - `invalid-source`: a peer from a source that is not
-  `tailscale`/`wireguard`, or a neighbor that is not `arp`/`lldp`.
+  `tailscale`/`wireguard`/`cloudflare-mesh`, or a neighbor that is not
+  `arp`/`lldp`.
 - `duplicate`: an identical node or edge already exists.
 
 Addresses and MACs are only shown when a real source provides them; invalid
@@ -145,7 +155,6 @@ grouped host cards, unchanged. Zoom is not implemented.
 
 ## Out of scope (follow-ups)
 
-- Cloudflare Mesh links in the graph.
 - Live refresh (the page fetches once when opened).
 - Mutation or link management of any kind.
 - Interface-level nodes: interfaces enrich their host address/MAC today; they

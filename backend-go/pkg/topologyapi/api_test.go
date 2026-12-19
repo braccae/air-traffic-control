@@ -323,6 +323,99 @@ func TestTopologyGraphMalformedNeighborsSection(t *testing.T) {
 	}
 }
 
+func TestTopologyGraphLinksCloudflareMeshPeers(t *testing.T) {
+	api, store := newTestAPI(t)
+
+	seedHost(t, store, `{"id":"node-a","name":"alpha","shortName":"alpha"}`)
+	seedHost(t, store, `{"id":"node-b","name":"beta","shortName":"beta"}`)
+
+	// The cached connection/cloudflaremesh read payload: peers are nested
+	// under api and carry a name only, never an address.
+	if err := store.UpsertHostSection("node-a", "cloudflaremesh", json.RawMessage(
+		`{"plugin":"connection/cloudflaremesh","provider":"cloudflare-mesh",
+		  "api":{"configured":true,"nodeName":"alpha","matched":true,
+		         "peers":[{"id":"p1","name":" beta ","status":"active","online":true,"connections":2},
+		                  {"id":"p2","name":"","status":"active"}],
+		         "routes":[]}}`,
+	)); err != nil {
+		t.Fatalf("seed cloudflaremesh: %v", err)
+	}
+
+	_, body := getTopology(t, api)
+	if len(body.Edges) != 1 {
+		t.Fatalf("edges = %+v, want one cloudflare-mesh link", body.Edges)
+	}
+	edge := body.Edges[0]
+	if edge.Kind != topology.EdgeNetworkLink || edge.Label != "cloudflare-mesh" ||
+		edge.From != topology.HostNodeID("node-a") || edge.To != topology.HostNodeID("node-b") {
+		t.Fatalf("edge = %+v", edge)
+	}
+	// The nameless peer is skipped, never linked.
+	if body.Summary.Skipped != 1 {
+		t.Fatalf("skipped = %+v, want the nameless peer only", body.Summary.SkippedByReason)
+	}
+}
+
+func TestTopologyGraphToleratesMalformedCloudflareMeshSection(t *testing.T) {
+	api, store := newTestAPI(t)
+
+	seedHost(t, store, `{"id":"node-a","name":"alpha"}`)
+	seedHost(t, store, `{"id":"node-b","name":"beta"}`)
+
+	// An absent section contributes nothing.
+	if _, body := getTopology(t, api); len(body.Edges) != 0 {
+		t.Fatalf("absent section produced edges: %+v", body.Edges)
+	}
+
+	for _, blob := range []string{
+		`{not json`,
+		`{"api":{"peers":"nope"}}`,
+		`{"api":{"peers":[{"name":""}]}}`,
+		`42`,
+	} {
+		if err := store.UpsertHostSection("node-a", "cloudflaremesh", json.RawMessage(blob)); err != nil {
+			t.Fatalf("seed cloudflaremesh %s: %v", blob, err)
+		}
+		rec, body := getTopology(t, api)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/topology (%s) = %d: %s", blob, rec.Code, rec.Body.String())
+		}
+		if len(body.Edges) != 0 {
+			t.Fatalf("malformed %s produced edges: %+v", blob, body.Edges)
+		}
+	}
+}
+
+func TestDecodeCloudflareMeshPeersTolerant(t *testing.T) {
+	apiPayload := decodeCloudflareMeshPeers("node-a", json.RawMessage(
+		`{"api":{"peers":[{"id":"p1","name":" beta "}]}}`,
+	))
+	if len(apiPayload) != 1 {
+		t.Fatalf("api payload = %+v, want 1 record", apiPayload)
+	}
+	if apiPayload[0].NodeID != "node-a" || apiPayload[0].Source != topology.SourceCloudflareMesh ||
+		apiPayload[0].Name != "beta" || len(apiPayload[0].IPs) != 0 {
+		t.Fatalf("record = %+v", apiPayload[0])
+	}
+
+	envelope := decodeCloudflareMeshPeers("node-a", json.RawMessage(`{"peers":[{"name":"gamma"}]}`))
+	if len(envelope) != 1 || envelope[0].Name != "gamma" {
+		t.Fatalf("envelope = %+v", envelope)
+	}
+
+	array := decodeCloudflareMeshPeers("node-a", json.RawMessage(`[{"name":"delta"}]`))
+	if len(array) != 1 || array[0].Name != "delta" {
+		t.Fatalf("array = %+v", array)
+	}
+
+	if rows := decodeCloudflareMeshPeers("node-a", json.RawMessage(`{not json`)); len(rows) != 0 {
+		t.Fatalf("malformed = %+v", rows)
+	}
+	if rows := decodeCloudflareMeshPeers("node-a", nil); len(rows) != 0 {
+		t.Fatalf("nil = %+v", rows)
+	}
+}
+
 func TestDecodeNeighborsTolerant(t *testing.T) {
 	got := decodeNeighbors("node-a", json.RawMessage(
 		`{"neighbors":[{"ip":" 10.0.0.6 ","mac":"AA:BB:CC:DD:EE:02"}],"lldp":[{"chassisId":"aa:bb:cc:dd:ee:03","mgmtIps":["","10.0.0.7"]},{"chassisId":"not-a-mac","mgmtIps":[]}]}`,
