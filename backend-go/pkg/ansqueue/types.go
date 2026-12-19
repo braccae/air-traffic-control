@@ -49,6 +49,12 @@ type Step struct {
 	// queue (e.g. "nftables.service is disabled, so this rule will not survive
 	// a reboot"). Ansible runs it with ignore_errors: true.
 	IgnoreErrors bool `json:"ignoreErrors,omitempty"`
+	// DelegateTo runs the step on another host (for example "localhost" for a
+	// controller-side Cloudflare API call) instead of the task target.
+	DelegateTo string `json:"delegateTo,omitempty"`
+	// NoLog hides the step's arguments and result from Ansible output. Required
+	// for steps whose arguments reference secret material.
+	NoLog bool `json:"noLog,omitempty"`
 }
 
 // PlaybookRun describes an existing playbook file to run on the queue.

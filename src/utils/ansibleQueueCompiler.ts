@@ -446,6 +446,17 @@ export function compileOnTheFlyPlaybook(task: QueuedAnsibleTask): string {
 
   for (const step of task.steps) {
     lines.push(`    - name: ${JSON.stringify(step.name)}`);
+    if (step.ignoreErrors) {
+      lines.push('      ignore_errors: true');
+    }
+    if (step.delegateTo) {
+      lines.push(`      delegate_to: ${JSON.stringify(step.delegateTo)}`);
+      // become applies to the delegation target, not the task host.
+      lines.push('      become: false');
+    }
+    if (step.noLog) {
+      lines.push('      no_log: true');
+    }
     lines.push(`      ${step.module}:`);
     for (const [key, val] of Object.entries(step.parameters)) {
       lines.push(`        ${key}: ${formatYamlParamValue(val, 10)}`);

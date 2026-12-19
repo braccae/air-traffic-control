@@ -391,6 +391,16 @@ func buildHostFacts(id, ip, portStr, sshUser, tailscaleIP, tailscaleHost, vaultS
 		}
 	}
 
+	// A node can name the mesh that owns its address. Mesh IP ranges overlap
+	// (Cloudflare Mesh 100.96.0.0/12 sits inside Tailscale's 100.64.0.0/10), so
+	// an explicit provider wins over the address heuristic whenever that
+	// connection plugin is registered. Unknown providers change nothing.
+	if provider := strings.ToLower(strings.TrimSpace(parsed.Overrides["mesh_provider"])); provider != "" {
+		if connPlugin, ok := Get("connection/" + provider); ok && connPlugin.Meta().Kind == KindConnection {
+			activeConn = connPlugin.Meta().ID
+		}
+	}
+
 	activeElev := parsed.ActiveElevation
 	if parsed.PluginOverrides != nil && parsed.PluginOverrides["elevation"] != "" {
 		activeElev = parsed.PluginOverrides["elevation"]

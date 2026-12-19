@@ -17,6 +17,44 @@ func TestCompileOnTheFlyPlaybookWinrmConnection(t *testing.T) {
 	}
 }
 
+// TestCompileOnTheFlyPlaybookDelegateNoLog verifies controller-side,
+// secret-bearing steps render the delegate_to and no_log task keywords before
+// the module block instead of leaking them as module arguments.
+func TestCompileOnTheFlyPlaybookDelegateNoLog(t *testing.T) {
+	task := Task{
+		Title:           "Cloudflare route",
+		TargetHostRoute: "10.20.0.4",
+		Connection:      &Connection{Plugin: "connection/ssh", Host: "10.20.0.4"},
+		Steps: []Step{{
+			Name:         "Create route",
+			Module:       "ansible.builtin.uri",
+			DelegateTo:   "localhost",
+			NoLog:        true,
+			IgnoreErrors: true,
+			Parameters: map[string]any{
+				"url":    "https://api.cloudflare.com/client/v4/accounts/abc/teamnet/routes",
+				"method": "POST",
+			},
+		}},
+	}
+	out := CompileOnTheFlyPlaybook(task)
+	for _, want := range []string{
+		"      ignore_errors: true",
+		"      delegate_to: \"localhost\"",
+		"      become: false",
+		"      no_log: true",
+		"      ansible.builtin.uri:",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("playbook missing %q:\n%s", want, out)
+		}
+	}
+	// The keywords must precede the module block, not sit inside its args.
+	if strings.Index(out, "delegate_to:") > strings.Index(out, "ansible.builtin.uri:") {
+		t.Fatalf("delegate_to rendered as a module argument:\n%s", out)
+	}
+}
+
 // TestJSONHelpersReportEncodeErrors covers the marshal failure branches: a
 // channel is not JSON-encodable.
 func TestJSONHelpersReportEncodeErrors(t *testing.T) {

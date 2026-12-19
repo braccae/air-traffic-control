@@ -347,6 +347,19 @@ func TestResolveProxyCommand(t *testing.T) {
 		}
 	})
 
+	t.Run("explicit cloudflare mesh plugin suppresses the tailscale bridge", func(t *testing.T) {
+		forceNoTailscaled(t)
+		// 100.96.0.0/12 overlaps Tailscale's CGNAT range; the explicit plugin
+		// must win over the address heuristic.
+		task := Task{
+			TargetHostRoute: "100.96.1.5",
+			Connection:      &Connection{Plugin: "connection/cloudflaremesh"},
+		}
+		if got := ResolveProxyCommand(task); got != "" {
+			t.Fatalf("got %q, want empty for a Cloudflare Mesh host", got)
+		}
+	})
+
 	t.Run("finds daemon binary under cwd/backend-go", func(t *testing.T) {
 		forceNoTailscaled(t)
 		dir := t.TempDir()

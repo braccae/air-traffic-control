@@ -111,6 +111,32 @@ func TestBuildHostFacts(t *testing.T) {
 		}
 	})
 
+	t.Run("mesh provider selects the connection plugin", func(t *testing.T) {
+		swapDefaultRegistry(t)
+		if err := Register(&unitPlugin{meta: Meta{ID: "connection/fake-mesh", Kind: KindConnection, Name: "fake-mesh"}}); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+
+		// 100.96.0.0/12 is both a Cloudflare Mesh range and inside Tailscale's
+		// CGNAT range; the explicit provider must win over the 100.* heuristic.
+		facts, err := buildHostFacts("n1", "100.96.1.5", "", "core", "", "", "", []byte(`{"overrides":{"mesh_provider":"fake-mesh"}}`))
+		if err != nil {
+			t.Fatalf("buildHostFacts: %v", err)
+		}
+		if facts.ActiveConnection != "connection/fake-mesh" {
+			t.Fatalf("ActiveConnection = %q, want connection/fake-mesh", facts.ActiveConnection)
+		}
+
+		// An unregistered provider leaves the address heuristic untouched.
+		facts, err = buildHostFacts("n2", "100.96.1.6", "", "core", "", "", "", []byte(`{"overrides":{"mesh_provider":"missing"}}`))
+		if err != nil {
+			t.Fatalf("buildHostFacts: %v", err)
+		}
+		if facts.ActiveConnection != "connection/tailscale" {
+			t.Fatalf("ActiveConnection = %q, want the tailscale heuristic", facts.ActiveConnection)
+		}
+	})
+
 	t.Run("router switch os family", func(t *testing.T) {
 		facts, err := buildHostFacts("rtr", "10.0.0.2", "", "", "", "", "", []byte(`{"nodeType":"router_switch"}`))
 		if err != nil {

@@ -1,5 +1,12 @@
 import React from 'react';
 import type { NodeItem } from '../types/index.ts';
+import {
+  meshAddressLabel,
+  meshOnlineLabel,
+  meshProviderFor,
+  meshProviderIcon,
+  meshProviderLabel,
+} from '../utils/meshProvider.ts';
 
 interface TailscaleMeshCardProps {
   node: NodeItem | null;
@@ -17,6 +24,9 @@ export const TailscaleMeshCard: React.FC<TailscaleMeshCardProps> = ({
   onOpenExplorer,
 }) => {
   if (!node) return null;
+  // Cloudflare Mesh IPs overlap Tailscale's CGNAT range, so the provider comes
+  // from the node's connection override, never from the address.
+  const provider = meshProviderFor(node);
   // Show up to 6 direct cluster peers with real latency and status
   const peerList = peers.filter((p) => p.id !== node.id);
 
@@ -26,9 +36,9 @@ export const TailscaleMeshCard: React.FC<TailscaleMeshCardProps> = ({
         {/* Title and Connected badge */}
         <div className="flex items-center justify-between pb-1.5 bg-[#0a0d1f]/40 px-2 py-1 rounded border border-[#26293c]/40">
           <div className="flex items-center gap-2">
-            <span className="material-symbols-outlined text-[#8cd6cb] text-[18px]">vpn_key</span>
+            <span className="material-symbols-outlined text-[#8cd6cb] text-[18px]">{meshProviderIcon(provider)}</span>
             <span className="font-sans text-sm text-[#dfe1fa] font-semibold">
-              Tailscale Mesh ({node.datacenter || node.tailscaleHost?.split('.').slice(1).join('.') || 'unknown'})
+              {meshProviderLabel(provider)} ({node.datacenter || node.tailscaleHost?.split('.').slice(1).join('.') || 'unknown'})
             </span>
           </div>
           <div className="flex items-center gap-2">
@@ -44,7 +54,7 @@ export const TailscaleMeshCard: React.FC<TailscaleMeshCardProps> = ({
                   node.sshConnected ? 'bg-[#8cd6cb]' : 'bg-[#b0c9ff]'
                 }`}
               />
-              {node.sshConnected ? 'SSH CONNECTED' : 'TAILSCALE ONLINE'}
+              {node.sshConnected ? 'SSH CONNECTED' : meshOnlineLabel(provider)}
             </span>
           </div>
         </div>
@@ -52,7 +62,7 @@ export const TailscaleMeshCard: React.FC<TailscaleMeshCardProps> = ({
         {/* IP and SSH Agent routing */}
         <div className="grid grid-cols-2 gap-2 mt-2 font-mono text-xs">
           <div className="bg-[#1b1e31] p-2 rounded border border-[#26293c]/50">
-            <span className="text-[#8d909b] block text-[10px]">TAILSCALE IP &amp; DNS</span>
+            <span className="text-[#8d909b] block text-[10px]">{meshAddressLabel(provider)}</span>
             <span className="text-[#dfe1fa] font-bold text-[#b0c9ff]">{node.tailscaleIp || node.ip}</span>
             <span className="text-[#8d909b] text-[10px] block truncate">{node.tailscaleHost}</span>
           </div>

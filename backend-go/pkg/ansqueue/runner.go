@@ -874,6 +874,12 @@ func bridgeTaskToLoopback(task Task) (Task, func(), error) {
 	if !isTailnetAddress(route) {
 		return task, nil, nil
 	}
+	// Only Tailscale needs ATC's userspace bridge. Cloudflare Mesh and other
+	// providers install OS routes, so ansible dials them directly; bridging
+	// them through tsnet would send traffic to the wrong mesh.
+	if task.Connection != nil && task.Connection.Plugin != "" && task.Connection.Plugin != "connection/tailscale" {
+		return task, nil, nil
+	}
 
 	port := task.Connection.Port
 	if port == 0 {
