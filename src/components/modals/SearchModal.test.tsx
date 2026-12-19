@@ -1,0 +1,164 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { SearchModal } from './SearchModal.tsx';
+import type { NodeItem } from '../../types/index.ts';
+
+/**
+ * SSR-only render matrix for SearchModal.
+ *
+ * Under `react-dom/server` there is no DOM and no effects: `useEffect` bodies
+ * never run, `useState` can never leave its initial value and `onClick`
+ * handlers are never invoked. These cases therefore assert exactly what the
+ * first render produces from props. Residual (documented in the PR):
+ * - the `useEffect` body (lines 27-31) and the `setTimeout` focus callback,
+ * - the `onChange` handler that would set `query`,
+ * - every inline `onClick` arrow (node select, playbook, quick action),
+ * - the non-empty `query` arms of the playbook/action filters and the
+ *   `playbooks.length > 0` / `actions.length > 0` false arms, which require
+ *   the query state to change,
+ * - the module prologue (imports/type-only interface).
+ */
+
+const baseNode: NodeItem = {
+  id: 'node-search-modal-base',
+  name: 'alpha-host',
+  shortName: 'alpha',
+  group: 'servers',
+  datacenter: 'dc1',
+  nodeType: 'linux',
+  ip: '192.168.1.10',
+  port: 22,
+  tailscaleIp: '100.64.0.10',
+  tailscaleHost: 'alpha.leo-banjo.ts.net',
+  osDescription: 'Fedora 40',
+  status: 'online',
+  uptime: '3 days',
+  hasGlances: true,
+  hasCockpit: false,
+  hasPodman: true,
+  hasRestic: false,
+  specs: {
+    cpu: 'AMD Ryzen 9',
+    vcpus: 16,
+    ramGiB: 64,
+    motherboard: 'ASRock Rack',
+    bios: 'v1.0',
+    ipmi: 'none',
+    ecc: 'yes',
+    secureBoot: 'disabled',
+    iommu: 'enabled',
+  },
+};
+
+const makeNode = (overrides: Partial<NodeItem> = {}): NodeItem => ({ ...baseNode, ...overrides });
+
+const renderModal = (props: Partial<React.ComponentProps<typeof SearchModal>> = {}) =>
+  renderToStaticMarkup(
+    React.createElement(SearchModal, {
+      isOpen: true,
+      onClose: () => {},
+      nodes: [],
+      onSelectNode: () => {},
+      onOpenPlaybook: () => {},
+      onOpenTerminal: () => {},
+      ...props,
+    })
+  );
+
+const countButtons = (html: string) => (html.match(/<button type="button"/g) ?? []).length;
+
+test('renders nothing when closed, regardless of nodes', () => {
+  assert.strictEqual(renderModal({ isOpen: false }), '');
+  assert.strictEqual(renderModal({ isOpen: false, nodes: [makeNode(), makeNode({ id: 'other' })] }), '');
+});
+
+test('open with no nodes: empty host arm, four playbooks and three quick actions', () => {
+  const html = renderModal();
+
+  // Root overlay + search bar.
+  assert.ok(html.includes('fixed inset-0 z-50'));
+  assert.ok(html.includes('placeholder="Search hosts, playbooks, vars, containers, IP..."'));
+  assert.ok(html.includes('value=""'), 'query starts empty under SSR');
+  assert.ok(html.includes('<kbd'));
+  assert.ok(html.includes('ESC'));
+
+  // Host arm: zero count and the empty-state text.
+  assert.ok(html.includes('Hosts &amp; Nodes (0)'));
+  assert.ok(html.includes('No matching nodes found.'));
+
+  // All four playbooks with their subtexts.
+  assert.ok(html.includes('Ansible Playbooks (4)'));
+  assert.ok(html.includes('site.yml'));
+  assert.ok(html.includes('Full cluster orchestration and service deployment'));
+  assert.ok(html.includes('security-hardening.yml'));
+  assert.ok(html.includes('NFTables firewall, SSH strict MFA, rootless podman policies'));
+  assert.ok(html.includes('tailscale-status.yml'));
+  assert.ok(html.includes('Verify mesh routing &amp; exit advertisement across peers'));
+  assert.ok(html.includes('podman-update.yml'));
+  assert.ok(html.includes('Rolling rootless container pull and systemd daemon reload'));
+
+  // Quick actions without the optional playbook editor entry.
+  assert.ok(html.includes('Quick Orchestration Actions'));
+  assert.ok(html.includes('Open Floating Ghostty Terminal'));
+  assert.ok(html.includes('PTY WebSocket session'));
+  assert.ok(html.includes('Run Playbook Runner'));
+  assert.ok(html.includes('Ansible execution with dry-run'));
+  assert.ok(html.includes('Inspect Tailscale Peer Mesh'));
+  assert.ok(html.includes('48 nodes telemetry'));
+  assert.ok(!html.includes('Manage &amp; Edit Ansible Playbooks'));
+
+  // One button per playbook (4) and quick action (3).
+  assert.strictEqual(countButtons(html), 7);
+});
+
+test('open with nodes: count matches, names and optional fields render, missing fields render nothing', () => {
+  const nodes = [
+    makeNode({ id: 'node-a', name: 'alpha-host', osDescription: 'Fedora 40', tailscaleIp: '100.64.0.10' }),
+    makeNode({
+      id: 'node-b',
+      name: 'beta-host',
+      osDescription: undefined,
+      tailscaleIp: undefined,
+    }),
+  ];
+  const html = renderModal({ nodes });
+
+  assert.ok(html.includes('Hosts &amp; Nodes (2)'));
+  assert.ok(!html.includes('No matching nodes found.'));
+
+  assert.ok(html.includes('alpha-host'));
+  assert.ok(html.includes('Fedora 40'));
+  assert.ok(html.includes('100.64.0.10'));
+
+  assert.ok(html.includes('beta-host'));
+  assert.ok(!html.includes('undefined'), 'undefined optional fields must render nothing');
+
+  // 2 node buttons + 4 playbooks + 3 quick actions.
+  assert.strictEqual(countButtons(html), 9);
+});
+
+test('onOpenPlaybookEditor adds a fourth quick action', () => {
+  const without = renderModal({ nodes: [makeNode()] });
+  const withEditor = renderModal({ nodes: [makeNode()], onOpenPlaybookEditor: () => {} });
+
+  assert.ok(!without.includes('Manage &amp; Edit Ansible Playbooks'));
+  assert.strictEqual(countButtons(without), 8);
+
+  assert.ok(withEditor.includes('Manage &amp; Edit Ansible Playbooks'));
+  assert.ok(withEditor.includes('Add, edit, or delete cluster playbooks'));
+  assert.strictEqual(countButtons(withEditor), 9);
+
+  // The rest of the action list is unchanged.
+  assert.ok(withEditor.includes('Open Floating Ghostty Terminal'));
+  assert.ok(withEditor.includes('Inspect Tailscale Peer Mesh'));
+});
+
+test('every rendered button is an explicit type="button"', () => {
+  const html = renderModal({ nodes: [makeNode()], onOpenPlaybookEditor: () => {} });
+  const allButtons = (html.match(/<button/g) ?? []).length;
+
+  assert.strictEqual(allButtons, 9);
+  assert.strictEqual(countButtons(html), allButtons);
+});
