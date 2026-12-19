@@ -539,6 +539,36 @@ func waitForMetric(t *testing.T, hub *websocket.Hub, key string, want int64) {
 	t.Fatalf("metric %s = %v, want %d", key, hub.GetMetrics()[key], want)
 }
 
+// waitForActiveConnections waits (bounded) for the connection gauge to reach
+// want and fails if it ever goes negative. Hub.Close intentionally does not
+// wait for per-client goroutines, so the final release of an accepted client
+// can land just after Close returns; it then verifies the gauge stays at want
+// while any late release settles.
+func waitForActiveConnections(t *testing.T, hub *websocket.Hub, want int64) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		got := hub.GetMetrics()["active_connections"].(int64)
+		if got < 0 {
+			t.Fatalf("active_connections = %d, must never be negative", got)
+		}
+		if got == want {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("active_connections = %d, want %d", got, want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	settleUntil := time.Now().Add(100 * time.Millisecond)
+	for time.Now().Before(settleUntil) {
+		if got := hub.GetMetrics()["active_connections"].(int64); got != want {
+			t.Fatalf("active_connections = %d after settling, want %d (must never be negative)", got, want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func closeWithin(t *testing.T, hub *websocket.Hub) {
 	t.Helper()
 	done := make(chan struct{})
@@ -576,9 +606,7 @@ func TestHub_Close_IdleClient(t *testing.T) {
 		break
 	}
 
-	if got := hub.GetMetrics()["active_connections"].(int64); got != 0 {
-		t.Errorf("active_connections = %d, want 0 after Close", got)
-	}
+	waitForActiveConnections(t, hub, 0)
 }
 
 func TestHub_Close_ClosesPTYSession(t *testing.T) {
@@ -738,9 +766,7 @@ func TestHub_Close_Idempotent(t *testing.T) {
 	closeWithin(t, hub)
 	closeWithin(t, hub)
 
-	if got := hub.GetMetrics()["active_connections"].(int64); got != 0 {
-		t.Errorf("active_connections = %d, want 0 after double Close", got)
-	}
+	waitForActiveConnections(t, hub, 0)
 }
 
 // hijackWriter lets ServeWS upgrade over a net.Pipe, so the test controls the
@@ -805,12 +831,7 @@ func TestHub_BroadcastDropsSlowClient(t *testing.T) {
 	for i := 0; i < 600; i++ {
 		hub.BroadcastJSON(map[string]any{"type": "flood", "i": i})
 	}
-	waitForMetric(t, hub, "active_connections", 0)
-
 	// The drop closed the connection, so readPump unregisters next. The
 	// guarded release must not decrement a second time (which would give -1).
-	time.Sleep(100 * time.Millisecond)
-	if got := hub.GetMetrics()["active_connections"].(int64); got != 0 {
-		t.Fatalf("active_connections = %d, want 0 and never negative", got)
-	}
+	waitForActiveConnections(t, hub, 0)
 }
