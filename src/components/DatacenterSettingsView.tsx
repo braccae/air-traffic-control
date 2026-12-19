@@ -29,6 +29,7 @@ import { DatacenterAuthPage } from './DatacenterAuthPage.tsx';
 import { AssistantProviderSettings } from './AssistantProviderSettings.tsx';
 import { IpamView } from './IpamView.tsx';
 import { TopologyView } from './TopologyView.tsx';
+import { UpsView } from './UpsView.tsx';
 
 interface VaultVariable {
   name: string;
@@ -2157,6 +2158,13 @@ export const DatacenterSettingsView: React.FC<DatacenterSettingsViewProps> = ({
     return (
       <SettingsPageFrame page={meta.id}>
         <DatacenterClockPage />
+      </SettingsPageFrame>
+    );
+  }
+  if (meta.id === 'system/ups') {
+    return (
+      <SettingsPageFrame page={meta.id}>
+        <UpsView />
       </SettingsPageFrame>
     );
   }

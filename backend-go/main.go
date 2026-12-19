@@ -48,6 +48,7 @@ import (
 	"air-traffic-control/backend/pkg/topologyapi"
 	"air-traffic-control/backend/pkg/types"
 	"air-traffic-control/backend/pkg/updateplan"
+	"air-traffic-control/backend/pkg/upsapi"
 	"air-traffic-control/backend/pkg/vaultapi"
 	"air-traffic-control/backend/pkg/websocket"
 	_ "air-traffic-control/backend/plugins/all"
@@ -573,6 +574,15 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 			log.Printf("topology API disabled: %v", err)
 		} else {
 			tAPI.Register(mux)
+		}
+
+		// Mount the read-only UPS & power overview. It reads only the cached
+		// "ups" sections written by the system/ups plugin: no host is probed,
+		// no command runs and nothing is mutated.
+		if uAPI, err := upsapi.NewAPI(upsapi.Options{Store: store}); err != nil {
+			log.Printf("ups API disabled: %v", err)
+		} else {
+			uAPI.Register(mux)
 		}
 
 		// Mount the node lifecycle and hardware probe API (CRUD, testSsh, probes).
