@@ -1,0 +1,283 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import React from 'react';
+import { renderToString } from 'react-dom/server';
+import {
+  AlertsOverview,
+  AlertsView,
+  EMPTY_ALERTS_DATA,
+  computeAlertsTotals,
+  filterAlerts,
+  groupAlertsByHost,
+  loadAlerts,
+  normalizeAlertSeverity,
+  parseAlertsResponse,
+  type AlertEntry,
+} from './AlertsView.tsx';
+
+/** React inserts `<!-- -->` between adjacent text nodes; strip it before matching prose. */
+const text = (html: string): string => html.replace(/<!--.*?-->/g, '');
+
+const occurrences = (html: string, marker: string): number => html.split(marker).length - 1;
+
+/** Visible text of the element that starts at `data-testid="<id>"`, up to its closing tag. */
+const statText = (html: string, id: string): string => {
+  const start = html.indexOf(`data-testid="${id}"`);
+  assert.ok(start >= 0, `${id} must render`);
+  const chunk = html.slice(start, html.indexOf('</div>', start));
+  return chunk.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+};
+
+/** The exact wire payload `GET /api/alerts` serves for a two-host snapshot. */
+const wirePayload = {
+  success: true,
+  alerts: [
+    {
+      hostId: 'host-1',
+      hostname: 'pve-1',
+      datacenter: 'dc-1',
+      severity: 'critical',
+      kind: 'pool_usage',
+      source: 'tank',
+      message: 'pool tank is 96.0% full (critical threshold 95%)',
+    },
+    {
+      hostId: 'host-2',
+      hostname: 'pve-2',
+      datacenter: '',
+      severity: 'critical',
+      kind: 'ups_low_battery',
+      source: 'ups-0',
+      message: 'UPS ups-0 reports a low battery',
+    },
+    {
+      hostId: 'host-2',
+      hostname: 'pve-2',
+      datacenter: '',
+      severity: 'warning',
+      kind: 'disk_usage',
+      source: '/srv',
+      message: 'mount /srv is 91.5% full (warning threshold 90%)',
+    },
+  ],
+  totals: { critical: 2, warning: 1, hosts: 2 },
+  warnings: ['pve-3: storage: malformed findmnt JSON'],
+};
+
+const decoded = parseAlertsResponse(wirePayload);
+
+const alert = (overrides: Partial<AlertEntry> = {}): AlertEntry => ({
+  hostId: 'host-1',
+  hostname: 'pve-1',
+  datacenter: '',
+  severity: 'warning',
+  kind: 'disk_usage',
+  source: '/',
+  message: 'mount / is full',
+  ...overrides,
+});
+
+test('AlertsView is SSR-safe: it renders the loading shell without touching window or document', () => {
+  const html = text(renderToString(<AlertsView />));
+  assert.ok(html.includes('data-testid="alerts-view"'));
+  assert.ok(html.includes('data-testid="alerts-loading"'));
+  assert.ok(!html.includes('data-testid="alerts-host-card"'));
+});
+
+test('renders the populated payload with summary cards, severity badges and per-host groups', () => {
+  const html = text(renderToString(<AlertsOverview data={decoded} />));
+
+  assert.ok(html.includes('data-testid="alerts-view"'));
+  assert.ok(html.includes('Active Alerts'));
+  assert.ok(html.includes('Read-only'));
+  assert.ok(html.includes('data-testid="alerts-filter-query"'));
+  assert.ok(html.includes('data-testid="alerts-filter-severity-all"'));
+  assert.ok(html.includes('data-testid="alerts-filter-severity-critical"'));
+  assert.ok(html.includes('data-testid="alerts-filter-severity-warning"'));
+
+  // Two hosts, three alerts, both severities rendered distinctly.
+  assert.equal(occurrences(html, 'data-testid="alerts-host-card"'), 2);
+  assert.equal(occurrences(html, 'data-testid="alerts-row"'), 3);
+  assert.equal(occurrences(html, 'data-testid="alerts-severity-critical"'), 2);
+  assert.equal(occurrences(html, 'data-testid="alerts-severity-warning"'), 1);
+
+  // Real fields reach the card; the empty datacenter is not invented.
+  assert.ok(html.includes('>pve-1<'));
+  assert.ok(html.includes('>pve-2<'));
+  assert.ok(html.includes('>dc-1<'));
+  assert.ok(html.includes('>pool_usage<'));
+  assert.ok(html.includes('>ups-0<'));
+  assert.ok(html.includes('pool tank is 96.0% full'));
+
+  // Summary cards come from the payload totals.
+  assert.ok(statText(html, 'alerts-stat-critical').includes('2'));
+  assert.ok(statText(html, 'alerts-stat-warning').includes('1'));
+  assert.ok(statText(html, 'alerts-stat-hosts').includes('2'));
+});
+
+test('renders the empty state when no alert is active', () => {
+  const html = text(renderToString(<AlertsOverview data={EMPTY_ALERTS_DATA} />));
+  assert.ok(html.includes('data-testid="alerts-empty"'));
+  assert.ok(html.includes('No active alerts'));
+  assert.ok(!html.includes('data-testid="alerts-host-card"'));
+});
+
+test('renders the error state instead of the list', () => {
+  const html = text(renderToString(<AlertsOverview data={EMPTY_ALERTS_DATA} error="daemon unreachable" />));
+  assert.ok(html.includes('data-testid="alerts-error"'));
+  assert.ok(html.includes('daemon unreachable'));
+  assert.ok(!html.includes('data-testid="alerts-empty"'));
+});
+
+test('renders the no-match state when filters exclude every alert', () => {
+  const html = text(renderToString(<AlertsOverview data={decoded} initialQuery="does-not-exist" />));
+  assert.ok(html.includes('data-testid="alerts-no-matches"'));
+  assert.ok(!html.includes('data-testid="alerts-host-card"'));
+});
+
+test('severity filter is wired: seeded filters shrink the list and mark the active button', () => {
+  const critical = text(renderToString(<AlertsOverview data={decoded} initialSeverity="critical" />));
+  assert.equal(occurrences(critical, 'data-testid="alerts-row"'), 2);
+  assert.equal(occurrences(critical, 'data-testid="alerts-severity-warning"'), 0);
+  assert.ok(critical.includes('aria-pressed="true"'));
+  assert.ok(critical.includes('data-testid="alerts-filter-severity-critical"'));
+
+  const warning = text(renderToString(<AlertsOverview data={decoded} initialSeverity="warning" />));
+  assert.equal(occurrences(warning, 'data-testid="alerts-row"'), 1);
+  assert.equal(occurrences(warning, 'data-testid="alerts-severity-critical"'), 0);
+
+  const byQuery = text(renderToString(<AlertsOverview data={decoded} initialQuery="ups-0" />));
+  assert.equal(occurrences(byQuery, 'data-testid="alerts-host-card"'), 1);
+  assert.equal(occurrences(byQuery, 'data-testid="alerts-row"'), 1);
+});
+
+test('renders the warnings block, collapsible, only when the API reports warnings', () => {
+  const html = text(renderToString(<AlertsOverview data={decoded} />));
+  assert.ok(html.includes('<details'));
+  assert.ok(html.includes('data-testid="alerts-warnings"'));
+  assert.ok(html.includes('Evaluation warnings (1)'));
+  assert.ok(html.includes('pve-3: storage: malformed findmnt JSON'));
+
+  const clean = text(renderToString(<AlertsOverview data={EMPTY_ALERTS_DATA} />));
+  assert.ok(!clean.includes('data-testid="alerts-warnings"'));
+});
+
+test('parseAlertsResponse tolerates malformed and partial payloads', () => {
+  for (const raw of [null, undefined, 42, 'nope', [], ['alerts'], '<!doctype html>']) {
+    const parsed = parseAlertsResponse(raw);
+    assert.deepEqual(parsed.alerts, []);
+    assert.deepEqual(parsed.warnings, []);
+    assert.deepEqual(parsed.totals, { critical: 0, warning: 0, hosts: 0 });
+  }
+
+  const parsed = parseAlertsResponse({
+    alerts: [
+      { hostId: 'h1', hostname: 'alpha', severity: 'critical', kind: 'disk_usage', source: '/', message: 'full' },
+      { hostname: 'beta', severity: 'weird' },
+      { severity: 'critical', message: 'no host identity' }, // dropped
+      null,
+      'nope',
+    ],
+    totals: { critical: 'x', warning: -2, hosts: '1' },
+    warnings: ['w1', '', 7],
+  });
+
+  assert.equal(parsed.alerts.length, 2);
+  assert.equal(parsed.alerts[0].hostId, 'h1');
+  // A host without an id keeps its hostname as identity.
+  assert.equal(parsed.alerts[1].hostId, 'beta');
+  assert.equal(parsed.alerts[1].severity, 'unknown');
+  // Invalid totals fall back to the computed ones; a valid numeric string is kept.
+  assert.equal(parsed.totals.critical, 1);
+  assert.equal(parsed.totals.warning, 0);
+  assert.equal(parsed.totals.hosts, 1);
+  assert.deepEqual(parsed.warnings, ['w1']);
+});
+
+test('groupAlertsByHost keeps API order and ranks the worst severity per host', () => {
+  const groups = groupAlertsByHost(decoded.alerts);
+  assert.deepEqual(groups.map(group => group.hostname), ['pve-1', 'pve-2']);
+  assert.equal(groups[0].worstSeverity, 'critical');
+  assert.equal(groups[1].worstSeverity, 'critical');
+  assert.equal(groups[1].alerts.length, 2);
+  // Within a host the payload order (critical first) is preserved.
+  assert.deepEqual(groups[1].alerts.map(entry => entry.severity), ['critical', 'warning']);
+});
+
+test('filterAlerts searches hostname, kind, source and message and keeps order', () => {
+  const alerts = decoded.alerts;
+  assert.deepEqual(filterAlerts(alerts).map(entry => entry.source), ['tank', 'ups-0', '/srv']);
+  assert.deepEqual(filterAlerts(alerts, { severity: 'critical' }).map(entry => entry.source), ['tank', 'ups-0']);
+  assert.deepEqual(filterAlerts(alerts, { severity: 'warning' }).map(entry => entry.source), ['/srv']);
+  assert.deepEqual(filterAlerts(alerts, { query: 'PVE-2' }).map(entry => entry.source), ['ups-0', '/srv']);
+  assert.deepEqual(filterAlerts(alerts, { query: 'pool_usage' }).map(entry => entry.source), ['tank']);
+  assert.deepEqual(filterAlerts(alerts, { query: 'low battery' }).map(entry => entry.source), ['ups-0']);
+  assert.deepEqual(filterAlerts(alerts, { query: '/srv' }).map(entry => entry.source), ['/srv']);
+  assert.deepEqual(filterAlerts(alerts, { severity: 'critical', query: '/srv' }), []);
+});
+
+test('computeAlertsTotals counts severities and distinct hosts', () => {
+  assert.deepEqual(computeAlertsTotals([]), { critical: 0, warning: 0, hosts: 0 });
+  assert.deepEqual(computeAlertsTotals(decoded.alerts), { critical: 2, warning: 1, hosts: 2 });
+  // Unknown severities are neither critical nor warning, but the host still counts.
+  assert.deepEqual(computeAlertsTotals([alert({ severity: 'unknown' })]), { critical: 0, warning: 0, hosts: 1 });
+});
+
+test('normalizeAlertSeverity maps known values and flags everything else as unknown', () => {
+  assert.equal(normalizeAlertSeverity('critical'), 'critical');
+  assert.equal(normalizeAlertSeverity(' WARNING '), 'warning');
+  assert.equal(normalizeAlertSeverity('info'), 'unknown');
+  assert.equal(normalizeAlertSeverity(undefined), 'unknown');
+});
+
+/** Minimal Response stand-in for safeFetchJson, which only reads ok/status/headers/text. */
+const jsonResponse = (body: unknown, init: { ok?: boolean; status?: number } = {}) => ({
+  ok: init.ok ?? true,
+  status: init.status ?? 200,
+  statusText: '',
+  headers: { get: () => 'application/json' },
+  text: async () => JSON.stringify(body),
+});
+
+test('loadAlerts fetches /api/alerts and decodes a real payload', async () => {
+  const originalFetch = globalThis.fetch;
+  const calls: string[] = [];
+  try {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      calls.push(String(input));
+      return jsonResponse(wirePayload);
+    }) as unknown as typeof fetch;
+
+    const result = await loadAlerts();
+    assert.deepEqual(calls, ['/api/alerts']);
+    assert.ok(result.ok);
+    if (result.ok) {
+      assert.equal(result.data.alerts.length, 3);
+      assert.deepEqual(result.data.totals, { critical: 2, warning: 1, hosts: 2 });
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('loadAlerts surfaces HTTP and network failures honestly', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () =>
+      jsonResponse({ success: false, error: 'store unavailable' }, { ok: false, status: 500 })) as unknown as typeof fetch;
+
+    const httpFailure = await loadAlerts();
+    assert.equal(httpFailure.ok, false);
+    if (!httpFailure.ok) assert.equal(httpFailure.error, 'store unavailable');
+
+    globalThis.fetch = (async () => {
+      throw new Error('socket hang up');
+    }) as unknown as typeof fetch;
+
+    const networkFailure = await loadAlerts();
+    assert.equal(networkFailure.ok, false);
+    if (!networkFailure.ok) assert.equal(networkFailure.error, 'socket hang up');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

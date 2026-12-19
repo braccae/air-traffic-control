@@ -1,0 +1,525 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { safeFetchJson } from '../utils/apiDefensive.ts';
+
+/**
+ * Read-only active-alerts overview as returned by `GET /api/alerts`.
+ *
+ * The daemon evaluates the host state it has already cached (the `storage`
+ * findmnt/zpoolList text and the `ups` devices) and never probes a host for
+ * this view. Types mirror `backend-go/pkg/alertsapi` (`Alert`, `Totals`,
+ * `Result`); the wire envelope adds `success`. Every field is decoded
+ * defensively because an older daemon, a partial payload or a malformed
+ * section must render an empty view instead of crashing.
+ */
+export type AlertSeverity = 'critical' | 'warning';
+
+/** Severity as rendered: an unrecognized wire value stays visible as `unknown`. */
+export type AlertDisplaySeverity = AlertSeverity | 'unknown';
+
+export type AlertSeverityFilter = 'all' | AlertSeverity;
+
+/** One rule violation for one host resource (backend `alertsapi.Alert`). */
+export interface AlertEntry {
+  hostId: string;
+  hostname: string;
+  datacenter: string;
+  severity: AlertDisplaySeverity;
+  kind: string;
+  source: string;
+  message: string;
+}
+
+/** Aggregate counts (backend `alertsapi.Totals`). */
+export interface AlertsTotals {
+  critical: number;
+  warning: number;
+  hosts: number;
+}
+
+/** Evaluated snapshot: alerts, totals and per-host decode warnings. */
+export interface AlertsData {
+  alerts: AlertEntry[];
+  totals: AlertsTotals;
+  warnings: string[];
+}
+
+/** Wire envelope of `GET /api/alerts`. */
+export interface AlertsResponse extends AlertsData {
+  success: boolean;
+}
+
+export const EMPTY_ALERTS_TOTALS: AlertsTotals = { critical: 0, warning: 0, hosts: 0 };
+
+export const EMPTY_ALERTS_DATA: AlertsData = {
+  alerts: [],
+  totals: EMPTY_ALERTS_TOTALS,
+  warnings: [],
+};
+
+function asRecord(raw: unknown): Record<string, unknown> {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  return {};
+}
+
+function toText(value: unknown): string {
+  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return '';
+}
+
+/** Finite non-negative integer from a number or numeric string; undefined otherwise. */
+function toCount(value: unknown): number | undefined {
+  const n =
+    typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN;
+  if (!Number.isFinite(n) || n < 0) return undefined;
+  return Math.round(n);
+}
+
+function toStringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((entry): entry is string => typeof entry === 'string')
+    .map(entry => entry.trim())
+    .filter(Boolean);
+}
+
+/** Map any wire severity onto the two the rules emit; anything else is `unknown`. */
+export function normalizeAlertSeverity(value: unknown): AlertDisplaySeverity {
+  const text = toText(value).toLowerCase();
+  if (text === 'critical' || text === 'warning') return text;
+  return 'unknown';
+}
+
+/** Tolerant parser for one alert. Entries without any host identity are dropped. */
+export function parseAlert(raw: unknown): AlertEntry | null {
+  const obj = asRecord(raw);
+  const hostId = toText(obj.hostId);
+  const hostname = toText(obj.hostname) || hostId;
+  if (!hostname) return null;
+  return {
+    hostId: hostId || hostname,
+    hostname,
+    datacenter: toText(obj.datacenter),
+    severity: normalizeAlertSeverity(obj.severity),
+    kind: toText(obj.kind),
+    source: toText(obj.source),
+    message: toText(obj.message),
+  };
+}
+
+/** Totals recomputed from the alerts, used when the daemon omits them. */
+export function computeAlertsTotals(alerts: AlertEntry[]): AlertsTotals {
+  const totals: AlertsTotals = { ...EMPTY_ALERTS_TOTALS };
+  const hosts = new Set<string>();
+  for (const alert of alerts) {
+    if (alert.severity === 'critical') totals.critical += 1;
+    else if (alert.severity === 'warning') totals.warning += 1;
+    hosts.add(alert.hostId || alert.hostname);
+  }
+  totals.hosts = hosts.size;
+  return totals;
+}
+
+/**
+ * Tolerant normalizer for the `/api/alerts` payload. Never throws: `null`
+ * arrays, missing fields, HTML or a non-object body all collapse to an empty
+ * snapshot, and unknown fields are ignored.
+ */
+export function parseAlertsResponse(raw: unknown): AlertsData {
+  const obj = asRecord(raw);
+  const alerts = Array.isArray(obj.alerts)
+    ? obj.alerts.map(parseAlert).filter((alert): alert is AlertEntry => alert !== null)
+    : [];
+
+  const computed = computeAlertsTotals(alerts);
+  const totalsRaw = asRecord(obj.totals);
+
+  return {
+    alerts,
+    totals: {
+      critical: toCount(totalsRaw.critical) ?? computed.critical,
+      warning: toCount(totalsRaw.warning) ?? computed.warning,
+      hosts: toCount(totalsRaw.hosts) ?? computed.hosts,
+    },
+    warnings: toStringList(obj.warnings),
+  };
+}
+
+const SEVERITY_RANK: Record<AlertDisplaySeverity, number> = { unknown: 0, warning: 1, critical: 2 };
+
+/** One host's alerts, in the order the API listed them. */
+export interface AlertHostGroup {
+  hostId: string;
+  hostname: string;
+  datacenter: string;
+  alerts: AlertEntry[];
+  worstSeverity: AlertDisplaySeverity;
+}
+
+/**
+ * Group alerts by host while preserving the API order: hosts appear in the
+ * order of their first alert and each host keeps its alerts in payload order
+ * (the daemon already sorts critical first).
+ */
+export function groupAlertsByHost(alerts: AlertEntry[]): AlertHostGroup[] {
+  const groups = new Map<string, AlertHostGroup>();
+  for (const alert of alerts) {
+    const key = alert.hostId || alert.hostname;
+    const existing = groups.get(key);
+    if (!existing) {
+      groups.set(key, {
+        hostId: alert.hostId,
+        hostname: alert.hostname,
+        datacenter: alert.datacenter,
+        alerts: [alert],
+        worstSeverity: alert.severity,
+      });
+      continue;
+    }
+    existing.alerts.push(alert);
+    if (!existing.datacenter) existing.datacenter = alert.datacenter;
+    if (SEVERITY_RANK[alert.severity] > SEVERITY_RANK[existing.worstSeverity]) {
+      existing.worstSeverity = alert.severity;
+    }
+  }
+  return Array.from(groups.values());
+}
+
+export interface AlertFilters {
+  severity?: AlertSeverityFilter;
+  /** Free text over hostname, kind, source and message. */
+  query?: string;
+}
+
+/** Pure filter used by the alert list. Exported so it is testable without a DOM. */
+export function filterAlerts(alerts: AlertEntry[], filters: AlertFilters = {}): AlertEntry[] {
+  const severity = filters.severity || 'all';
+  const query = (filters.query || '').trim().toLowerCase();
+  return alerts.filter(alert => {
+    if (severity !== 'all' && alert.severity !== severity) return false;
+    if (!query) return true;
+    const haystack = [alert.hostname, alert.kind, alert.source, alert.message].join(' ').toLowerCase();
+    return haystack.includes(query);
+  });
+}
+
+/** Outcome of one fetch, split so the view can show an honest error state. */
+export type AlertsLoadResult = { ok: true; data: AlertsData } | { ok: false; error: string };
+
+/**
+ * Fetch and decode the snapshot once. Exported so tests can exercise the
+ * HTTP-failure, network-failure and success paths with a mocked `fetch`.
+ */
+export async function loadAlerts(): Promise<AlertsLoadResult> {
+  const res = await safeFetchJson<unknown>('/api/alerts', { timeoutMs: 15000 });
+  if (!res.success) {
+    return { ok: false, error: res.error || 'Failed to load alerts from the daemon' };
+  }
+  return { ok: true, data: parseAlertsResponse(res.data) };
+}
+
+const SEVERITY_BADGE: Record<AlertDisplaySeverity, string> = {
+  critical: 'bg-[#311c1c] text-[#ffb4ab] border-[#ffb4ab]/30',
+  warning: 'bg-[#2d281b] text-[#ffd580] border-[#ffd580]/30',
+  unknown: 'bg-[#21262d] text-[#8d909b] border-[#30363d]',
+};
+
+const SEVERITY_TEXT: Record<AlertDisplaySeverity, string> = {
+  critical: 'text-[#ffb4ab]',
+  warning: 'text-[#ffd580]',
+  unknown: 'text-[#8d909b]',
+};
+
+const HOST_CARD_BORDER: Record<AlertDisplaySeverity, string> = {
+  critical: 'border-[#ffb4ab]/40',
+  warning: 'border-[#ffd580]/40',
+  unknown: 'border-[#26293c]',
+};
+
+const SEVERITY_FILTERS: Array<{ id: AlertSeverityFilter; label: string; activeClass: string }> = [
+  { id: 'all', label: 'All', activeClass: 'bg-[#1b2a38] text-[#8cd6cb] border-[#8cd6cb]/40' },
+  { id: 'critical', label: 'Critical', activeClass: 'bg-[#311c1c] text-[#ffb4ab] border-[#ffb4ab]/40' },
+  { id: 'warning', label: 'Warning', activeClass: 'bg-[#2d281b] text-[#ffd580] border-[#ffd580]/40' },
+];
+
+const filterInputClass =
+  'bg-[#0a0d1f] border border-[#26293c] rounded px-2 py-1.5 text-[#dfe1fa] text-[11px] font-mono placeholder-[#575a68] focus:border-[#b0c9ff] outline-none';
+
+/**
+ * Presentational alerts overview. Takes already-parsed data plus the
+ * loading/error flags so it renders (and is asserted) without a DOM, fetch or
+ * effects. `initialSeverity`/`initialQuery` seed the filter state for deep
+ * links and SSR tests.
+ */
+export const AlertsOverview: React.FC<{
+  data: AlertsData;
+  loading?: boolean;
+  error?: string;
+  initialSeverity?: AlertSeverityFilter;
+  initialQuery?: string;
+}> = ({ data, loading = false, error = '', initialSeverity = 'all', initialQuery = '' }) => {
+  const [severity, setSeverity] = useState<AlertSeverityFilter>(initialSeverity);
+  const [query, setQuery] = useState(initialQuery);
+
+  const visible = useMemo(
+    () => filterAlerts(data.alerts, { severity, query }),
+    [data.alerts, severity, query],
+  );
+  const groups = useMemo(() => groupAlertsByHost(visible), [visible]);
+
+  const stats = [
+    {
+      label: 'Critical alerts',
+      value: data.totals.critical,
+      tone: 'text-[#ffb4ab]',
+      testId: 'alerts-stat-critical',
+    },
+    {
+      label: 'Warning alerts',
+      value: data.totals.warning,
+      tone: 'text-[#ffd580]',
+      testId: 'alerts-stat-warning',
+    },
+    {
+      label: 'Hosts with alerts',
+      value: data.totals.hosts,
+      tone: 'text-[#b0c9ff]',
+      testId: 'alerts-stat-hosts',
+    },
+  ];
+
+  return (
+    <div className="flex flex-col gap-4 w-full" data-testid="alerts-view">
+      {/* Aggregate stats */}
+      <div
+        className="rounded-lg bg-[#121528] border border-[#26293c] p-4 shadow-md flex flex-col gap-3"
+        data-testid="alerts-summary"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <span className="material-symbols-outlined text-[18px] text-[#8cd6cb]">notification_important</span>
+            <h2 className="text-xs font-mono font-bold text-[#dfe1fa] uppercase tracking-wider">Active Alerts</h2>
+            <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase tracking-wider bg-[#1b2a38] text-[#8cd6cb] border border-[#8cd6cb]/30">
+              Read-only
+            </span>
+          </div>
+          <div className="text-[10px] font-mono text-[#8d909b]">
+            evaluated from cached host state • no host is probed
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-[#26293c]/60">
+          {stats.map(stat => (
+            <div
+              key={stat.label}
+              data-testid={stat.testId}
+              className="bg-[#171a2d] px-3 py-2 rounded border border-[#26293c] flex items-center justify-between"
+            >
+              <span className="text-[11px] font-mono text-[#8d909b]">{stat.label}</span>
+              <span className={`text-sm font-mono font-bold ${stat.tone}`}>{stat.value}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Evaluation warnings: malformed cached sections, ... */}
+      {data.warnings.length > 0 && (
+        <details
+          data-testid="alerts-warnings"
+          className="rounded-lg bg-[#121528] border border-[#ffd580]/30 p-4 shadow-md flex flex-col gap-1.5 group"
+        >
+          <summary className="flex items-center gap-2 cursor-pointer select-none list-none">
+            <span className="material-symbols-outlined text-[18px] text-[#ffd580]">warning</span>
+            <h2 className="text-xs font-mono font-bold text-[#dfe1fa] uppercase tracking-wider">
+              Evaluation warnings ({data.warnings.length})
+            </h2>
+            <span className="material-symbols-outlined text-[16px] text-[#8d909b] ml-auto group-open:hidden">
+              expand_more
+            </span>
+            <span className="material-symbols-outlined text-[16px] text-[#8d909b] ml-auto hidden group-open:inline">
+              expand_less
+            </span>
+          </summary>
+          <ul className="flex flex-col gap-1 font-mono text-[11px] text-[#c3c6d2] pt-2">
+            {data.warnings.map((warning, index) => (
+              <li key={`${index}:${warning}`} className="truncate" title={warning}>
+                {warning}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+
+      {/* Filters + per-host alert groups */}
+      <div className="rounded-lg bg-[#121528] border border-[#26293c] p-4 shadow-md flex flex-col gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5 flex-1 min-w-[220px]">
+            <span className="material-symbols-outlined text-[16px] text-[#8d909b]">search</span>
+            <input
+              type="text"
+              value={query}
+              onChange={e => setQuery(e.target.value)}
+              placeholder="Filter host, kind, source, message…"
+              data-testid="alerts-filter-query"
+              className={`${filterInputClass} w-full`}
+            />
+          </div>
+
+          <div className="flex items-center gap-1.5" role="group" aria-label="Filter by severity">
+            {SEVERITY_FILTERS.map(option => (
+              <button
+                key={option.id}
+                type="button"
+                onClick={() => setSeverity(option.id)}
+                aria-pressed={severity === option.id}
+                data-testid={`alerts-filter-severity-${option.id}`}
+                className={`px-2.5 py-1.5 rounded text-[11px] font-mono border transition-colors cursor-pointer ${
+                  severity === option.id
+                    ? option.activeClass
+                    : 'bg-[#171a2d] text-[#8d909b] border-[#26293c] hover:text-[#dfe1fa]'
+                }`}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {loading ? (
+          <div
+            data-testid="alerts-loading"
+            className="p-6 text-center text-xs font-mono text-[#8d909b] bg-[#171a2d] rounded border border-[#26293c] animate-pulse"
+          >
+            Evaluating alerts from cached host state…
+          </div>
+        ) : error ? (
+          <div
+            data-testid="alerts-error"
+            role="alert"
+            className="p-4 text-xs font-mono text-[#ffb4ab] bg-[#311c1c] rounded border border-[#ffb4ab]/30 flex items-center gap-2"
+          >
+            <span className="material-symbols-outlined text-[16px]">error</span>
+            <span>{error}</span>
+          </div>
+        ) : data.alerts.length === 0 ? (
+          <div
+            data-testid="alerts-empty"
+            className="p-6 text-center text-xs font-mono text-[#8d909b] bg-[#171a2d] rounded border border-[#26293c]"
+          >
+            No active alerts. Disk, pool and UPS rules found nothing to report in the cached host state.
+          </div>
+        ) : groups.length === 0 ? (
+          <div
+            data-testid="alerts-no-matches"
+            className="p-6 text-center text-xs font-mono text-[#8d909b] bg-[#171a2d] rounded border border-[#26293c]"
+          >
+            No alerts match the current filters.
+          </div>
+        ) : (
+          <div className="flex flex-col gap-3">
+            {groups.map(group => (
+              <div
+                key={group.hostId}
+                data-testid="alerts-host-card"
+                data-host-id={group.hostId}
+                className={`rounded bg-[#171a2d] border ${HOST_CARD_BORDER[group.worstSeverity]} p-3 flex flex-col gap-2`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className={`material-symbols-outlined text-[16px] ${SEVERITY_TEXT[group.worstSeverity]}`}>
+                      notification_important
+                    </span>
+                    <span className="text-xs font-mono font-bold text-[#dfe1fa] truncate" title={group.hostname}>
+                      {group.hostname}
+                    </span>
+                    {group.datacenter && (
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-[#182030] text-[#b0c9ff] border border-[#b0c9ff]/30">
+                        {group.datacenter}
+                      </span>
+                    )}
+                  </div>
+                  <span className="text-[10px] font-mono text-[#8d909b]">
+                    {group.alerts.length} alert{group.alerts.length === 1 ? '' : 's'}
+                  </span>
+                </div>
+
+                <div className="flex flex-col divide-y divide-[#26293c]/60">
+                  {group.alerts.map((alert, index) => (
+                    <div
+                      key={`${alert.kind}:${alert.source}:${index}`}
+                      data-testid="alerts-row"
+                      data-severity={alert.severity}
+                      className="py-2 first:pt-0 last:pb-0 flex flex-col gap-1"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          data-testid={`alerts-severity-${alert.severity}`}
+                          className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold uppercase border ${SEVERITY_BADGE[alert.severity]}`}
+                        >
+                          {alert.severity}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded text-[9px] font-mono bg-[#121528] text-[#c3c6d2] border border-[#26293c]">
+                          {alert.kind || 'unknown kind'}
+                        </span>
+                        <span className="text-[10px] font-mono text-[#b0c9ff] truncate" title={alert.source}>
+                          {alert.source || '—'}
+                        </span>
+                      </div>
+                      <div className="text-[11px] font-mono text-[#c3c6d2] break-words">
+                        {alert.message || 'No message reported for this alert.'}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-[#8d909b]">
+          <span>
+            Showing {visible.length} of {data.alerts.length} alert{data.alerts.length === 1 ? '' : 's'} on{' '}
+            {data.totals.hosts} host{data.totals.hosts === 1 ? '' : 's'}
+          </span>
+          <span>Read-only • no acknowledge, silence or delivery from this view</span>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+/**
+ * Datacenter-level Alerts page. Fetches once from the read-only daemon route
+ * and renders {@link AlertsOverview}; the fetch stays inside the effect so the
+ * view is SSR-safe.
+ */
+export const AlertsView: React.FC = () => {
+  const [data, setData] = useState<AlertsData>(EMPTY_ALERTS_DATA);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    let cancelled = false;
+
+    loadAlerts().then(result => {
+      if (cancelled) return;
+      if (!result.ok) {
+        setError(result.error);
+      } else {
+        setData(result.data);
+        setError('');
+      }
+      setLoading(false);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  return <AlertsOverview data={data} loading={loading} error={error} />;
+};
+
+export default AlertsView;
