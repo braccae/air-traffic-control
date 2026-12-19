@@ -853,6 +853,103 @@ func TestAPICreateMalformedJSON(t *testing.T) {
 	}
 }
 
+// TestAPIBodySizeLimits verifies that every handler reading a JSON body caps
+// it with http.MaxBytesReader: oversized payloads get 413 and are never
+// processed.
+func TestAPIBodySizeLimits(t *testing.T) {
+	oversized := func(field string) string {
+		return `{"` + field + `":"` + strings.Repeat("x", maxJSONBodyBytes+1) + `"}`
+	}
+
+	t.Run("create", func(t *testing.T) {
+		_, store, api, _ := setupTestServer(t, nil)
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/nodes", strings.NewReader(oversized("name")))
+		api.HandleCreate(rec, req)
+
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status = %d, want 413: %s", rec.Code, rec.Body.String())
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("decode 413 body: %v", err)
+		}
+		if payload["success"] != false {
+			t.Errorf("success = %v, want false", payload["success"])
+		}
+		hosts, err := store.GetAllHosts()
+		if err != nil {
+			t.Fatalf("GetAllHosts: %v", err)
+		}
+		if len(hosts) != 0 {
+			t.Errorf("oversized body must not create a node, got %d hosts", len(hosts))
+		}
+	})
+
+	t.Run("update", func(t *testing.T) {
+		_, store, api, _ := setupTestServer(t, nil)
+
+		parsed, err := ParseObject([]byte(`{"id":"node-target-01","name":"Target Initial"}`))
+		if err != nil {
+			t.Fatalf("ParseObject: %v", err)
+		}
+		rec, err := nodeRecordFromObject(parsed)
+		if err != nil {
+			t.Fatalf("nodeRecordFromObject: %v", err)
+		}
+		if err := store.UpsertHost(rec); err != nil {
+			t.Fatalf("seed host: %v", err)
+		}
+
+		recorder := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPut, "/api/nodes/node-target-01", strings.NewReader(oversized("name")))
+		api.handleUpdate(recorder, req, "node-target-01")
+
+		if recorder.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status = %d, want 413: %s", recorder.Code, recorder.Body.String())
+		}
+		stored, found, err := store.GetHostByID("node-target-01")
+		if err != nil || !found {
+			t.Fatalf("GetHostByID: found=%v err=%v", found, err)
+		}
+		obj, err := ParseObject(stored.NodeJSON)
+		if err != nil {
+			t.Fatalf("ParseObject stored: %v", err)
+		}
+		if name, _ := obj.GetString("name"); name != "Target Initial" {
+			t.Errorf("oversized update changed name to %q", name)
+		}
+	})
+
+	t.Run("probe-host", func(t *testing.T) {
+		probed := false
+		runner := &stubRunner{
+			runFn: func(ctx context.Context, node *Object, command string, timeout time.Duration) (string, error) {
+				probed = true
+				return "", nil
+			},
+		}
+		_, store, api, _ := setupTestServer(t, runner)
+
+		recorder := httptest.NewRecorder()
+		body := `{"host":"192.168.1.120","padding":"` + strings.Repeat("x", maxJSONBodyBytes+1) + `"}`
+		req := httptest.NewRequest(http.MethodPost, "/api/nodes/probe-host", strings.NewReader(body))
+		api.handleProbeHostUnbound(recorder, req)
+
+		if recorder.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status = %d, want 413: %s", recorder.Code, recorder.Body.String())
+		}
+		if probed {
+			t.Error("oversized probe body must not reach the runner")
+		}
+		hosts, _ := store.GetAllHosts()
+		if len(hosts) != 0 {
+			t.Errorf("oversized probe must not create a node, got %d hosts", len(hosts))
+		}
+	})
+}
+
 func TestGETNodesSeedsBaselineAndPopulatesSpecs(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "hosts-cache.sqlite")
 	store, err := hostcache.Open(dbPath)

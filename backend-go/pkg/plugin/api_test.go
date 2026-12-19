@@ -295,6 +295,30 @@ func TestAPI_ReadAndActionEndpoints(t *testing.T) {
 	})
 }
 
+// TestAPI_ActionBodySizeLimit verifies the action compile endpoint caps the
+// request body and rejects oversized payloads with 413 before processing.
+func TestAPI_ActionBodySizeLimit(t *testing.T) {
+	api := plugin.NewAPI(plugin.APIOptions{
+		NodeResolver:   newMemoryNodeResolver(),
+		RunnerResolver: &staticRunnerResolver{runner: &dummyRunner{}},
+	})
+	mux := http.NewServeMux()
+	api.RegisterRoutes(mux)
+
+	payload := `{"options":{"pool":"` + strings.Repeat("x", (1<<20)+1) + `"}}`
+	req := httptest.NewRequest(http.MethodPost, "/api/nodes/node-test-1/plugins/storage/zfs/actions/scrub", strings.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "request body too large") {
+		t.Errorf("body = %q, want it to mention the oversized body", rec.Body.String())
+	}
+}
+
 func TestAPI_PluginQueryEndpoint(t *testing.T) {
 	api := plugin.NewAPI(plugin.APIOptions{
 		NodeResolver:   newMemoryNodeResolver(),

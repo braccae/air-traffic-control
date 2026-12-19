@@ -22,6 +22,11 @@ type APIOptions struct {
 	Broadcast func(event map[string]any)
 }
 
+// maxJSONBodyBytes caps JSON request bodies read by this package's handlers so
+// an oversized or malicious request cannot exhaust daemon memory. Queued task
+// payloads are declarative steps and stay well below 1 MiB in practice.
+const maxJSONBodyBytes = 1 << 20
+
 // API mounts the five /api/queue* routes with the Express wire contract.
 type API struct {
 	store     *Store
@@ -81,8 +86,17 @@ func (a *API) handleTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	rawBytes, err := io.ReadAll(r.Body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+				"success": false,
+				"error":   "request body too large",
+			})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{
 			"success": false,
 			"error":   "Invalid task payload: title, targetNodeId, targetHostRoute, and non-empty steps required",

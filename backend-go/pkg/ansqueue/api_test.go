@@ -121,6 +121,31 @@ func TestAPIQueueListAndEnqueue(t *testing.T) {
 	}
 }
 
+func TestAPIEnqueueBodySizeLimit(t *testing.T) {
+	api, store, _ := newTestAPI(t, successExec())
+	mux := http.NewServeMux()
+	api.Register(mux)
+
+	payload := `{"title":"` + strings.Repeat("x", maxJSONBodyBytes+1) + `","targetNodeId":"node-a","targetHostRoute":"10.0.0.5","steps":[]}`
+	req := httptest.NewRequest(http.MethodPost, "/api/queue/task", strings.NewReader(payload))
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413: %s", rec.Code, rec.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode 413 body: %v", err)
+	}
+	if body["success"] != false {
+		t.Errorf("success = %v, want false", body["success"])
+	}
+	if tasks := store.Snapshot().Tasks; len(tasks) != 0 {
+		t.Errorf("oversized body must not enqueue a task, got %d", len(tasks))
+	}
+}
+
 func TestAPIEnqueueValidation(t *testing.T) {
 	_, _, srv := newTestAPI(t, successExec())
 
