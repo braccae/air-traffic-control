@@ -10,11 +10,16 @@ test('each catalog setting renders its own page with a stable deep-link URL', ()
   const pages = getDatacenterSettingPages();
   assert.ok(pages.length >= 6);
 
+  // Titles are rendered as HTML text, so compare against their escaped form
+  // (e.g. "Clock & Time Sync" serializes as "Clock &amp; Time Sync").
+  const escapeHtml = (value: string) =>
+    value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
   for (const page of pages) {
     const html = renderToString(React.createElement(DatacenterSettingsView, { page: page.id }));
     assert.ok(html.includes(`data-setting-id="${page.id}"`), `${page.id} page must render`);
     assert.ok(html.includes(`#/datacenter/settings/${page.category}/${page.slug}`), `${page.id} must show its deep link`);
-    assert.ok(html.includes(page.title), `${page.id} must render its title`);
+    assert.ok(html.includes(escapeHtml(page.title)), `${page.id} must render its title`);
   }
 });
 
@@ -112,4 +117,14 @@ test('tailnet mesh topology renders on the Tailscale Mesh page, not the overview
     React.createElement(DatacenterSettingsView, { page: 'ansible-forks' })
   );
   assert.ok(!overviewHtml.includes('data-testid="datacenter-topology"'));
+});
+
+test('system clock setting renders its frame, title and loading shell', () => {
+  const html = renderToString(
+    React.createElement(DatacenterSettingsView, { page: 'system/clock' })
+  );
+  assert.ok(html.includes('data-setting-id="system/clock"'));
+  assert.ok(html.includes('#/datacenter/settings/system/clock'));
+  assert.ok(html.includes('Clock &amp; Time Sync'));
+  assert.ok(html.includes('Loading clock'));
 });

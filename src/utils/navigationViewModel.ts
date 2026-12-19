@@ -355,7 +355,7 @@ export function getDatacenterNavSections(playbooksCount = 4, tasksCount = 0): Da
  *   #/datacenter/settings/automation/ansible-forks -> single setting page
  * ------------------------------------------------------------------ */
 
-export type DatacenterSettingCategoryId = 'playbooks' | 'automation' | 'variables' | 'storage' | 'terminal' | 'connection';
+export type DatacenterSettingCategoryId = 'playbooks' | 'automation' | 'variables' | 'storage' | 'terminal' | 'connection' | 'system';
 
 export type DatacenterSettingPageId =
   | 'playbook-editor'
@@ -370,6 +370,7 @@ export type DatacenterSettingPageId =
   | 'ansible-schedules'
   | 'quick-commands'
   | 'connection/tailscale'
+  | 'system/clock'
   | 'ssh-vault';
 
 export interface DatacenterSettingPage {
@@ -543,6 +544,22 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'hub',
         description: "Auth key for ATC's own Tailscale node and the local host-socket fallback toggle",
         slug: 'tailscale',
+      },
+    ],
+  },
+  {
+    id: 'system',
+    title: 'System & Clock',
+    icon: 'schedule',
+    description: 'Datacenter-wide system defaults',
+    pages: [
+      {
+        id: 'system/clock',
+        category: 'system',
+        title: 'Clock & Time Sync',
+        icon: 'schedule',
+        description: 'Timezone default and the manual clock-change guard',
+        slug: 'clock',
       },
     ],
   },
