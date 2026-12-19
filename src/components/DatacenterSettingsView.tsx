@@ -34,6 +34,7 @@ import { KubernetesView } from './KubernetesView.tsx';
 import { HardwareView } from './HardwareView.tsx';
 import { AlertsView } from './AlertsView.tsx';
 import { UpsView } from './UpsView.tsx';
+import { MetricsView } from './MetricsView.tsx';
 
 interface VaultVariable {
   name: string;
@@ -2169,6 +2170,13 @@ export const DatacenterSettingsView: React.FC<DatacenterSettingsViewProps> = ({
     return (
       <SettingsPageFrame page={meta.id}>
         <UpsView />
+      </SettingsPageFrame>
+    );
+  }
+  if (meta.id === 'system/metrics') {
+    return (
+      <SettingsPageFrame page={meta.id}>
+        <MetricsView />
       </SettingsPageFrame>
     );
   }
