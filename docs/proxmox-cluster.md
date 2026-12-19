@@ -193,3 +193,38 @@ a store error returns `500` with a JSON error body.
   and audit.
 - Proxmox backup job management.
 - Migration target enrichment from task logs when PVE exposes it.
+
+## UI: cross-host cluster overview (increment 3)
+
+`src/components/ProxmoxClustersView.tsx` is the read-only frontend for
+`GET /api/proxmox`. It is reachable from **Datacenter Settings → System & Clock
+→ Proxmox Clusters** (`#/datacenter/settings/system/proxmox`).
+
+- Fetch: one `safeFetchJson('/api/proxmox', { timeoutMs: 15000 })` on mount
+  with a cancelled flag in the effect cleanup, plus a **Refresh** button and a
+  **Retry** action in the error state. Loading, error and empty states are
+  explicit.
+- Summary cards: clusters, hosts, nodes online/total, guests running/total, HA
+  resources, migrations and warnings, all from `summary` (recomputed from the
+  clusters when an older daemon omits it).
+- One card per cluster: endpoint as title, version/release, host chips from
+  `hostnames`, and a quorum badge that only claims **Quorate** or **Quorum
+  lost** when `quorumKnown` is true and otherwise shows **Quorum unknown**.
+- Nodes table: name, online dot, level badge (`ok` / `warning` / `error` /
+  `offline`, unknown text shown as-is), HA state, CPU cores, memory used/total
+  with a clamped bar, and the PVE version.
+- HA resources: id, type, state, active node and an error badge; past 8 rows
+  the list collapses behind a *Show all* toggle.
+- Migrations: running/failed/ok badge, type, vmid/vmName and
+  `source -> target`, kept in API order (newest first).
+- Warnings: one collapsible block per cluster plus a global block.
+- One free-text filter narrows clusters by endpoint, node name or HA resource
+  id.
+
+The parser (`parseProxmoxResponse`) accepts both the `{ success: true, ... }`
+envelope and a bare payload, treats every non-identifying field as optional,
+defaults lists to `[]`, clamps numbers to finite non-negative values and never
+throws on malformed input. The view is read-only: it renders no actions and
+keeps no optimistic state, and it touches no browser API while rendering (all
+DOM access stays in the fetch effect), so it renders under `react-dom/server`
+in the test suite.
