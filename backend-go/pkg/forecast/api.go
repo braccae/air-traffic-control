@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -58,6 +59,7 @@ func (a *API) Register(mux *http.ServeMux) {
 		return
 	}
 	mux.HandleFunc("/api/forecast", a.handleForecast)
+	mux.HandleFunc("/api/forecast/capacity", a.handleCapacity)
 }
 
 // forecastPayload is the Forecast plus the flag that says the fit had too few
@@ -99,60 +101,13 @@ func (a *API) handleForecast(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	to := a.now()
-	if raw := strings.TrimSpace(q.Get("to")); raw != "" {
-		parsed, err := parseTimeParam(raw)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		to = parsed
-	}
-	from := to.Add(-defaultWindow)
-	if raw := strings.TrimSpace(q.Get("from")); raw != "" {
-		parsed, err := parseTimeParam(raw)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		from = parsed
-	}
-	if !to.After(from) {
-		writeError(w, http.StatusBadRequest, "to must be after from")
+	window, err := a.parseWindowQuery(q)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-
-	var step time.Duration
-	if raw := strings.TrimSpace(q.Get("step")); raw != "" {
-		parsed, err := time.ParseDuration(raw)
-		if err != nil || parsed <= 0 {
-			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid step %q: want a positive Go duration such as 30s or 5m", raw))
-			return
-		}
-		step = parsed
-	} else {
-		step = defaultStep(to.Sub(from))
-	}
-	// The store works in whole seconds; normalize here so the response
-	// describes exactly what was queried.
-	stepSeconds := int64(step / time.Second)
-	if stepSeconds < 1 {
-		stepSeconds = 1
-	}
-	step = time.Duration(stepSeconds) * time.Second
-
-	horizon := defaultHorizon
-	if raw := strings.TrimSpace(q.Get("horizon")); raw != "" {
-		parsed, err := time.ParseDuration(raw)
-		if err != nil || parsed <= 0 {
-			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid horizon %q: want a positive Go duration such as 24h", raw))
-			return
-		}
-		horizon = parsed
-		if horizon > maxHorizon {
-			horizon = maxHorizon
-		}
-	}
+	from, to := window.from, window.to
+	step, stepSeconds, horizon := window.step, window.stepSeconds, window.horizon
 
 	var threshold *float64
 	if raw := strings.TrimSpace(q.Get("threshold")); raw != "" {
@@ -204,6 +159,78 @@ func (a *API) handleForecast(w http.ResponseWriter, r *http.Request) {
 		Forecast:  forecastPayload{Forecast: fc, InsufficientData: insufficient},
 		Buckets:   len(buckets),
 	})
+}
+
+// windowQuery is the parsed [from, to) window, bucket step and projection
+// horizon shared by the forecast endpoints.
+type windowQuery struct {
+	from        time.Time
+	to          time.Time
+	step        time.Duration
+	stepSeconds int64
+	horizon     time.Duration
+}
+
+// parseWindowQuery validates and defaults the from/to/step/horizon parameters
+// with the same rules and messages for every forecast endpoint.
+func (a *API) parseWindowQuery(q url.Values) (windowQuery, error) {
+	to := a.now()
+	if raw := strings.TrimSpace(q.Get("to")); raw != "" {
+		parsed, err := parseTimeParam(raw)
+		if err != nil {
+			return windowQuery{}, err
+		}
+		to = parsed
+	}
+	from := to.Add(-defaultWindow)
+	if raw := strings.TrimSpace(q.Get("from")); raw != "" {
+		parsed, err := parseTimeParam(raw)
+		if err != nil {
+			return windowQuery{}, err
+		}
+		from = parsed
+	}
+	if !to.After(from) {
+		return windowQuery{}, fmt.Errorf("to must be after from")
+	}
+
+	var step time.Duration
+	if raw := strings.TrimSpace(q.Get("step")); raw != "" {
+		parsed, err := time.ParseDuration(raw)
+		if err != nil || parsed <= 0 {
+			return windowQuery{}, fmt.Errorf("invalid step %q: want a positive Go duration such as 30s or 5m", raw)
+		}
+		step = parsed
+	} else {
+		step = defaultStep(to.Sub(from))
+	}
+	// The store works in whole seconds; normalize here so the response
+	// describes exactly what was queried.
+	stepSeconds := int64(step / time.Second)
+	if stepSeconds < 1 {
+		stepSeconds = 1
+	}
+	step = time.Duration(stepSeconds) * time.Second
+
+	horizon := defaultHorizon
+	if raw := strings.TrimSpace(q.Get("horizon")); raw != "" {
+		parsed, err := time.ParseDuration(raw)
+		if err != nil || parsed <= 0 {
+			return windowQuery{}, fmt.Errorf("invalid horizon %q: want a positive Go duration such as 24h", raw)
+		}
+		horizon = parsed
+		if horizon > maxHorizon {
+			horizon = maxHorizon
+		}
+	}
+
+	return windowQuery{
+		from:        from,
+		to:          to,
+		step:        step,
+		stepSeconds: stepSeconds,
+		horizon:     horizon,
+	}, nil
 }
 
 // requireGET rejects every method but GET with 405 and an Allow header.
