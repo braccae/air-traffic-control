@@ -2,6 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
 import { NetworkSharesView } from './NetworkSharesView.tsx';
 import type { NodeItem } from '../types/index.ts';
 
@@ -167,4 +170,76 @@ test('rendering is deterministic for identical props', () => {
   for (const scope of ['all', 'smb', 'nfs'] as const) {
     assert.strictEqual(render({ node, scope }), render({ node, scope }), `scope ${scope} must render identically`);
   }
+});
+
+// --- Hook-order regression --------------------------------------------------
+//
+// There is no jsdom or client renderer in this repo, so a null->node re-render
+// cannot be exercised directly. Instead this reads the component source and
+// enforces the invariant that made that re-render throw: within each component,
+// every hook call must run before any return, i.e. no hook is reached only on
+// some renders.
+
+const here = dirname(fileURLToPath(import.meta.url));
+const source = readFileSync(join(here, 'NetworkSharesView.tsx'), 'utf8');
+
+/** Brace-matches the block body of `const <name> ... => { ... }`. */
+function componentBody(name: string): string {
+  const start = source.indexOf(`const ${name}`);
+  assert.notStrictEqual(start, -1, `${name} must be declared`);
+  const arrow = source.indexOf('=>', start);
+  assert.notStrictEqual(arrow, -1, `${name} must be an arrow function`);
+  const open = source.indexOf('{', arrow);
+  assert.notStrictEqual(open, -1, `${name} must have a block body`);
+
+  let depth = 0;
+  for (let i = open; i < source.length; i += 1) {
+    if (source[i] === '{') depth += 1;
+    else if (source[i] === '}') {
+      depth -= 1;
+      if (depth === 0) return source.slice(open + 1, i);
+    }
+  }
+  assert.fail(`unterminated body for ${name}`);
+}
+
+/** Asserts no hook runs after a return in the component's own flow (not a nested callback). */
+function assertHooksBeforeReturns(name: string): string {
+  const body = componentBody(name);
+  const isWord = (ch: string | undefined) => !!ch && /[\w$]/.test(ch);
+  let depth = 0;
+  let firstOwnReturn = -1;
+  const hooks: number[] = [];
+
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i];
+    if (ch === '{') depth += 1;
+    else if (ch === '}') depth -= 1;
+    else if (
+      depth <= 1 &&
+      firstOwnReturn === -1 &&
+      body.startsWith('return', i) &&
+      !isWord(body[i - 1]) &&
+      !isWord(body[i + 6])
+    ) {
+      firstOwnReturn = i;
+    } else if (body.startsWith('use', i) && /[A-Z]/.test(body[i + 3] ?? '') && !isWord(body[i - 1])) {
+      hooks.push(i);
+    }
+  }
+
+  for (const at of hooks) {
+    assert.ok(
+      firstOwnReturn === -1 || at < firstOwnReturn,
+      `${name}: hook at offset ${at} runs after a return at offset ${firstOwnReturn}`
+    );
+  }
+  return body;
+}
+
+test('hooks run unconditionally in NetworkSharesView and its content component', () => {
+  assertHooksBeforeReturns('NetworkSharesView');
+
+  const content = assertHooksBeforeReturns('NetworkSharesContent');
+  assert.ok(/\buse[A-Z]/.test(content), 'NetworkSharesContent must own the node-dependent hooks');
 });
