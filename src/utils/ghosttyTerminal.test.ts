@@ -153,4 +153,214 @@ describe('libghostty (ghostty-web) terminal formatting and input state', () => {
       nodeId: 'node-dev-pc',
     });
   });
+
+  it('falls back to core/default auth in banner and prompt when node fields are absent', () => {
+    const bareNode = { ...sampleNode, sshUser: undefined, authMethod: undefined } as NodeItem;
+    const banner = formatGhosttyBanner(bareNode);
+    assert.ok(banner.includes('core@ping.leo-banjo.ts.net'));
+    assert.ok(banner.includes('ssh-ed25519 (/run/user/1000/ssh-agent.socket)'));
+    assert.ok(formatGhosttyPrompt(bareNode).includes('core@ping'));
+  });
+});
+
+describe('formatCommandOutputForGhostty', () => {
+  it('returns an empty string for empty output', () => {
+    assert.equal(formatCommandOutputForGhostty(''), '');
+  });
+
+  it('does not double a trailing newline and appends one when missing', () => {
+    // LF-only input ending in a newline normalizes to a single CRLF terminator.
+    assert.equal(formatCommandOutputForGhostty('done\n'), 'done\r\n');
+    // Already-CRLF-terminated output is left as-is.
+    assert.equal(formatCommandOutputForGhostty('a\r\nb\r\n'), 'a\r\nb\r\n');
+    // Output without a terminator gains one.
+    assert.equal(formatCommandOutputForGhostty('a\r\nb'), 'a\r\nb\r\n');
+    assert.equal(formatCommandOutputForGhostty('no newline'), 'no newline\r\n');
+  });
+});
+
+describe('applyTerminalInputKey', () => {
+  const makeState = (overrides: Partial<{ buffer: string; history: string[]; historyIndex: number }> = {}) => ({
+    buffer: '',
+    history: [] as string[],
+    historyIndex: -1,
+    ...overrides,
+  });
+
+  it('Ctrl+C clears the buffer, resets history, echoes ^C and submits an empty command', () => {
+    const state = makeState({ buffer: 'rm -rf /', history: ['ls'], historyIndex: 0 });
+    const step = applyTerminalInputKey(state, '\x03');
+    assert.deepEqual(step.nextState, { buffer: '', history: ['ls'], historyIndex: -1 });
+    assert.equal(step.echo, '^C\r\n');
+    assert.equal(step.submitCommand, '');
+    assert.equal(step.clearScreen, undefined);
+  });
+
+  it('Ctrl+L clears the buffer and requests a screen clear without echoing', () => {
+    const state = makeState({ buffer: 'partial', history: ['ls'], historyIndex: 0 });
+    const step = applyTerminalInputKey(state, '\x0c');
+    assert.deepEqual(step.nextState, { buffer: '', history: ['ls'], historyIndex: -1 });
+    assert.equal(step.clearScreen, true);
+    assert.equal(step.echo, undefined);
+    assert.equal(step.submitCommand, undefined);
+  });
+
+  it('Enter submits trimmed text and appends it to history', () => {
+    const state = makeState({ buffer: '  uname -a  ', history: ['ls'], historyIndex: 0 });
+    const step = applyTerminalInputKey(state, '\n');
+    assert.equal(step.submitCommand, 'uname -a');
+    assert.equal(step.echo, '\r\n');
+    assert.deepEqual(step.nextState, { buffer: '', history: ['ls', 'uname -a'], historyIndex: -1 });
+  });
+
+  it('Enter on an empty or whitespace-only buffer does not append to history', () => {
+    const empty = applyTerminalInputKey(makeState({ history: ['ls'] }), '\r');
+    assert.equal(empty.submitCommand, '');
+    assert.deepEqual(empty.nextState.history, ['ls']);
+
+    const whitespace = applyTerminalInputKey(makeState({ buffer: '   ', history: ['ls'], historyIndex: 0 }), '\r');
+    assert.equal(whitespace.submitCommand, '');
+    assert.deepEqual(whitespace.nextState, { buffer: '', history: ['ls'], historyIndex: -1 });
+  });
+
+  it('Backspace on an empty buffer is a no-op and BS (\\b) deletes like DEL', () => {
+    const empty = makeState();
+    assert.equal(applyTerminalInputKey(empty, '\x7f').nextState, empty);
+
+    const step = applyTerminalInputKey(makeState({ buffer: 'ab' }), '\b');
+    assert.equal(step.nextState.buffer, 'a');
+    assert.equal(step.echo, '\b \b');
+  });
+
+  it('Up arrow is a no-op with empty history and otherwise recalls entries back to the oldest', () => {
+    const empty = makeState();
+    assert.equal(applyTerminalInputKey(empty, '\x1b[A').nextState, empty);
+
+    const state = makeState({ buffer: 'ab', history: ['first', 'second'], historyIndex: -1 });
+    const recallLast = applyTerminalInputKey(state, '\x1b[A');
+    assert.deepEqual(recallLast.nextState, { buffer: 'second', history: ['first', 'second'], historyIndex: 1 });
+    // Erases the two-character buffer before printing the recalled line.
+    assert.equal(recallLast.echo, '\b \b'.repeat(2) + 'second');
+
+    const recallFirst = applyTerminalInputKey(recallLast.nextState, '\x1b[A');
+    assert.equal(recallFirst.nextState.buffer, 'first');
+    assert.equal(recallFirst.nextState.historyIndex, 0);
+
+    // Clamps at the oldest entry instead of going negative.
+    const clamped = applyTerminalInputKey(recallFirst.nextState, '\x1b[A');
+    assert.equal(clamped.nextState.historyIndex, 0);
+    assert.equal(clamped.nextState.buffer, 'first');
+  });
+
+  it('Up arrow falls back to an empty buffer for an empty recalled entry', () => {
+    const step = applyTerminalInputKey(makeState({ history: [''] }), '\x1b[A');
+    assert.equal(step.nextState.buffer, '');
+    assert.equal(step.nextState.historyIndex, 0);
+    assert.equal(step.echo, '');
+  });
+
+  it('Down arrow is a no-op at the live prompt and walks forward through history', () => {
+    const live = makeState({ history: ['first', 'second'], historyIndex: -1 });
+    assert.equal(applyTerminalInputKey(live, '\x1b[B').nextState, live);
+
+    const fromFirst = applyTerminalInputKey(
+      makeState({ buffer: 'first', history: ['first', 'second'], historyIndex: 0 }),
+      '\x1b[B'
+    );
+    assert.deepEqual(fromFirst.nextState, { buffer: 'second', history: ['first', 'second'], historyIndex: 1 });
+    assert.equal(fromFirst.echo, '\b \b'.repeat('first'.length) + 'second');
+
+    // From the newest entry, Down clears the buffer and returns to the live prompt.
+    const clear = applyTerminalInputKey(fromFirst.nextState, '\x1b[B');
+    assert.deepEqual(clear.nextState, { buffer: '', history: ['first', 'second'], historyIndex: -1 });
+    assert.equal(clear.echo, '\b \b'.repeat('second'.length));
+  });
+
+  it('Down arrow falls back to an empty buffer for an empty next entry', () => {
+    const step = applyTerminalInputKey(makeState({ buffer: 'a', history: ['a', ''], historyIndex: 0 }), '\x1b[B');
+    assert.equal(step.nextState.buffer, '');
+    assert.equal(step.nextState.historyIndex, 1);
+    assert.equal(step.echo, '\b \b');
+  });
+
+  it('ignores escape sequences other than Up and Down', () => {
+    const state = makeState({ buffer: 'x' });
+    assert.equal(applyTerminalInputKey(state, '\x1b[C').nextState, state);
+    assert.equal(applyTerminalInputKey(state, '\x1b[1;5A').nextState, state);
+    assert.equal(applyTerminalInputKey(state, '\x1b').nextState, state);
+  });
+
+  it('appends printable and pasted text, turning embedded newlines into spaces', () => {
+    const typed = applyTerminalInputKey(makeState({ buffer: 'ec' }), 'ho hi');
+    assert.equal(typed.nextState.buffer, 'echo hi');
+    assert.equal(typed.echo, 'ho hi');
+
+    const pasted = applyTerminalInputKey(makeState(), 'line1\r\nline2\n\nline3');
+    assert.equal(pasted.nextState.buffer, 'line1 line2 line3');
+    assert.equal(pasted.echo, 'line1 line2 line3');
+  });
+});
+
+describe('Ghostty theme constants', () => {
+  const themeFields = [
+    'background',
+    'foreground',
+    'cursor',
+    'cursorAccent',
+    'selectionBackground',
+    'selectionForeground',
+    'black',
+    'red',
+    'green',
+    'yellow',
+    'blue',
+    'magenta',
+    'cyan',
+    'white',
+    'brightBlack',
+    'brightRed',
+    'brightGreen',
+    'brightYellow',
+    'brightBlue',
+    'brightMagenta',
+    'brightCyan',
+    'brightWhite',
+  ] as const;
+
+  it('defines every required and optional color on both themes', () => {
+    for (const theme of [CATPPUCCIN_MACCHIATO_GHOSTTY, CATPPUCCIN_LATTE_GHOSTTY]) {
+      for (const field of themeFields) {
+        assert.match(theme[field] ?? '', /^#[0-9a-f]{6}$/, `${field} should be a hex color`);
+      }
+    }
+    assert.notDeepEqual(CATPPUCCIN_MACCHIATO_GHOSTTY, CATPPUCCIN_LATTE_GHOSTTY);
+  });
+
+  it('falls back to the macchiato theme for null or unknown names', () => {
+    assert.equal(getGhosttyTheme(null), CATPPUCCIN_MACCHIATO_GHOSTTY);
+    assert.equal(getGhosttyTheme('frappe'), CATPPUCCIN_MACCHIATO_GHOSTTY);
+    assert.equal(getGhosttyTheme('latte'), CATPPUCCIN_LATTE_GHOSTTY);
+  });
+});
+
+describe('evaluateTerminalWSMessage edge frames', () => {
+  it('ignores null, undefined and unknown-type frames for the active session', () => {
+    assert.deepEqual(evaluateTerminalWSMessage(null, 'sess-1', true), { matchedSession: false, ptyActive: true });
+    assert.deepEqual(evaluateTerminalWSMessage(undefined, 'sess-1', false), {
+      matchedSession: false,
+      ptyActive: false,
+    });
+    assert.deepEqual(evaluateTerminalWSMessage({ type: 'terminal_resize', sessionId: 'sess-1' }, 'sess-1', true), {
+      matchedSession: false,
+      ptyActive: true,
+    });
+  });
+
+  it('treats non-string terminal data as empty output', () => {
+    const result = evaluateTerminalWSMessage({ type: 'terminal_data', sessionId: 'sess-1' }, 'sess-1', false);
+    assert.equal(result.matchedSession, true);
+    assert.equal(result.ptyActive, true);
+    assert.equal(result.writeData, '');
+    assert.equal(result.reprompt, false);
+  });
 });
