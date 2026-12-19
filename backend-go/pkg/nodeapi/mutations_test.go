@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -18,8 +19,18 @@ import (
 	"air-traffic-control/backend/pkg/ansqueue"
 	"air-traffic-control/backend/pkg/hostcache"
 	"air-traffic-control/backend/pkg/nodeapi"
+	"air-traffic-control/backend/pkg/plugin"
 	_ "air-traffic-control/backend/plugins/all"
 )
+
+// offlineDialer refuses every connection. Mutation tests pin the tailscale
+// connection plugin to it so a staged tailnet task can never start a real
+// tsnet node or dial the control plane.
+type offlineDialer struct{}
+
+func (offlineDialer) Dial(context.Context, string, string) (net.Conn, error) {
+	return nil, errors.New("nodeapi test: network access disabled")
+}
 
 type mutationStubRunner struct {
 	mu       sync.Mutex
@@ -68,6 +79,23 @@ func setupMutationTestHarness(t *testing.T) *testHarness {
 	qStore := ansqueue.New(store.SQLDB())
 
 	runner := &mutationStubRunner{}
+
+	// The firewall mutation stages an Ansible task for the tailnet address and
+	// then asks the queue to execute it. The queue bridges tailnet targets
+	// through the connection/tailscale plugin, which would otherwise bring up a
+	// real tsnet node and dial the control plane from a unit test. Pin the
+	// plugin to an offline dialer: the route still stages and executes, but
+	// nothing leaves the process.
+	p, ok := plugin.Get("connection/tailscale")
+	if !ok {
+		t.Fatalf("connection/tailscale plugin is not registered; mutation test cannot be made hermetic")
+	}
+	setter, ok := p.(interface{ SetDialer(plugin.Dialer) })
+	if !ok {
+		t.Fatalf("connection/tailscale plugin does not expose SetDialer; mutation test cannot be made hermetic")
+	}
+	setter.SetDialer(offlineDialer{})
+	t.Cleanup(func() { setter.SetDialer(nil) })
 
 	events := &[]map[string]any{}
 	var eventsMu sync.Mutex
