@@ -374,6 +374,7 @@ export type DatacenterSettingPageId =
   | 'ingress'
   | 'topology'
   | 'kubernetes'
+  | 'proxmox'
   | 'hardware'
   | 'alerts'
   | 'system/clock'
@@ -610,6 +611,14 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'hub',
         description: 'Read-only cluster nodes, workloads and versions aggregated from cached host sections',
         slug: 'kubernetes',
+      },
+      {
+        id: 'proxmox',
+        category: 'system',
+        title: 'Proxmox Clusters',
+        icon: 'hub',
+        description: 'Read-only cross-host Proxmox overview: quorum, nodes, HA resources and migrations',
+        slug: 'proxmox',
       },
       {
         id: 'hardware',
