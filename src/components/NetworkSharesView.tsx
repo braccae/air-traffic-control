@@ -23,6 +23,15 @@ export const NetworkSharesView: React.FC<NetworkSharesViewProps> = ({ node, scop
       </div>
     );
   }
+  return <NetworkSharesContent node={node} scope={scope} />;
+};
+
+interface NetworkSharesContentProps {
+  node: NodeItem;
+  scope: ShareScope;
+}
+
+const NetworkSharesContent: React.FC<NetworkSharesContentProps> = ({ node, scope }) => {
   const [loading, setLoading] = useState(false);
   const [shares, setShares] = useState<Array<{
     id: string;
@@ -44,6 +53,7 @@ export const NetworkSharesView: React.FC<NetworkSharesViewProps> = ({ node, scop
     permissions?: string;
   } | null>(null);
   const [showUserModal, setShowUserModal] = useState(false);
+  const [reloading, setReloading] = useState(false);
 
   const fetchShares = (refresh = false) => {
     setLoading(true);
@@ -169,7 +179,6 @@ export const NetworkSharesView: React.FC<NetworkSharesViewProps> = ({ node, scop
     fetchShares(false);
   }, [node.id, node.shortName, scope]);
 
-  const [reloading, setReloading] = useState(false);
   const handleReloadShares = async () => {
     setReloading(true);
     try {
