@@ -129,20 +129,34 @@ type RunnerResolver interface {
 // DefaultRunnerResolver resolves a Runner using registered connection plugins
 type DefaultRunnerResolver struct{}
 
+// connectionPluginIDForRoute maps a host route to the connection plugin that
+// serves it: loopback routes (including an empty route, which means the local
+// controller) stay local, Tailscale mesh addresses go through tsnet, and every
+// other address uses plain SSH.
+func connectionPluginIDForRoute(route string) string {
+	route = strings.TrimSpace(route)
+	switch route {
+	case "", "127.0.0.1", "localhost", "::1":
+		return "connection/local"
+	}
+	if strings.Contains(route, ".ts.net") || strings.HasPrefix(route, "100.") {
+		return "connection/tailscale"
+	}
+	return "connection/ssh"
+}
+
+// connectionPluginID returns the explicitly configured connection plugin, or
+// the one implied by the host route when no override is set.
+func connectionPluginID(facts HostFacts) string {
+	if facts.ActiveConnection != "" {
+		return facts.ActiveConnection
+	}
+	return connectionPluginIDForRoute(facts.HostRoute)
+}
+
 // ResolveRunner determines the appropriate connection plugin and returns a Runner
 func (d *DefaultRunnerResolver) ResolveRunner(ctx context.Context, facts HostFacts) (Runner, error) {
-	connPluginID := facts.ActiveConnection
-	if connPluginID == "" {
-		// Auto-detect based on route
-		route := strings.TrimSpace(facts.HostRoute)
-		if route == "127.0.0.1" || route == "localhost" || route == "" {
-			connPluginID = "connection/local"
-		} else if strings.Contains(route, ".ts.net") || strings.HasPrefix(route, "100.") {
-			connPluginID = "connection/tailscale"
-		} else {
-			connPluginID = "connection/ssh"
-		}
-	}
+	connPluginID := connectionPluginID(facts)
 
 	p, ok := Get(connPluginID)
 	if !ok {
