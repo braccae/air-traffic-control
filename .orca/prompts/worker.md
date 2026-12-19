@@ -47,8 +47,8 @@ Run from the **worktree root**. Format only the Go files this task changes. `git
 ```bash
 files=$(git diff --name-only --diff-filter=ACM origin/main -- '*.go')
 if [ -n "$files" ]; then
-  gofmt -w $files
-  gofmt -l $files   # must print nothing
+  printf '%s\n' "$files" | xargs gofmt -w
+  printf '%s\n' "$files" | xargs gofmt -l   # must print nothing
 fi
 ```
 
