@@ -27,6 +27,7 @@ import { DatacenterTailscalePage } from './DatacenterTailscalePage.tsx';
 import { DatacenterClockPage } from './DatacenterClockPage.tsx';
 import { DatacenterAuthPage } from './DatacenterAuthPage.tsx';
 import { AssistantProviderSettings } from './AssistantProviderSettings.tsx';
+import { IpamView } from './IpamView.tsx';
 
 interface VaultVariable {
   name: string;
@@ -2169,6 +2170,13 @@ export const DatacenterSettingsView: React.FC<DatacenterSettingsViewProps> = ({
     return (
       <SettingsPageFrame page={meta.id}>
         <AssistantProviderSettings />
+      </SettingsPageFrame>
+    );
+  }
+  if (meta.id === 'ipam') {
+    return (
+      <SettingsPageFrame page={meta.id}>
+        <IpamView />
       </SettingsPageFrame>
     );
   }

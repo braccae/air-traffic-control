@@ -1,0 +1,563 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { safeFetchJson } from '../utils/apiDefensive.ts';
+
+/**
+ * IP address map (IPAM) as returned by `GET /api/ipam`.
+ *
+ * The daemon aggregates addresses from state it already cached (hosts,
+ * interfaces/VM sections, container lists) and flags conflicts. Every field is
+ * optional on the wire except the IP, because an older daemon may not send
+ * newer fields yet; {@link parseIpamResponse} normalizes them.
+ */
+export interface IpamAddress {
+  ip: string;
+  mac?: string;
+  nodeId: string;
+  nodeName: string;
+  datacenter?: string;
+  source: string;
+  interface?: string;
+  owner?: string;
+}
+
+export interface IpamConflict {
+  kind: string;
+  value: string;
+  owners: string[];
+  addresses: IpamAddress[];
+}
+
+export interface IpamSkippedCount {
+  reason: string;
+  count: number;
+}
+
+export interface IpamSummary {
+  total: number;
+  bySource: Record<string, number>;
+  conflictCount: number;
+  skipped: number;
+  skippedByReason: IpamSkippedCount[];
+}
+
+export interface IpamMapData {
+  addresses: IpamAddress[];
+  conflicts: IpamConflict[];
+  summary: IpamSummary;
+}
+
+export const EMPTY_IPAM_SUMMARY: IpamSummary = {
+  total: 0,
+  bySource: {},
+  conflictCount: 0,
+  skipped: 0,
+  skippedByReason: [],
+};
+
+export const EMPTY_IPAM_DATA: IpamMapData = {
+  addresses: [],
+  conflicts: [],
+  summary: EMPTY_IPAM_SUMMARY,
+};
+
+function asRecord(raw: unknown): Record<string, unknown> {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  return {};
+}
+
+function toText(value: unknown): string {
+  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return '';
+}
+
+function toNumber(value: unknown): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) {
+    return Number(value);
+  }
+  return 0;
+}
+
+/** Identifier text: only real strings count, numbers are not coerced. */
+function toLabel(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+/** Tolerant parser for one address row. Rows without an IP are dropped. */
+export function parseIpamAddress(raw: unknown): IpamAddress | null {
+  const obj = asRecord(raw);
+  const ip = toText(obj.ip);
+  if (!ip) return null;
+  return {
+    ip,
+    mac: toText(obj.mac) || undefined,
+    nodeId: toText(obj.nodeId),
+    nodeName: toText(obj.nodeName),
+    datacenter: toText(obj.datacenter) || undefined,
+    source: toLabel(obj.source) || 'unknown',
+    interface: toText(obj.interface) || undefined,
+    owner: toText(obj.owner) || undefined,
+  };
+}
+
+/** Tolerant parser for one conflict group. Groups without a value are dropped. */
+export function parseIpamConflict(raw: unknown): IpamConflict | null {
+  const obj = asRecord(raw);
+  const value = toText(obj.value);
+  if (!value) return null;
+  const owners = Array.isArray(obj.owners) ? obj.owners.map(toText).filter(Boolean) : [];
+  const addresses = Array.isArray(obj.addresses)
+    ? obj.addresses.map(parseIpamAddress).filter((a): a is IpamAddress => a !== null)
+    : [];
+  return {
+    kind: toLabel(obj.kind) || 'ip',
+    value,
+    owners,
+    addresses,
+  };
+}
+
+/**
+ * Tolerant normalizer for the `/api/ipam` payload. Never throws: a daemon that
+ * is down, returns HTML or omits fields all collapse to an empty map.
+ */
+export function parseIpamResponse(raw: unknown): IpamMapData {
+  const obj = asRecord(raw);
+
+  const addresses = Array.isArray(obj.addresses)
+    ? obj.addresses.map(parseIpamAddress).filter((a): a is IpamAddress => a !== null)
+    : [];
+  const conflicts = Array.isArray(obj.conflicts)
+    ? obj.conflicts.map(parseIpamConflict).filter((c): c is IpamConflict => c !== null)
+    : [];
+
+  const summaryRaw = asRecord(obj.summary);
+  const bySource: Record<string, number> = {};
+  for (const [key, value] of Object.entries(asRecord(summaryRaw.bySource))) {
+    const count = toNumber(value);
+    if (key && count > 0) bySource[key] = count;
+  }
+  const skippedByReason = Array.isArray(summaryRaw.skippedByReason)
+    ? summaryRaw.skippedByReason
+        .map(entry => {
+          const e = asRecord(entry);
+          return { reason: toText(e.reason), count: toNumber(e.count) };
+        })
+        .filter(entry => entry.reason && entry.count > 0)
+    : [];
+
+  return {
+    addresses,
+    conflicts,
+    summary: {
+      total: toNumber(summaryRaw.total) || addresses.length,
+      bySource,
+      conflictCount: toNumber(summaryRaw.conflictCount) || conflicts.length,
+      skipped: toNumber(summaryRaw.skipped),
+      skippedByReason,
+    },
+  };
+}
+
+/** Stable identity for an address row, shared by filters and conflict lookup. */
+export function addressKey(address: IpamAddress): string {
+  return [
+    address.ip,
+    address.source,
+    address.owner || '',
+    address.interface || '',
+    address.nodeId,
+  ].join('|');
+}
+
+/** Keys of every address that participates in a conflict group. */
+export function conflictedAddressKeys(conflicts: IpamConflict[]): Set<string> {
+  const keys = new Set<string>();
+  for (const conflict of conflicts) {
+    for (const address of conflict.addresses) {
+      keys.add(addressKey(address));
+    }
+  }
+  return keys;
+}
+
+export interface IpamFilters {
+  query?: string;
+  /** Exact source match; empty or `all` keeps every source. */
+  source?: string;
+  /** Exact datacenter match; empty or `all` keeps every datacenter. */
+  datacenter?: string;
+  conflictsOnly?: boolean;
+}
+
+/** Pure filter used by the table. Exported so it is testable without a DOM. */
+export function filterIpamAddresses(
+  addresses: IpamAddress[],
+  filters: IpamFilters = {},
+  conflicts: IpamConflict[] = [],
+): IpamAddress[] {
+  const query = (filters.query || '').trim().toLowerCase();
+  const source = filters.source && filters.source !== 'all' ? filters.source : '';
+  const datacenter = filters.datacenter && filters.datacenter !== 'all' ? filters.datacenter : '';
+  const conflicted = filters.conflictsOnly ? conflictedAddressKeys(conflicts) : null;
+
+  return addresses.filter(address => {
+    if (source && address.source !== source) return false;
+    if (datacenter && (address.datacenter || '') !== datacenter) return false;
+    if (conflicted && !conflicted.has(addressKey(address))) return false;
+    if (!query) return true;
+    return [
+      address.ip,
+      address.mac,
+      address.nodeName,
+      address.nodeId,
+      address.source,
+      address.interface,
+      address.owner,
+      address.datacenter,
+    ].some(value => (value || '').toLowerCase().includes(query));
+  });
+}
+
+/** Sorted distinct sources present in the map. */
+export function listIpamSources(addresses: IpamAddress[]): string[] {
+  return Array.from(new Set(addresses.map(a => a.source).filter(Boolean))).sort();
+}
+
+/** Sorted distinct datacenters present in the map. */
+export function listIpamDatacenters(addresses: IpamAddress[]): string[] {
+  return Array.from(new Set(addresses.map(a => a.datacenter || '').filter(Boolean))).sort();
+}
+
+/** Human label for a source id (`tailscale` -> `Tailscale`). */
+export function formatIpamSource(source: string): string {
+  if (!source) return 'Unknown';
+  return source.charAt(0).toUpperCase() + source.slice(1);
+}
+
+const SOURCE_TONES: Record<string, string> = {
+  host: 'bg-[#182030] text-[#b0c9ff] border-[#b0c9ff]/30',
+  tailscale: 'bg-[#291e3b] text-[#d9b9ff] border-[#d9b9ff]/30',
+  interface: 'bg-[#1b2a38] text-[#8cd6cb] border-[#8cd6cb]/30',
+  vm: 'bg-[#2d281b] text-[#ffd580] border-[#ffd580]/30',
+  container: 'bg-[#21262d] text-[#8d909b] border-[#30363d]',
+};
+
+/** Badge tone for a source; unknown sources fall back to the neutral chip. */
+export function sourceTone(source: string): string {
+  return SOURCE_TONES[source] || SOURCE_TONES.container;
+}
+
+const cellDash = <span className="text-[#575a68]">—</span>;
+
+const filterInputClass =
+  'bg-[#0a0d1f] border border-[#26293c] rounded px-2 py-1.5 text-[#dfe1fa] text-[11px] font-mono placeholder-[#575a68] focus:border-[#b0c9ff] outline-none';
+
+/**
+ * Presentational address map. Takes already-parsed data plus the loading/error
+ * flags so it renders (and is asserted) without a DOM, fetch or effects.
+ */
+export const IpamAddressMap: React.FC<{
+  data: IpamMapData;
+  loading?: boolean;
+  error?: string;
+}> = ({ data, loading = false, error = '' }) => {
+  const [query, setQuery] = useState('');
+  const [source, setSource] = useState('all');
+  const [datacenter, setDatacenter] = useState('all');
+  const [conflictsOnly, setConflictsOnly] = useState(false);
+
+  const sources = useMemo(() => listIpamSources(data.addresses), [data.addresses]);
+  const datacenters = useMemo(() => listIpamDatacenters(data.addresses), [data.addresses]);
+  const conflicted = useMemo(() => conflictedAddressKeys(data.conflicts), [data.conflicts]);
+  const visible = useMemo(
+    () => filterIpamAddresses(data.addresses, { query, source, datacenter, conflictsOnly }, data.conflicts),
+    [data.addresses, data.conflicts, query, source, datacenter, conflictsOnly],
+  );
+
+  return (
+    <div className="flex flex-col gap-4 w-full" data-testid="ipam-view">
+      {/* Aggregate stats */}
+      <div className="rounded-lg bg-[#121528] border border-[#26293c] p-4 shadow-md flex flex-col gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <span className="material-symbols-outlined text-[18px] text-[#8cd6cb]">lan</span>
+            <h2 className="text-xs font-mono font-bold text-[#dfe1fa] uppercase tracking-wider">Address Inventory</h2>
+            <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase tracking-wider bg-[#1b2a38] text-[#8cd6cb] border border-[#8cd6cb]/30">
+              Read-only
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <div className="px-3 py-1.5 rounded-md bg-[#171a2d] border border-[#26293c] flex items-center gap-2 text-xs font-mono">
+              <span className="text-[#8d909b]">ADDRESSES:</span>
+              <span className="font-bold text-[#8cd6cb]">{data.summary.total}</span>
+            </div>
+            <div
+              className={`px-3 py-1.5 rounded-md border flex items-center gap-2 text-xs font-mono ${
+                data.summary.conflictCount > 0
+                  ? 'bg-[#311c1c] border-[#ffb4ab]/40 text-[#ffb4ab]'
+                  : 'bg-[#171a2d] border-[#26293c] text-[#8d909b]'
+              }`}
+            >
+              <span>CONFLICTS:</span>
+              <span className="font-bold">{data.summary.conflictCount}</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-[#26293c]/60">
+          {[
+            { label: 'Hosts', value: data.summary.bySource.host || 0, color: 'text-[#b0c9ff]' },
+            { label: 'Tailscale', value: data.summary.bySource.tailscale || 0, color: 'text-[#d9b9ff]' },
+            { label: 'Interfaces', value: data.summary.bySource.interface || 0, color: 'text-[#8cd6cb]' },
+            { label: 'Skipped', value: data.summary.skipped, color: 'text-[#ffd580]' },
+          ].map(stat => (
+            <div
+              key={stat.label}
+              className="bg-[#171a2d] px-3 py-2 rounded border border-[#26293c] flex items-center justify-between"
+            >
+              <span className="text-[11px] font-mono text-[#8d909b]">{stat.label}</span>
+              <span className={`text-sm font-mono font-bold ${stat.color}`}>{stat.value}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Conflicts */}
+      {data.conflicts.length > 0 && (
+        <div
+          className="rounded-lg bg-[#121528] border border-[#ffb4ab]/30 p-4 shadow-md flex flex-col gap-2"
+          data-testid="ipam-conflicts"
+        >
+          <div className="flex items-center gap-2">
+            <span className="material-symbols-outlined text-[18px] text-[#ffb4ab]">warning</span>
+            <h2 className="text-xs font-mono font-bold text-[#dfe1fa] uppercase tracking-wider">
+              Conflicts ({data.conflicts.length})
+            </h2>
+            <span className="text-[10px] font-mono text-[#8d909b]">same address or MAC claimed by different owners</span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+            {data.conflicts.map(conflict => (
+              <div
+                key={`${conflict.kind}:${conflict.value}`}
+                data-testid={`ipam-conflict-${conflict.kind}-${conflict.value}`}
+                className="p-2.5 rounded bg-[#171a2d] border border-[#ffb4ab]/30 flex flex-col gap-1 font-mono text-[11px]"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-[#311c1c] text-[#ffb4ab] border border-[#ffb4ab]/30 uppercase">
+                    {conflict.kind}
+                  </span>
+                  <span className="text-[#f0f2ff] font-bold truncate" title={conflict.value}>
+                    {conflict.value}
+                  </span>
+                </div>
+                <div className="text-[#8d909b] truncate" title={conflict.owners.join(', ')}>
+                  claimed by <span className="text-[#ffd580]">{conflict.owners.join(', ') || 'unknown'}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Filters + table */}
+      <div className="rounded-lg bg-[#121528] border border-[#26293c] p-4 shadow-md flex flex-col gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5 flex-1 min-w-[220px]">
+            <span className="material-symbols-outlined text-[16px] text-[#8d909b]">search</span>
+            <input
+              type="text"
+              value={query}
+              onChange={e => setQuery(e.target.value)}
+              placeholder="Filter IP, MAC, node, owner, interface…"
+              data-testid="ipam-filter-query"
+              className={`${filterInputClass} w-full`}
+            />
+          </div>
+
+          <select
+            value={source}
+            onChange={e => setSource(e.target.value)}
+            data-testid="ipam-filter-source"
+            className={filterInputClass}
+            aria-label="Filter by source"
+          >
+            <option value="all">All sources</option>
+            {sources.map(s => (
+              <option key={s} value={s}>
+                {formatIpamSource(s)}
+              </option>
+            ))}
+          </select>
+
+          <select
+            value={datacenter}
+            onChange={e => setDatacenter(e.target.value)}
+            data-testid="ipam-filter-datacenter"
+            className={filterInputClass}
+            aria-label="Filter by datacenter"
+          >
+            <option value="all">All datacenters</option>
+            {datacenters.map(dc => (
+              <option key={dc} value={dc}>
+                {dc}
+              </option>
+            ))}
+          </select>
+
+          <button
+            type="button"
+            onClick={() => setConflictsOnly(prev => !prev)}
+            aria-pressed={conflictsOnly}
+            data-testid="ipam-filter-conflicts"
+            className={`px-2.5 py-1.5 rounded text-[11px] font-mono border transition-colors cursor-pointer ${
+              conflictsOnly
+                ? 'bg-[#311c1c] text-[#ffb4ab] border-[#ffb4ab]/40'
+                : 'bg-[#171a2d] text-[#8d909b] border-[#26293c] hover:text-[#dfe1fa]'
+            }`}
+          >
+            Conflicts only
+          </button>
+        </div>
+
+        {loading ? (
+          <div
+            data-testid="ipam-loading"
+            className="p-6 text-center text-xs font-mono text-[#8d909b] bg-[#171a2d] rounded border border-[#26293c] animate-pulse"
+          >
+            Reading the address map from the daemon…
+          </div>
+        ) : error ? (
+          <div
+            data-testid="ipam-error"
+            role="alert"
+            className="p-4 text-xs font-mono text-[#ffb4ab] bg-[#311c1c] rounded border border-[#ffb4ab]/30 flex items-center gap-2"
+          >
+            <span className="material-symbols-outlined text-[16px]">error</span>
+            <span>{error}</span>
+          </div>
+        ) : data.addresses.length === 0 ? (
+          <div
+            data-testid="ipam-empty"
+            className="p-6 text-center text-xs font-mono text-[#8d909b] bg-[#171a2d] rounded border border-[#26293c]"
+          >
+            No addresses recorded yet. Hosts appear once the inventory has at least one IP, Tailscale address or
+            probed interface.
+          </div>
+        ) : visible.length === 0 ? (
+          <div
+            data-testid="ipam-no-matches"
+            className="p-6 text-center text-xs font-mono text-[#8d909b] bg-[#171a2d] rounded border border-[#26293c]"
+          >
+            No addresses match the current filters.
+          </div>
+        ) : (
+          <div className="overflow-x-auto rounded border border-[#26293c]">
+            <table className="w-full text-left border-collapse font-mono text-xs">
+              <thead>
+                <tr className="bg-[#171a2d] text-[#8d909b] text-[10px] uppercase border-b border-[#26293c]">
+                  <th className="py-2 px-3">IP address</th>
+                  <th className="py-2 px-3">MAC</th>
+                  <th className="py-2 px-3">Node</th>
+                  <th className="py-2 px-3">Source</th>
+                  <th className="py-2 px-3">Interface / Owner</th>
+                  <th className="py-2 px-3">Datacenter</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#26293c]/60">
+                {visible.map(address => {
+                  const key = addressKey(address);
+                  const isConflicted = conflicted.has(key);
+                  return (
+                    <tr
+                      key={key}
+                      data-testid="ipam-address-row"
+                      data-address-key={key}
+                      className={`transition-colors ${isConflicted ? 'bg-[#311c1c]/30 hover:bg-[#311c1c]/50' : 'hover:bg-[#171a2d]/60'}`}
+                    >
+                      <td className="py-2 px-3 font-bold text-[#dfe1fa]">
+                        <div className="flex items-center gap-1.5">
+                          <span>{address.ip}</span>
+                          {isConflicted && (
+                            <span
+                              data-testid="ipam-conflict-badge"
+                              className="px-1 py-0.2 rounded text-[9px] font-bold bg-[#311c1c] text-[#ffb4ab] border border-[#ffb4ab]/30"
+                            >
+                              CONFLICT
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="py-2 px-3 text-[#c3c6d2]">{address.mac || cellDash}</td>
+                      <td className="py-2 px-3 text-[#b0c9ff]">
+                        {address.nodeName || address.nodeId || cellDash}
+                      </td>
+                      <td className="py-2 px-3">
+                        <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${sourceTone(address.source)}`}>
+                          {formatIpamSource(address.source)}
+                        </span>
+                      </td>
+                      <td className="py-2 px-3 text-[#c3c6d2]">
+                        {address.interface && <span className="text-[#8cd6cb]">{address.interface}</span>}
+                        {address.interface && address.owner && <span className="text-[#575a68]"> · </span>}
+                        {address.owner || (!address.interface ? cellDash : null)}
+                      </td>
+                      <td className="py-2 px-3 text-[#8d909b]">{address.datacenter || cellDash}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-[#8d909b]">
+          <span>
+            Showing {visible.length} of {data.addresses.length} address{data.addresses.length === 1 ? '' : 'es'}
+            {data.summary.skipped > 0 ? ` • ${data.summary.skipped} entr${data.summary.skipped === 1 ? 'y' : 'ies'} skipped without an address` : ''}
+          </span>
+          <span>Read-only • gathered from cached host, interface, VM and container state • no host is probed</span>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+/**
+ * Datacenter-level IPAM page. Fetches once from the read-only daemon route and
+ * renders {@link IpamAddressMap}; all DOM access stays inside the effect so the
+ * view is SSR-safe.
+ */
+export const IpamView: React.FC = () => {
+  const [data, setData] = useState<IpamMapData>(EMPTY_IPAM_DATA);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    let cancelled = false;
+
+    safeFetchJson<unknown>('/api/ipam', { timeoutMs: 15000 }).then(res => {
+      if (cancelled) return;
+      if (!res.success) {
+        setError(res.error || 'Failed to load the address map from the daemon');
+        setLoading(false);
+        return;
+      }
+      setData(parseIpamResponse(res.data));
+      setError('');
+      setLoading(false);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  return <IpamAddressMap data={data} loading={loading} error={error} />;
+};
+
+export default IpamView;

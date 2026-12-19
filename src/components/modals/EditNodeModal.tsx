@@ -47,6 +47,18 @@ export const EditNodeModal: React.FC<EditNodeModalProps> = ({
   // Router / Switch specific
   const [mgmtUser, setMgmtUser] = useState('vyos');
 
+  // SNMP polling options for network appliances. Secrets are referenced by
+  // vault variable name (or the daemon's environment); values never enter
+  // this form or the node record.
+  const [snmpVersion, setSnmpVersion] = useState('2c');
+  const [snmpPort, setSnmpPort] = useState(161);
+  const [snmpCommunityVaultVar, setSnmpCommunityVaultVar] = useState('');
+  const [snmpV3User, setSnmpV3User] = useState('');
+  const [snmpV3AuthProtocol, setSnmpV3AuthProtocol] = useState('SHA');
+  const [snmpV3AuthVaultVar, setSnmpV3AuthVaultVar] = useState('');
+  const [snmpV3PrivProtocol, setSnmpV3PrivProtocol] = useState('AES');
+  const [snmpV3PrivVaultVar, setSnmpV3PrivVaultVar] = useState('');
+
   // VM / LXC specific
   const [hypervisorHost, setHypervisorHost] = useState('');
   const [vmId, setVmId] = useState<number | undefined>(undefined);
@@ -132,6 +144,14 @@ export const EditNodeModal: React.FC<EditNodeModalProps> = ({
       setConnectionOverride(node.pluginOverrides?.connection || '');
       setElevationOverride(node.pluginOverrides?.elevation || '');
       setPackageOverride(node.pluginOverrides?.package || '');
+      setSnmpVersion(node.pluginOverrides?.snmp_version || '2c');
+      setSnmpPort(Number(node.pluginOverrides?.snmp_port) || 161);
+      setSnmpCommunityVaultVar(node.pluginOverrides?.snmp_community_vault_var || '');
+      setSnmpV3User(node.pluginOverrides?.snmp_v3_user || '');
+      setSnmpV3AuthProtocol(node.pluginOverrides?.snmp_v3_auth_protocol || 'SHA');
+      setSnmpV3AuthVaultVar(node.pluginOverrides?.snmp_v3_auth_vault_var || '');
+      setSnmpV3PrivProtocol(node.pluginOverrides?.snmp_v3_priv_protocol || 'AES');
+      setSnmpV3PrivVaultVar(node.pluginOverrides?.snmp_v3_priv_vault_var || '');
       setProbeStatus(null);
     }
   }, [node, isOpen]);
@@ -240,6 +260,18 @@ export const EditNodeModal: React.FC<EditNodeModalProps> = ({
           ...(connectionOverride ? { connection: connectionOverride } : { connection: undefined }),
           ...(elevationOverride ? { elevation: elevationOverride } : { elevation: undefined }),
           ...(packageOverride ? { package: packageOverride } : { package: undefined }),
+          ...(nodeType === 'router_switch'
+            ? {
+                snmp_version: snmpVersion,
+                snmp_port: String(snmpPort || 161),
+                snmp_community_vault_var: snmpVersion === '2c' ? snmpCommunityVaultVar || undefined : undefined,
+                snmp_v3_user: snmpVersion === '3' ? snmpV3User || undefined : undefined,
+                snmp_v3_auth_protocol: snmpVersion === '3' ? snmpV3AuthProtocol : undefined,
+                snmp_v3_auth_vault_var: snmpVersion === '3' ? snmpV3AuthVaultVar || undefined : undefined,
+                snmp_v3_priv_protocol: snmpVersion === '3' ? snmpV3PrivProtocol : undefined,
+                snmp_v3_priv_vault_var: snmpVersion === '3' ? snmpV3PrivVaultVar || undefined : undefined,
+              }
+            : {}),
         },
         testSsh: testSshOnSave,
       });
@@ -522,6 +554,7 @@ export const EditNodeModal: React.FC<EditNodeModalProps> = ({
 
               {/* Router / Switch Connection Options */}
               {nodeType === 'router_switch' && (
+                <div className="flex flex-col gap-2.5">
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
                   <div>
                     <label className="block text-[#8d909b] mb-1 text-[11px]">MANAGEMENT PORT</label>
@@ -554,6 +587,121 @@ export const EditNodeModal: React.FC<EditNodeModalProps> = ({
                       <option value="api-token">REST API Token</option>
                     </select>
                   </div>
+                </div>
+
+                {/* SNMP polling: credentials are vault variable references or
+                    daemon environment values, never inline secrets. */}
+                <div className="rounded border border-[#26293c] bg-[#12152a] p-2.5 flex flex-col gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold text-[#8cd6cb]">
+                    <span className="material-symbols-outlined text-[15px]">settings_input_antenna</span>
+                    <span>SNMP polling (read-only)</span>
+                    <span className="ml-auto text-[10px] font-normal text-[#8d909b]">
+                      community / USM passphrases stay in Ansible Vault or the daemon environment
+                    </span>
+                  </div>
+                  <datalist id="snmp-vault-variable-names">
+                    {vaultVariables.map(v => (
+                      <option key={v.name} value={v.name} />
+                    ))}
+                  </datalist>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                    <div>
+                      <label className="block text-[#8d909b] mb-1 text-[11px]">SNMP VERSION</label>
+                      <select
+                        value={snmpVersion}
+                        onChange={e => setSnmpVersion(e.target.value)}
+                        className="w-full bg-[#1b1e31] border border-[#26293c] rounded px-2 py-1.5 text-[#dfe1fa] outline-none"
+                      >
+                        <option value="2c">v2c (community)</option>
+                        <option value="3">v3 (USM auth/priv)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[#8d909b] mb-1 text-[11px]">SNMP PORT</label>
+                      <input
+                        type="number"
+                        value={snmpPort}
+                        onChange={e => setSnmpPort(Number(e.target.value))}
+                        placeholder="161"
+                        className="w-full bg-[#1b1e31] border border-[#26293c] rounded px-2.5 py-1.5 text-[#dfe1fa] focus:border-[#b0c9ff] outline-none"
+                      />
+                    </div>
+                    {snmpVersion === '2c' ? (
+                      <div>
+                        <label className="block text-[#8d909b] mb-1 text-[11px]">COMMUNITY VAULT VARIABLE</label>
+                        <input
+                          list="snmp-vault-variable-names"
+                          value={snmpCommunityVaultVar}
+                          onChange={e => setSnmpCommunityVaultVar(e.target.value)}
+                          placeholder="snmp_switch_community"
+                          className="w-full bg-[#1b1e31] border border-[#26293c] rounded px-2.5 py-1.5 text-[#dfe1fa] focus:border-[#b0c9ff] outline-none"
+                        />
+                      </div>
+                    ) : (
+                      <>
+                        <div>
+                          <label className="block text-[#8d909b] mb-1 text-[11px]">USM USER</label>
+                          <input
+                            type="text"
+                            value={snmpV3User}
+                            onChange={e => setSnmpV3User(e.target.value)}
+                            placeholder="monitor"
+                            className="w-full bg-[#1b1e31] border border-[#26293c] rounded px-2.5 py-1.5 text-[#dfe1fa] focus:border-[#b0c9ff] outline-none"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[#8d909b] mb-1 text-[11px]">AUTH PROTOCOL</label>
+                          <select
+                            value={snmpV3AuthProtocol}
+                            onChange={e => setSnmpV3AuthProtocol(e.target.value)}
+                            className="w-full bg-[#1b1e31] border border-[#26293c] rounded px-2 py-1.5 text-[#dfe1fa] outline-none"
+                          >
+                            {['MD5', 'SHA', 'SHA224', 'SHA256', 'SHA384', 'SHA512'].map(proto => (
+                              <option key={proto} value={proto}>{proto}</option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-[#8d909b] mb-1 text-[11px]">AUTH VAULT VARIABLE</label>
+                          <input
+                            list="snmp-vault-variable-names"
+                            value={snmpV3AuthVaultVar}
+                            onChange={e => setSnmpV3AuthVaultVar(e.target.value)}
+                            placeholder="snmp_v3_auth"
+                            className="w-full bg-[#1b1e31] border border-[#26293c] rounded px-2.5 py-1.5 text-[#dfe1fa] focus:border-[#b0c9ff] outline-none"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[#8d909b] mb-1 text-[11px]">PRIV PROTOCOL</label>
+                          <select
+                            value={snmpV3PrivProtocol}
+                            onChange={e => setSnmpV3PrivProtocol(e.target.value)}
+                            className="w-full bg-[#1b1e31] border border-[#26293c] rounded px-2 py-1.5 text-[#dfe1fa] outline-none"
+                          >
+                            {['DES', 'AES', 'AES192', 'AES256', 'AES192C', 'AES256C'].map(proto => (
+                              <option key={proto} value={proto}>{proto}</option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-[#8d909b] mb-1 text-[11px]">PRIV VAULT VARIABLE</label>
+                          <input
+                            list="snmp-vault-variable-names"
+                            value={snmpV3PrivVaultVar}
+                            onChange={e => setSnmpV3PrivVaultVar(e.target.value)}
+                            placeholder="snmp_v3_priv"
+                            className="w-full bg-[#1b1e31] border border-[#26293c] rounded px-2.5 py-1.5 text-[#dfe1fa] focus:border-[#b0c9ff] outline-none"
+                          />
+                        </div>
+                      </>
+                    )}
+                  </div>
+                  <p className="text-[10px] text-[#8d909b]">
+                    v2c also falls back to this node's vault secret. Environment fallbacks: ATC_SNMP_COMMUNITY,
+                    ATC_SNMP_V3_AUTH_PASSPHRASE, ATC_SNMP_V3_PRIV_PASSPHRASE. Pin the connection plugin to
+                    connection/snmp for appliances without SSH.
+                  </p>
+                </div>
                 </div>
               )}
 
@@ -707,6 +855,7 @@ export const EditNodeModal: React.FC<EditNodeModalProps> = ({
                     <option value="connection/tailscale">connection/tailscale (Tailscale SSH)</option>
                     <option value="connection/winrm">connection/winrm (WinRM / Windows)</option>
                     <option value="connection/local">connection/local (Local Loopback)</option>
+                    <option value="connection/snmp">connection/snmp (SNMP appliance)</option>
                   </select>
                 </div>
 

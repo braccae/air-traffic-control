@@ -1,0 +1,221 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import React from 'react';
+import { renderToString } from 'react-dom/server';
+import {
+  EMPTY_IPAM_DATA,
+  IpamAddressMap,
+  IpamView,
+  addressKey,
+  filterIpamAddresses,
+  formatIpamSource,
+  listIpamDatacenters,
+  listIpamSources,
+  parseIpamResponse,
+  sourceTone,
+  type IpamAddress,
+  type IpamConflict,
+  type IpamMapData,
+} from './IpamView.tsx';
+
+/** React inserts `<!-- -->` between adjacent text nodes; strip it before matching prose. */
+const text = (html: string): string => html.replace(/<!--.*?-->/g, '');
+
+const rowCount = (html: string): number => (html.match(/data-testid="ipam-address-row"/g) || []).length;
+
+const address = (overrides: Partial<IpamAddress> & Pick<IpamAddress, 'ip' | 'source'>): IpamAddress => ({
+  nodeId: 'node-a',
+  nodeName: 'alpha',
+  ...overrides,
+});
+
+const fullData: IpamMapData = {
+  addresses: [
+    address({ ip: '10.0.0.5', mac: 'aa:bb:cc:dd:ee:01', source: 'host', owner: 'alpha', datacenter: 'dc-1' }),
+    address({ ip: '10.0.0.5', mac: 'aa:bb:cc:dd:ee:01', source: 'interface', interface: 'eth0', owner: 'alpha', datacenter: 'dc-1' }),
+    address({ ip: '100.64.0.5', source: 'tailscale', owner: 'alpha', datacenter: 'dc-1' }),
+    address({ ip: '10.0.0.9', source: 'host', owner: 'beta', nodeId: 'node-b', nodeName: 'beta', datacenter: 'dc-2' }),
+  ],
+  conflicts: [],
+  summary: {
+    total: 4,
+    bySource: { host: 2, interface: 1, tailscale: 1 },
+    conflictCount: 0,
+    skipped: 2,
+    skippedByReason: [{ reason: 'empty-ip', count: 2 }],
+  },
+};
+
+const conflictData: IpamMapData = {
+  addresses: [
+    address({ ip: '10.0.0.5', source: 'host', owner: 'alpha' }),
+    address({ ip: '10.0.0.5', source: 'host', owner: 'beta', nodeId: 'node-b', nodeName: 'beta' }),
+    address({ ip: '10.0.0.7', source: 'interface', interface: 'eth0', owner: 'alpha' }),
+  ],
+  conflicts: [
+    {
+      kind: 'ip',
+      value: '10.0.0.5',
+      owners: ['alpha', 'beta'],
+      addresses: [
+        address({ ip: '10.0.0.5', source: 'host', owner: 'alpha' }),
+        address({ ip: '10.0.0.5', source: 'host', owner: 'beta', nodeId: 'node-b', nodeName: 'beta' }),
+      ],
+    },
+  ],
+  summary: { total: 3, bySource: { host: 2, interface: 1 }, conflictCount: 1, skipped: 0, skippedByReason: [] },
+};
+
+test('renders the full address table with real fields and aggregate stats', () => {
+  const html = text(renderToString(<IpamAddressMap data={fullData} />));
+
+  assert.ok(html.includes('data-testid="ipam-view"'));
+  assert.ok(html.includes('Address Inventory'));
+  assert.ok(html.includes('data-testid="ipam-filter-query"'));
+  assert.ok(html.includes('data-testid="ipam-filter-source"'));
+  assert.ok(html.includes('data-testid="ipam-filter-datacenter"'));
+  assert.ok(html.includes('data-testid="ipam-filter-conflicts"'));
+  assert.equal(rowCount(html), 4);
+
+  // Every real field reaches the table.
+  assert.ok(html.includes('10.0.0.5'));
+  assert.ok(html.includes('aa:bb:cc:dd:ee:01'));
+  assert.ok(html.includes('>alpha<'));
+  assert.ok(html.includes('>eth0<'));
+  assert.ok(html.includes('>dc-1<'));
+  assert.ok(html.includes('>Tailscale<'));
+  assert.ok(html.includes('>Host<'));
+
+  // Stats come from the summary, not from placeholders.
+  assert.ok(html.includes('>ADDRESSES:<'));
+  assert.ok(html.includes('>CONFLICTS:<'));
+  assert.ok(html.includes('2 entr'));
+  assert.ok(html.includes('ies skipped without an address'));
+});
+
+test('renders partial rows with em dashes instead of inventing values', () => {
+  const partial: IpamMapData = {
+    addresses: [address({ ip: '10.0.0.42', source: 'host' })],
+    conflicts: [],
+    summary: { ...EMPTY_IPAM_DATA.summary, total: 1 },
+  };
+  const html = text(renderToString(<IpamAddressMap data={partial} />));
+
+  assert.equal(rowCount(html), 1);
+  assert.ok(html.includes('10.0.0.42'));
+  // No MAC, datacenter, interface or owner in the record -> em dash.
+  assert.ok(html.includes('>—<'));
+  assert.ok(!html.includes('undefined'));
+});
+
+test('renders conflict groups and flags the conflicting rows', () => {
+  const html = text(renderToString(<IpamAddressMap data={conflictData} />));
+
+  assert.ok(html.includes('data-testid="ipam-conflicts"'));
+  assert.ok(html.includes('data-testid="ipam-conflict-ip-10.0.0.5"'));
+  assert.ok(html.includes('Conflicts (1)'));
+  assert.ok(html.includes('claimed by'));
+  assert.ok(html.includes('alpha, beta'));
+
+  // Only the two rows that participate in the conflict carry the badge.
+  assert.equal((html.match(/data-testid="ipam-conflict-badge"/g) || []).length, 2);
+});
+
+test('filters addresses by query, source, datacenter and conflicts', () => {
+  const byQuery = filterIpamAddresses(fullData.addresses, { query: 'eth0' });
+  assert.deepEqual(byQuery.map(a => a.source), ['interface']);
+
+  const bySource = filterIpamAddresses(fullData.addresses, { source: 'host' });
+  assert.equal(bySource.length, 2);
+  assert.ok(bySource.every(a => a.source === 'host'));
+
+  const byDatacenter = filterIpamAddresses(fullData.addresses, { datacenter: 'dc-2' });
+  assert.deepEqual(byDatacenter.map(a => a.nodeId), ['node-b']);
+
+  const onlyConflicts = filterIpamAddresses(conflictData.addresses, { conflictsOnly: true }, conflictData.conflicts);
+  assert.deepEqual(onlyConflicts.map(a => a.owner), ['alpha', 'beta']);
+
+  // `all` is the neutral value for both selects.
+  assert.equal(filterIpamAddresses(fullData.addresses, { source: 'all', datacenter: 'all' }).length, 4);
+  // Unmatched queries return nothing instead of falling back to everything.
+  assert.equal(filterIpamAddresses(fullData.addresses, { query: 'does-not-exist' }).length, 0);
+});
+
+test('lists distinct sources and datacenters deterministically', () => {
+  assert.deepEqual(listIpamSources(fullData.addresses), ['host', 'interface', 'tailscale']);
+  assert.deepEqual(listIpamDatacenters(fullData.addresses), ['dc-1', 'dc-2']);
+  assert.equal(formatIpamSource('tailscale'), 'Tailscale');
+  assert.equal(formatIpamSource(''), 'Unknown');
+  assert.ok(sourceTone('host').includes('b0c9ff'));
+  assert.ok(sourceTone('unknown-source').includes('30363d'));
+});
+
+test('addressKey distinguishes the same IP on different owners or sources', () => {
+  const hostAlpha = address({ ip: '10.0.0.5', source: 'host', owner: 'alpha' });
+  const hostBeta = address({ ip: '10.0.0.5', source: 'host', owner: 'beta' });
+  const ifaceAlpha = address({ ip: '10.0.0.5', source: 'interface', interface: 'eth0', owner: 'alpha' });
+
+  assert.equal(addressKey(hostAlpha), addressKey({ ...hostAlpha }));
+  assert.notEqual(addressKey(hostAlpha), addressKey(hostBeta));
+  assert.notEqual(addressKey(hostAlpha), addressKey(ifaceAlpha));
+});
+
+test('parseIpamResponse tolerates garbage and normalizes a real payload', () => {
+  assert.deepEqual(parseIpamResponse(null), EMPTY_IPAM_DATA);
+  assert.deepEqual(parseIpamResponse('<!doctype html>'), EMPTY_IPAM_DATA);
+  assert.deepEqual(parseIpamResponse({ addresses: 'nope', conflicts: 42, summary: [] }), EMPTY_IPAM_DATA);
+
+  const parsed = parseIpamResponse({
+    addresses: [
+      { ip: '10.0.0.5', source: 'host', nodeId: 'node-a', nodeName: 'alpha', mac: '', owner: 'alpha' },
+      { ip: '', source: 'host' }, // no IP -> dropped
+      { ip: '10.0.0.6', source: 7 }, // non-string source -> unknown
+    ],
+    conflicts: [
+      { kind: 'mac', value: 'aa:bb:cc:dd:ee:01', owners: ['alpha', 'beta'], addresses: [] },
+      { kind: 'ip' }, // no value -> dropped
+    ],
+    summary: {
+      total: 2,
+      bySource: { host: 2, broken: 'x' },
+      conflictCount: 1,
+      skipped: 3,
+      skippedByReason: [{ reason: 'empty-ip', count: 3 }, { reason: '', count: 9 }],
+    },
+  });
+
+  assert.equal(parsed.addresses.length, 2);
+  assert.equal(parsed.addresses[0].mac, undefined);
+  assert.equal(parsed.addresses[1].source, 'unknown');
+  assert.equal(parsed.conflicts.length, 1);
+  assert.equal(parsed.conflicts[0].kind, 'mac');
+  assert.deepEqual(parsed.summary.bySource, { host: 2 });
+  assert.equal(parsed.summary.conflictCount, 1);
+  assert.deepEqual(parsed.summary.skippedByReason, [{ reason: 'empty-ip', count: 3 }]);
+});
+
+test('renders the loading state while the fetch is in flight', () => {
+  const html = text(renderToString(<IpamAddressMap data={EMPTY_IPAM_DATA} loading />));
+  assert.ok(html.includes('data-testid="ipam-loading"'));
+  assert.ok(html.includes('Reading the address map from the daemon'));
+  assert.ok(!html.includes('data-testid="ipam-empty"'));
+});
+
+test('renders an honest empty state and a distinct error state', () => {
+  const empty = text(renderToString(<IpamAddressMap data={EMPTY_IPAM_DATA} />));
+  assert.ok(empty.includes('data-testid="ipam-empty"'));
+  assert.ok(empty.includes('No addresses recorded yet.'));
+
+  const error = text(renderToString(<IpamAddressMap data={EMPTY_IPAM_DATA} error="daemon unreachable" />));
+  assert.ok(error.includes('data-testid="ipam-error"'));
+  assert.ok(error.includes('daemon unreachable'));
+  assert.ok(!error.includes('data-testid="ipam-empty"'));
+});
+
+test('IpamView is SSR-safe: it renders the loading state without touching window or document', () => {
+  // Effects do not run during server rendering, so the initial state must be
+  // the loading card and no browser global may be read in render.
+  const html = text(renderToString(<IpamView />));
+  assert.ok(html.includes('data-testid="ipam-view"'));
+  assert.ok(html.includes('data-testid="ipam-loading"'));
+});
