@@ -89,3 +89,60 @@ test('resolveModuleNodeId returns an existing id unchanged', () => {
   const nodes = [makeNode({ id: 'node-abc123' })];
   assert.equal(resolveModuleNodeId('node-abc123', nodes), 'node-abc123');
 });
+
+test('isLocalTarget rejects empty and unknown values', () => {
+  assert.equal(isLocalTarget(''), false);
+  assert.equal(isLocalTarget('worker-1'), false);
+  assert.equal(isLocalTarget('LOCALHOST'), false);
+});
+
+test('findLocalNode matches each localhost address alias', () => {
+  for (const ip of ['127.0.0.1', 'localhost', '::1']) {
+    const nodes = [makeNode({ id: `node-${ip}`, ip, shortName: 'worker-1', tailscaleHost: 'worker-1.leo-banjo.ts.net' })];
+    assert.equal(findLocalNode(nodes)?.id, `node-${ip}`);
+  }
+});
+
+test('findLocalNode matches the dev-pc short name regardless of address', () => {
+  const nodes = [makeNode({ id: 'node-short-name', ip: '10.1.2.3', shortName: 'dev-pc', tailscaleHost: 'workstation.leo-banjo.ts.net' })];
+  assert.equal(findLocalNode(nodes)?.id, 'node-short-name');
+});
+
+test('findLocalNode matches a tailscale host starting with dev-pc', () => {
+  const nodes = [makeNode({ id: 'node-tailscale', ip: '10.4.5.6', shortName: 'worker-2', tailscaleHost: 'dev-pc.leo-banjo.ts.net' })];
+  assert.equal(findLocalNode(nodes)?.id, 'node-tailscale');
+});
+
+test('findLocalNode returns null for null, undefined and empty input', () => {
+  assert.equal(findLocalNode(null), null);
+  assert.equal(findLocalNode(undefined), null);
+  assert.equal(findLocalNode([]), null);
+});
+
+test('findLocalNode tolerates a node without a tailscale host', () => {
+  const nodes = [makeNode({ id: 'node-no-tailscale', ip: '10.9.9.9', shortName: 'worker-3', tailscaleHost: undefined as unknown as string })];
+  assert.equal(findLocalNode(nodes), null);
+});
+
+test('resolveModuleNodeId trims and rejects blank targets', () => {
+  assert.equal(resolveModuleNodeId('', null), '');
+  assert.equal(resolveModuleNodeId('   ', null), '');
+  assert.equal(resolveModuleNodeId('\t\n', []), '');
+});
+
+test('resolveModuleNodeId trims surrounding whitespace before resolving', () => {
+  const nodes = [makeNode({ id: 'node-abc123' })];
+  assert.equal(resolveModuleNodeId('  node-abc123  ', nodes), 'node-abc123');
+  assert.equal(resolveModuleNodeId('  localhost  ', nodes), 'node-abc123');
+  assert.equal(resolveModuleNodeId('  local-host  ', nodes), '');
+});
+
+test('resolveModuleNodeId returns the trimmed alias when no local node exists', () => {
+  assert.equal(resolveModuleNodeId(' localhost ', null), 'localhost');
+  assert.equal(resolveModuleNodeId('::1', []), '::1');
+});
+
+test('resolveModuleNodeId returns an unknown non-local target unchanged', () => {
+  assert.equal(resolveModuleNodeId('node-unknown', null), 'node-unknown');
+  assert.equal(resolveModuleNodeId('  worker-9  ', []), 'worker-9');
+});
