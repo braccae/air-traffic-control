@@ -342,12 +342,14 @@ func (p *Plugin) resolveSettings(ctx context.Context, h plugin.HostFacts) (Setti
 	}
 
 	port := adapter.IntOrDefault(SettingsPageID, FieldDefaultPort, DefaultPort)
+	portRaw := ""
 	if raw, ok := overrideValue(h, OverrideWinRMPort); ok {
-		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 && parsed <= 65535 {
-			port = parsed
-		}
+		portRaw = raw
 	} else if raw, ok := overrideValue(h, "port"); ok {
-		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 && parsed <= 65535 {
+		portRaw = raw
+	}
+	if portRaw != "" {
+		if parsed, err := strconv.Atoi(portRaw); err == nil && parsed > 0 && parsed <= 65535 {
 			port = parsed
 		}
 	}
@@ -414,20 +416,23 @@ func (p *Plugin) resolveSettings(ctx context.Context, h plugin.HostFacts) (Setti
 }
 
 // resolvePassword resolves the WinRM credential in precedence order: literal
-// override, environment variable, Ansible Vault secret.
+// override, environment variable, Ansible Vault secret. Password bytes are
+// preserved exactly (never trimmed) because whitespace can be significant.
 func (p *Plugin) resolvePassword(ctx context.Context, h plugin.HostFacts) (string, error) {
-	if v, ok := overrideValue(h, OverridePassword); ok {
-		return v, nil
-	}
-	if envName, ok := overrideValue(h, OverridePasswordEnv); ok {
-		getenv := p.getenv
-		if getenv == nil {
-			getenv = os.Getenv
-		}
-		if v := strings.TrimSpace(getenv(envName)); v != "" {
+	if h.Overrides != nil {
+		if v := h.Overrides[OverridePassword]; v != "" {
 			return v, nil
 		}
-		return "", fmt.Errorf("WinRM password environment variable %q is empty or unset", envName)
+		if envName := strings.TrimSpace(h.Overrides[OverridePasswordEnv]); envName != "" {
+			getenv := p.getenv
+			if getenv == nil {
+				getenv = os.Getenv
+			}
+			if v := getenv(envName); v != "" {
+				return v, nil
+			}
+			return "", fmt.Errorf("WinRM password environment variable %q is empty or unset", envName)
+		}
 	}
 	if vaultID, ok := overrideValue(h, OverrideVaultSecret); ok {
 		resolve := p.resolveSecret

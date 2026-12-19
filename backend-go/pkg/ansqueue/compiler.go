@@ -502,7 +502,9 @@ func GenerateTaskInventory(task Task) (string, error) {
 		hv.AnsibleConnection = "ssh"
 	}
 
-	if method := firstNonEmpty(conn.BecomeMethod, task.BecomeMethod); method != "" && !strings.EqualFold(strings.TrimSpace(user), "root") {
+	// Windows/WinRM never uses POSIX become: the WinRM account is the privilege
+	// boundary, so a queued become method is deliberately dropped.
+	if method := firstNonEmpty(conn.BecomeMethod, task.BecomeMethod); method != "" && !strings.EqualFold(strings.TrimSpace(user), "root") && conn.Plugin != "connection/winrm" {
 		hv.AnsibleBecomeMethod = qualifyBecomeMethod(method)
 	}
 	if proxyCmd := ResolveProxyCommand(task); proxyCmd != "" {

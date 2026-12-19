@@ -69,7 +69,7 @@ export const VirtualMachinesKVM: React.FC<VirtualMachinesKVMProps> = ({
             <span className="material-symbols-outlined text-[#b0c9ff] text-[18px]">qr_code_2</span>
             <div>
               <span className="font-sans text-sm text-[#dfe1fa] font-semibold">
-                Virtual Machines ({isWindows ? 'Hyper-V' : 'KVM/QEMU'})
+                {isWindows ? 'Virtual Machines (Hyper-V)' : 'Virtual Machines (KVM/QEMU)'}
               </span>
               {node && (
                 <span className="font-mono text-[10px] text-[#8d909b] ml-2">

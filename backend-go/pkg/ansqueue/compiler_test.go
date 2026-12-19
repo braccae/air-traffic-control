@@ -288,13 +288,14 @@ func TestGenerateTaskInventory(t *testing.T) {
 
 	t.Run("winrm", func(t *testing.T) {
 		verify := false
-		task := Task{TargetNodeName: "win", Connection: &Connection{
-			Plugin:    "connection/winrm",
-			Host:      "10.1.1.1",
-			User:      "Administrator",
-			Port:      5986,
-			Transport: "ntlm",
-			TLSVerify: &verify,
+		task := Task{TargetNodeName: "win", BecomeMethod: "run0", Connection: &Connection{
+			Plugin:       "connection/winrm",
+			Host:         "10.1.1.1",
+			User:         "Administrator",
+			Port:         5986,
+			Transport:    "ntlm",
+			TLSVerify:    &verify,
+			BecomeMethod: "run0",
 		}}
 		out, err := GenerateTaskInventory(task)
 		if err != nil {

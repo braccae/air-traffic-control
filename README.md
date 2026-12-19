@@ -110,4 +110,5 @@ npm run build
 
 - [AGENTS.md](AGENTS.md): Coding rules, Zero-Mock policy, and pair-programming guidelines.
 - [ARCHITECTURE.md](ARCHITECTURE.md): Architectural design, Ansible mutation queue, and telemetry hierarchy.
+- [docs/WINDOWS_NODES.md](docs/WINDOWS_NODES.md): Windows nodes over WinRM, Service Control Manager, and Hyper-V.
 - [GUIDELINES.md](GUIDELINES.md): Tailscale cluster topology, host inventory, and port map.

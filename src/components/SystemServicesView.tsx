@@ -84,19 +84,29 @@ interface SystemServicesViewProps {
 const WINRM_TRANSPORTS = ['ntlm', 'basic', 'kerberos', 'credssp'];
 
 /**
- * winrmConnectionPayload describes the WinRM transport for a queued Ansible
- * task so the playbook inventory targets the Windows listener with the node's
- * authentication method instead of the SSH defaults.
+ * windowsQueueTransport describes the connection a queued Ansible task must
+ * use for a Windows node: WinRM by default, or the transport the node actually
+ * pins (OpenSSH / Tailscale SSH). The WinRM listener port is never confused
+ * with the SSH fallback port.
  */
-function winrmConnectionPayload(node: NodeItem) {
-  const transport = (node.authMethod || '').toLowerCase();
-  return {
-    plugin: 'connection/winrm',
-    host: node.tailscaleHost || node.tailscaleIp || node.ip,
-    port: node.winrmPort || node.port || 5985,
-    user: node.sshUser || 'Administrator',
-    ...(WINRM_TRANSPORTS.includes(transport) ? { transport } : {}),
-  };
+function windowsQueueTransport(node: NodeItem) {
+  const host = node.tailscaleHost || node.tailscaleIp || node.ip;
+  const user = node.sshUser || 'Administrator';
+  const protocol = node.pluginOverrides?.connection || node.connectionProtocol;
+
+  if (protocol === 'ssh') {
+    const port = node.port || 22;
+    return { port, connection: { plugin: 'connection/ssh', host, port, user } };
+  }
+  if (protocol === 'tailscale_ssh') {
+    const port = node.port || 22;
+    return { port, connection: { plugin: 'connection/tailscale', host, port, user } };
+  }
+
+  const rawTransport = (node.authMethod || '').toLowerCase();
+  const transport = WINRM_TRANSPORTS.includes(rawTransport) ? rawTransport : 'ntlm';
+  const port = node.winrmPort || (node.port && node.port !== 22 ? node.port : 5985);
+  return { port, connection: { plugin: 'connection/winrm', host, port, user, transport } };
 }
 
 export const SystemServicesView: React.FC<SystemServicesViewProps> = props => {
@@ -305,6 +315,7 @@ const SystemServicesViewContent: React.FC<SystemServicesViewProps & { node: Node
       }
 
       const taskSpec = await compileRes.json();
+      const windowsTransport = isWindows ? windowsQueueTransport(node) : null;
 
       const queueRes = await fetch('/api/queue/task', {
         method: 'POST',
@@ -315,12 +326,12 @@ const SystemServicesViewContent: React.FC<SystemServicesViewProps & { node: Node
           targetNodeName: node.name,
           targetHostRoute: node.tailscaleHost || node.tailscaleIp || node.ip || 'localhost',
           targetSshUser: node.sshUser || (isWindows ? 'Administrator' : 'core'),
-          targetSshPort: isWindows ? node.winrmPort || node.port || 5985 : node.port || 22,
+          targetSshPort: windowsTransport ? windowsTransport.port : node.port || 22,
           category: 'system',
           primaryModule: taskSpec.steps?.[0]?.module || (isWindows ? 'ansible.windows.win_service' : 'ansible.builtin.systemd_service'),
           steps: taskSpec.steps || [],
           become: !isWindows,
-          ...(isWindows ? { connection: winrmConnectionPayload(node) } : {}),
+          ...(windowsTransport ? { connection: windowsTransport.connection } : {}),
           status: 'staged',
         }),
       });
@@ -413,6 +424,7 @@ const SystemServicesViewContent: React.FC<SystemServicesViewProps & { node: Node
 
       if (!compileRes.ok) throw new Error('Failed to compile reboot task');
       const taskSpec = await compileRes.json();
+      const windowsTransport = isWindows ? windowsQueueTransport(node) : null;
 
       const queueRes = await fetch('/api/queue/task', {
         method: 'POST',
@@ -422,12 +434,13 @@ const SystemServicesViewContent: React.FC<SystemServicesViewProps & { node: Node
           targetNodeId: node.id,
           targetNodeName: node.name,
           targetHostRoute: node.tailscaleHost || node.tailscaleIp || node.ip || 'localhost',
-          targetSshUser: node.sshUser || 'core',
-          targetSshPort: node.port || 22,
+          targetSshUser: node.sshUser || (isWindows ? 'Administrator' : 'core'),
+          targetSshPort: windowsTransport ? windowsTransport.port : node.port || 22,
           category: 'system',
-          primaryModule: 'ansible.builtin.reboot',
+          primaryModule: isWindows ? 'ansible.windows.win_reboot' : 'ansible.builtin.reboot',
           steps: taskSpec.steps || [],
-          become: true,
+          become: !isWindows,
+          ...(windowsTransport ? { connection: windowsTransport.connection } : {}),
           status: 'staged',
         }),
       });

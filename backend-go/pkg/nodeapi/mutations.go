@@ -367,6 +367,8 @@ func (a *API) stagePluginTaskID(
 	if facts.ActiveConnection == "connection/winrm" {
 		// Carry the WinRM transport (and TLS intent) to the playbook so an
 		// NTLM-only listener is not contacted with Ansible's basic default.
+		// NTLM is the Windows WinRM default when the node names nothing.
+		conn.Transport = "ntlm"
 		if auth := strings.ToLower(strings.TrimSpace(facts.Overrides["authMethod"])); isWinRMTransport(auth) {
 			conn.Transport = auth
 		}
