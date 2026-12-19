@@ -20,6 +20,7 @@ import (
 	_ "air-traffic-control/backend/plugins/package/rpmostree"
 
 	// System service plugins
+	_ "air-traffic-control/backend/plugins/system/clock"
 	_ "air-traffic-control/backend/plugins/system/service"
 
 	// Storage plugins
