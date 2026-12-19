@@ -1477,6 +1477,23 @@ func (p *Plugin) TsnetPeers(ctx context.Context) ([]tailscale.PeerStatus, error)
 	return out, nil
 }
 
+// sleepCtx waits for d or until ctx is done, whichever comes first. It
+// reports whether the full wait elapsed; false means ctx was canceled or its
+// deadline passed.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
 // Repair runs the self-heal ladder once and returns the resulting status plus
 // the steps taken. It is safe to call concurrently with normal operations.
 func (p *Plugin) Repair(ctx context.Context) (SelfStatus, []string, error) {
@@ -1499,7 +1516,9 @@ func (p *Plugin) Repair(ctx context.Context) (SelfStatus, []string, error) {
 			}
 		}
 	}
-	time.Sleep(3 * time.Second)
+	if !sleepCtx(ctx, 3*time.Second) {
+		return st, steps, ctx.Err()
+	}
 	st = p.SelfStatus(ctx)
 	if st.Connected && st.Online && len(st.Health) == 0 {
 		return st, steps, nil
@@ -1517,7 +1536,9 @@ func (p *Plugin) Repair(ctx context.Context) (SelfStatus, []string, error) {
 			}
 		}
 	}
-	time.Sleep(3 * time.Second)
+	if !sleepCtx(ctx, 3*time.Second) {
+		return st, steps, ctx.Err()
+	}
 	st = p.SelfStatus(ctx)
 	if st.Connected && st.Online && len(st.Health) == 0 {
 		return st, steps, nil
@@ -1535,7 +1556,9 @@ func (p *Plugin) Repair(ctx context.Context) (SelfStatus, []string, error) {
 	p.tsnetAuth = ""
 	p.closeProxiesLocked()
 	p.mu.Unlock()
-	time.Sleep(1 * time.Second)
+	if !sleepCtx(ctx, 1*time.Second) {
+		return st, steps, ctx.Err()
+	}
 	st = p.SelfStatus(ctx)
 	steps = append(steps, "close+Up restart")
 	return st, steps, nil
