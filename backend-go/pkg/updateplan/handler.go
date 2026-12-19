@@ -1,0 +1,307 @@
+package updateplan
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"air-traffic-control/backend/pkg/hostcache"
+)
+
+const (
+	// DefaultTimeout bounds one plan request's host-cache reads.
+	DefaultTimeout = 10 * time.Second
+
+	// packageSection is the section the package check writes today; the
+	// singular legacySection is kept as a fallback for older caches.
+	packageSection = "packages"
+	legacySection  = "package"
+)
+
+// Handler serves the read-only update plan endpoint.
+type Handler struct {
+	store   *hostcache.Store
+	timeout time.Duration
+	now     func() time.Time
+}
+
+// HandlerOptions wires a Handler.
+type HandlerOptions struct {
+	// Store is the shared hosts-cache.sqlite store (required).
+	Store *hostcache.Store
+	// Timeout bounds the whole plan read. Zero uses DefaultTimeout.
+	Timeout time.Duration
+	// Now is the injectable clock used for Plan.GeneratedAt. nil uses time.Now.
+	Now func() time.Time
+}
+
+// NewHandler validates dependencies and builds the handler.
+func NewHandler(opts HandlerOptions) (*Handler, error) {
+	if opts.Store == nil {
+		return nil, fmt.Errorf("updateplan: host cache store is required")
+	}
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
+	return &Handler{store: opts.Store, timeout: timeout, now: now}, nil
+}
+
+// Register mounts the plan route on mux. The daemon's auth middleware wraps
+// every /api route, so this inherits the same protection as the other APIs.
+func (h *Handler) Register(mux *http.ServeMux) {
+	mux.HandleFunc("/api/updates/plan", h.HandlePlan)
+}
+
+// HandlePlan answers GET /api/updates/plan with a Plan built from the cached
+// per-host package and container data. A missing or malformed package section
+// becomes a per-host blocker, never a 500 for the whole plan; only an
+// unreadable host inventory (or a timed-out read) fails the request.
+func (h *Handler) HandlePlan(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{
+			"success": false,
+			"error":   "method not allowed",
+		})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), h.timeout)
+	defer cancel()
+
+	states, err := h.collectStates(ctx)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"success": false,
+			"error":   fmt.Sprintf("read host inventory: %v", err),
+		})
+		return
+	}
+
+	opts := DefaultOptions()
+	opts.Now = h.now
+	if raw := strings.TrimSpace(r.URL.Query().Get("drain")); raw != "" {
+		if enabled, parseErr := strconv.ParseBool(raw); parseErr == nil {
+			opts.DrainEnabled = enabled
+		}
+	}
+
+	writeJSON(w, http.StatusOK, BuildPlan(states, opts))
+}
+
+// collectStates reads every host's cached state under the request deadline.
+// The hostcache read API does not accept a context, so the deadline is checked
+// before every read instead of being passed down.
+func (h *Handler) collectStates(ctx context.Context) ([]HostUpdateState, error) {
+	hosts, err := h.store.GetAllHosts()
+	if err != nil {
+		return nil, err
+	}
+	states := make([]HostUpdateState, 0, len(hosts))
+	for _, host := range hosts {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		states = append(states, h.hostState(ctx, host))
+	}
+	return states, nil
+}
+
+// hostState assembles one host's normalized planner input. Cache read errors
+// degrade to "no data" (a blocker) instead of failing the whole plan.
+func (h *Handler) hostState(ctx context.Context, host hostcache.NodeRecord) HostUpdateState {
+	state := HostUpdateState{
+		HostID:   host.ID,
+		Hostname: firstNonEmpty(host.Name, host.ShortName, host.ID),
+		Manager:  "unknown",
+	}
+
+	if entry, ok, err := h.readPackageSection(ctx, host.ID); err == nil && ok {
+		state = decodePackagePayload(state, entry.DataJSON)
+	}
+
+	if ctx.Err() == nil {
+		if containers, ok, err := h.store.GetHostContainers(host.ID); err == nil && ok {
+			state.RunningWorkloads = countWorkloads(containers)
+		}
+	}
+	return state
+}
+
+// readPackageSection returns the cached package payload, preferring today's
+// "packages" section and falling back to the legacy "package" name.
+func (h *Handler) readPackageSection(ctx context.Context, hostID string) (hostcache.SectionEntry, bool, error) {
+	for _, section := range []string{packageSection, legacySection} {
+		if err := ctx.Err(); err != nil {
+			return hostcache.SectionEntry{}, false, err
+		}
+		entry, ok, err := h.store.GetHostSection(hostID, section)
+		if err != nil {
+			return hostcache.SectionEntry{}, false, err
+		}
+		if ok && len(entry.DataJSON) > 0 {
+			return entry, true, nil
+		}
+	}
+	return hostcache.SectionEntry{}, false, nil
+}
+
+// cachedPackagePayload is the subset of a package check payload the planner
+// understands. Every package plugin shares the manager/updates/reboot shape;
+// immutable managers add image or deployment fields.
+type cachedPackagePayload struct {
+	Manager           string         `json:"manager"`
+	Immutable         *bool          `json:"isImmutable"`
+	Updates           []cachedUpdate `json:"updates"`
+	RebootRequired    *bool          `json:"rebootRequired"`
+	PendingDeployment *bool          `json:"pendingDeployment"`
+	StagedOrigin      string         `json:"stagedOrigin"`
+	StagedVersion     string         `json:"stagedVersion"`
+}
+
+// cachedUpdate mirrors the shared per-package update shape.
+type cachedUpdate struct {
+	Name           string `json:"name"`
+	CurrentVersion string `json:"currentVersion"`
+	NewVersion     string `json:"newVersion"`
+	Security       bool   `json:"security"`
+}
+
+// decodePackagePayload parses a cached payload field by field so one bad or
+// missing field (older JSON, partial write) cannot discard the whole payload.
+// HasData stays false when the blob is not a JSON object or carries no
+// recognizable field, which the planner reports as a blocker.
+func decodePackagePayload(state HostUpdateState, raw json.RawMessage) HostUpdateState {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || len(fields) == 0 {
+		return state
+	}
+
+	var payload cachedPackagePayload
+	recognized := false
+
+	if value, ok := fields["manager"]; ok {
+		if err := json.Unmarshal(value, &payload.Manager); err == nil {
+			recognized = true
+		}
+	}
+	if value, ok := fields["isImmutable"]; ok {
+		var immutable bool
+		if err := json.Unmarshal(value, &immutable); err == nil {
+			payload.Immutable = &immutable
+			recognized = true
+		}
+	}
+	if value, ok := fields["updates"]; ok {
+		if err := json.Unmarshal(value, &payload.Updates); err != nil {
+			// The update list is the core of the payload: if it exists but
+			// cannot be decoded, treat the section as unusable instead of
+			// claiming the host is current.
+			return state
+		}
+		recognized = true
+	}
+	if value, ok := fields["rebootRequired"]; ok {
+		var reboot bool
+		if err := json.Unmarshal(value, &reboot); err == nil {
+			payload.RebootRequired = &reboot
+			recognized = true
+		}
+	}
+	if value, ok := fields["pendingDeployment"]; ok {
+		var pending bool
+		if err := json.Unmarshal(value, &pending); err == nil {
+			payload.PendingDeployment = &pending
+			recognized = true
+		}
+	}
+	if value, ok := fields["stagedOrigin"]; ok {
+		_ = json.Unmarshal(value, &payload.StagedOrigin)
+	}
+	if value, ok := fields["stagedVersion"]; ok {
+		_ = json.Unmarshal(value, &payload.StagedVersion)
+	}
+
+	if !recognized {
+		return state
+	}
+
+	state.HasData = true
+	state.Manager = normalizeManager(payload.Manager)
+	if payload.Immutable != nil {
+		state.Immutable = *payload.Immutable
+	}
+	for _, update := range payload.Updates {
+		state.Updates = append(state.Updates, Update{
+			Name:           update.Name,
+			CurrentVersion: update.CurrentVersion,
+			NewVersion:     update.NewVersion,
+			Security:       update.Security,
+		})
+	}
+	if payload.RebootRequired != nil {
+		state.RebootRequired = *payload.RebootRequired
+	}
+
+	// rpm-ostree reports deployments instead of an updates array: surface a
+	// staged deployment the same way the package check endpoint does.
+	if payload.PendingDeployment != nil && *payload.PendingDeployment {
+		state.RebootRequired = true
+		if len(state.Updates) == 0 {
+			name := strings.TrimSpace(payload.StagedOrigin)
+			if name == "" {
+				name = "staged deployment"
+			}
+			state.Updates = append(state.Updates, Update{
+				Name:       name,
+				NewVersion: strings.TrimSpace(payload.StagedVersion),
+			})
+		}
+	}
+	return state
+}
+
+// countWorkloads counts cached container and pod entries for a host. It is
+// deliberately conservative: any cached entry counts as a workload, so a
+// drain is planned rather than missed when a status field is absent.
+func countWorkloads(entry hostcache.ContainersEntry) int {
+	total := 0
+	for _, blob := range []json.RawMessage{
+		entry.RootContainersJSON,
+		entry.RootPodsJSON,
+		entry.DockerContainersJSON,
+	} {
+		var items []json.RawMessage
+		if len(blob) == 0 || json.Unmarshal(blob, &items) != nil {
+			continue
+		}
+		total += len(items)
+	}
+	return total
+}
+
+// firstNonEmpty returns the first trimmed non-empty value.
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+// writeJSON writes a JSON response with the given status.
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
