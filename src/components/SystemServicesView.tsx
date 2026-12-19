@@ -80,6 +80,25 @@ interface SystemServicesViewProps {
   onOpenTask?: (taskId: string) => void;
 }
 
+/** WinRM authentication methods understood by the connection/winrm plugin. */
+const WINRM_TRANSPORTS = ['ntlm', 'basic', 'kerberos', 'credssp'];
+
+/**
+ * winrmConnectionPayload describes the WinRM transport for a queued Ansible
+ * task so the playbook inventory targets the Windows listener with the node's
+ * authentication method instead of the SSH defaults.
+ */
+function winrmConnectionPayload(node: NodeItem) {
+  const transport = (node.authMethod || '').toLowerCase();
+  return {
+    plugin: 'connection/winrm',
+    host: node.tailscaleHost || node.tailscaleIp || node.ip,
+    port: node.winrmPort || node.port || 5985,
+    user: node.sshUser || 'Administrator',
+    ...(WINRM_TRANSPORTS.includes(transport) ? { transport } : {}),
+  };
+}
+
 export const SystemServicesView: React.FC<SystemServicesViewProps> = props => {
   if (!props.node) {
     return (
@@ -97,6 +116,9 @@ const SystemServicesViewContent: React.FC<SystemServicesViewProps & { node: Node
   node,
   onRefresh,
 }) => {
+  // Windows hosts run the Service Control Manager over WinRM, not systemd:
+  // the systemd routes and user-manager selector do not exist there.
+  const isWindows = node.nodeType === 'windows';
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [services, setServices] = useState<ServiceUnitItem[]>([]);
@@ -125,6 +147,20 @@ const SystemServicesViewContent: React.FC<SystemServicesViewProps & { node: Node
     setLoading(true);
     setError(null);
     try {
+      if (isWindows) {
+        // The Service Control Manager is read through the system/service
+        // plugin's PowerShell branch; there is no systemd endpoint to try.
+        const winRes = await fetch(`/api/nodes/${encodeURIComponent(node.id)}/plugins/system/service`);
+        if (!winRes.ok) {
+          const text = await winRes.text();
+          throw new Error(text || `Failed to fetch Windows services (HTTP ${winRes.status})`);
+        }
+        const winData: ServiceReadResponse = await winRes.json();
+        setServices(Array.isArray(winData.services) ? winData.services : []);
+        setManager(winData.manager || 'windows');
+        setWarnings(Array.isArray(winData.warnings) ? winData.warnings : []);
+        return;
+      }
       const scopeParam =
         scopeFilter === 'system' ? 'system' : scopeFilter === 'user' ? `user${selectedUid ? `&uid=${encodeURIComponent(selectedUid)}` : ''}` : 'all';
       const sysdRes = await fetch(
@@ -165,7 +201,7 @@ const SystemServicesViewContent: React.FC<SystemServicesViewProps & { node: Node
   // Per-user managers present on the host (drives the user selector).
   useEffect(() => {
     let cancelled = false;
-    if (!node?.id) {
+    if (!node?.id || isWindows) {
       setUserManagers([]);
       setSelectedUid('');
       return;
@@ -184,11 +220,22 @@ const SystemServicesViewContent: React.FC<SystemServicesViewProps & { node: Node
     return () => {
       cancelled = true;
     };
-  }, [node?.id]);
+  }, [node?.id, isWindows]);
 
   // Per-unit detail: systemd property state plus that unit's journal.
   const loadUnitDetail = async (unit: ServiceUnitItem) => {
     if (!node?.id) return;
+    if (isWindows) {
+      // Windows services have no systemd properties or journal; show the row's
+      // own state instead of querying endpoints that do not exist there.
+      setSelectedUnit(unit);
+      setUnitState(null);
+      setJournal([]);
+      setUnitStateError(null);
+      setJournalError('Per-service detail and event log are not collected for Windows services yet.');
+      setDetailLoading(false);
+      return;
+    }
     const scope = unit.scope === 'user' ? 'user' : 'system';
     const uidParam = scope === 'user' && selectedUid ? `&uid=${encodeURIComponent(selectedUid)}` : '';
     setSelectedUnit(unit);
@@ -246,7 +293,9 @@ const SystemServicesViewContent: React.FC<SystemServicesViewProps & { node: Node
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ options: { name: unitName, scope } }),
+          body: JSON.stringify({
+            options: isWindows ? { name: unitName } : { name: unitName, scope },
+          }),
         }
       );
 
@@ -265,12 +314,13 @@ const SystemServicesViewContent: React.FC<SystemServicesViewProps & { node: Node
           targetNodeId: node.id,
           targetNodeName: node.name,
           targetHostRoute: node.tailscaleHost || node.tailscaleIp || node.ip || 'localhost',
-          targetSshUser: node.sshUser || 'core',
-          targetSshPort: node.port || 22,
+          targetSshUser: node.sshUser || (isWindows ? 'Administrator' : 'core'),
+          targetSshPort: isWindows ? node.winrmPort || node.port || 5985 : node.port || 22,
           category: 'system',
-          primaryModule: taskSpec.steps?.[0]?.module || 'ansible.builtin.systemd_service',
+          primaryModule: taskSpec.steps?.[0]?.module || (isWindows ? 'ansible.windows.win_service' : 'ansible.builtin.systemd_service'),
           steps: taskSpec.steps || [],
-          become: true,
+          become: !isWindows,
+          ...(isWindows ? { connection: winrmConnectionPayload(node) } : {}),
           status: 'staged',
         }),
       });
@@ -435,7 +485,9 @@ const SystemServicesViewContent: React.FC<SystemServicesViewProps & { node: Node
           </div>
           <div>
             <div className="flex items-center gap-2">
-              <h3 className="text-sm font-bold text-[#dfe1fa]">System Services &amp; Lifecycle</h3>
+              <h3 className="text-sm font-bold text-[#dfe1fa]">
+                {isWindows ? 'Windows Services & Lifecycle' : 'System Services & Lifecycle'}
+              </h3>
               <span className="px-1.5 py-0.2 rounded text-[10px] uppercase font-bold bg-[#26293c] text-[#8cd6cb] border border-[#8cd6cb]/30">
                 {manager}
               </span>
@@ -448,16 +500,18 @@ const SystemServicesViewContent: React.FC<SystemServicesViewProps & { node: Node
 
         {/* Global Action Buttons */}
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={handleDaemonReload}
-            disabled={Boolean(actionInProgress)}
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#26293c] hover:bg-[#35384c] text-[#dfe1fa] text-[11px] font-semibold border border-[#434750]/40 cursor-pointer disabled:opacity-50 transition-colors"
-            title="Reload systemd unit configuration"
-          >
-            <span className="material-symbols-outlined text-[13px] text-[#8cd6cb]">sync</span>
-            <span>Daemon Reload</span>
-          </button>
+          {!isWindows && (
+            <button
+              type="button"
+              onClick={handleDaemonReload}
+              disabled={Boolean(actionInProgress)}
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#26293c] hover:bg-[#35384c] text-[#dfe1fa] text-[11px] font-semibold border border-[#434750]/40 cursor-pointer disabled:opacity-50 transition-colors"
+              title="Reload systemd unit configuration"
+            >
+              <span className="material-symbols-outlined text-[13px] text-[#8cd6cb]">sync</span>
+              <span>Daemon Reload</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -588,7 +642,11 @@ const SystemServicesViewContent: React.FC<SystemServicesViewProps & { node: Node
             type="text"
             value={searchQuery}
             onChange={e => setSearchQuery(e.target.value)}
-            placeholder="Search service name, description (e.g. sshd, tailscaled, caddy)..."
+            placeholder={
+              isWindows
+                ? 'Search Windows service name or display name (e.g. Spooler, vmms)...'
+                : 'Search service name, description (e.g. sshd, tailscaled, caddy)...'
+            }
             className="w-full bg-transparent text-[#dfe1fa] text-[11px] outline-none"
           />
           {searchQuery && (
@@ -603,7 +661,8 @@ const SystemServicesViewContent: React.FC<SystemServicesViewProps & { node: Node
         </div>
 
         {/* Manager scope filter: system units vs the user manager's units */}
-        <div className="flex items-center gap-1 shrink-0">
+        {!isWindows && (
+          <div className="flex items-center gap-1 shrink-0">
           {scopeFilter === 'user' && (
             <label className="flex items-center gap-1 mr-1 text-[9px] text-[#8d909b] uppercase font-bold">
               user
@@ -639,7 +698,8 @@ const SystemServicesViewContent: React.FC<SystemServicesViewProps & { node: Node
               {s}
             </button>
           ))}
-        </div>
+          </div>
+        )}
 
         <div className="text-[10px] text-[#8d909b] shrink-0 font-medium">
           Showing {filteredServices.length} of {totalCount} units
@@ -845,7 +905,9 @@ const SystemServicesViewContent: React.FC<SystemServicesViewProps & { node: Node
                   </span>
                 </div>
                 <p className="text-[10px] text-[#8d909b] mt-0.5">
-                  state from systemctl show, journal from journalctl -o json
+                  {isWindows
+                    ? 'Service Control Manager state read over WinRM; event log collection is not implemented yet'
+                    : 'state from systemctl show, journal from journalctl -o json'}
                 </p>
               </div>
               <button

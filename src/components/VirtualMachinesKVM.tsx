@@ -12,6 +12,7 @@ export const VirtualMachinesKVM: React.FC<VirtualMachinesKVMProps> = ({
   onOpenConsole,
   onNewVM,
 }) => {
+  const isWindows = node?.nodeType === 'windows';
   const [vms, setVms] = useState<VMItem[]>([]);
   const [hypervisor, setHypervisor] = useState<string>('KVM / QEMU');
   const [serviceStatus, setServiceStatus] = useState<string>('active');
@@ -56,6 +57,9 @@ export const VirtualMachinesKVM: React.FC<VirtualMachinesKVMProps> = ({
 
   const totalVcpus = vms.reduce((acc, vm) => acc + (vm.vcpus || 0), 0);
   const totalRam = vms.reduce((acc, vm) => acc + (vm.ramGiB || 0), 0);
+  // The plugin reports the real hypervisor once probed; before that show the
+  // Windows-appropriate default instead of claiming KVM on a Hyper-V host.
+  const displayHypervisor = isWindows && hypervisor === 'KVM / QEMU' ? 'Hyper-V' : hypervisor;
 
   return (
     <section className="md:col-span-6 bg-[#171a2d] rounded p-3 flex flex-col justify-between border border-[#26293c]">
@@ -65,7 +69,7 @@ export const VirtualMachinesKVM: React.FC<VirtualMachinesKVMProps> = ({
             <span className="material-symbols-outlined text-[#b0c9ff] text-[18px]">qr_code_2</span>
             <div>
               <span className="font-sans text-sm text-[#dfe1fa] font-semibold">
-                Virtual Machines (KVM/QEMU)
+                Virtual Machines ({isWindows ? 'Hyper-V' : 'KVM/QEMU'})
               </span>
               {node && (
                 <span className="font-mono text-[10px] text-[#8d909b] ml-2">
@@ -84,14 +88,16 @@ export const VirtualMachinesKVM: React.FC<VirtualMachinesKVMProps> = ({
             >
               <span className={`material-symbols-outlined text-[13px] ${loading ? 'animate-spin' : ''}`}>sync</span>
             </button>
-            <button
-              type="button"
-              onClick={onNewVM}
-              className="flex items-center gap-1 bg-[#26293c] hover:bg-[#35384c] text-[#b0c9ff] px-2 py-0.5 rounded font-mono text-[11px] border border-[#434750]/40 transition-colors cursor-pointer"
-            >
-              <span className="material-symbols-outlined text-[13px]">add</span>
-              <span>New VM</span>
-            </button>
+            {!isWindows && (
+              <button
+                type="button"
+                onClick={onNewVM}
+                className="flex items-center gap-1 bg-[#26293c] hover:bg-[#35384c] text-[#b0c9ff] px-2 py-0.5 rounded font-mono text-[11px] border border-[#434750]/40 transition-colors cursor-pointer"
+              >
+                <span className="material-symbols-outlined text-[13px]">add</span>
+                <span>New VM</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -137,14 +143,16 @@ export const VirtualMachinesKVM: React.FC<VirtualMachinesKVMProps> = ({
                     <td className="px-2 text-right space-x-1">
                       {vm.status === 'RUNNING' ? (
                         <>
-                          <button
-                            type="button"
-                            onClick={() => onOpenConsole?.(vm.vmid)}
-                            className="p-1 bg-[#26293c] hover:bg-[#35384c] text-[#b0c9ff] rounded cursor-pointer"
-                            title="VNC Console"
-                          >
-                            <span className="material-symbols-outlined text-[14px]">tv</span>
-                          </button>
+                          {!isWindows && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenConsole?.(vm.vmid)}
+                              className="p-1 bg-[#26293c] hover:bg-[#35384c] text-[#b0c9ff] rounded cursor-pointer"
+                              title="VNC Console"
+                            >
+                              <span className="material-symbols-outlined text-[14px]">tv</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => toggleVM(vm)}
@@ -182,12 +190,14 @@ export const VirtualMachinesKVM: React.FC<VirtualMachinesKVMProps> = ({
         ) : (
           <div className="bg-[#0a0d1f] p-4 rounded text-center font-mono text-xs text-[#8d909b] border border-[#26293c] mt-2">
             {loading ? (
-              'Probing KVM/QEMU hypervisor...'
+              isWindows ? 'Probing Hyper-V hypervisor...' : 'Probing KVM/QEMU hypervisor...'
             ) : (
               <div className="flex flex-col items-center gap-1">
                 <span className="text-[#dfe1fa] font-bold">0 Active Guest VMs</span>
                 <span className="text-[11px] text-[#8d909b]">
-                  {node?.shortName || 'Host'} hypervisor ready ({hypervisor}, virtqemud: {serviceStatus}). No guests currently instantiated.
+                  {isWindows
+                    ? `${node?.shortName || 'Host'} Hyper-V ready (${displayHypervisor}, vmms: ${serviceStatus}). No guests currently instantiated.`
+                    : `${node?.shortName || 'Host'} hypervisor ready (${displayHypervisor}, virtqemud: ${serviceStatus}). No guests currently instantiated.`}
                 </span>
               </div>
             )}
@@ -197,7 +207,7 @@ export const VirtualMachinesKVM: React.FC<VirtualMachinesKVMProps> = ({
 
       <div className="mt-2 pt-1.5 bg-[#313447]/20 px-2 py-1 rounded flex items-center justify-between font-mono text-[11px] text-[#8d909b] border border-[#26293c]/40">
         <span>
-          Hypervisor: <strong className="text-[#dfe1fa]">{hypervisor}</strong>
+          Hypervisor: <strong className="text-[#dfe1fa]">{displayHypervisor}</strong>
         </span>
         <span>Total VM Allocation: {totalVcpus} vCPUs, {totalRam} GiB</span>
       </div>

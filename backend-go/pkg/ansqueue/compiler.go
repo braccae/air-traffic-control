@@ -431,13 +431,37 @@ func ResolveProxyCommand(task Task) string {
 // literal so the generated inventory JSON is byte-identical apart from
 // indentation of the outer document.
 type hostVars struct {
-	AnsibleHost          string `json:"ansible_host"`
-	AnsibleUser          string `json:"ansible_user"`
-	AnsiblePort          int    `json:"ansible_port"`
-	AnsibleConnection    string `json:"ansible_connection,omitempty"`
-	AnsibleBecomeMethod  string `json:"ansible_become_method,omitempty"`
-	AnsibleSSHCommonArgs string `json:"ansible_ssh_common_args,omitempty"`
-	AnsibleSSHExtraArgs  string `json:"ansible_ssh_extra_args,omitempty"`
+	AnsibleHost                      string `json:"ansible_host"`
+	AnsibleUser                      string `json:"ansible_user"`
+	AnsiblePort                      int    `json:"ansible_port"`
+	AnsibleConnection                string `json:"ansible_connection,omitempty"`
+	AnsibleBecomeMethod              string `json:"ansible_become_method,omitempty"`
+	AnsibleSSHCommonArgs             string `json:"ansible_ssh_common_args,omitempty"`
+	AnsibleSSHExtraArgs              string `json:"ansible_ssh_extra_args,omitempty"`
+	AnsibleWinRMTransport            string `json:"ansible_winrm_transport,omitempty"`
+	AnsibleWinRMScheme               string `json:"ansible_winrm_scheme,omitempty"`
+	AnsibleWinRMServerCertValidation string `json:"ansible_winrm_server_cert_validation,omitempty"`
+}
+
+// winrmHostVars derives the optional WinRM connection variables from a task
+// connection block. Ansible's default WinRM transport is plaintext/basic, so an
+// explicit NTLM/Kerberos transport must travel with the task.
+func winrmHostVars(hv *hostVars, conn Connection, port int) {
+	if transport := strings.TrimSpace(conn.Transport); transport != "" {
+		hv.AnsibleWinRMTransport = transport
+	}
+	https := port == 5986
+	if conn.HTTPS != nil {
+		https = *conn.HTTPS
+	}
+	if https {
+		hv.AnsibleWinRMScheme = "https"
+	} else {
+		hv.AnsibleWinRMScheme = "http"
+	}
+	if conn.TLSVerify != nil && !*conn.TLSVerify {
+		hv.AnsibleWinRMServerCertValidation = "ignore"
+	}
 }
 
 func qualifyBecomeMethod(m string) string {
@@ -473,6 +497,7 @@ func GenerateTaskInventory(task Task) (string, error) {
 		hv.AnsibleConnection = "local"
 	case "connection/winrm":
 		hv.AnsibleConnection = "winrm"
+		winrmHostVars(&hv, conn, port)
 	case "connection/ssh", "connection/tailscale":
 		hv.AnsibleConnection = "ssh"
 	}
@@ -560,13 +585,26 @@ func CompileOnTheFlyPlaybook(task Task) string {
 		lines = append(lines, `    ansible_connection: "winrm"`)
 	}
 
+	isWinRM := conn.Plugin == "connection/winrm"
+	if isWinRM {
+		winrmVars := hostVars{}
+		winrmHostVars(&winrmVars, conn, port)
+		if winrmVars.AnsibleWinRMTransport != "" {
+			lines = append(lines, "    ansible_winrm_transport: "+jsonQuote(winrmVars.AnsibleWinRMTransport))
+		}
+		lines = append(lines, "    ansible_winrm_scheme: "+jsonQuote(winrmVars.AnsibleWinRMScheme))
+		if winrmVars.AnsibleWinRMServerCertValidation != "" {
+			lines = append(lines, "    ansible_winrm_server_cert_validation: "+jsonQuote(winrmVars.AnsibleWinRMServerCertValidation))
+		}
+	}
+
 	if proxyCmd := ResolveProxyCommand(task); proxyCmd != "" {
 		commonArgs := fmt.Sprintf(`-o ProxyCommand="%s"`, proxyCmd)
 		lines = append(lines, "    ansible_ssh_common_args: "+jsonQuote(commonArgs))
 	}
 
 	become := "false"
-	if task.BecomeEnabled() && elevationNeeded {
+	if task.BecomeEnabled() && elevationNeeded && !isWinRM {
 		become = "true"
 	}
 	lines = append(lines,

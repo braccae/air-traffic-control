@@ -1,10 +1,13 @@
 package readonlyapi
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
+
+	"air-traffic-control/backend/pkg/plugin"
 )
 
 // vmsCmd is the exact command server.ts runs for GET /api/nodes/:id/vms.
@@ -34,6 +37,27 @@ type VMItem struct {
 	Type    string `json:"type"`
 }
 
+// readWindowsVMs resolves the vm/hyperv plugin and returns its VM projection.
+func readWindowsVMs(ctx context.Context, runner plugin.Runner, facts plugin.HostFacts) (map[string]any, error) {
+	p, ok := plugin.Get("vm/hyperv")
+	if !ok {
+		return nil, fmt.Errorf("Hyper-V plugin is not registered")
+	}
+	reader, ok := p.(plugin.Reader)
+	if !ok {
+		return nil, fmt.Errorf("Hyper-V plugin cannot read host state")
+	}
+	data, err := reader.Read(ctx, runner, facts)
+	if err != nil {
+		return nil, err
+	}
+	payload, ok := data.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("unexpected Hyper-V payload type %T", data)
+	}
+	return payload, nil
+}
+
 // handleVMs ports GET /api/nodes/:id/vms (list only).
 func (a *API) handleVMs(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -53,12 +77,28 @@ func (a *API) handleVMs(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	_, runner, err := a.factsAndRunner(r.Context(), node.ID)
+	facts, runner, err := a.factsAndRunner(r.Context(), node.ID)
 	if err != nil {
 		if a.sectionCachedResponse(w, node.ID, "vms") {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+
+	// Windows hosts run Hyper-V, not libvirt: the VM projection comes from the
+	// vm/hyperv plugin (real PowerShell over the node's Windows transport).
+	if strings.EqualFold(strings.TrimSpace(facts.OSFamily), "windows") {
+		payload, readErr := readWindowsVMs(r.Context(), runner, facts)
+		if readErr != nil {
+			if a.sectionCachedResponse(w, node.ID, "vms") {
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"success": false, "error": readErr.Error()})
+			return
+		}
+		payload["success"] = true
+		a.sectionResult(w, node.ID, "vms", payload)
 		return
 	}
 

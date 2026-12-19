@@ -105,6 +105,78 @@ func FindNodeInSlice(nodes []*Object, query string) *Object {
 	return nil
 }
 
+// connectionPluginForNode mirrors the connection selection in
+// plugin.buildHostFacts: an explicit override wins, then connectionProtocol,
+// then the platform default (WinRM for Windows, SSH otherwise).
+func connectionPluginForNode(node *Object) string {
+	if node == nil {
+		return "connection/ssh"
+	}
+	for _, field := range []string{"pluginOverrides", "overrides"} {
+		if raw, ok := node.Get(field); ok && len(raw) > 0 && string(raw) != "null" {
+			var m map[string]string
+			if err := json.Unmarshal(raw, &m); err == nil {
+				if conn := strings.TrimSpace(m["connection"]); conn != "" {
+					return conn
+				}
+			}
+		}
+	}
+	if active, _ := node.GetString("activeConnection"); strings.TrimSpace(active) != "" {
+		return strings.TrimSpace(active)
+	}
+	proto, _ := node.GetString("connectionProtocol")
+	switch strings.ToLower(strings.TrimSpace(proto)) {
+	case "winrm":
+		return "connection/winrm"
+	case "ssh":
+		return "connection/ssh"
+	case "tailscale_ssh", "tailscale":
+		return "connection/tailscale"
+	}
+	nodeType, _ := node.GetString("nodeType")
+	if strings.Contains(strings.ToLower(nodeType), "win") {
+		return "connection/winrm"
+	}
+	return "connection/ssh"
+}
+
+// isWinRMTransport reports whether the auth method names a WinRM transport the
+// queue can hand to Ansible.
+func isWinRMTransport(auth string) bool {
+	switch strings.ToLower(strings.TrimSpace(auth)) {
+	case "ntlm", "basic", "kerberos", "credssp":
+		return true
+	}
+	return false
+}
+
+// nodeTargetPort returns the port of the node's active transport: the WinRM
+// listener for WinRM nodes, the SSH port otherwise.
+func nodeTargetPort(node *Object) int {
+	if connectionPluginForNode(node) == "connection/winrm" {
+		if raw, ok := node.Get("winrmPort"); ok {
+			if p := parsePositiveInt(raw); p > 0 {
+				return p
+			}
+		}
+		if raw, ok := node.Get("port"); ok {
+			if p := parsePositiveInt(raw); p > 0 && p != 22 {
+				return p
+			}
+		}
+		return 5985
+	}
+	if node != nil {
+		if raw, ok := node.Get("port"); ok {
+			if p := parsePositiveInt(raw); p > 0 {
+				return p
+			}
+		}
+	}
+	return 22
+}
+
 func hostFactsFromNode(node *Object) plugin.HostFacts {
 	id, _ := node.GetString("id")
 	nodeType, _ := node.GetString("nodeType")
@@ -133,12 +205,33 @@ func hostFactsFromNode(node *Object) plugin.HostFacts {
 		activeElev = "elevation/" + privMethod
 	}
 
+	overrides := map[string]string{}
+	if user, _ := node.GetString("sshUser"); strings.TrimSpace(user) != "" {
+		overrides["user"] = strings.TrimSpace(user)
+	}
+	if vaultID, _ := node.GetString("vaultSecretId"); strings.TrimSpace(vaultID) != "" {
+		overrides["vaultSecretId"] = strings.TrimSpace(vaultID)
+	}
+	if auth, _ := node.GetString("authMethod"); strings.TrimSpace(auth) != "" {
+		overrides["authMethod"] = strings.TrimSpace(auth)
+	}
+	overrides["port"] = strconv.Itoa(nodeTargetPort(node))
+	if raw, ok := node.Get("winrmPort"); ok {
+		if p := parsePositiveInt(raw); p > 0 {
+			overrides["winrm_port"] = strconv.Itoa(p)
+		}
+	}
+	if proto, _ := node.GetString("connectionProtocol"); strings.TrimSpace(proto) != "" {
+		overrides["connection_protocol"] = strings.TrimSpace(proto)
+	}
+
 	return plugin.HostFacts{
 		NodeID:           id,
 		OSFamily:         osFamily,
 		HostRoute:        hostRoute,
-		ActiveConnection: "connection/ssh",
+		ActiveConnection: connectionPluginForNode(node),
 		ActiveElevation:  activeElev,
+		Overrides:        overrides,
 	}
 }
 
@@ -151,12 +244,7 @@ func ansNodeFromObject(node *Object) ansqueue.Node {
 	tailscaleHost, _ := node.GetString("tailscaleHost")
 	sshUser, _ := node.GetString("sshUser")
 	privMethod, _ := node.GetString("privilegeMethod")
-	port := 22
-	if rawPort, ok := node.Get("port"); ok {
-		if p := parsePositiveInt(rawPort); p > 0 {
-			port = p
-		}
-	}
+	port := nodeTargetPort(node)
 	return ansqueue.Node{
 		ID:              id,
 		Name:            name,
@@ -270,6 +358,23 @@ func (a *API) stagePluginTaskID(
 		nodeName = ansNode.ID
 	}
 
+	conn := &ansqueue.Connection{
+		Plugin: facts.ActiveConnection,
+		Host:   facts.HostRoute,
+		Port:   sshPort,
+		User:   sshUser,
+	}
+	if facts.ActiveConnection == "connection/winrm" {
+		// Carry the WinRM transport (and TLS intent) to the playbook so an
+		// NTLM-only listener is not contacted with Ansible's basic default.
+		if auth := strings.ToLower(strings.TrimSpace(facts.Overrides["authMethod"])); isWinRMTransport(auth) {
+			conn.Transport = auth
+		}
+		if sshPort == 5986 {
+			https := true
+			conn.HTTPS = &https
+		}
+	}
 	task := ansqueue.Task{
 		Title:           title,
 		TargetNodeID:    ansNode.ID,
@@ -285,12 +390,7 @@ func (a *API) stagePluginTaskID(
 		BecomeMethod:    becomeMethod,
 		Status:          ansqueue.StatusStaged,
 		CreatedAt:       a.now().UnixMilli(),
-		Connection: &ansqueue.Connection{
-			Plugin: facts.ActiveConnection,
-			Host:   facts.HostRoute,
-			Port:   sshPort,
-			User:   sshUser,
-		},
+		Connection:      conn,
 	}
 
 	enqueued, err := a.queueStore.Enqueue(task)
@@ -865,6 +965,57 @@ func (a *API) handleVmAction(w http.ResponseWriter, r *http.Request, nodeID, vmN
 
 	if !regexp.MustCompile(`^[a-zA-Z0-9_\-\.]+$`).MatchString(cleanVmName) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "Invalid VM name format"})
+		return
+	}
+
+	// Windows/Hyper-V nodes stage a declarative microsoft.hyperv.hv_vm_state
+	// task and never run an ad-hoc POSIX command: hv_vm_state is the native
+	// module for Hyper-V power state.
+	facts := hostFactsFromNode(targetNode)
+	if strings.EqualFold(facts.OSFamily, "windows") {
+		hypervPlugin, ok := plugin.Get("vm/hyperv")
+		if !ok {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": "Hyper-V plugin is not registered"})
+			return
+		}
+		actor, ok := hypervPlugin.(plugin.Actor)
+		if !ok {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": "Hyper-V plugin cannot compile tasks"})
+			return
+		}
+		opts := map[string]any{"name": cleanVmName}
+		spec, compileErr := actor.Compile(facts, rawAction, opts)
+		if compileErr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": compileErr.Error()})
+			return
+		}
+		taskID, stageErr := a.stagePluginTaskID(
+			targetNode,
+			"vm",
+			"vm/hyperv",
+			rawAction,
+			opts,
+			spec.Name,
+			"microsoft.hyperv.hv_vm_state",
+			nil,
+			false,
+			spec.SecretsMasked,
+		)
+		if targetID, ok := targetNode.GetString("id"); ok && targetID != "" {
+			_ = a.store.InvalidateHostSections(targetID)
+		}
+		if stageErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": stageErr.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"success": true,
+			"vm":      cleanVmName,
+			"action":  rawAction,
+			"queued":  true,
+			"taskId":  taskID,
+			"output":  "Hyper-V action staged in the Ansible mutation queue",
+		})
 		return
 	}
 

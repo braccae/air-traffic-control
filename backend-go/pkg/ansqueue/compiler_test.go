@@ -180,13 +180,16 @@ func TestCompileOnTheFlyPlaybookLocalAndProxy(t *testing.T) {
 
 func TestGenerateTaskInventory(t *testing.T) {
 	type hv struct {
-		AnsibleHost         string `json:"ansible_host"`
-		AnsibleUser         string `json:"ansible_user"`
-		AnsiblePort         int    `json:"ansible_port"`
-		AnsibleConnection   string `json:"ansible_connection"`
-		AnsibleBecomeMethod string `json:"ansible_become_method"`
-		AnsibleCommonArgs   string `json:"ansible_ssh_common_args"`
-		AnsibleExtraArgs    string `json:"ansible_ssh_extra_args"`
+		AnsibleHost                      string `json:"ansible_host"`
+		AnsibleUser                      string `json:"ansible_user"`
+		AnsiblePort                      int    `json:"ansible_port"`
+		AnsibleConnection                string `json:"ansible_connection"`
+		AnsibleBecomeMethod              string `json:"ansible_become_method"`
+		AnsibleCommonArgs                string `json:"ansible_ssh_common_args"`
+		AnsibleExtraArgs                 string `json:"ansible_ssh_extra_args"`
+		AnsibleWinRMTransport            string `json:"ansible_winrm_transport"`
+		AnsibleWinRMScheme               string `json:"ansible_winrm_scheme"`
+		AnsibleWinRMServerCertValidation string `json:"ansible_winrm_server_cert_validation"`
 	}
 
 	// The document must be a static Ansible inventory (all.hosts is a map of
@@ -284,7 +287,15 @@ func TestGenerateTaskInventory(t *testing.T) {
 	})
 
 	t.Run("winrm", func(t *testing.T) {
-		task := Task{TargetNodeName: "win", Connection: &Connection{Plugin: "connection/winrm", Host: "10.1.1.1", User: "Administrator", Port: 5986}}
+		verify := false
+		task := Task{TargetNodeName: "win", Connection: &Connection{
+			Plugin:    "connection/winrm",
+			Host:      "10.1.1.1",
+			User:      "Administrator",
+			Port:      5986,
+			Transport: "ntlm",
+			TLSVerify: &verify,
+		}}
 		out, err := GenerateTaskInventory(task)
 		if err != nil {
 			t.Fatal(err)
@@ -292,6 +303,33 @@ func TestGenerateTaskInventory(t *testing.T) {
 		got := parse(t, out)
 		if got.AnsibleConnection != "winrm" || got.AnsiblePort != 5986 {
 			t.Fatalf("winrm hostvars wrong: %+v", got)
+		}
+		if got.AnsibleWinRMTransport != "ntlm" {
+			t.Fatalf("winrm transport = %q, want ntlm", got.AnsibleWinRMTransport)
+		}
+		if got.AnsibleWinRMScheme != "https" {
+			t.Fatalf("winrm scheme = %q, want https (port 5986)", got.AnsibleWinRMScheme)
+		}
+		if got.AnsibleWinRMServerCertValidation != "ignore" {
+			t.Fatalf("winrm cert validation = %q, want ignore", got.AnsibleWinRMServerCertValidation)
+		}
+		if got.AnsibleBecomeMethod != "" {
+			t.Fatalf("winrm task must not pin a POSIX become method: %+v", got)
+		}
+	})
+
+	t.Run("winrm defaults to http", func(t *testing.T) {
+		task := Task{TargetNodeName: "win", Connection: &Connection{Plugin: "connection/winrm", Host: "10.1.1.1", User: "Administrator", Port: 5985}}
+		out, err := GenerateTaskInventory(task)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := parse(t, out)
+		if got.AnsibleWinRMScheme != "http" {
+			t.Fatalf("winrm scheme = %q, want http", got.AnsibleWinRMScheme)
+		}
+		if got.AnsibleWinRMTransport != "" || got.AnsibleWinRMServerCertValidation != "" {
+			t.Fatalf("unexpected extra winrm vars: %+v", got)
 		}
 	})
 

@@ -159,3 +159,13 @@ test('rendering is deterministic for identical props', () => {
 
   assert.strictEqual(second, first);
 });
+
+test('Windows nodes render the Hyper-V branch without the KVM create action', () => {
+  const windowsNode: NodeItem = { ...node, nodeType: 'windows', osDescription: 'Windows Server 2022', winrmPort: 5986 };
+  const html = renderToStaticMarkup(React.createElement(VirtualMachinesKVM, { node: windowsNode }));
+  const text = textOf(html);
+
+  assert.ok(text.includes('Virtual Machines (Hyper-V)'), 'Must render the Hyper-V header title');
+  assert.strictEqual(html.includes('New VM'), false, 'Hyper-V has no create-VM flow in this view');
+  assert.ok(text.includes('Hypervisor: Hyper-V'), 'Must not claim KVM before the probe answers');
+});
