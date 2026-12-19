@@ -10,6 +10,7 @@ import (
 	"unsafe"
 
 	"tailscale.com/client/local"
+	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
@@ -24,8 +25,12 @@ type fakeLocalAPI struct {
 	statusErr int
 	ping      *ipnstate.PingResult
 	pingErr   int
-	watchErr  int
-	debugErr  int
+	// watch is the notify stream served by watch-ipn-bus. When empty the
+	// endpoint fails, which is what most tests want: tsnet.Up then errors
+	// without ever starting a real backend.
+	watch    []*ipn.Notify
+	watchErr int
+	debugErr int
 }
 
 func (f *fakeLocalAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -47,7 +52,16 @@ func (f *fakeLocalAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "watch unavailable", f.watchErr)
 			return
 		}
-		http.Error(w, "watch not scripted", http.StatusInternalServerError)
+		if len(f.watch) == 0 {
+			http.Error(w, "watch not scripted", http.StatusInternalServerError)
+			return
+		}
+		enc := json.NewEncoder(w)
+		for _, n := range f.watch {
+			if err := enc.Encode(n); err != nil {
+				return
+			}
+		}
 	case "/localapi/v0/debug":
 		if f.debugErr != 0 {
 			http.Error(w, "debug unavailable", f.debugErr)
@@ -85,6 +99,15 @@ func fakeTsnetServer(t *testing.T, api *fakeLocalAPI) *tsnet.Server {
 	}
 	once = reflect.NewAt(once.Type(), unsafe.Pointer(once.UnsafeAddr())).Elem()
 	once.Addr().MethodByName("Do").Call([]reflect.Value{reflect.ValueOf(func() {})})
+
+	// The first successful Up clears serve config through resetServeStateOnce.
+	// Consume it here so the fake never reaches into a real (nil) backend.
+	serveOnce := v.FieldByName("resetServeStateOnce")
+	if !serveOnce.IsValid() {
+		t.Fatal("tsnet.Server has no resetServeStateOnce field; update the test seam for this tailscale version")
+	}
+	serveOnce = reflect.NewAt(serveOnce.Type(), unsafe.Pointer(serveOnce.UnsafeAddr())).Elem()
+	serveOnce.Addr().MethodByName("Do").Call([]reflect.Value{reflect.ValueOf(func() {})})
 	return srv
 }
 
