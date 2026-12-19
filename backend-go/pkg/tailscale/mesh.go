@@ -57,7 +57,7 @@ type Status struct {
 // GetLocalStatus queries tailscale status via the tailscale CLI or local socket.
 // The query is bounded by statusTimeout.
 func GetLocalStatus() (*Status, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), statusTimeout)
 	defer cancel()
 
 	return GetLocalStatusContext(ctx)
