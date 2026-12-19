@@ -23,6 +23,7 @@ import (
 	"air-traffic-control/backend/pkg/cronapi"
 	"air-traffic-control/backend/pkg/glances"
 	"air-traffic-control/backend/pkg/hostcache"
+	"air-traffic-control/backend/pkg/httplimit"
 	"air-traffic-control/backend/pkg/nodeapi"
 	"air-traffic-control/backend/pkg/plugin"
 	"air-traffic-control/backend/pkg/plugin/newapi"
@@ -602,6 +603,11 @@ func readProcLoadAvg() (float64, error) {
 	return l1, err
 }
 
+// maxRequestBodyBytes caps every inbound HTTP request body at the server
+// boundary. All ATC request bodies are small JSON; there are no uploads, so a
+// single server-wide limit is safe.
+const maxRequestBodyBytes int64 = httplimit.DefaultMaxBodyBytes
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "proxy" {
 		if err := proxy.Run(os.Args[2:]); err != nil {
@@ -716,7 +722,7 @@ func main() {
 		log.Printf("background cache manager disabled: no node resolver available")
 	}
 
-	if err := http.ListenAndServe(fmt.Sprintf(":%d", *port), mux); err != nil {
+	if err := http.ListenAndServe(fmt.Sprintf(":%d", *port), httplimit.BodyLimit(mux, maxRequestBodyBytes)); err != nil {
 		log.Fatalf("Server stopped: %v", err)
 	}
 }
