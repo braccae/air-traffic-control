@@ -114,3 +114,4 @@ npm run build
 - [GUIDELINES.md](GUIDELINES.md): Tailscale cluster topology, host inventory, and port map.
 - [docs/wireguard.md](docs/wireguard.md): WireGuard plugin read path, settings, queued mutations, and secret handling.
 - [docs/dhcp-dns.md](docs/dhcp-dns.md): DHCP & DNS plugin sources, Pi-hole API mutations, settings, and secret handling.
+- [docs/os-updates.md](docs/os-updates.md): Read-only cross-host OS update plan with drain, update, reboot and verify steps.
