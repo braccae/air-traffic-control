@@ -3,18 +3,29 @@ import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToString } from 'react-dom/server';
 import {
+  DEFAULT_FORECAST_HORIZON,
   MetricsOverview,
   MetricsView,
   buildChartGeometry,
   computeYDomain,
+  filterCapacityPairs,
   findMetricsWindow,
   formatAge,
   formatBucketTime,
+  formatEtaRelative,
+  formatHorizon,
   formatMetricValue,
+  formatSlopePerHour,
+  formatUsedPct,
+  loadMetricCapacity,
+  loadMetricForecast,
   loadMetricHosts,
   loadMetricSeries,
   loadMetricSummary,
   metricsWindowRange,
+  parseCapacityResponse,
+  parseForecastResponse,
+  parseForecastSummary,
   parseHostOptions,
   parseSeries,
   parseSummaryEntries,
@@ -46,6 +57,75 @@ const seriesWire = {
   buckets: [
     { ts: 1_700_000_000, avg: 20, min: 10, max: 30, count: 2 },
     { ts: 1_700_000_060, avg: 40, min: 35, max: 45, count: 1 },
+  ],
+};
+
+/** The exact forecast wire payloads (backend-go/pkg/forecast). */
+const forecastWire = {
+  success: true,
+  host: 'host-1',
+  metric: 'zfs.tank_used_tb',
+  from: 1_699_999_700,
+  to: 1_700_000_060,
+  step: 60,
+  horizon: 86_400,
+  forecast: {
+    samples: 12,
+    from: 1_699_999_000,
+    to: 1_700_000_000,
+    current: 4.2,
+    slopePerHour: 0.05,
+    rSquared: 0.93,
+    projected: 5.4,
+    eta: 1_700_050_000,
+  },
+  buckets: 12,
+};
+
+const capacityWire = {
+  success: true,
+  host: 'host-1',
+  from: 1_699_999_700,
+  to: 1_700_000_060,
+  step: 3_600,
+  horizon: 86_400,
+  minUsedPct: 0,
+  count: 2,
+  pairs: [
+    {
+      metric: 'memory.used_gib',
+      totalMetric: 'memory.total_gib',
+      used: 3,
+      total: 10,
+      usedPct: 30,
+      forecast: {
+        samples: 3,
+        from: 1_699_988_400,
+        to: 1_699_996_400,
+        current: 3,
+        slopePerHour: 1,
+        rSquared: 1,
+        projected: 27,
+        eta: 1_700_021_600,
+      },
+    },
+    {
+      metric: 'zfs.tank_used_tb',
+      totalMetric: 'zfs.tank_total_tb',
+      used: 12,
+      total: 10,
+      usedPct: 120,
+      forecast: {
+        samples: 6,
+        from: 1_699_988_400,
+        to: 1_699_996_400,
+        current: 12,
+        slopePerHour: -0.5,
+        rSquared: 0.4,
+        projected: 11.5,
+        eta: null,
+      },
+    },
   ],
 };
 
@@ -385,4 +465,291 @@ test('loaders surface HTTP and network failures honestly', async () => {
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('parseForecastResponse decodes the envelope, a bare payload and honest states', () => {
+  const envelope = parseForecastResponse(forecastWire);
+  assert.ok(envelope);
+  assert.equal(envelope.host, 'host-1');
+  assert.equal(envelope.metric, 'zfs.tank_used_tb');
+  assert.equal(envelope.from, 1_699_999_700);
+  assert.equal(envelope.to, 1_700_000_060);
+  assert.equal(envelope.step, 60);
+  assert.equal(envelope.horizon, 86_400);
+  assert.deepEqual(envelope.forecast, {
+    samples: 12,
+    from: 1_699_999_000,
+    to: 1_700_000_000,
+    current: 4.2,
+    slopePerHour: 0.05,
+    rSquared: 0.93,
+    projected: 5.4,
+    eta: 1_700_050_000,
+    insufficientData: false,
+  });
+
+  // A bare payload (no envelope) is accepted and gets the default horizon.
+  const bare = parseForecastResponse(forecastWire.forecast);
+  assert.ok(bare);
+  assert.equal(bare.host, '');
+  assert.equal(bare.horizon, DEFAULT_FORECAST_HORIZON);
+  assert.equal(bare.forecast.current, 4.2);
+
+  // eta:null and insufficientData are honest states, not failures.
+  const insufficient = parseForecastResponse({
+    success: true,
+    forecast: { samples: 1, current: 4.2, projected: 4.2, eta: null, insufficientData: true },
+  });
+  assert.ok(insufficient);
+  assert.equal(insufficient.forecast.eta, null);
+  assert.equal(insufficient.forecast.insufficientData, true);
+  assert.equal(insufficient.forecast.projected, 4.2);
+});
+
+test('parseForecastResponse clamps malformed numbers instead of throwing', () => {
+  for (const raw of [null, undefined, 42, 'nope', '<!doctype html>', [], {}, { success: true }]) {
+    assert.equal(parseForecastResponse(raw), null);
+  }
+  assert.equal(parseForecastResponse({ success: false, forecast: forecastWire.forecast }), null);
+
+  const clamped = parseForecastResponse({
+    success: true,
+    host: '  host-1  ',
+    metric: '  zfs.tank_used_tb  ',
+    from: -5,
+    to: Number.POSITIVE_INFINITY,
+    step: Number.NaN,
+    horizon: -1,
+    forecast: {
+      samples: -3,
+      from: -1,
+      to: Number.NaN,
+      current: Number.POSITIVE_INFINITY,
+      slopePerHour: Number.NaN,
+      rSquared: 1.5,
+      projected: Number.NEGATIVE_INFINITY,
+      eta: -10,
+      insufficientData: 'yes',
+    },
+  });
+  assert.ok(clamped);
+  assert.equal(clamped.host, 'host-1');
+  assert.equal(clamped.metric, 'zfs.tank_used_tb');
+  assert.equal(clamped.from, 0);
+  assert.equal(clamped.to, 0);
+  assert.equal(clamped.step, 0);
+  assert.equal(clamped.horizon, DEFAULT_FORECAST_HORIZON);
+  assert.equal(clamped.forecast.samples, 0);
+  assert.equal(clamped.forecast.current, 0);
+  assert.equal(clamped.forecast.slopePerHour, 0);
+  assert.equal(clamped.forecast.rSquared, 1);
+  assert.equal(clamped.forecast.projected, 0);
+  assert.equal(clamped.forecast.eta, null);
+  assert.equal(clamped.forecast.insufficientData, false);
+
+  assert.equal(parseForecastSummary({ rSquared: -2 }).rSquared, 0);
+  assert.equal(parseForecastSummary({ eta: Number.POSITIVE_INFINITY }).eta, null);
+  assert.equal(parseForecastSummary({ eta: 0 }).eta, null);
+  assert.equal(parseForecastSummary({ eta: 123 }).eta, 123);
+  // A missing projection falls back to the current value, never a fake zero.
+  assert.equal(parseForecastSummary({ current: 7 }).projected, 7);
+});
+
+test('parseCapacityResponse keeps honest pairs and drops unusable ones', () => {
+  const pairs = parseCapacityResponse(capacityWire);
+  assert.equal(pairs.length, 2);
+  assert.equal(pairs[0].metric, 'memory.used_gib');
+  assert.equal(pairs[0].totalMetric, 'memory.total_gib');
+  assert.equal(pairs[0].usedPct, 30);
+  assert.equal(pairs[0].forecast.slopePerHour, 1);
+  // A host over capacity is reported above 100, never clamped.
+  assert.equal(pairs[1].usedPct, 120);
+  assert.equal(pairs[1].forecast.eta, null);
+
+  const filtered = parseCapacityResponse({
+    success: true,
+    pairs: [
+      { metric: 'a.used', totalMetric: 'a.total', used: 1, total: 0, usedPct: 100 },
+      { metric: 'b.used', totalMetric: 'b.total', used: Number.NaN, total: 10, usedPct: 10 },
+      { metric: 'c.used', totalMetric: 'c.total', used: 'x', total: 10 },
+      { metric: 'd.used', totalMetric: 'd.total', used: 2, total: 8 },
+      null,
+    ],
+  });
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0].metric, 'd.used');
+  // usedPct is recomputed when the wire omits it.
+  assert.equal(filtered[0].usedPct, 25);
+
+  assert.deepEqual(parseCapacityResponse(null), []);
+  assert.deepEqual(parseCapacityResponse({ pairs: 'nope' }), []);
+  assert.deepEqual(parseCapacityResponse([]), []);
+  assert.deepEqual(parseCapacityResponse({ success: false, pairs: capacityWire.pairs }), []);
+});
+
+test('formats slopes, ETAs, used percentages and horizons deterministically', () => {
+  assert.equal(formatSlopePerHour(0), 'flat');
+  assert.equal(formatSlopePerHour(0.05), '+0.05/h');
+  assert.equal(formatSlopePerHour(2), '+2/h');
+  assert.equal(formatSlopePerHour(-2), '-2/h');
+  assert.equal(formatSlopePerHour(Number.NaN), 'flat');
+
+  const now = 1_700_000_000;
+  assert.equal(formatEtaRelative(null, now), '-');
+  assert.equal(formatEtaRelative(0, now), '-');
+  assert.equal(formatEtaRelative(now - 10, now), 'now');
+  assert.equal(formatEtaRelative(now + 30, now), 'in 30s');
+  assert.equal(formatEtaRelative(now + 90, now), 'in 1m');
+  assert.equal(formatEtaRelative(now + 3 * 3_600, now), 'in 3h');
+  assert.equal(formatEtaRelative(now + 3 * 86_400, now), 'in 3d');
+
+  assert.equal(formatUsedPct(30), '30%');
+  assert.equal(formatUsedPct(100.5), '100.5%');
+  assert.equal(formatUsedPct(Number.NaN), '—');
+
+  assert.equal(formatHorizon(86_400), '+24h');
+  assert.equal(formatHorizon(7 * 86_400), '+168h');
+  assert.equal(formatHorizon(90), '+90s');
+  assert.equal(formatHorizon(0), '+24h');
+});
+
+test('filterCapacityPairs applies the client-side minimum without mutating', () => {
+  const pairs = parseCapacityResponse(capacityWire);
+  assert.equal(filterCapacityPairs(pairs, 0).length, 2);
+  assert.equal(filterCapacityPairs(pairs, Number.NaN).length, 2);
+  assert.deepEqual(filterCapacityPairs(pairs, 50).map(pair => pair.metric), ['zfs.tank_used_tb']);
+  assert.deepEqual(filterCapacityPairs(pairs, 121), []);
+  assert.equal(pairs.length, 2);
+  assert.notEqual(filterCapacityPairs(pairs, 0), pairs);
+});
+
+test('forecast loaders build the real URLs and decode the daemon payloads', async () => {
+  const originalFetch = globalThis.fetch;
+  const calls: string[] = [];
+  try {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.startsWith('/api/forecast/capacity')) return jsonResponse(capacityWire);
+      if (url.startsWith('/api/forecast')) return jsonResponse(forecastWire);
+      return jsonResponse({ success: false, error: 'not found' }, { ok: false, status: 404 });
+    }) as unknown as typeof fetch;
+
+    const range = { from: 1_699_999_700, to: 1_700_000_060, step: '1m' };
+    const loadedForecast = await loadMetricForecast('host 1', 'zfs.tank_used_tb', range);
+    assert.ok(loadedForecast.ok);
+    if (loadedForecast.ok) {
+      assert.equal(loadedForecast.data.forecast.current, 4.2);
+      assert.equal(loadedForecast.data.forecast.eta, 1_700_050_000);
+    }
+
+    const loadedCapacity = await loadMetricCapacity('host-1', range);
+    assert.ok(loadedCapacity.ok);
+    if (loadedCapacity.ok) assert.equal(loadedCapacity.data[1].usedPct, 120);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  assert.deepEqual(calls, [
+    '/api/forecast?host=host%201&metric=zfs.tank_used_tb&from=1699999700&to=1700000060',
+    '/api/forecast/capacity?host=host-1&from=1699999700&to=1700000060',
+  ]);
+});
+
+test('forecast loaders surface HTTP and malformed payload failures honestly', async () => {
+  const originalFetch = globalThis.fetch;
+  const range = { from: 1_699_999_700, to: 1_700_000_060, step: '1m' };
+  try {
+    globalThis.fetch = (async () => jsonResponse({ success: true })) as unknown as typeof fetch;
+    const malformed = await loadMetricForecast('host-1', 'cpu.usage', range);
+    assert.equal(malformed.ok, false);
+    if (!malformed.ok) assert.match(malformed.error, /Invalid forecast response/);
+
+    globalThis.fetch = (async () =>
+      jsonResponse({ success: false, error: 'store unavailable' }, { ok: false, status: 500 })) as unknown as typeof fetch;
+    const httpFailure = await loadMetricCapacity('host-1', range);
+    assert.equal(httpFailure.ok, false);
+    if (!httpFailure.ok) assert.equal(httpFailure.error, 'store unavailable');
+
+    // Capacity never throws on a garbage payload: it decodes to [].
+    globalThis.fetch = (async () => jsonResponse({ pairs: 'nope' })) as unknown as typeof fetch;
+    const garbage = await loadMetricCapacity('host-1', range);
+    assert.ok(garbage.ok);
+    if (garbage.ok) assert.deepEqual(garbage.data, []);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('renders the forecast summary and capacity table from decoded fixtures', () => {
+  const forecast = parseForecastResponse(forecastWire);
+  const capacity = parseCapacityResponse(capacityWire);
+  const html = text(
+    renderToString(<MetricsOverview {...baseOverview} forecast={forecast} capacity={capacity} minUsedPct={0} />)
+  );
+
+  assert.ok(html.includes('data-testid="metrics-forecast-panel"'));
+  assert.ok(html.includes('data-testid="metrics-forecast-current"'));
+  assert.ok(html.includes('4.2'));
+  assert.ok(html.includes('data-testid="metrics-forecast-slope"'));
+  assert.ok(html.includes('+0.05/h'));
+  assert.ok(html.includes('data-testid="metrics-forecast-r2"'));
+  assert.ok(html.includes('0.93'));
+  assert.ok(html.includes('Projected +24h'));
+  assert.ok(html.includes('data-testid="metrics-forecast-eta"'));
+  assert.ok(html.includes('in 13h'));
+
+  assert.equal(occurrences(html, 'data-testid="metrics-capacity-row"'), 2);
+  assert.ok(html.includes('memory.used_gib'));
+  assert.ok(html.includes('3 / 10'));
+  assert.ok(html.includes('30%'));
+  assert.ok(html.includes('120%'));
+  assert.ok(html.includes('in 5h'));
+});
+
+test('renders the capacity filter and honest forecast/capacity states', () => {
+  const capacity = parseCapacityResponse(capacityWire);
+
+  const filtered = text(renderToString(<MetricsOverview {...baseOverview} capacity={capacity} minUsedPct={50} />));
+  assert.equal(occurrences(filtered, 'data-testid="metrics-capacity-row"'), 1);
+  assert.ok(filtered.includes('zfs.tank_used_tb'));
+  assert.ok(!filtered.includes('memory.used_gib'));
+
+  const allHidden = text(renderToString(<MetricsOverview {...baseOverview} capacity={capacity} minUsedPct={121} />));
+  assert.ok(allHidden.includes('data-testid="metrics-capacity-filtered-empty"'));
+
+  const loading = text(renderToString(<MetricsOverview {...baseOverview} forecastLoading capacityLoading />));
+  assert.ok(loading.includes('data-testid="metrics-forecast-loading"'));
+  assert.ok(loading.includes('data-testid="metrics-capacity-loading"'));
+
+  const errors = text(
+    renderToString(
+      <MetricsOverview
+        {...baseOverview}
+        forecastError="HTTP 500: store unavailable"
+        capacityError="Network error: socket hang up"
+      />
+    )
+  );
+  assert.ok(errors.includes('data-testid="metrics-forecast-error"'));
+  assert.ok(errors.includes('HTTP 500: store unavailable'));
+  assert.ok(errors.includes('data-testid="metrics-capacity-error"'));
+  assert.ok(errors.includes('Network error: socket hang up'));
+
+  const insufficient = parseForecastResponse({
+    forecast: { samples: 1, current: 4.2, projected: 4.2, eta: null, insufficientData: true },
+  });
+  const insufficientHtml = text(renderToString(<MetricsOverview {...baseOverview} forecast={insufficient} />));
+  assert.ok(insufficientHtml.includes('data-testid="metrics-forecast-insufficient"'));
+  assert.ok(insufficientHtml.includes('not enough samples for a forecast'));
+  assert.ok(!insufficientHtml.includes('data-testid="metrics-forecast-projected"'));
+
+  const empty = text(renderToString(<MetricsOverview {...baseOverview} selectedMetric="" capacity={[]} />));
+  assert.ok(empty.includes('data-testid="metrics-forecast-empty"'));
+  assert.ok(empty.includes('data-testid="metrics-capacity-empty"'));
+
+  // The container still renders the new panels during SSR without window or fetch.
+  const ssr = text(renderToString(<MetricsView />));
+  assert.ok(ssr.includes('data-testid="metrics-forecast-panel"'));
+  assert.ok(ssr.includes('data-testid="metrics-capacity-panel"'));
 });
