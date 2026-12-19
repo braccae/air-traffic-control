@@ -2,9 +2,11 @@ package tailscale
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 )
@@ -47,6 +49,40 @@ func TestMeshHelperProcess(t *testing.T) {
 				}
 			}
 		}`)
+	case "full":
+		os.Stdout.WriteString(`{
+			"BackendState": "Running",
+			"Self": {
+				"ID": "self-id",
+				"PublicKey": "nodekey:abc",
+				"HostName": "self-host",
+				"DNSName": "self.example.ts.net.",
+				"TailscaleIPs": ["100.64.0.1", "fd7a:115c:a1e0::1"],
+				"Addrs": ["192.168.1.10:41641"],
+				"Tags": ["tag:host"],
+				"OS": "linux",
+				"Online": true,
+				"ExitNode": true
+			},
+			"Peer": {
+				"peer-id": {
+					"ID": "peer-id",
+					"HostName": "peer-host",
+					"DNSName": "peer.example.ts.net.",
+					"TailscaleIPs": ["100.64.0.2"],
+					"Addrs": ["192.168.1.11:41641"],
+					"Tags": ["tag:worker"],
+					"OS": "linux",
+					"Online": true,
+					"Active": true,
+					"Relay": "fra",
+					"RxBytes": 123,
+					"TxBytes": 456
+				}
+			}
+		}`)
+	case "empty":
+		os.Stdout.WriteString(`{}`)
 	case "malformed":
 		os.Stdout.WriteString(`{"BackendState": "Running", "Peer":`)
 	case "fail":
@@ -112,6 +148,40 @@ func TestGetLocalStatusContext_CommandFailure(t *testing.T) {
 	if err == nil {
 		t.Fatalf("GetLocalStatusContext() error = nil, want non-nil (status = %+v)", status)
 	}
+	if status != nil {
+		t.Errorf("GetLocalStatusContext() status = %+v, want nil on error", status)
+	}
+	if !strings.Contains(err.Error(), "failed to execute tailscale status") {
+		t.Errorf("error = %v, want it to mention %q", err, "failed to execute tailscale status")
+	}
+	if strings.Contains(err.Error(), "timed out") {
+		t.Errorf("error = %v, want a subprocess error, not a timeout error", err)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Errorf("error = %v, want it to wrap *exec.ExitError", err)
+	}
+}
+
+func TestGetLocalStatusContext_CanceledContext(t *testing.T) {
+	useFakeStatusCommand(t, "block")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	status, err := GetLocalStatusContext(ctx)
+	if err == nil {
+		t.Fatalf("GetLocalStatusContext() error = nil, want non-nil (status = %+v)", status)
+	}
+	if status != nil {
+		t.Errorf("GetLocalStatusContext() status = %+v, want nil on error", status)
+	}
+	if !strings.Contains(err.Error(), "tailscale status timed out") {
+		t.Errorf("error = %v, want it to mention %q", err, "tailscale status timed out")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("error = %v, want it to wrap context.Canceled", err)
+	}
 }
 
 func TestGetLocalStatusContext_MalformedJSON(t *testing.T) {
@@ -121,6 +191,109 @@ func TestGetLocalStatusContext_MalformedJSON(t *testing.T) {
 	if err == nil {
 		t.Fatalf("GetLocalStatusContext() error = nil, want non-nil (status = %+v)", status)
 	}
+	if status != nil {
+		t.Errorf("GetLocalStatusContext() status = %+v, want nil on error", status)
+	}
+	if !strings.Contains(err.Error(), "failed to decode tailscale json") {
+		t.Errorf("error = %v, want it to mention %q", err, "failed to decode tailscale json")
+	}
+	var syntaxErr *json.SyntaxError
+	if !errors.As(err, &syntaxErr) {
+		t.Errorf("error = %v, want it to wrap *json.SyntaxError", err)
+	}
+}
+
+func TestGetLocalStatusContext_FullPayloadRoundTrip(t *testing.T) {
+	useFakeStatusCommand(t, "full")
+
+	status, err := GetLocalStatusContext(context.Background())
+	if err != nil {
+		t.Fatalf("GetLocalStatusContext() error = %v, want nil", err)
+	}
+
+	self := status.Self
+	if self.ID != "self-id" || self.PublicKey != "nodekey:abc" || self.HostName != "self-host" || self.DNSName != "self.example.ts.net." || self.OS != "linux" {
+		t.Errorf("Self scalar fields = %+v, want the full payload values", self)
+	}
+	if want := []string{"100.64.0.1", "fd7a:115c:a1e0::1"}; !equalStrings(self.TailscaleIPs, want) {
+		t.Errorf("Self.TailscaleIPs = %v, want %v", self.TailscaleIPs, want)
+	}
+	if want := []string{"192.168.1.10:41641"}; !equalStrings(self.Addrs, want) {
+		t.Errorf("Self.Addrs = %v, want %v", self.Addrs, want)
+	}
+	if want := []string{"tag:host"}; !equalStrings(self.Tags, want) {
+		t.Errorf("Self.Tags = %v, want %v", self.Tags, want)
+	}
+	if !self.Online || !self.ExitNode {
+		t.Errorf("Self booleans = (Online %t, ExitNode %t), want both true", self.Online, self.ExitNode)
+	}
+
+	peer, ok := status.Peer["peer-id"]
+	if !ok {
+		t.Fatalf("Peer[peer-id] missing, got %+v", status.Peer)
+	}
+	if peer.ID != "peer-id" || peer.HostName != "peer-host" || peer.DNSName != "peer.example.ts.net." || peer.OS != "linux" || peer.Relay != "fra" {
+		t.Errorf("Peer scalar fields = %+v, want the full payload values", peer)
+	}
+	if want := []string{"100.64.0.2"}; !equalStrings(peer.TailscaleIPs, want) {
+		t.Errorf("Peer.TailscaleIPs = %v, want %v", peer.TailscaleIPs, want)
+	}
+	if want := []string{"192.168.1.11:41641"}; !equalStrings(peer.Addrs, want) {
+		t.Errorf("Peer.Addrs = %v, want %v", peer.Addrs, want)
+	}
+	if want := []string{"tag:worker"}; !equalStrings(peer.Tags, want) {
+		t.Errorf("Peer.Tags = %v, want %v", peer.Tags, want)
+	}
+	if !peer.Online || !peer.Active {
+		t.Errorf("Peer booleans = (Online %t, Active %t), want both true", peer.Online, peer.Active)
+	}
+	if peer.RxBytes != 123 || peer.TxBytes != 456 {
+		t.Errorf("Peer bytes = (%d, %d), want (123, 456)", peer.RxBytes, peer.TxBytes)
+	}
+}
+
+func TestGetLocalStatusContext_EmptyObject(t *testing.T) {
+	useFakeStatusCommand(t, "empty")
+
+	status, err := GetLocalStatusContext(context.Background())
+	if err != nil {
+		t.Fatalf("GetLocalStatusContext() error = %v, want nil", err)
+	}
+	if status == nil {
+		t.Fatal("GetLocalStatusContext() status = nil, want non-nil for valid JSON")
+	}
+	if status.BackendState != "" || status.Self.ID != "" || status.Self.Online || status.Self.ExitNode || status.Peer != nil {
+		t.Errorf("status = %+v, want zero values for an empty object", status)
+	}
+}
+
+// TestStatusCommand_Default covers the production statusCommand closure, which
+// the other tests replace with fakes. It only builds the command, so it works
+// on a host without the tailscale binary installed.
+func TestStatusCommand_Default(t *testing.T) {
+	original := statusCommand
+	t.Cleanup(func() { statusCommand = original })
+
+	cmd := statusCommand(context.Background())
+	if cmd == nil {
+		t.Fatal("statusCommand() = nil, want an exec.Cmd")
+	}
+	want := []string{"tailscale", "status", "--json"}
+	if !equalStrings(cmd.Args, want) {
+		t.Errorf("statusCommand() args = %v, want %v", cmd.Args, want)
+	}
+}
+
+func equalStrings(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func TestGetLocalStatusContext_Timeout(t *testing.T) {
