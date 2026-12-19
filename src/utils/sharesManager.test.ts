@@ -85,6 +85,12 @@ test('sanitizeShareName validates section names and rejects reserved words and i
   assert.throws(() => sanitizeShareName(''), /cannot be empty/);
 });
 
+test('sanitizeShareName enforces the 80-character limit at the boundary', () => {
+  const name80 = 'a'.repeat(80);
+  assert.equal(sanitizeShareName(name80), name80);
+  assert.throws(() => sanitizeShareName('a'.repeat(81)), /cannot exceed 80 characters/);
+});
+
 test('sanitizeNfsClient and sanitizeNfsOptions validate inputs', () => {
   assert.equal(sanitizeNfsClient(''), '*');
   assert.equal(sanitizeNfsClient('*'), '*');
@@ -94,6 +100,9 @@ test('sanitizeNfsClient and sanitizeNfsOptions validate inputs', () => {
 
   assert.throws(() => sanitizeNfsClient('100.64.0.0/10; rm -rf'), /Invalid NFS client/);
   assert.throws(() => sanitizeNfsClient('`id`'), /Invalid NFS client/);
+  // Whitespace-only and undefined fall back to the wildcard
+  assert.equal(sanitizeNfsClient('   '), '*');
+  assert.equal(sanitizeNfsClient(undefined), '*');
 
   assert.equal(sanitizeNfsOptions(''), 'rw,sync,no_subtree_check,no_root_squash');
   assert.equal(sanitizeNfsOptions('ro,sync,no_subtree_check'), 'ro,sync,no_subtree_check');
@@ -152,6 +161,60 @@ test('generateSmbShareBlock produces standard smb.conf section', () => {
   assert.match(blockReadOnly, /read only = yes/);
   assert.match(blockReadOnly, /guest ok = yes/);
   assert.doesNotMatch(blockReadOnly, /valid users =/);
+});
+
+test('generateSmbShareBlock sanitizes @group validUsers entries', () => {
+  // Mixed group + plain user: each entry is sanitized independently.
+  const mixed = generateSmbShareBlock({
+    name: 'team',
+    path: '/srv/team',
+    readOnly: false,
+    validUsers: '@admins dev',
+    guestOk: false,
+  });
+  assert.match(mixed, /valid users = @admins dev/);
+
+  // All-group list keeps the @ prefix on every entry.
+  const groupsOnly = generateSmbShareBlock({
+    name: 'ops',
+    path: '/srv/ops',
+    readOnly: true,
+    validUsers: '@ops,@wheel',
+    guestOk: false,
+  });
+  assert.match(groupsOnly, /valid users = @ops @wheel/);
+
+  // A bare "@" leaves an empty username, which sanitizeUsername rejects.
+  assert.throws(
+    () =>
+      generateSmbShareBlock({
+        name: 'bad',
+        path: '/srv/bad',
+        readOnly: false,
+        validUsers: '@',
+        guestOk: false,
+      }),
+    /Username cannot be empty/
+  );
+});
+
+test('generateSmbShareBlock renders browseable = no only when explicitly false', () => {
+  const hidden = generateSmbShareBlock({
+    name: 'hidden',
+    path: '/srv/hidden',
+    readOnly: false,
+    guestOk: false,
+    browseable: false,
+  });
+  assert.match(hidden, /browseable = no/);
+
+  const defaulted = generateSmbShareBlock({
+    name: 'visible',
+    path: '/srv/visible',
+    readOnly: false,
+    guestOk: false,
+  });
+  assert.match(defaulted, /browseable = yes/);
 });
 
 test('buildNfsSaveCommand creates command targeting /etc/exports.d and exportfs', () => {
@@ -216,6 +279,31 @@ test('parseEtcPasswd extracts users and categorizes system vs normal users', () 
   assert.equal(podmanSvc.isSystemUser, false);
 });
 
+test('parseEtcPasswd skips comments, blank and malformed lines', () => {
+  assert.deepEqual(parseEtcPasswd(''), []);
+
+  const users = parseEtcPasswd(
+    [
+      '# a comment',
+      '',
+      'short:x:1:1',
+      'bad_uid:x:notanumber:0:Bad:/home/bad:/bin/bash',
+      'bad_gid:x:1000:notanumber:Bad:/home/bad:/bin/bash',
+      'svc:x:900:900:Service:/var/lib/svc:/usr/sbin/nologin',
+      'trap:x:901:901:Trap:/nonexistent:/bin/false',
+      'alice:x:1002:1002:Alice:/home/alice:/bin/zsh',
+    ].join('\n'),
+    '# subuid comment\n\n alice :100000:65536\n:999:1\n'
+  );
+
+  assert.deepEqual(users.map(u => u.username), ['svc', 'trap', 'alice']);
+  assert.equal(users[0].isSystemUser, true);
+  assert.equal(users[1].isSystemUser, true);
+  assert.equal(users[2].isSystemUser, false);
+  assert.equal(users[0].gecos, 'Service');
+  assert.equal(users[0].home, '/var/lib/svc');
+});
+
 test('buildUserCreateCommand, buildUserPasswdCommand and buildSmbPasswdCommand generate safe commands', () => {
   const createCmd = buildUserCreateCommand('jellyfin_user');
   assert.equal(createCmd, "sudo useradd -m -s /bin/bash 'jellyfin_user'");
@@ -228,6 +316,30 @@ test('buildUserCreateCommand, buildUserPasswdCommand and buildSmbPasswdCommand g
   const smbPasswdCmd = buildSmbPasswdCommand('jellyfin_user', "smb'pass$$");
   assert.match(smbPasswdCmd, /sudo smbpasswd -s -a 'jellyfin_user'/);
   assert.match(smbPasswdCmd, /'smb'\\''pass\$\$'/);
+});
+
+test('buildUserPasswdCommand rejects empty and control-character passwords', () => {
+  assert.throws(() => buildUserPasswdCommand('core', ''), /Password cannot be empty/);
+  assert.throws(() => buildUserPasswdCommand('core', 'pass\0word'), /invalid control characters/);
+  assert.throws(() => buildUserPasswdCommand('core', 'pass\rword'), /invalid control characters/);
+  assert.throws(() => buildUserPasswdCommand('core', 'pass\nword'), /invalid control characters/);
+
+  assert.equal(
+    buildUserPasswdCommand('core', "it's"),
+    "printf '%s:%s\\n' 'core' 'it'\\''s' | sudo chpasswd"
+  );
+});
+
+test('buildSmbPasswdCommand rejects empty and control-character passwords', () => {
+  assert.throws(() => buildSmbPasswdCommand('core', ''), /Password cannot be empty/);
+  assert.throws(() => buildSmbPasswdCommand('core', 'pass\0word'), /invalid control characters/);
+  assert.throws(() => buildSmbPasswdCommand('core', 'pass\rword'), /invalid control characters/);
+  assert.throws(() => buildSmbPasswdCommand('core', 'pass\nword'), /invalid control characters/);
+
+  assert.equal(
+    buildSmbPasswdCommand('core', "it's"),
+    "(printf '%s\\n' 'it'\\''s'; printf '%s\\n' 'it'\\''s') | sudo smbpasswd -s -a 'core'"
+  );
 });
 
 test('shareScopeOf classifies Samba labels as smb and NFS labels as nfs', () => {
