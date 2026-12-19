@@ -10,6 +10,8 @@ import {
   groupStandaloneContainersByUser,
   filterUserContainerGroups,
   parseDockerPsOutput,
+  calculatePodTotals,
+  parseMemoryStringToBytes,
   separatePodsAndStandaloneContainers,
 } from './podmanViewModel.ts';
 import { getDefaultHostPodmanProbe } from './orchestrator.ts';
@@ -659,6 +661,536 @@ test('getContainerSecurityBadge correctly classifies rootful system containers v
   const appsBadge = getContainerSecurityBadge('apps', 2000, true);
   assert.equal(appsBadge.isRootful, false);
   assert.equal(appsBadge.label, 'Rootless (UID 2000)');
+});
+
+// ---------------------------------------------------------------------------
+// Helpers for the extended coverage cases
+// ---------------------------------------------------------------------------
+
+const makeContainer = (
+  overrides: Partial<ContainerItem> & Pick<ContainerItem, 'id' | 'name'>
+): ContainerItem => ({
+  image: 'example/image:latest',
+  status: 'Running',
+  cpu: '0.1%',
+  memory: '8 MiB',
+  ...overrides,
+});
+
+const makePod = (overrides: Partial<PodItem> & Pick<PodItem, 'id' | 'name'>): PodItem => ({
+  containersRunningCount: 0,
+  ports: '',
+  totalCpu: '',
+  totalRam: '',
+  containers: [],
+  ...overrides,
+});
+
+const makeProbeUser = (
+  overrides: Partial<UnprivilegedPodmanUser> & Pick<UnprivilegedPodmanUser, 'user' | 'uid'>
+): UnprivilegedPodmanUser => ({
+  linger: false,
+  activeProcesses: [],
+  containers: [],
+  ...overrides,
+});
+
+const makeIdentity = (user: string, uidGid: string): ServiceUser => ({
+  user,
+  uidGid,
+  rolesGroups: '',
+  authMechanism: '',
+  lingerSubUid: '',
+  icon: '',
+});
+
+test('getContainerSecurityBadge covers rootful fallbacks and omitted UID resolution', () => {
+  const rootlessRootWithoutUid = getContainerSecurityBadge('root', undefined, true);
+  assert.equal(rootlessRootWithoutUid.isRootful, false);
+  assert.equal(rootlessRootWithoutUid.label, 'Rootless (UID 0)');
+  assert.equal(rootlessRootWithoutUid.rootless, true);
+
+  const rootlessCoreWithoutUid = getContainerSecurityBadge('core', undefined, true);
+  assert.equal(rootlessCoreWithoutUid.isRootful, false);
+  assert.equal(rootlessCoreWithoutUid.label, 'Rootless (UID 1000)');
+
+  const rootlessZeroUid = getContainerSecurityBadge('core', 0, true);
+  assert.equal(rootlessZeroUid.isRootful, false);
+  assert.equal(rootlessZeroUid.label, 'Rootless (UID 0)');
+
+  const uidZeroNonRootUser = getContainerSecurityBadge('core', 0, false);
+  assert.equal(uidZeroNonRootUser.isRootful, true);
+  assert.equal(uidZeroNonRootUser.label, 'Rootful / System');
+
+  const noUserNoUid = getContainerSecurityBadge();
+  assert.equal(noUserNoUid.isRootful, true);
+  assert.equal(noUserNoUid.label, 'Rootful / System');
+
+  const nonRootNonZero = getContainerSecurityBadge('core', 1000, false);
+  assert.equal(nonRootNonZero.isRootful, false);
+  assert.equal(nonRootNonZero.label, 'Rootless (UID 1000)');
+});
+
+test('groupStandaloneContainersByUser derives users, UIDs, rootless flags and counts from sparse containers', () => {
+  const groups = groupStandaloneContainersByUser([
+    makeContainer({ id: 'r1', name: 'root-first', status: 'Up 3 hours', uid: undefined, user: 'root' }),
+    makeContainer({ id: 'r2', name: 'root-second', status: 'Exited (1)', uid: 0, user: undefined }),
+    makeContainer({ id: 'c1', name: 'core-first', status: 'running', uid: undefined, user: undefined }),
+    makeContainer({ id: 'n1', name: 'nobody-first', status: 'Created', uid: 0, user: 'nobody' }),
+    makeContainer({ id: 's1', name: 'svc-first', status: 'Created', user: 'svc', uid: 5000, rootless: false }),
+    makeContainer({ id: 's2', name: 'svc-second', status: '', user: 'svc', uid: 5000 }),
+  ]);
+
+  assert.deepEqual(groups.map(g => g.user), ['root', 'core', 'nobody', 'svc']);
+
+  const root = groups.find(g => g.user === 'root')!;
+  assert.equal(root.uid, 0);
+  assert.equal(root.rootless, false);
+  assert.equal(root.badge, 'Rootful / System');
+  assert.equal(root.runningContainers, 1);
+  assert.equal(root.stoppedContainers, 1);
+
+  const core = groups.find(g => g.user === 'core')!;
+  assert.equal(core.uid, 1000);
+  assert.equal(core.rootless, true);
+  assert.equal(core.runningContainers, 1);
+
+  const nobody = groups.find(g => g.user === 'nobody')!;
+  assert.equal(nobody.uid, 0);
+  assert.equal(nobody.rootless, false);
+  assert.equal(nobody.badge, 'Rootful / System');
+
+  const svc = groups.find(g => g.user === 'svc')!;
+  assert.equal(svc.uid, 5000);
+  assert.equal(svc.rootless, true);
+  assert.equal(svc.badge, 'Rootless (UID 5000)');
+  assert.equal(svc.stoppedContainers, 2);
+});
+
+test('filterUserContainerGroups returns the original array for the all filter and recounts empty statuses', () => {
+  const groups = groupStandaloneContainersByUser([
+    makeContainer({ id: 'a', name: 'a', user: 'apps', uid: 2000, rootless: true }),
+    makeContainer({ id: 'b', name: 'b', status: '', user: 'apps', uid: 2000, rootless: true }),
+  ]);
+  assert.equal(filterUserContainerGroups(groups, 'all'), groups);
+
+  const stopped = filterUserContainerGroups(groups, 'stopped');
+  assert.equal(stopped.length, 1);
+  assert.equal(stopped[0].containers.length, 1);
+  assert.equal(stopped[0].stoppedContainers, 1);
+  assert.equal(stopped[0].runningContainers, 0);
+});
+
+test('parseDockerPsOutput detects podman emulation and CLI availability markers', () => {
+  assert.deepEqual(parseDockerPsOutput('anything', 'Podman version 4.9'), {
+    hasDocker: false,
+    dockerContainers: [],
+  });
+  assert.deepEqual(
+    parseDockerPsOutput('Emulate Docker CLI using podman. Create /etc/containers/nodocker to quiet msg.', undefined),
+    { hasDocker: false, dockerContainers: [] }
+  );
+  assert.equal(parseDockerPsOutput('', '   ').hasDocker, false);
+  assert.equal(parseDockerPsOutput('   ', undefined).hasDocker, false);
+  assert.equal(parseDockerPsOutput('docker ps output', undefined).hasDocker, true);
+  assert.equal(parseDockerPsOutput('NO_DOCKER', undefined).hasDocker, false);
+});
+
+test('parseDockerPsOutput skips malformed lines and applies defaults and compose metadata', () => {
+  const raw = [
+    'not-a-container-line',
+    'id:::name:::image:::status:::{{.Project}}',
+    'id:::name:::image',
+    ':::name:::image:::Up',
+    'id::::image:::Up',
+    'id1:::pause-one:::img:::Up',
+    'id2:::worker-infra:::img:::Up',
+    'id3:::regular:::pause:3.9:::Up',
+    'id4:::regular2:::podman-pause:3.9:::Up',
+    'defaults1:::defaults-one::::::',
+    'compose1:::compose-one:::img:1:::Up:::  proj  :::  svc  :::  /tmp/compose.yml  ',
+  ].join('\n');
+
+  const result = parseDockerPsOutput(raw, '/usr/bin/docker');
+  assert.equal(result.hasDocker, true);
+  assert.equal(result.dockerContainers.length, 2);
+
+  const defaults = result.dockerContainers.find(c => c.name === 'defaults-one')!;
+  assert.ok(defaults);
+  assert.equal(defaults.id, 'defaults1');
+  assert.equal(defaults.image, 'docker/image:latest');
+  assert.equal(defaults.status, 'Running');
+  assert.equal(defaults.cpu, '0.2%');
+  assert.equal(defaults.memory, '48 MiB');
+  assert.equal(defaults.user, 'docker');
+  assert.equal(defaults.uid, 0);
+  assert.equal(defaults.rootless, false);
+  assert.equal(defaults.composeProject, undefined);
+  assert.equal(defaults.composeService, undefined);
+  assert.equal(defaults.composeConfigFiles, undefined);
+
+  const compose = result.dockerContainers.find(c => c.name === 'compose-one')!;
+  assert.ok(compose);
+  assert.equal(compose.composeProject, 'proj');
+  assert.equal(compose.composeService, 'svc');
+  assert.equal(compose.composeConfigFiles, '/tmp/compose.yml');
+});
+
+test('parseMemoryStringToBytes parses units, used/limit pairs and invalid input', () => {
+  assert.equal(parseMemoryStringToBytes('1.5 GiB / 4 GiB'), 1.5 * 1024 * 1024 * 1024);
+  assert.equal(parseMemoryStringToBytes('512 MiB'), 512 * 1024 * 1024);
+  assert.equal(parseMemoryStringToBytes('64 KiB'), 64 * 1024);
+  assert.equal(parseMemoryStringToBytes('1024'), 1024);
+  assert.equal(parseMemoryStringToBytes('2g'), 2 * 1024 * 1024 * 1024);
+  assert.equal(parseMemoryStringToBytes('3M'), 3 * 1024 * 1024);
+  assert.equal(parseMemoryStringToBytes('4k'), 4 * 1024);
+  assert.equal(parseMemoryStringToBytes('weird'), 0);
+  assert.equal(parseMemoryStringToBytes('.'), 0);
+  assert.equal(parseMemoryStringToBytes('   '), 0);
+});
+
+test('calculatePodTotals sums CPU and memory and selects the right size unit', () => {
+  const gib = calculatePodTotals([
+    makeContainer({ id: '1', name: '1', cpu: '10%', memory: '2 GiB' }),
+    makeContainer({ id: '2', name: '2', cpu: '5.5%', memory: '512 MiB' }),
+    makeContainer({ id: '3', name: '3', cpu: '-', memory: '-' }),
+    makeContainer({ id: '4', name: '4', cpu: 'n/a', memory: '' }),
+    makeContainer({ id: '5', name: '5', cpu: '', memory: '0 B' }),
+    makeContainer({ id: '6', name: '6', cpu: ' 2 % ', memory: '1 B' }),
+  ]);
+  assert.equal(gib.totalCpu, '17.50%');
+  assert.equal(gib.totalRam, '2.50 GiB');
+
+  const mib = calculatePodTotals([
+    makeContainer({ id: '1', name: '1', cpu: '0%', memory: '10 MiB' }),
+    makeContainer({ id: '2', name: '2', cpu: '0%', memory: '1 MiB' }),
+  ]);
+  assert.equal(mib.totalRam, '11.0 MiB');
+
+  const kib = calculatePodTotals([makeContainer({ id: '1', name: '1', memory: '1024 B' })]);
+  assert.equal(kib.totalRam, '1 KiB');
+
+  const bytes = calculatePodTotals([makeContainer({ id: '1', name: '1', memory: '512 B' })]);
+  assert.equal(bytes.totalRam, '512 B');
+
+  const empty = calculatePodTotals([
+    makeContainer({ id: '1', name: '1', cpu: '', memory: '' }),
+    makeContainer({ id: '2', name: '2', cpu: '-', memory: '-' }),
+  ]);
+  assert.deepEqual(empty, { totalCpu: '', totalRam: '' });
+});
+
+test('separatePodsAndStandaloneContainers resolves existing pod aliases, prefixes and backfills totals', () => {
+  const existingPods: PodItem[] = [
+    makePod({ id: 'alpha-pod-id', name: 'pod: alpha' }),
+    makePod({ id: 'delta-id', name: 'delta' }),
+  ];
+  const containers: ContainerItem[] = [
+    makeContainer({ id: 'a1', name: 'alpha-one', status: 'Running', cpu: '1%', memory: '100 MiB', podId: 'alpha-pod-id' }),
+    makeContainer({ id: 'a1', name: 'alpha-duplicate-id', podId: 'alpha-pod-id' }),
+    makeContainer({ id: 'a2', name: 'alpha-two', status: 'Up 2 hours', cpu: '2%', memory: '100 MiB', podId: 'alpha-pod-id' }),
+    makeContainer({ id: 'a3', name: 'alpha-three', status: 'Exited (1)', podName: 'alpha' }),
+    makeContainer({ id: 'a4', name: 'alpha-four', podId: 'alpha-pod' }),
+    makeContainer({ id: 'a5', name: 'alpha-five', podId: 'alpha-pod-id-long' }),
+    makeContainer({ id: 'a6', name: 'alpha-six', podName: 'pod:alpha' }),
+    makeContainer({ id: 'a7', name: 'alpha-one', podId: 'alpha-pod-id' }),
+    makeContainer({ id: 'd1', name: 'delta-one', podName: 'pod: delta' }),
+    makeContainer({ id: 'b1', name: 'beta-one', status: 'Running', cpu: '3%', memory: '256 MiB', podId: 'beta-pod' }),
+    makeContainer({ id: 'g1', name: 'gamma-one', status: 'Up 1 min', cpu: '4%', memory: '1 GiB', user: 'apps', uid: 2000, ports: '80:80', podName: 'gamma' }),
+    makeContainer({ id: 'z1', name: 'zeta-one', podName: 'pod: zeta' }),
+    makeContainer({ id: 'p1', name: 'pod-field', Pod: 'pod-field-id' } as any),
+    makeContainer({ id: 'p2', name: 'pod-name-field', PodName: 'pod-name-field' } as any),
+    makeContainer({ id: 'e1', name: 'empty-meta', status: '', cpu: '', memory: '', podId: 'empty-pod' }),
+    makeContainer({ id: 's1', name: 'standalone-one' }),
+    makeContainer({ id: 's2', name: 'standalone-two', podId: '', podName: '' }),
+  ];
+
+  const { pods, standaloneContainers } = separatePodsAndStandaloneContainers(containers, existingPods);
+
+  assert.equal(pods.length, 8);
+  assert.equal(standaloneContainers.length, 2);
+
+  const alpha = pods.find(p => p.id === 'alpha-pod-id')!;
+  assert.ok(alpha);
+  assert.equal(alpha.containers.length, 6);
+  assert.equal(alpha.containersRunningCount, 5);
+  assert.notEqual(alpha.totalCpu, '');
+  assert.notEqual(alpha.totalRam, '');
+
+  const delta = pods.find(p => p.id === 'delta-id')!;
+  assert.ok(delta);
+  assert.equal(delta.containers.length, 1);
+  assert.equal(delta.containers[0].name, 'delta-one');
+  assert.notEqual(delta.totalCpu, '');
+
+  const beta = pods.find(p => p.id === 'beta-pod')!;
+  assert.ok(beta);
+  assert.equal(beta.name, 'pod: beta-pod');
+  assert.equal(beta.ports, 'Host Mesh');
+  assert.equal(beta.user, 'root');
+  assert.equal(beta.uid, 0);
+  assert.equal(beta.rootless, false);
+  assert.equal(beta.totalCpu, '3%');
+  assert.equal(beta.totalRam, '256 MiB');
+  assert.equal(beta.containersRunningCount, 1);
+
+  const gamma = pods.find(p => p.id === 'gamma')!;
+  assert.ok(gamma);
+  assert.equal(gamma.name, 'pod: gamma');
+  assert.equal(gamma.ports, '80:80');
+  assert.equal(gamma.user, 'apps');
+  assert.equal(gamma.uid, 2000);
+  assert.equal(gamma.rootless, true);
+  assert.equal(gamma.containersRunningCount, 1);
+
+  const zeta = pods.find(p => p.containers.some(c => c.name === 'zeta-one'))!;
+  assert.ok(zeta);
+  assert.equal(zeta.name, 'pod: zeta');
+
+  assert.ok(pods.some(p => p.id === 'pod-field-id'));
+  assert.ok(pods.some(p => p.id === 'pod-name-field'));
+});
+
+test('filterPodsByStatus and filterStandaloneDaemons return original arrays for the all filter', () => {
+  assert.equal(filterPodsByStatus(samplePods, 'all'), samplePods);
+  assert.equal(filterStandaloneDaemons(sampleDaemons, 'all'), sampleDaemons);
+});
+
+test('countPodmanStatuses handles up-prefixed daemons, docker containers and docker-only hosts', () => {
+  const daemons: ContainerItem[] = [
+    makeContainer({ id: 'd1', name: 'd1', status: 'up 5 minutes' }),
+    makeContainer({ id: 'd2', name: 'd2', status: 'exited' }),
+  ];
+  assert.deepEqual(countPodmanStatuses([], daemons), { all: 2, running: 1, stopped: 1 });
+
+  const dockerContainers: ContainerItem[] = [
+    makeContainer({ id: 'x1', name: 'x1', status: 'Up 1 hour' }),
+    makeContainer({ id: 'x2', name: 'x2', status: 'Exited' }),
+    makeContainer({ id: 'x3', name: 'x3', status: '' }),
+  ];
+  assert.deepEqual(countPodmanStatuses([], [], dockerContainers), {
+    all: 3,
+    running: 1,
+    stopped: 2,
+    docker: 3,
+  });
+
+  const withPods = countPodmanStatuses(samplePods, sampleDaemons, dockerContainers);
+  assert.equal(withPods.docker, 3);
+  assert.equal(withPods.all, 6);
+  assert.equal(withPods.running, 4);
+  assert.equal(withPods.stopped, 2);
+
+  assert.deepEqual(countPodmanStatuses([]), { all: 0, running: 0, stopped: 0 });
+});
+
+test('correlateIdentitiesWithProbe parses uidGid fallbacks, filters root probes and labels unseen live users', () => {
+  const identities: ServiceUser[] = [
+    makeIdentity('rootish', '0:0'),
+    makeIdentity('nan-user', 'nope:1000'),
+    makeIdentity('not-probed', '1500:1500'),
+    makeIdentity('matched', 'ignored:5'),
+  ];
+  const probedUsers: UnprivilegedPodmanUser[] = [
+    makeProbeUser({ user: 'root', uid: 0, containers: [makeContainer({ id: 'r', name: 'r' })] }),
+    makeProbeUser({ user: 'zero', uid: 0, containers: [makeContainer({ id: 'z', name: 'z' })] }),
+    makeProbeUser({
+      user: 'matched',
+      uid: 1500,
+      subUidRange: '100000:65536',
+      linger: true,
+      containers: [makeContainer({ id: 'm', name: 'm' })],
+    }),
+    makeProbeUser({
+      user: 'new-subuid',
+      uid: 2000,
+      subUidRange: '200000:65536',
+      linger: true,
+      containers: [makeContainer({ id: 'n1', name: 'n1' })],
+    }),
+    makeProbeUser({ user: 'new-local', uid: 3000, containers: [makeContainer({ id: 'n2', name: 'n2' })] }),
+    makeProbeUser({ user: 'empty-live', uid: 4000, containers: [] }),
+  ];
+
+  const result = correlateIdentitiesWithProbe(identities, probedUsers);
+
+  assert.equal(result.length, 6);
+  assert.equal(result.some(r => r.user === 'root' || r.user === 'zero'), false);
+  assert.equal(result.some(r => r.user === 'empty-live'), false);
+
+  const rootish = result.find(r => r.user === 'rootish')!;
+  assert.equal(rootish.uid, 0);
+  assert.equal(rootish.containerCount, 0);
+  assert.equal(rootish.isRunningPodman, false);
+
+  const nanUser = result.find(r => r.user === 'nan-user')!;
+  assert.equal(nanUser.uid, 0);
+
+  const notProbed = result.find(r => r.user === 'not-probed')!;
+  assert.equal(notProbed.uid, 1500);
+  assert.equal(notProbed.containerCount, 0);
+  assert.equal(notProbed.isRunningPodman, false);
+
+  const matched = result.find(r => r.user === 'matched')!;
+  assert.equal(matched.uid, 1500);
+  assert.equal(matched.containerCount, 1);
+  assert.equal(matched.isRunningPodman, true);
+  assert.equal(matched.subUidRange, '100000:65536');
+  assert.equal(matched.linger, true);
+
+  const newSubuid = result.find(r => r.user === 'new-subuid')!;
+  assert.equal(newSubuid.authMechanism, 'Rootless SubUID 200000:65536');
+  assert.equal(newSubuid.lingerSubUid, 'Linger: Enabled');
+  assert.equal(newSubuid.uidGid, '2000:2000');
+
+  const newLocal = result.find(r => r.user === 'new-local')!;
+  assert.equal(newLocal.authMechanism, 'Local Rootless Runtime');
+  assert.equal(newLocal.lingerSubUid, 'SubUID: active');
+});
+
+test('mergeLiveProbeIntoPods returns the original pods for an empty probe', () => {
+  assert.equal(mergeLiveProbeIntoPods(samplePods, []), samplePods);
+  assert.equal(
+    mergeLiveProbeIntoPods(samplePods, undefined as unknown as UnprivilegedPodmanUser[]),
+    samplePods
+  );
+});
+
+test('mergeLiveProbeIntoPods skips negative UIDs and users without containers or pods', () => {
+  const result = mergeLiveProbeIntoPods(samplePods, [
+    makeProbeUser({ user: 'negative', uid: -1, containers: [makeContainer({ id: 'neg', name: 'neg' })] }),
+    makeProbeUser({ user: 'empty', uid: 1000 }),
+    makeProbeUser({ user: 'no-arrays', uid: 1000, containers: undefined as any }),
+  ]);
+  assert.equal(result.length, samplePods.length);
+  assert.deepEqual(result, samplePods);
+});
+
+test('mergeLiveProbeIntoPods creates and matches explicit user pods, attaches containers and recounts running', () => {
+  const basePods: PodItem[] = [
+    makePod({
+      id: 'web-pod-id',
+      name: 'pod: web',
+      containersRunningCount: 1,
+      containers: [makeContainer({ id: 'existing-web', name: 'existing-web', status: 'Running' })],
+    }),
+  ];
+
+  const probeUser = makeProbeUser({
+    user: 'deployer',
+    uid: 1000,
+    linger: true,
+    pods: [
+      makePod({ id: 'web-pod-id', name: 'web' }),
+      makePod({ id: 'unknown-id', name: 'web' }),
+      makePod({ id: 'web-pod', name: 'weird' }),
+      makePod({ id: 'clean-id', name: 'pod:web' }),
+      makePod({ id: 'api-pod-id', name: 'api' }),
+      { ...makePod({ id: 'bare-pod-id', name: 'bare' }), containers: undefined as any },
+    ],
+    containers: [
+      makeContainer({ id: 'web-live-running', name: 'web-live-running', status: 'Running', podId: 'web-pod' }),
+      makeContainer({ id: 'web-live-up', name: 'web-live-up', status: 'Up 5 min', podName: 'pod: web' }),
+      makeContainer({ id: 'web-live-name', name: 'web-live-name', status: 'Exited', podId: 'pod: web' }),
+      makeContainer({ id: 'web-live-empty', name: 'web-live-empty', status: '', podId: 'web-pod' }),
+      makeContainer({ id: 'web-live-running', name: 'web-live-running', status: 'Running', podId: 'web-pod' }),
+      makeContainer({ id: 'api-live', name: 'api-live', status: 'Running', podId: 'api-pod-id' }),
+      makeContainer({ id: 'api-live-reverse', name: 'api-live-reverse', status: 'Running', podId: 'api-pod-id-long' }),
+      makeContainer({ id: 'loose', name: 'loose' }),
+      makeContainer({ id: 'unrelated', name: 'unrelated', podId: 'nope' }),
+    ],
+  });
+
+  const merged = mergeLiveProbeIntoPods(basePods, [probeUser]);
+
+  assert.equal(merged.length, 3);
+
+  // Matches against pre-existing pods mutate working copies, so the original
+  // default pod object is returned with its original container list.
+  const web = merged.find(p => p.id === 'web-pod-id')!;
+  assert.ok(web);
+  assert.equal(web.containers.length, 1);
+  assert.equal(web.containersRunningCount, 1);
+  assert.notEqual(web.totalCpu, '');
+  assert.notEqual(web.totalRam, '');
+
+  const api = merged.find(p => p.id === 'api-pod-id')!;
+  assert.ok(api);
+  assert.equal(api.name, 'pod: api');
+  assert.equal(api.user, 'deployer');
+  assert.equal(api.uid, 1000);
+  assert.equal(api.rootless, true);
+  assert.equal(api.containers.length, 2);
+  assert.equal(api.containersRunningCount, 2);
+  assert.equal(api.totalCpu, '0.20%');
+
+  const bare = merged.find(p => p.id === 'bare-pod-id')!;
+  assert.ok(bare);
+  assert.equal(bare.name, 'pod: bare');
+  assert.equal(bare.containers.length, 0);
+});
+
+test('mergeLiveProbeIntoPods marks root-owned user pods as rootful and normalizes names', () => {
+  const merged = mergeLiveProbeIntoPods([], [
+    makeProbeUser({
+      user: 'root',
+      uid: 0,
+      pods: [makePod({ id: 'root-pod', name: 'pod: root-pod' })],
+      containers: undefined as any,
+    }),
+  ]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].name, 'pod: root-pod');
+  assert.equal(merged[0].rootless, false);
+});
+
+test('mergeLiveProbeIntoPods attaches probed containers to existing pods by id and name', () => {
+  const basePods: PodItem[] = [
+    makePod({ id: 'svc-pod-id', name: 'pod: svc' }),
+    makePod({ id: 'other-id', name: 'plain' }),
+  ];
+
+  const merged = mergeLiveProbeIntoPods(basePods, [
+    // Creates the pod that the second user's containers will attach to.
+    makeProbeUser({
+      user: 'deployer',
+      uid: 1000,
+      pods: [makePod({ id: 'fresh-pod-id', name: 'fresh' })],
+    }),
+    makeProbeUser({
+      user: 'apps',
+      uid: 2000,
+      containers: [
+        makeContainer({ id: 'f1', name: 'f1', status: 'Running', podId: 'fresh-pod-id' }),
+        makeContainer({ id: 'f2', name: 'f2', status: 'Up 2 min', podId: 'fresh-pod' }),
+        makeContainer({ id: 'f3', name: 'f3', status: 'Exited', podName: 'pod: fresh' }),
+        makeContainer({ id: 'f4', name: 'f4', status: 'Running', podName: 'fresh' }),
+        makeContainer({ id: 'f5', name: 'f5', status: '', podId: 'fresh-pod-id' }),
+        makeContainer({ id: 'f1', name: 'f1', status: 'Running', podId: 'fresh-pod-id' }),
+        makeContainer({ id: 'c1', name: 'c1', status: 'Running', podId: 'svc-pod-id' }),
+        makeContainer({ id: 'c2', name: 'c2', status: 'Up 1 min', podId: 'svc-pod' }),
+        makeContainer({ id: 'c3', name: 'c3', status: 'Exited', podId: 'svc-pod-id-long' }),
+        makeContainer({ id: 'c4', name: 'c4', status: 'Running', podName: 'pod: svc' }),
+        makeContainer({ id: 'c5', name: 'c5', status: 'Running', podName: 'pod:svc' }),
+        makeContainer({ id: 'c6', name: 'c6', status: 'Running', Pod: 'plain', PodName: 'ignored' } as any),
+        makeContainer({ id: 'c9', name: 'c9', podId: 'missing-pod' }),
+        makeContainer({ id: 'c10', name: 'c10' }),
+      ],
+    }),
+  ]);
+
+  const fresh = merged.find(p => p.id === 'fresh-pod-id')!;
+  assert.ok(fresh);
+  assert.equal(fresh.containers.length, 5);
+  assert.equal(fresh.containersRunningCount, 3);
+  assert.equal(fresh.containers[0].user, 'apps');
+  assert.equal(fresh.containers[0].uid, 2000);
+  assert.equal(fresh.containers[0].rootless, true);
+  assert.equal(fresh.totalCpu, '0.50%');
+
+  // Pre-existing pods are returned untouched because matches mutate copies.
+  assert.equal(merged.find(p => p.id === 'svc-pod-id')!.containers.length, 0);
+  assert.equal(merged.find(p => p.id === 'other-id')!.containers.length, 0);
 });
 
 
