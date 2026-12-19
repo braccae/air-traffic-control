@@ -375,6 +375,7 @@ export type DatacenterSettingPageId =
   | 'topology'
   | 'kubernetes'
   | 'system/clock'
+  | 'system/ups'
   | 'auth/oidc'
   | 'assistant-provider'
   | 'ssh-vault';
@@ -606,6 +607,14 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'hub',
         description: 'Read-only cluster nodes, workloads and versions aggregated from cached host sections',
         slug: 'kubernetes',
+      },
+      {
+        id: 'system/ups',
+        category: 'system',
+        title: 'UPS & Power',
+        icon: 'battery_alert',
+        description: 'Read-only UPS devices, battery charge, runtime and load across hosts',
+        slug: 'ups',
       },
     ],
   },
