@@ -78,6 +78,8 @@ Rules:
 
 Never end your turn with a pushed branch and no PR. For a new PR the mandatory order is: **push -> open draft PR -> run/confirm the final gate -> update the PR body -> mark ready -> `worker_done`**.
 
+If the remaining work in your spec would grow the PR past ~600 test lines, finish at the cap and report the remainder as follow-up items instead of adding more tests to this PR.
+
 1. Review `git diff` to remove dead code, debug logs, or out-of-scope edits.
 2. Commit with a conventional commit message (`feat(plugin): ...`, `fix(core): ...`, `test(detector): ...`; prefix `[auto-ci-fix]` in `ci-fix` mode).
 3. **New PR (`MODE` = `feature` or `fix`):**
