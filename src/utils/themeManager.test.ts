@@ -2,6 +2,8 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   THEME_STORAGE_KEY,
+  ACCENT_STORAGE_KEY,
+  getSystemTheme,
   getStoredTheme,
   setStoredTheme,
   resolveTheme,
@@ -18,6 +20,61 @@ import {
 } from './themeManager.ts';
 
 describe('themeManager', () => {
+  describe('getSystemTheme', () => {
+    it('reads the dark color-scheme media query from matchMedia', () => {
+      const originalWindow = (globalThis as any).window;
+      try {
+        let queried: string | undefined;
+        (globalThis as any).window = {
+          matchMedia: (query: string) => {
+            queried = query;
+            return { matches: true };
+          },
+        };
+        assert.equal(getSystemTheme(), true);
+        assert.equal(queried, '(prefers-color-scheme: dark)');
+      } finally {
+        (globalThis as any).window = originalWindow;
+      }
+    });
+
+    it('returns false when the system prefers light', () => {
+      const originalWindow = (globalThis as any).window;
+      try {
+        (globalThis as any).window = {
+          matchMedia: () => ({ matches: false }),
+        };
+        assert.equal(getSystemTheme(), false);
+      } finally {
+        (globalThis as any).window = originalWindow;
+      }
+    });
+
+    it('defaults to dark when matchMedia throws', () => {
+      const originalWindow = (globalThis as any).window;
+      try {
+        (globalThis as any).window = {
+          matchMedia: () => {
+            throw new Error('matchMedia blocked');
+          },
+        };
+        assert.equal(getSystemTheme(), true);
+      } finally {
+        (globalThis as any).window = originalWindow;
+      }
+    });
+
+    it('defaults to dark when matchMedia is unavailable', () => {
+      const originalWindow = (globalThis as any).window;
+      try {
+        (globalThis as any).window = {};
+        assert.equal(getSystemTheme(), true);
+      } finally {
+        (globalThis as any).window = originalWindow;
+      }
+    });
+  });
+
   describe('getStoredTheme', () => {
     it('defaults to system when localStorage is empty', () => {
       const mockStorage = {
@@ -64,6 +121,50 @@ describe('themeManager', () => {
     it('returns system when storage is undefined', () => {
       assert.equal(getStoredTheme({} as any), 'system');
     });
+
+    it('returns system when storage read throws', () => {
+      const mockStorage = {
+        getItem: () => {
+          throw new Error('storage blocked');
+        },
+      };
+      assert.equal(getStoredTheme(mockStorage), 'system');
+    });
+
+    it('falls back to the legacy theme storage key', () => {
+      const mockStorage = {
+        getItem: (key: string) => (key === 'prox_orch_theme' ? 'latte' : null),
+      };
+      assert.equal(getStoredTheme(mockStorage), 'latte');
+    });
+
+    it('reads the global window localStorage when no storage is given', () => {
+      const originalWindow = (globalThis as any).window;
+      try {
+        (globalThis as any).window = {
+          localStorage: {
+            getItem: (key: string) => (key === THEME_STORAGE_KEY ? 'macchiato' : null),
+          },
+        };
+        assert.equal(getStoredTheme(), 'macchiato');
+      } finally {
+        (globalThis as any).window = originalWindow;
+      }
+    });
+
+    it('returns system when the global localStorage getter throws', () => {
+      const originalWindow = (globalThis as any).window;
+      try {
+        (globalThis as any).window = {
+          get localStorage() {
+            throw new Error('storage blocked');
+          },
+        };
+        assert.equal(getStoredTheme(), 'system');
+      } finally {
+        (globalThis as any).window = originalWindow;
+      }
+    });
   });
 
   describe('setStoredTheme', () => {
@@ -97,6 +198,24 @@ describe('themeManager', () => {
       assert.doesNotThrow(() => {
         setStoredTheme('macchiato', mockStorage);
       });
+    });
+
+    it('persists through the global window localStorage when no storage is given', () => {
+      const originalWindow = (globalThis as any).window;
+      try {
+        const saved: Record<string, string> = {};
+        (globalThis as any).window = {
+          localStorage: {
+            setItem: (key: string, value: string) => {
+              saved[key] = value;
+            },
+          },
+        };
+        setStoredTheme('latte');
+        assert.equal(saved[THEME_STORAGE_KEY], 'latte');
+      } finally {
+        (globalThis as any).window = originalWindow;
+      }
     });
   });
 
@@ -227,6 +346,39 @@ describe('themeManager', () => {
       assert.equal(attributes['data-theme-choice'], 'system');
       assert.equal(classes.has('theme-latte'), true);
     });
+
+    it('falls back to getSystemTheme when systemIsDark is omitted', () => {
+      const originalWindow = (globalThis as any).window;
+      try {
+        const attributes: Record<string, string> = {};
+        const mockElement = {
+          setAttribute: (name: string, value: string) => {
+            attributes[name] = value;
+          },
+        };
+
+        (globalThis as any).window = { matchMedia: () => ({ matches: true }) };
+        assert.equal(applyThemeToDocument('system', mockElement), 'macchiato');
+        assert.equal(attributes['data-theme'], 'macchiato');
+
+        (globalThis as any).window = { matchMedia: () => ({ matches: false }) };
+        assert.equal(applyThemeToDocument('system', mockElement), 'latte');
+        assert.equal(attributes['data-theme'], 'latte');
+      } finally {
+        (globalThis as any).window = originalWindow;
+      }
+    });
+
+    it('returns the resolved theme when there is no target element or document', () => {
+      const originalDocument = (globalThis as any).document;
+      try {
+        (globalThis as any).document = undefined;
+        assert.equal(applyThemeToDocument('latte'), 'latte');
+        assert.equal(applyThemeToDocument('system', undefined, false), 'latte');
+      } finally {
+        (globalThis as any).document = originalDocument;
+      }
+    });
   });
 
   describe('getThemeLabel & getThemeIcon', () => {
@@ -248,6 +400,15 @@ describe('themeManager', () => {
     it('handles legacy dark gracefully', () => {
       assert.equal(getThemeLabel('dark' as any), 'Theme: Dark');
       assert.equal(getThemeIcon('dark' as any), 'dark_mode');
+    });
+
+    it('includes the resolved flavour in the system label when provided', () => {
+      assert.equal(getThemeLabel('system', 'macchiato'), 'Theme: System (Dark)');
+      assert.equal(getThemeLabel('system', 'latte'), 'Theme: System (Light)');
+    });
+
+    it('falls back to the system label for an unknown theme', () => {
+      assert.equal(getThemeLabel('custom' as any), 'Theme: System');
     });
   });
 
@@ -308,6 +469,77 @@ describe('themeManager', () => {
         (globalThis as any).window = originalWindow;
       }
     });
+
+    it('supports the legacy addListener/removeListener media query API', () => {
+      let listener: ((e: { matches: boolean }) => void) | null = null;
+      let removed = false;
+
+      const mockMediaQueryList = {
+        matches: false,
+        addListener: (cb: any) => {
+          listener = cb;
+        },
+        removeListener: (cb: any) => {
+          if (cb === listener) removed = true;
+        },
+      };
+
+      const originalWindow = (globalThis as any).window;
+      try {
+        (globalThis as any).window = {
+          matchMedia: (query: string) => {
+            assert.equal(query, '(prefers-color-scheme: dark)');
+            return mockMediaQueryList;
+          },
+        };
+
+        let detectedIsDark = true;
+        const cleanup = watchSystemTheme((isDark) => {
+          detectedIsDark = isDark;
+        });
+
+        assert.equal(typeof listener, 'function');
+        listener!({ matches: false });
+        assert.equal(detectedIsDark, false);
+        listener!({ matches: true });
+        assert.equal(detectedIsDark, true);
+
+        cleanup();
+        assert.equal(removed, true);
+      } finally {
+        (globalThis as any).window = originalWindow;
+      }
+    });
+
+    it('returns a no-op cleanup when matchMedia throws', () => {
+      const originalWindow = (globalThis as any).window;
+      try {
+        (globalThis as any).window = {
+          matchMedia: () => {
+            throw new Error('matchMedia blocked');
+          },
+        };
+        const cleanup = watchSystemTheme(() => {});
+        assert.equal(typeof cleanup, 'function');
+        assert.doesNotThrow(() => cleanup());
+      } finally {
+        (globalThis as any).window = originalWindow;
+      }
+    });
+
+    it('returns a no-op cleanup when the media query has no listener API', () => {
+      const originalWindow = (globalThis as any).window;
+      try {
+        (globalThis as any).window = {
+          matchMedia: () => ({ matches: true }),
+        };
+        const cleanup = watchSystemTheme(() => {});
+        assert.equal(typeof cleanup, 'function');
+        assert.doesNotThrow(() => cleanup());
+      } finally {
+        (globalThis as any).window = originalWindow;
+      }
+    });
   });
 
   describe('Accent Colors', () => {
@@ -341,6 +573,108 @@ describe('themeManager', () => {
       };
       applyAccentColorToDocument('peach', mockElement);
       assert.equal(attributes['data-accent'], 'peach');
+    });
+
+    it('returns blue when storage read throws', () => {
+      const mockStorage = {
+        getItem: () => {
+          throw new Error('storage blocked');
+        },
+      };
+      assert.equal(getStoredAccentColor(mockStorage), 'blue');
+    });
+
+    it('returns blue for an invalid stored accent color', () => {
+      const mockStorage = {
+        getItem: () => 'not-a-color',
+      };
+      assert.equal(getStoredAccentColor(mockStorage), 'blue');
+    });
+
+    it('falls back to the legacy accent storage key', () => {
+      const mockStorage = {
+        getItem: (key: string) => (key === 'prox_orch_accent_color' ? 'mauve' : null),
+      };
+      assert.equal(getStoredAccentColor(mockStorage), 'mauve');
+    });
+
+    it('reads the global window localStorage when no storage is given', () => {
+      const originalWindow = (globalThis as any).window;
+      try {
+        (globalThis as any).window = {
+          localStorage: {
+            getItem: (key: string) => (key === ACCENT_STORAGE_KEY ? 'teal' : null),
+          },
+        };
+        assert.equal(getStoredAccentColor(), 'teal');
+      } finally {
+        (globalThis as any).window = originalWindow;
+      }
+    });
+
+    it('does not throw when storage write fails', () => {
+      const mockStorage = {
+        setItem: () => {
+          throw new Error('QuotaExceeded');
+        },
+      };
+      assert.doesNotThrow(() => setStoredAccentColor('green', mockStorage));
+    });
+
+    it('persists through the global window localStorage when no storage is given', () => {
+      const originalWindow = (globalThis as any).window;
+      try {
+        const saved: Record<string, string> = {};
+        (globalThis as any).window = {
+          localStorage: {
+            setItem: (key: string, value: string) => {
+              saved[key] = value;
+            },
+          },
+        };
+        setStoredAccentColor('blue');
+        assert.equal(saved[ACCENT_STORAGE_KEY], 'blue');
+      } finally {
+        (globalThis as any).window = originalWindow;
+      }
+    });
+
+    it('is a no-op when window is undefined', () => {
+      const originalWindow = (globalThis as any).window;
+      try {
+        (globalThis as any).window = undefined;
+        assert.doesNotThrow(() => setStoredAccentColor('blue'));
+      } finally {
+        (globalThis as any).window = originalWindow;
+      }
+    });
+
+    it('returns silently when there is no target element or document', () => {
+      const originalDocument = (globalThis as any).document;
+      try {
+        (globalThis as any).document = undefined;
+        assert.doesNotThrow(() => applyAccentColorToDocument('blue'));
+      } finally {
+        (globalThis as any).document = originalDocument;
+      }
+    });
+
+    it('applies the accent to the global document element when no target is given', () => {
+      const originalDocument = (globalThis as any).document;
+      try {
+        const attributes: Record<string, string> = {};
+        (globalThis as any).document = {
+          documentElement: {
+            setAttribute: (name: string, value: string) => {
+              attributes[name] = value;
+            },
+          },
+        };
+        applyAccentColorToDocument('teal');
+        assert.equal(attributes['data-accent'], 'teal');
+      } finally {
+        (globalThis as any).document = originalDocument;
+      }
     });
   });
 });
