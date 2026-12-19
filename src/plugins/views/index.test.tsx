@@ -103,7 +103,8 @@ test('every registry value is a component and resolves to itself through getPlug
 
 test('related plugin ids share one adapter and unrelated ids do not', () => {
   const groups: Record<string, string[]> = {
-    system: ['system/service', 'system', 'services'],
+    system: ['system/service', 'services'],
+    clock: ['system/clock', 'clock'],
     package: ['package/dnf', 'package/apt', 'package/apk', 'package/bootc', 'package/rpmostree', 'package', 'updates'],
     storage: ['storage/zfs', 'storage/btrfs', 'storage/lvm', 'storage'],
     shares: ['share/nfs', 'share/smb', 'share'],
@@ -133,6 +134,8 @@ test('related plugin ids share one adapter and unrelated ids do not', () => {
   assert.notEqual(getPluginView('vm/lxc'), getPluginView('vm/libvirt'));
   assert.notEqual(getPluginView('database/nosql'), getPluginView('database/sql'));
   assert.notEqual(getPluginView('storage'), getPluginView('share'));
+  // system/clock must never inherit the system/service view through the kind.
+  assert.notEqual(getPluginView('system/clock'), getPluginView('system/service'));
 });
 
 test('getPluginView resolves exact ids, strips :version suffixes, falls back to kind, then generic', () => {
@@ -143,12 +146,16 @@ test('getPluginView resolves exact ids, strips :version suffixes, falls back to 
   // `id:version` suffix is stripped before lookup (baseId.split(':')[0]).
   assert.equal(getPluginView('storage/zfs:2.1.0'), PLUGIN_VIEW_REGISTRY['storage/zfs']);
   assert.equal(getPluginView('container/podman:latest'), PLUGIN_VIEW_REGISTRY['container/podman']);
-  assert.equal(getPluginView('system:2'), PLUGIN_VIEW_REGISTRY['system']);
+  assert.equal(getPluginView('system/clock:2'), PLUGIN_VIEW_REGISTRY['system/clock']);
 
   // Kind fallback when the exact id is not registered.
-  assert.equal(getPluginView('system/unknown-sub'), PLUGIN_VIEW_REGISTRY['system']);
   assert.equal(getPluginView('firewall/unknown-backend'), PLUGIN_VIEW_REGISTRY['firewall']);
-  assert.equal(getPluginView('system/unknown:3'), PLUGIN_VIEW_REGISTRY['system']);
+
+  // A system/* plugin without its own registered view must NOT inherit the
+  // services view through the old `system` kind key.
+  assert.equal(getPluginView('system/not-a-plugin'), GenericPluginView);
+  assert.equal(getPluginView('system/unknown-sub'), GenericPluginView);
+  assert.equal(getPluginView('system/unknown:3'), GenericPluginView);
 
   // Unknown ids and the empty string fall back to GenericPluginView.
   assert.equal(getPluginView('mystery/plugin'), GenericPluginView);
@@ -172,6 +179,7 @@ test('the public adapter aliases are the registry components', () => {
   assert.equal(views.ResticBackupPolicy, PLUGIN_VIEW_REGISTRY['backup/restic']);
   assert.equal(views.SystemHealthTelemetry, PLUGIN_VIEW_REGISTRY['telemetry']);
   assert.equal(views.SystemServicesView, PLUGIN_VIEW_REGISTRY['system/service']);
+  assert.equal(views.SystemClockView, PLUGIN_VIEW_REGISTRY['system/clock']);
   assert.equal(views.PackageUpdatesView, PLUGIN_VIEW_REGISTRY['package']);
   assert.equal(views.NoSQLView, PLUGIN_VIEW_REGISTRY['database/nosql']);
   assert.equal(views.SQLManagementView, PLUGIN_VIEW_REGISTRY['database/sql']);
@@ -190,6 +198,7 @@ test('every registry entry renders SSR markup for a fixture node', () => {
 test('representative registry entries render their own view content', () => {
   const expectations: Array<[string, string]> = [
     ['system/service', 'System Services & Lifecycle'],
+    ['system/clock', 'Clock & Time Sync'],
     ['package/dnf', 'System Image Management'],
     ['storage/zfs', 'ZFS Pools & Storage Architecture'],
     ['share/nfs', 'NFS Exports'],
