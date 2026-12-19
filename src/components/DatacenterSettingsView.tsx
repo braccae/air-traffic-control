@@ -24,6 +24,7 @@ import { DatacenterVarsPage } from './DatacenterVarsPage.tsx';
 import { DatacenterPlaybooksPage } from './DatacenterPlaybooksPage.tsx';
 import { RcloneRemotesView } from './RcloneRemotesView.tsx';
 import { DatacenterTailscalePage } from './DatacenterTailscalePage.tsx';
+import { DatacenterClockPage } from './DatacenterClockPage.tsx';
 
 interface VaultVariable {
   name: string;
@@ -2145,6 +2146,13 @@ export const DatacenterSettingsView: React.FC<DatacenterSettingsViewProps> = ({
     return (
       <SettingsPageFrame page={meta.id}>
         <CronSchedulesPanel nodes={nodes} />
+      </SettingsPageFrame>
+    );
+  }
+  if (meta.id === 'system/clock') {
+    return (
+      <SettingsPageFrame page={meta.id}>
+        <DatacenterClockPage />
       </SettingsPageFrame>
     );
   }

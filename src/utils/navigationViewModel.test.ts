@@ -893,12 +893,20 @@ test('datacenter routes format to stable deep-linkable hashes and round-trip', a
     formatDatacenterRoute({ kind: 'setting', setting: 'quick-commands' }),
     '#/datacenter/settings/terminal/quick-commands'
   );
+  assert.equal(
+    formatDatacenterRoute({ kind: 'setting', setting: 'system/clock' }),
+    '#/datacenter/settings/system/clock'
+  );
 
   assert.deepEqual(parseDatacenterRoute('#/datacenter/overview'), { kind: 'section', section: 'overview' });
   assert.deepEqual(parseDatacenterRoute('#/datacenter/storage'), { kind: 'section', section: 'storage' });
   assert.deepEqual(parseDatacenterRoute('#/datacenter/settings/automation/ansible-forks'), {
     kind: 'setting',
     setting: 'ansible-forks',
+  });
+  assert.deepEqual(parseDatacenterRoute('#/datacenter/settings/system/clock'), {
+    kind: 'setting',
+    setting: 'system/clock',
   });
 
   // Round-trip every catalog route
