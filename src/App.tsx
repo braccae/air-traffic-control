@@ -24,6 +24,7 @@ import { SystemServicesView } from './components/SystemServicesView.tsx';
 import { HostModulesView } from './components/HostModulesView.tsx';
 import { getPluginView } from './plugins/views/index.ts';
 import { ToastNotification, type ToastItem } from './components/ToastNotification.tsx';
+import { useAuth } from './hooks/useAuth.tsx';
 
 // Modals
 import { TerminalModal } from './components/modals/TerminalModal.tsx';
@@ -105,6 +106,9 @@ const initialTelemetry: TelemetryData = {
 const initialTasks: GlobalTaskItem[] = [];
 
 export default function App() {
+  const { can } = useAuth();
+  const canOperate = can('operator');
+  const canAdmin = can('admin');
   const [nodesList, setNodesList] = useState<NodeItem[]>([]);
   const [selectedNode, setSelectedNode] = useState<NodeItem | null>(null);
   const [selectedHostGroup, setSelectedHostGroup] = useState('all');
@@ -136,6 +140,10 @@ export default function App() {
   };
 
   const navigateDatacenterRoute = (route: DatacenterRoute) => {
+    if (route.kind === 'setting' && !canAdmin) {
+      denyRole('admin', 'open datacenter settings');
+      return;
+    }
     setDatacenterRoute(route);
     setSelectedViewMode('datacenter');
     writeDatacenterHash(route);
@@ -269,6 +277,25 @@ export default function App() {
     setToasts(prev => prev.filter(t => t.id !== id));
   }, []);
 
+  // Client-side mirror of the server RBAC policy. The daemon still enforces
+  // the real decision; this only explains a refused action.
+  const denyRole = useCallback((minimum: 'operator' | 'admin', action: string) => {
+    addToast({
+      type: 'info',
+      title: `${minimum === 'admin' ? 'Admin' : 'Operator'} role required`,
+      message: `Your account cannot ${action}. Ask an administrator for access.`,
+    });
+  }, [addToast]);
+
+
+  const requestEditNode = (node: NodeItem | null) => {
+    if (!canAdmin) {
+      denyRole('admin', 'edit node settings');
+      return;
+    }
+    setEditNodeTarget(node);
+  };
+
   useEffect(() => {
     const handleCustomToast = (e: Event) => {
       const detail = (e as CustomEvent).detail;
@@ -297,6 +324,10 @@ export default function App() {
   }, [sessions, activeSessionId]);
 
   const handleOpenTerminal = (targetNodeId?: string) => {
+    if (!canOperate) {
+      denyRole('operator', 'open an interactive terminal');
+      return;
+    }
     const target = nodesList.find(n => n.id === targetNodeId) || selectedNode;
     if (!target) return;
     const existing = sessions.find(s => s.nodeId === target.id);
@@ -786,6 +817,10 @@ export default function App() {
   };
 
   const handleAddNode = (newNode: Partial<NodeItem>) => {
+    if (!canAdmin) {
+      denyRole('admin', 'add a node');
+      return;
+    }
     fetch('/api/nodes', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -807,6 +842,10 @@ export default function App() {
     nodeId: string,
     updates: Partial<NodeItem> & { testSsh?: boolean }
   ) => {
+    if (!canAdmin) {
+      denyRole('admin', 'edit node settings');
+      throw new Error('admin role required');
+    }
     // Persist first: never show the modal as saved when the coordinator
     // rejected the change (e.g. 422 for an unknown vault variable).
     const resp = await fetch(`/api/nodes/${encodeURIComponent(nodeId)}`, {
@@ -839,6 +878,10 @@ export default function App() {
   };
 
   const handleDeleteNode = (nodeId: string) => {
+    if (!canAdmin) {
+      denyRole('admin', 'delete a node');
+      return;
+    }
     setNodesList(prev => {
       const remaining = prev.filter(n => n.id !== nodeId);
       if (selectedNode?.id === nodeId && remaining.length > 0) {
@@ -850,6 +893,10 @@ export default function App() {
   };
 
   const handleCreateFolder = async (name: string) => {
+    if (!canOperate) {
+      denyRole('operator', 'manage inventory folders');
+      return;
+    }
     try {
       const res = await fetch('/api/inventory/folders', {
         method: 'POST',
@@ -884,6 +931,10 @@ export default function App() {
   };
 
   const handleDeleteFolder = async (id: string) => {
+    if (!canOperate) {
+      denyRole('operator', 'manage inventory folders');
+      return;
+    }
     try {
       const res = await fetch(`/api/inventory/folders/${encodeURIComponent(id)}`, {
         method: 'DELETE',
@@ -902,6 +953,10 @@ export default function App() {
   };
 
   const handleMoveNodeToFolder = async (nodeId: string, folderId: string | null) => {
+    if (!canOperate) {
+      denyRole('operator', 'move hosts between folders');
+      return;
+    }
     const previous = nodesList.find(n => n.id === nodeId)?.folder;
     try {
       const res = await fetch(`/api/nodes/${encodeURIComponent(nodeId)}`, {
@@ -932,6 +987,10 @@ export default function App() {
   };
 
   const handleDeleteChunk = async (id: string) => {
+    if (!canOperate) {
+      denyRole('operator', 'remove followed tags');
+      return;
+    }
     try {
       const res = await fetch(`/api/inventory/chunks/${encodeURIComponent(id)}`, {
         method: 'DELETE',
@@ -950,6 +1009,9 @@ export default function App() {
   };
 
   const handleFollowTag = useCallback((chunk: { tag: string; authMethod: string; sshUser?: string; vaultSecretId?: string }) => {
+    if (!canOperate) {
+      return;
+    }
     fetch('/api/inventory/chunks')
       .then(res => res.json())
       .then(data => {
@@ -971,7 +1033,7 @@ export default function App() {
       title: 'Tag Followed',
       message: `Now dynamically following ${chunk.tag}`,
     });
-  }, [addToast]);
+  }, [addToast, canOperate]);
 
   const handleRunPlaybook = (
     playbook: string,
@@ -980,6 +1042,10 @@ export default function App() {
     tags?: string,
     extraVars?: string
   ) => {
+    if (!canOperate) {
+      denyRole('operator', 'run a playbook');
+      return;
+    }
     fetch('/api/playbook/run', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -988,6 +1054,10 @@ export default function App() {
   };
 
   const handleTriggerRestic = () => {
+    if (!canOperate) {
+      denyRole('operator', 'trigger a backup');
+      return;
+    }
     if (!selectedNode) return;
     fetch('/api/restic/snapshot', {
       method: 'POST',
@@ -997,6 +1067,10 @@ export default function App() {
   };
 
   const handleRestartPod = (podName: string) => {
+    if (!canOperate) {
+      denyRole('operator', 'restart containers');
+      return;
+    }
     if (!selectedNode) return;
     const restartTask: GlobalTaskItem = {
       id: `task-${Date.now()}`,
@@ -1013,6 +1087,10 @@ export default function App() {
   };
 
   const handleRebootConfirm = (mode: string) => {
+    if (!canOperate) {
+      denyRole('operator', 'reboot or power off hosts');
+      return;
+    }
     if (!selectedNode) return;
     fetch(`/api/nodes/${encodeURIComponent(selectedNode.id)}/reboot`, {
       method: 'POST',
@@ -1119,7 +1197,7 @@ export default function App() {
         nodes={nodesList}
         selectedNodeId={selectedNode?.id ?? ''}
         onSelectNode={handleSelectNode}
-        onEditNode={node => setEditNodeTarget(node)}
+        onEditNode={node => requestEditNode(node)}
         onOpenTerminal={node => selectedNode && handleOpenTerminal(node.id)}
         onOpenLogs={node => selectedNode && handleOpenLogs(node.tailscaleHost || node.ip, node.sshUser)}
         onDeleteNode={handleDeleteNode}
@@ -1148,11 +1226,17 @@ export default function App() {
         }`}>
           {selectedViewMode === 'datacenter' ? (
             activeDatacenterSetting ? (
-              <DatacenterSettingsView
-                page={activeDatacenterSetting}
-                nodes={nodesList}
-                onSelectNode={handleSelectNode}
-              />
+              canAdmin ? (
+                <DatacenterSettingsView
+                  page={activeDatacenterSetting}
+                  nodes={nodesList}
+                  onSelectNode={handleSelectNode}
+                />
+              ) : (
+                <div className="p-4 rounded-lg bg-[#171a2d] border border-[#26293c] text-xs font-mono text-[#8d909b]">
+                  Admin role required to open datacenter settings.
+                </div>
+              )
             ) : (
             <DatacenterGlobalView
               datacenterName={
@@ -1187,7 +1271,7 @@ export default function App() {
                 onTriggerRestic={() => selectedNode && handleTriggerRestic()}
                 onReboot={() => setRebootModalOpen(true)}
                 onPowerOff={() => setRebootModalOpen(true)}
-                onEditNode={() => selectedNode && setEditNodeTarget(selectedNode)}
+                onEditNode={() => requestEditNode(selectedNode)}
               />
             </div>
 
@@ -1209,7 +1293,7 @@ export default function App() {
                     setActiveCockpitItem(item);
                     setActiveOpTab(item);
                   }}
-                  onEditNode={() => setEditNodeTarget(selectedNode)}
+                  onEditNode={() => requestEditNode(selectedNode)}
                 />
               </div>
 
@@ -1407,7 +1491,7 @@ export default function App() {
                                 node={selectedNode}
                                 peers={nodesList}
                                 onReauth={() => setTerminalOpen(true)}
-                                onEditNode={() => setEditNodeTarget(selectedNode)}
+                                onEditNode={() => requestEditNode(selectedNode)}
                               />
                             </div>
                           </div>

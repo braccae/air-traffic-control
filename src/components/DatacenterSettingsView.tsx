@@ -25,6 +25,7 @@ import { DatacenterPlaybooksPage } from './DatacenterPlaybooksPage.tsx';
 import { RcloneRemotesView } from './RcloneRemotesView.tsx';
 import { DatacenterTailscalePage } from './DatacenterTailscalePage.tsx';
 import { DatacenterClockPage } from './DatacenterClockPage.tsx';
+import { DatacenterAuthPage } from './DatacenterAuthPage.tsx';
 
 interface VaultVariable {
   name: string;
@@ -2153,6 +2154,13 @@ export const DatacenterSettingsView: React.FC<DatacenterSettingsViewProps> = ({
     return (
       <SettingsPageFrame page={meta.id}>
         <DatacenterClockPage />
+      </SettingsPageFrame>
+    );
+  }
+  if (meta.id === 'auth/oidc') {
+    return (
+      <SettingsPageFrame page={meta.id}>
+        <DatacenterAuthPage />
       </SettingsPageFrame>
     );
   }

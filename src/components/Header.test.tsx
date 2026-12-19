@@ -53,13 +53,14 @@ test('Header renders every control from full props with the sidebar open', () =>
   assert.match(html, /Run Playbook/);
   assert.match(html, /New Group Var/);
   assert.match(html, />Settings</);
-  assert.match(html, /root@pam/);
-  assert.match(html, /PAM AUTH/);
+  assert.match(html, /Local owner/);
+  assert.match(html, /Admin/);
+  assert.match(html, /OPEN/);
   assert.match(html, /aria-label="Search hosts, playbooks, vars"/);
   assert.match(html, /aria-label="Open Client Settings and Appearance"/);
   assert.match(
     html,
-    /aria-label="User profile: root@pam \(Role-Based Access Control \/ OIDC Enabled\)"/
+    /aria-label="User profile: local \(Admin\)"/
   );
 
   const toggle = buttonChunkByLabel(html, 'Toggle server sidebar');
@@ -78,9 +79,10 @@ test('Header renders only the required controls and profile when optional props 
   assert.match(html, /Run Playbook/);
   assert.match(html, /New Group Var/);
   assert.match(html, /aria-label="Search hosts, playbooks, vars"/);
-  assert.match(html, /aria-label="User profile: root@pam/);
-  assert.match(html, /root@pam/);
-  assert.match(html, /PAM AUTH/);
+  assert.match(html, /aria-label="User profile: local/);
+  assert.match(html, /Local owner/);
+  assert.match(html, /Admin/);
+  assert.match(html, /OPEN/);
 });
 
 test('Header renders the sidebar toggle with menu when the sidebar is closed', () => {
