@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -172,7 +171,9 @@ func ListGalaxyCollections(repoRoot string) ([]GalaxyCollectionItem, error) {
 		return []GalaxyCollectionItem{}, err
 	}
 
-	out, _ := exec.Command(galaxyBin, "collection", "list", "--format", "json").Output()
+	listCmd, _, listCancel := runBounded(mediumCommandTimeout, galaxyBin, "collection", "list", "--format", "json")
+	out, _ := listCmd.Output()
+	listCancel()
 	byName := make(map[string]GalaxyCollectionItem)
 
 	var rawMap map[string]map[string]struct {
@@ -203,7 +204,7 @@ func ListGalaxyCollections(repoRoot string) ([]GalaxyCollectionItem, error) {
 		}
 	} else {
 		// Fallback to plain text parsing
-		txtOut, err := exec.Command(galaxyBin, "collection", "list").CombinedOutput()
+		txtOut, err := runBoundedCombined(mediumCommandTimeout, galaxyBin, "collection", "list")
 		if err != nil && len(txtOut) == 0 {
 			return []GalaxyCollectionItem{}, err
 		}
@@ -255,8 +256,7 @@ func InstallGalaxyCollection(repoRoot string, collection string) (string, error)
 		return "", err
 	}
 
-	cmd := exec.Command(galaxyBin, "collection", "install", collection, "--force")
-	out, err := cmd.CombinedOutput()
+	out, err := runBoundedCombined(longCommandTimeout, galaxyBin, "collection", "install", collection, "--force")
 	if err != nil {
 		return string(out), fmt.Errorf("ansible-galaxy collection install failed (%w): %s", err, string(out))
 	}
