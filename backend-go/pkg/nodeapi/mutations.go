@@ -2362,6 +2362,15 @@ func (a *API) handleFirewallAdopt(w http.ResponseWriter, r *http.Request, nodeID
 		return
 	}
 	state, _ := data.(map[string]any)
+	// Plugin readers return Go-typed payloads (e.g. []NATForwardPort), so
+	// normalize through JSON before the generic map assertions below;
+	// otherwise typed slices never match []any and are silently dropped.
+	if raw, err := json.Marshal(state); err == nil {
+		var normalized map[string]any
+		if err := json.Unmarshal(raw, &normalized); err == nil {
+			state = normalized
+		}
+	}
 
 	adopted := 0
 	if masq, ok := state["masquerade"].(bool); ok && masq {
