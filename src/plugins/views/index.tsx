@@ -25,6 +25,7 @@ import { ResticBackupPolicy } from '../../components/ResticBackupPolicy.tsx';
 import { RcloneRemotesView } from '../../components/RcloneRemotesView.tsx';
 import { SystemHealthTelemetry } from '../../components/SystemHealthTelemetry.tsx';
 import { SystemServicesView } from '../../components/SystemServicesView.tsx';
+import { SystemClockView as SystemClockViewComponent } from '../../components/SystemClockView.tsx';
 import { PackageUpdatesView } from '../../components/PackageUpdatesView.tsx';
 import { NoSQLView } from '../../components/NoSQLView.tsx';
 import { SQLManagementView } from '../../components/SQLManagementView.tsx';
@@ -387,6 +388,10 @@ const SystemServicesViewAdapter: React.FC<PluginViewProps> = ({ node, onRefresh 
   <SystemServicesView node={node} onRefresh={onRefresh} />
 );
 
+const SystemClockViewAdapter: React.FC<PluginViewProps> = ({ node, onRefresh }) => (
+  <SystemClockViewComponent node={node} onRefresh={onRefresh} />
+);
+
 const PackageUpdatesViewAdapter: React.FC<PluginViewProps> = ({ node }) => (
   <PackageUpdatesView node={node} />
 );
@@ -403,10 +408,11 @@ const SQLManagementViewAdapter: React.FC<PluginViewProps> = ({ node, pluginId })
  * Registry mapping plugin ID (`<kind>/<name>`) or kind to React view components.
  */
 export const PLUGIN_VIEW_REGISTRY: Record<string, PluginViewComponent> = {
-  // System Services & Power
+  // System Services, Power & Clock
   'system/service': SystemServicesViewAdapter,
-  'system': SystemServicesViewAdapter,
   'services': SystemServicesViewAdapter,
+  'system/clock': SystemClockViewAdapter,
+  'clock': SystemClockViewAdapter,
 
   // Package Managers & Updates
   'package/dnf': PackageUpdatesViewAdapter,
@@ -508,6 +514,7 @@ export {
   ResticBackupPolicyAdapter as ResticBackupPolicy,
   SystemHealthTelemetryAdapter as SystemHealthTelemetry,
   SystemServicesViewAdapter as SystemServicesView,
+  SystemClockViewAdapter as SystemClockView,
   PackageUpdatesViewAdapter as PackageUpdatesView,
   NoSQLViewAdapter as NoSQLView,
   SQLManagementViewAdapter as SQLManagementView,
