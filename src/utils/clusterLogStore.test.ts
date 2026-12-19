@@ -77,28 +77,113 @@ test('notifies subscribers and stops after unsubscribe', () => {
   assert.deepEqual(seen, [1]);
 });
 
-test('console capture records real app logs and preserves console output', () => {
+test('uses an explicit timestamp when finite and falls back to the clock otherwise', () => {
   __resetClusterLogForTests();
+  const before = Date.now();
+  const explicit = recordClusterLog({ kind: 'app', level: 'info', source: 'atc/coordinator', message: 'explicit', ts: 1234 });
+  const nan = recordClusterLog({ kind: 'app', level: 'info', source: 'atc/coordinator', message: 'nan', ts: Number.NaN });
+  const infinite = recordClusterLog({
+    kind: 'app',
+    level: 'info',
+    source: 'atc/coordinator',
+    message: 'infinite',
+    ts: Number.POSITIVE_INFINITY,
+  });
+  const after = Date.now();
 
-  const written: unknown[][] = [];
-  const originalLog = console.log;
-  console.log = (...args: unknown[]) => {
-    written.push(args);
-  };
+  assert.equal(explicit.ts, 1234);
+  assert.ok(nan.ts >= before && nan.ts <= after);
+  assert.ok(infinite.ts >= before && infinite.ts <= after);
+});
 
-  try {
-    installConsoleCapture();
-    console.log('coordinator listening on %d', 3000);
-  } finally {
-    console.log = originalLog;
+test('falls back to the coordinator source when none is provided', () => {
+  __resetClusterLogForTests();
+  const entry = recordClusterLog({ kind: 'app', level: 'info', source: '', message: 'no source' });
+  assert.equal(entry.source, 'atc/coordinator');
+});
+
+test('clamps list limits instead of returning empty or oversized pages', () => {
+  __resetClusterLogForTests();
+  for (let i = 0; i < 3; i += 1) {
+    recordClusterLog({ kind: 'app', level: 'info', source: 'atc/coordinator', message: `m-${i}` });
   }
 
-  assert.deepEqual(written, [['coordinator listening on %d', 3000]]);
+  assert.equal(listClusterLogs({ limit: 0 }).length, 3);
+  assert.equal(listClusterLogs({ limit: -5 }).length, 1);
+  assert.equal(listClusterLogs({ limit: 2.9 }).length, 2);
+  assert.equal(listClusterLogs({ limit: Number.NaN }).length, 3);
+  assert.equal(listClusterLogs({ sinceId: 3 }).length, 0);
+});
+
+test('a throwing subscriber never breaks logging', () => {
+  __resetClusterLogForTests();
+  const seen: number[] = [];
+  onClusterLog(() => {
+    throw new Error('subscriber boom');
+  });
+  const unsubscribe = onClusterLog(entry => seen.push(entry.id));
+
+  const entry = recordClusterLog({ kind: 'app', level: 'info', source: 'atc/coordinator', message: 'still logged' });
+
+  assert.equal(entry.id, 1);
+  assert.deepEqual(seen, [1]);
+  assert.equal(listClusterLogs().length, 1);
+  unsubscribe();
+});
+
+test('console capture mirrors every level, keeps output and survives uninspectable args', t => {
+  __resetClusterLogForTests();
+
+  const methods = ['log', 'info', 'warn', 'error', 'debug'] as const;
+  type ConsoleMethod = (typeof methods)[number];
+  const originals = new Map<ConsoleMethod, (...args: any[]) => void>();
+  const written: Array<[ConsoleMethod, unknown[]]> = [];
+  for (const method of methods) {
+    originals.set(method, console[method]);
+    console[method] = (...args: unknown[]) => {
+      written.push([method, args]);
+    };
+  }
+  t.after(() => {
+    for (const method of methods) console[method] = originals.get(method)!;
+  });
+
+  installConsoleCapture();
+  const installedLog = console.log;
+  installConsoleCapture();
+  assert.equal(console.log, installedLog, 'a second install must be a no-op');
+
+  console.log('coordinator listening on %d', 3000);
+  console.info('info line');
+  console.warn('warn %s', 'line');
+  console.error('error line');
+  console.debug('debug line');
+
+  const uninspectable = {
+    [Symbol.for('nodejs.util.inspect.custom')]() {
+      throw new Error('inspect boom');
+    },
+  };
+  console.log(uninspectable);
+
+  assert.deepEqual(written, [
+    ['log', ['coordinator listening on %d', 3000]],
+    ['info', ['info line']],
+    ['warn', ['warn %s', 'line']],
+    ['error', ['error line']],
+    ['debug', ['debug line']],
+    ['log', [uninspectable]],
+  ]);
 
   const entries = listClusterLogs({ kind: 'app' });
-  assert.equal(entries.length, 1);
+  assert.deepEqual(
+    entries.map(entry => entry.level),
+    ['info', 'info', 'warn', 'error', 'debug', 'info']
+  );
   assert.equal(entries[0].kind, 'app');
   assert.equal(entries[0].source, 'atc/coordinator');
-  assert.equal(entries[0].level, 'info');
   assert.equal(entries[0].message, 'coordinator listening on 3000');
+  assert.equal(entries[1].message, 'info line');
+  assert.equal(entries[2].message, 'warn line');
+  assert.equal(entries[5].message, '[object Object]');
 });
