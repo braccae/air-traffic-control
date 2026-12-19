@@ -14,9 +14,11 @@ import {
   getTaskArgs,
   getTaskDirectives,
   getTaskModule,
+  isPlaybookDocument,
   optionFieldKind,
   serializePlaybook,
   serializeScalar,
+  serializeYamlValue,
   setTaskArg,
   setTaskDirective,
   type AnsibleModuleSpec,
@@ -294,4 +296,190 @@ test('invalid YAML reports the real parser error with a line number', async t =>
   if (result.success) return;
   assert.ok(result.error.length > 0);
   assert.equal(typeof result.line, 'number');
+});
+
+test('isPlaybookDocument narrows only top-level sequences', () => {
+  assert.equal(isPlaybookDocument([]), true);
+  assert.equal(isPlaybookDocument([{ hosts: 'all' }]), true);
+  assert.equal(isPlaybookDocument(null), false);
+  assert.equal(isPlaybookDocument(undefined), false);
+  assert.equal(isPlaybookDocument('nope'), false);
+  assert.equal(isPlaybookDocument({}), false);
+  assert.equal(isPlaybookDocument({ plays: [] }), false);
+});
+
+test('createTaskForModule prefills only required options that declare a default', () => {
+  const spec: AnsibleModuleSpec = {
+    name: 'ansible.builtin.service',
+    requestedName: 'ansible.builtin.service',
+    shortDescription: 'Manage services',
+    description: '',
+    options: [
+      { name: 'state', type: 'str', required: true, default: 'present' },
+      { name: 'name', type: 'str', required: true },
+      { name: 'owner', type: 'str', required: true, default: null },
+      { name: 'enabled', type: 'bool', required: false, default: true },
+    ],
+  };
+  const task = createTaskForModule('ansible.builtin.service', spec, 'Restart nginx');
+  assert.equal(task.name, 'Restart nginx');
+  // Required-with-default is prefilled; required-without-default, required-with-null
+  // and optional-with-default are all left for the operator to fill in.
+  assert.deepEqual(task['ansible.builtin.service'], { state: 'present' });
+
+  // An unknown module (no spec) still produces an empty argument map.
+  const unknown = createTaskForModule('ping', null);
+  assert.equal(unknown.name, 'Task using ping');
+  assert.deepEqual(unknown.ping, {});
+});
+
+test('coerceFieldValue keeps half-typed dict text and parses valid JSON', () => {
+  // Invalid JSON must not throw: the trimmed raw text stays visible in the form.
+  assert.equal(coerceFieldValue('dict', '{not json'), '{not json');
+  assert.equal(coerceFieldValue('dict', '  {not json  '), '{not json');
+  // Valid JSON is parsed even with surrounding whitespace.
+  assert.deepEqual(coerceFieldValue('dict', ' {"a":1} '), { a: 1 });
+});
+
+test('serializePlaybook emits array items nested inside lists', () => {
+  const doc = [
+    {
+      name: 'Nested list items',
+      hosts: 'all',
+      tasks: [
+        {
+          name: 'Empty array item',
+          'ansible.builtin.debug': { msg: 'empty' },
+          loop: [[]],
+        },
+        {
+          name: 'Non-empty array item',
+          'ansible.builtin.debug': { msg: 'nested' },
+          loop: [['a', 'b']],
+        },
+      ],
+    },
+  ];
+  const text = serializePlaybook(doc);
+  assert.ok(text.includes('        - []'));
+  assert.ok(text.includes('        -\n          - a\n          - b'));
+});
+
+test('nested list items round-trip through the real parser', async t => {
+  if (!hasVenv) {
+    t.skip(`Ansible venv Python not found at ${VENV_PYTHON}`);
+    return;
+  }
+
+  const doc = [
+    {
+      name: 'Nested list items',
+      hosts: 'all',
+      tasks: [
+        { name: 'Empty array item', 'ansible.builtin.debug': { msg: 'empty' }, loop: [[]] },
+        { name: 'Non-empty array item', 'ansible.builtin.debug': { msg: 'nested' }, loop: [['a', 'b']] },
+      ],
+    },
+  ];
+  const parsed = parsePlaybookYaml(serializePlaybook(doc));
+  assert.equal(parsed.success, true, parsed.success ? '' : parsed.error);
+  if (!parsed.success) return;
+  assert.deepEqual(parsed.document, doc);
+});
+
+test('optionFieldKind edge arms: empty choices, blank type and alias types', () => {
+  assert.equal(optionFieldKind({ type: 'str', choices: [] }), 'text');
+  assert.equal(optionFieldKind({ type: '' }), 'text');
+  assert.equal(optionFieldKind({ type: 'boolean' }), 'boolean');
+  assert.equal(optionFieldKind({ type: 'integer' }), 'number');
+  assert.equal(optionFieldKind({ type: 'elements' }), 'list');
+  assert.equal(optionFieldKind({ type: 'dictionary' }), 'dict');
+});
+
+test('task and play accessors tolerate non-mapping input', () => {
+  assert.equal(getTaskModule(null), null);
+  assert.equal(getTaskModule('ping'), null);
+  assert.equal(getTaskModule([]), null);
+  assert.equal(getTaskModule({ name: 'only directives', when: 'true' }), null);
+
+  assert.deepEqual(getTaskArgs(null, 'ping'), {});
+  assert.deepEqual(getTaskArgs({ name: 'no module key' }, 'ping'), {});
+  assert.deepEqual(getTaskArgs({ command: ['uptime'] }, 'command'), { _raw: ['uptime'] });
+
+  assert.deepEqual(getTaskDirectives('nope', 'ping'), {});
+  assert.deepEqual(getTaskDirectives({ ping: null, tags: ['web'] }, null), { ping: null, tags: ['web'] });
+
+  assert.deepEqual(getPlayTasks(null), []);
+  assert.deepEqual(getPlayTasks({ tasks: 'not-a-list' }), []);
+});
+
+test('getPlayLabel falls back from name to hosts to play index', () => {
+  assert.equal(getPlayLabel({ hosts: ' all ' }, 0), 'hosts: all');
+  assert.equal(getPlayLabel({ name: '   ', hosts: 'all' }, 0), 'hosts: all');
+  assert.equal(getPlayLabel({ hosts: '   ' }, 0), 'Play 1');
+  assert.equal(getPlayLabel({ name: 42 }, 1), 'Play 2');
+  assert.equal(getPlayLabel(null, 2), 'Play 3');
+});
+
+test('support checks classify undefined, scalar plays, blocks and null actions', () => {
+  assert.match(String(describeVisualEditorSupport(undefined)), /empty/);
+  assert.match(String(describeVisualEditorSupport([null])), /Play 1 is not a mapping/);
+
+  assert.equal(describeTaskShape(null), 'Task is not a mapping.');
+  assert.match(String(describeTaskShape({ rescue: [] })), /Block tasks/);
+  assert.match(String(describeTaskShape({ always: [] })), /Block tasks/);
+  assert.equal(describeTaskShape({ block: 'not-an-array' }), null);
+  assert.equal(describeTaskShape({ action: null }), null);
+});
+
+test('setTaskArg and setTaskDirective handle missing, null and undefined entries', () => {
+  const missing: Record<string, any> = {};
+  setTaskArg(missing, 'ping', 'data', 'pong');
+  assert.deepEqual(missing, { ping: { data: 'pong' } });
+
+  const nullModule: Record<string, any> = { ping: null };
+  setTaskArg(nullModule, 'ping', 'data', 'pong');
+  assert.deepEqual(nullModule, { ping: { data: 'pong' } });
+
+  const directive: Record<string, any> = { register: 'out' };
+  setTaskDirective(directive, 'register', undefined);
+  assert.equal('register' in directive, false);
+});
+
+test('fieldValueToText renders null and non-string list items', () => {
+  assert.equal(fieldValueToText(null), '');
+  assert.equal(fieldValueToText([{ a: 1 }, 'b']), '{"a":1}\nb');
+});
+
+test('serializeScalar quotes every YAML-ambiguous scalar shape', () => {
+  assert.equal(serializeScalar(undefined), 'null');
+  assert.equal(serializeScalar(false), 'false');
+  assert.equal(serializeScalar(Infinity), '"Infinity"');
+  assert.equal(serializeScalar(NaN), '"NaN"');
+  assert.equal(serializeScalar('has: colon'), '"has: colon"');
+  assert.equal(serializeScalar('trailing '), '"trailing "');
+  assert.equal(serializeScalar('back\\slash'), '"back\\\\slash"');
+  assert.equal(serializeScalar('say "hi"'), '"say \\"hi\\""');
+  assert.equal(serializeScalar('car\rriage'), '"car\\rriage"');
+  assert.equal(serializeScalar('tab\there'), '"tab\\there"');
+  assert.equal(serializeScalar({ a: 1 }), '"{\\"a\\":1}"');
+});
+
+test('serializeYamlValue covers empty, nested and non-string containers', () => {
+  assert.equal(serializeYamlValue([]), '[]');
+  assert.equal(serializeYamlValue([], 2), '[]');
+  assert.equal(serializeYamlValue({}), '{}');
+  assert.equal(serializeYamlValue({ a: [] }), 'a: []');
+  assert.equal(serializeYamlValue({ a: {} }), 'a: {}');
+  assert.equal(serializeYamlValue({ a: { b: 1 } }), 'a:\n  b: 1');
+
+  assert.equal(serializeYamlValue([undefined]), '- null');
+  assert.equal(serializeYamlValue([null]), '- null');
+  assert.equal(serializeYamlValue([{}]), '- {}');
+  assert.equal(serializeYamlValue([{ a: undefined }]), '- {}');
+  assert.equal(serializeYamlValue([true]), '- true');
+
+  assert.equal(serializeYamlValue({ true: 1 }), '"true": 1');
+  assert.equal(serializeYamlValue({ 'a b': 1 }), '"a b": 1');
+  assert.equal(serializeYamlValue('plain'), 'plain');
 });
