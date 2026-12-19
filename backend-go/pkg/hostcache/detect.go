@@ -154,33 +154,43 @@ func osReleasePrettyName() string {
 		if err != nil {
 			continue
 		}
-		for _, line := range strings.Split(string(data), "\n") {
-			line = strings.TrimSpace(line)
-			if strings.HasPrefix(line, "PRETTY_NAME=") {
-				val := strings.TrimPrefix(line, "PRETTY_NAME=")
-				val = strings.Trim(val, "\"")
-				val = strings.TrimSpace(val)
-				if val != "" {
-					return val
-				}
-			}
-		}
-		// Fall back to NAME + VERSION_ID if PRETTY_NAME is absent.
-		var name, version string
-		for _, line := range strings.Split(string(data), "\n") {
-			line = strings.TrimSpace(line)
-			if strings.HasPrefix(line, "NAME=") {
-				name = strings.Trim(strings.TrimPrefix(line, "NAME="), "\"")
-			} else if strings.HasPrefix(line, "VERSION_ID=") {
-				version = strings.Trim(strings.TrimPrefix(line, "VERSION_ID="), "\"")
-			}
-		}
-		if name != "" {
-			if version != "" {
-				return name + " " + version
-			}
+		if name := parseOSRelease(data); name != "" {
 			return name
 		}
+	}
+	return ""
+}
+
+// parseOSRelease extracts a human-readable OS name from os-release content.
+// PRETTY_NAME wins; otherwise NAME is used, suffixed with VERSION_ID when
+// present. It returns "" when neither key is available.
+func parseOSRelease(data []byte) string {
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "PRETTY_NAME=") {
+			val := strings.TrimPrefix(line, "PRETTY_NAME=")
+			val = strings.Trim(val, "\"")
+			val = strings.TrimSpace(val)
+			if val != "" {
+				return val
+			}
+		}
+	}
+	// Fall back to NAME + VERSION_ID if PRETTY_NAME is absent.
+	var name, version string
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "NAME=") {
+			name = strings.Trim(strings.TrimPrefix(line, "NAME="), "\"")
+		} else if strings.HasPrefix(line, "VERSION_ID=") {
+			version = strings.Trim(strings.TrimPrefix(line, "VERSION_ID="), "\"")
+		}
+	}
+	if name != "" {
+		if version != "" {
+			return name + " " + version
+		}
+		return name
 	}
 	return ""
 }
@@ -190,8 +200,15 @@ func osReleasePrettyName() string {
 func detectCpuModel() string {
 	data, err := os.ReadFile("/proc/cpuinfo")
 	if err != nil {
-		return "Generic CPU (" + runtime.GOARCH + ")"
+		return genericCPU()
 	}
+	return parseCpuInfo(data)
+}
+
+// parseCpuInfo extracts the "model name" value from /proc/cpuinfo content,
+// matching the key case-insensitively. It falls back to a generic
+// architecture-based label when no model line is present.
+func parseCpuInfo(data []byte) string {
 	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(strings.ToLower(line), "model name") {
@@ -204,6 +221,11 @@ func detectCpuModel() string {
 			}
 		}
 	}
+	return genericCPU()
+}
+
+// genericCPU is the fallback label used when the CPU model cannot be read.
+func genericCPU() string {
 	return "Generic CPU (" + runtime.GOARCH + ")"
 }
 
