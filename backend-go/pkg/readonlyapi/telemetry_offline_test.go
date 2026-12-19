@@ -24,6 +24,12 @@ func seedLocalHost(t *testing.T, store *hostcache.Store) {
 }
 
 func TestTelemetryRouteOffline(t *testing.T) {
+	// telemetryState is process-global and keeps a sparkline history, so reset
+	// it to the baseline to keep -count repetitions independent.
+	telemetryState.Lock()
+	telemetryState.values = baseTelemetry()
+	telemetryState.Unlock()
+
 	api, store := newHandlerAPI(t, nil)
 	seedLocalHost(t, store)
 
