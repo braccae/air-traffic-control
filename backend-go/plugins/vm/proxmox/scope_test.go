@@ -69,6 +69,32 @@ func newPVEClusterFixture(t *testing.T) *pveClusterFixture {
 	mux.HandleFunc("/api2/json/nodes/pong/qemu/101/vncproxy", func(w http.ResponseWriter, r *http.Request) {
 		writeData(w, map[string]any{"port": 5901, "ticket": "VNC-PONG"})
 	})
+	// Cluster overview sources: per-node status plus the read-only HA and task
+	// endpoints, so a healthy read records no cluster warnings.
+	mux.HandleFunc("/api2/json/nodes/", func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/status") {
+			http.NotFound(w, r)
+			return
+		}
+		writeData(w, map[string]any{
+			"cpu": 0.1, "maxcpu": 8, "mem": 1 << 30, "maxmem": 8 << 30,
+			"uptime": 3600, "pveversion": "pve-manager/8.2.4", "loadavg": []string{"0.1", "0.2", "0.3"},
+		})
+	})
+	mux.HandleFunc("/api2/json/cluster/ha/resources", func(w http.ResponseWriter, r *http.Request) {
+		writeData(w, []map[string]any{{"sid": "vm:101", "type": "vm", "state": "started", "node": "pong"}})
+	})
+	mux.HandleFunc("/api2/json/cluster/ha/status/current", func(w http.ResponseWriter, r *http.Request) {
+		writeData(w, []map[string]any{
+			{"type": "node", "node": "pong", "state": "online"},
+			{"type": "service", "sid": "vm:101", "node": "pong", "state": "started", "status": "started"},
+		})
+	})
+	mux.HandleFunc("/api2/json/cluster/tasks", func(w http.ResponseWriter, r *http.Request) {
+		writeData(w, []map[string]any{
+			{"upid": "UPID:pong:qmigrate:101", "type": "qmigrate", "id": "101", "node": "pong", "user": "root@pam", "starttime": 100, "endtime": 110, "status": "OK"},
+		})
+	})
 
 	f.server = httptest.NewServer(mux)
 	t.Cleanup(f.server.Close)

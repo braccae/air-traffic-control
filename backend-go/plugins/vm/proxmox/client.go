@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"air-traffic-control/backend/pkg/proxmoxcluster"
 )
 
 // Config carries the connection parameters for a Proxmox VE API endpoint.
@@ -311,12 +313,13 @@ func (c *Client) Resources(ctx context.Context, resourceType string) ([]GuestRes
 // the member that served the request with local=1, which is the authoritative
 // way to learn which node an API endpoint represents.
 type ClusterStatusEntry struct {
-	Type   string `json:"type"`
-	Name   string `json:"name"`
-	NodeID int    `json:"nodeid"`
-	IP     string `json:"ip"`
-	Online int    `json:"online"`
-	Local  int    `json:"local"`
+	Type    string `json:"type"`
+	Name    string `json:"name"`
+	NodeID  int    `json:"nodeid"`
+	IP      string `json:"ip"`
+	Online  int    `json:"online"`
+	Local   int    `json:"local"`
+	Quorate *int   `json:"quorate,omitempty"`
 }
 
 // ClusterStatus returns the rows of /cluster/status.
@@ -326,6 +329,70 @@ func (c *Client) ClusterStatus(ctx context.Context) ([]ClusterStatusEntry, error
 		return nil, err
 	}
 	return out, nil
+}
+
+// Read-only cluster endpoints used by the cluster overview. They are fixed:
+// there are no caller-supplied paths and no mutation verbs.
+const (
+	endpointHAResources     = "/cluster/ha/resources"
+	endpointHAStatusCurrent = "/cluster/ha/status/current"
+	endpointClusterTasks    = "/cluster/tasks"
+
+	// maxClusterTasks and maxHAEntries keep the overview payload bounded
+	// regardless of how much history the Proxmox cluster retains.
+	maxClusterTasks = 50
+	maxHAEntries    = 500
+)
+
+// HAResources lists the HA resource configuration. It is a read-only GET
+// capped at maxHAEntries rows.
+func (c *Client) HAResources(ctx context.Context) ([]proxmoxcluster.HAResourceInfo, error) {
+	var out []proxmoxcluster.HAResourceInfo
+	if err := c.getData(ctx, endpointHAResources, &out); err != nil {
+		return nil, err
+	}
+	return capRows(out, maxHAEntries), nil
+}
+
+// HAStatus lists the current HA runtime status (service and node rows). It is
+// a read-only GET capped at maxHAEntries rows.
+func (c *Client) HAStatus(ctx context.Context) ([]proxmoxcluster.HAStatusInfo, error) {
+	var out []proxmoxcluster.HAStatusInfo
+	if err := c.getData(ctx, endpointHAStatusCurrent, &out); err != nil {
+		return nil, err
+	}
+	return capRows(out, maxHAEntries), nil
+}
+
+// ClusterTasks lists recent cluster tasks. limit is clamped to
+// [1, maxClusterTasks] and the decoded result is capped even when the server
+// ignores the limit parameter. It is a read-only GET.
+func (c *Client) ClusterTasks(ctx context.Context, limit int) ([]proxmoxcluster.TaskInfo, error) {
+	if limit <= 0 || limit > maxClusterTasks {
+		limit = maxClusterTasks
+	}
+	params := url.Values{}
+	params.Set("limit", strconv.Itoa(limit))
+	data, err := c.do(ctx, http.MethodGet, endpointClusterTasks, params)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) == 0 || string(data) == "null" {
+		return nil, nil
+	}
+	var out []proxmoxcluster.TaskInfo
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, fmt.Errorf("proxmox %s: %w", endpointClusterTasks, err)
+	}
+	return capRows(out, limit), nil
+}
+
+// capRows truncates a decoded API list to the configured bound.
+func capRows[T any](rows []T, max int) []T {
+	if max >= 0 && len(rows) > max {
+		return rows[:max]
+	}
+	return rows
 }
 
 // NodeStatus returns /nodes/{node}/status for a node. Passing "localhost"

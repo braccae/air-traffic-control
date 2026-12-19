@@ -121,3 +121,4 @@ npm run build
 - [docs/bmc.md](docs/bmc.md): Read-only BMC/IPMI inventory (`system/bmc`): chassis power, controller firmware, sensors and FRU.
 - [docs/ups.md](docs/ups.md): Read-only NUT UPS status (battery, runtime, load) with no shutdown path.
 - [docs/kubernetes.md](docs/kubernetes.md): Read-only Kubernetes/K3s inventory (`system/kubernetes`): nodes, workloads, versions and kubeconfig expectations.
+- [docs/proxmox-cluster.md](docs/proxmox-cluster.md): Read-only Proxmox VE cluster overview: quorum, node health, HA resource state and recent migrations.
