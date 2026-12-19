@@ -262,6 +262,12 @@ export interface AnsibleTaskStep {
   name: string;
   module: string;
   parameters: Record<string, any>;
+  /** Run the step on another host (for example "localhost" for controller-side API calls). */
+  delegateTo?: string;
+  /** Hide the step's arguments and result from Ansible output (secret-bearing steps). */
+  noLog?: boolean;
+  /** Report a failure without halting the queue. */
+  ignoreErrors?: boolean;
 }
 
 /** rclone mount strategies. The chosen strategy is what actually gets installed. */

@@ -3,6 +3,13 @@ import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { TailscaleMeshCard } from './TailscaleMeshCard.tsx';
+import {
+  meshAddressLabel,
+  meshOnlineLabel,
+  meshProviderFor,
+  meshProviderIcon,
+  meshProviderLabel,
+} from '../utils/meshProvider.ts';
 import type { NodeItem } from '../types/index.ts';
 
 // No jsdom / testing-library in this repo: the component is pure and
@@ -192,4 +199,40 @@ test('caps the peer chips at eight while the header count keeps every peer', () 
   }
   assert.ok(!html.includes('>peer-8<'), 'ninth peer is sliced away');
   assert.ok(!html.includes('>peer-9<'), 'tenth peer is sliced away');
+});
+
+test('labels a Cloudflare Mesh node by its connection override instead of its IP', () => {
+  const html = render({
+    node: makeNode({
+      pluginOverrides: { connection: 'connection/cloudflaremesh' },
+      sshConnected: false,
+      tailscaleIp: '100.96.1.5',
+    }),
+  });
+
+  assert.ok(html.includes('Cloudflare Mesh (homelab)'), 'provider-aware title');
+  assert.ok(html.includes('MESH ONLINE'), 'cloudflare online badge');
+  assert.ok(!html.includes('TAILSCALE ONLINE'), 'tailscale badge is the other arm');
+  assert.ok(html.includes('MESH IP &amp; HOST'), 'provider-aware address label');
+  assert.ok(!html.includes('TAILSCALE IP'), 'no tailscale label for a cloudflare node');
+});
+
+test('resolves the mesh provider from the connection override, never the address', () => {
+  assert.equal(meshProviderFor(null), 'tailscale', 'null defaults to tailscale');
+  assert.equal(meshProviderFor({ pluginOverrides: undefined }), 'tailscale');
+  assert.equal(meshProviderFor({ pluginOverrides: {} }), 'tailscale');
+  assert.equal(meshProviderFor({ pluginOverrides: { connection: 'connection/ssh' } }), 'tailscale');
+  assert.equal(
+    meshProviderFor({ pluginOverrides: { connection: 'connection/cloudflaremesh' } }),
+    'cloudflare',
+  );
+
+  assert.equal(meshProviderLabel('cloudflare'), 'Cloudflare Mesh');
+  assert.equal(meshProviderLabel('tailscale'), 'Tailscale Mesh');
+  assert.equal(meshProviderIcon('cloudflare'), 'cloud_queue');
+  assert.equal(meshProviderIcon('tailscale'), 'vpn_key');
+  assert.equal(meshAddressLabel('cloudflare'), 'MESH IP & HOST');
+  assert.equal(meshAddressLabel('tailscale'), 'TAILSCALE IP & DNS');
+  assert.equal(meshOnlineLabel('cloudflare'), 'MESH ONLINE');
+  assert.equal(meshOnlineLabel('tailscale'), 'TAILSCALE ONLINE');
 });

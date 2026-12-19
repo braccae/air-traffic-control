@@ -89,6 +89,15 @@ type TaskStep struct {
 	Name   string         `json:"name"`
 	Module string         `json:"module"`
 	Params map[string]any `json:"params,omitempty"`
+	// DelegateTo runs the step on another host (for example "localhost" for a
+	// controller-side Cloudflare API call) instead of the task target.
+	DelegateTo string `json:"delegateTo,omitempty"`
+	// NoLog hides the step's arguments and result from Ansible output. Required
+	// for steps whose arguments reference secret material.
+	NoLog bool `json:"noLog,omitempty"`
+	// IgnoreErrors marks a step whose failure is reported but must not halt the
+	// queue. Ansible runs it with ignore_errors: true.
+	IgnoreErrors bool `json:"ignoreErrors,omitempty"`
 }
 
 // TaskSpec represents a complete declarative mutation task produced by Compile

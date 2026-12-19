@@ -229,9 +229,12 @@ func (a *API) stagePluginTaskID(
 								params[k] = v
 							}
 							steps[i] = ansqueue.Step{
-								Name:       s.Name,
-								Module:     s.Module,
-								Parameters: params,
+								Name:         s.Name,
+								Module:       s.Module,
+								Parameters:   params,
+								IgnoreErrors: s.IgnoreErrors,
+								DelegateTo:   s.DelegateTo,
+								NoLog:        s.NoLog,
 							}
 						}
 					}

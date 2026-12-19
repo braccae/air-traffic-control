@@ -214,6 +214,31 @@ describe('ansibleQueueCompiler', () => {
     expect(yaml).toContain('state: present');
   });
 
+  it('renders delegate_to, no_log and ignore_errors as task keywords', () => {
+    const task = compilePackageTask(mockNode, 'cloudflare-mesh', 'present');
+    task.steps = [
+      {
+        name: 'Create Mesh route',
+        module: 'ansible.builtin.uri',
+        parameters: {
+          url: 'https://api.cloudflare.com/client/v4/accounts/abc/teamnet/routes',
+          method: 'POST',
+          headers: { Authorization: "Bearer {{ lookup('env', 'CLOUDFLARE_API_TOKEN') }}" },
+        },
+        delegateTo: 'localhost',
+        noLog: true,
+        ignoreErrors: true,
+      },
+    ];
+
+    const yaml = compileOnTheFlyPlaybook(task);
+    expect(yaml).toContain('delegate_to: "localhost"');
+    expect(yaml).toContain('no_log: true');
+    expect(yaml).toContain('ignore_errors: true');
+    // Task keywords must precede the module block, never become module args.
+    assert.ok(yaml.indexOf('delegate_to:') < yaml.indexOf('ansible.builtin.uri:'));
+  });
+
   it('respects node privilege method when configured', () => {
     const sudoNode: NodeItem = {
       ...mockNode,

@@ -20,6 +20,27 @@ func TestBridgeTaskToLoopbackRouteFromTarget(t *testing.T) {
 	}
 }
 
+// TestBridgeTaskToLoopbackSkipsNonTailscalePlugins proves a Cloudflare Mesh
+// host (whose 100.96.x.x address overlaps Tailscale's CGNAT range) is never
+// bridged through tsnet: Mesh installs an OS route that ansible dials directly.
+func TestBridgeTaskToLoopbackSkipsNonTailscalePlugins(t *testing.T) {
+	task := Task{
+		TargetHostRoute: "100.96.1.5",
+		Connection:      &Connection{Plugin: "connection/cloudflaremesh", Host: "100.96.1.5"},
+	}
+	got, stop, err := bridgeTaskToLoopback(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stop != nil {
+		stop()
+		t.Fatal("a Cloudflare Mesh task must not open a tsnet forwarder")
+	}
+	if got.TargetHostRoute != task.TargetHostRoute || got.Connection.Host != task.Connection.Host {
+		t.Fatalf("task was rewritten for a Cloudflare Mesh host: %+v", got)
+	}
+}
+
 // TestBridgeTaskToLoopbackPortFallbacks covers the ssh-port defaults on the
 // bridging path (connection port, then task port, then 22).
 func TestBridgeTaskToLoopbackPortFallbacks(t *testing.T) {

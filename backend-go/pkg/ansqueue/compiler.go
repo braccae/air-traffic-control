@@ -411,9 +411,23 @@ func ResolveProxyCommand(task Task) string {
 		return task.Connection.ProxyCommand
 	}
 
-	isTailscale := (task.Connection != nil && task.Connection.Plugin == "connection/tailscale") ||
-		(task.TargetHostRoute != "" &&
-			(strings.Contains(task.TargetHostRoute, ".ts.net") || strings.HasPrefix(task.TargetHostRoute, "100.")))
+	// An explicit non-Tailscale connection plugin wins over the address: a
+	// Cloudflare Mesh IP (100.96.0.0/12) lives inside Tailscale's CGNAT range,
+	// so only a route with no plugin hint may be guessed as tailnet.
+	pluginID := ""
+	if task.Connection != nil {
+		pluginID = strings.TrimSpace(task.Connection.Plugin)
+	}
+	var isTailscale bool
+	switch pluginID {
+	case "connection/tailscale":
+		isTailscale = true
+	case "":
+		isTailscale = task.TargetHostRoute != "" &&
+			(strings.Contains(task.TargetHostRoute, ".ts.net") || strings.HasPrefix(task.TargetHostRoute, "100."))
+	default:
+		isTailscale = false
+	}
 
 	if isTailscale && !isSystemTailscaledActive() {
 		cwd, _ := os.Getwd()
@@ -579,6 +593,15 @@ func CompileOnTheFlyPlaybook(task Task) string {
 		lines = append(lines, "    - name: "+jsonQuote(step.Name))
 		if step.IgnoreErrors {
 			lines = append(lines, "      ignore_errors: true")
+		}
+		if step.DelegateTo != "" {
+			lines = append(lines, "      delegate_to: "+jsonQuote(step.DelegateTo))
+			// become applies to the delegation target, not the task host; a
+			// controller-side API call must not try to escalate on localhost.
+			lines = append(lines, "      become: false")
+		}
+		if step.NoLog {
+			lines = append(lines, "      no_log: true")
 		}
 		lines = append(lines, "      "+step.Module+":")
 		keys := make([]string, 0, len(step.Parameters))
