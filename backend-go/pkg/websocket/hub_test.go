@@ -1,16 +1,24 @@
 package websocket_test
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	gorilla "github.com/gorilla/websocket"
 
 	"air-traffic-control/backend/pkg/clusterapi"
+	"air-traffic-control/backend/pkg/terminal"
 	"air-traffic-control/backend/pkg/websocket"
 )
 
@@ -448,5 +456,361 @@ func TestHub_Metrics(t *testing.T) {
 	}
 	if metrics["active_pty_sessions"].(int64) != 0 {
 		t.Errorf("expected active_pty_sessions=0 after disconnect, got %v", metrics["active_pty_sessions"])
+	}
+}
+
+// --- lifecycle regression tests ---
+
+// fakePTYSession is a terminal.PTYSession whose Read blocks until Close.
+type fakePTYSession struct {
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newFakePTYSession() *fakePTYSession {
+	return &fakePTYSession{closed: make(chan struct{})}
+}
+
+func (f *fakePTYSession) Read(p []byte) (int, error) {
+	<-f.closed
+	return 0, io.EOF
+}
+
+func (f *fakePTYSession) Write(p []byte) (int, error) { return len(p), nil }
+
+func (f *fakePTYSession) Resize(cols, rows int) error { return nil }
+
+func (f *fakePTYSession) Close() error {
+	f.once.Do(func() { close(f.closed) })
+	return nil
+}
+
+func (f *fakePTYSession) isClosed() bool {
+	select {
+	case <-f.closed:
+		return true
+	default:
+		return false
+	}
+}
+
+// dialTestHub starts hub, serves it over httptest and returns a connected
+// websocket client. Everything is torn down with the test.
+func dialTestHub(t *testing.T, hub *websocket.Hub) *gorilla.Conn {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hub.ServeWS(w, r)
+	}))
+	t.Cleanup(server.Close)
+
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/ws"
+	header := http.Header{}
+	header.Set("Origin", "http://localhost:5173")
+	ws, _, err := gorilla.DefaultDialer.Dial(wsURL, header)
+	if err != nil {
+		t.Fatalf("failed to dial websocket: %v", err)
+	}
+	t.Cleanup(func() { ws.Close() })
+	return ws
+}
+
+func sendTerminalInit(t *testing.T, ws *gorilla.Conn, sessionID string) {
+	t.Helper()
+	if err := ws.WriteJSON(map[string]any{
+		"type":      "terminal_init",
+		"sessionId": sessionID,
+		"nodeId":    "localhost",
+		"cols":      80,
+		"rows":      24,
+	}); err != nil {
+		t.Fatalf("failed to send terminal_init: %v", err)
+	}
+}
+
+func waitForMetric(t *testing.T, hub *websocket.Hub, key string, want int64) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if got, ok := hub.GetMetrics()[key].(int64); ok && got == want {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("metric %s = %v, want %d", key, hub.GetMetrics()[key], want)
+}
+
+func closeWithin(t *testing.T, hub *websocket.Hub) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		hub.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Hub.Close did not return within 5s")
+	}
+}
+
+func TestHub_Close_IdleClient(t *testing.T) {
+	hub := websocket.NewHub()
+	go hub.Run()
+	ws := dialTestHub(t, hub)
+	waitForMetric(t, hub, "active_connections", 1)
+
+	closeWithin(t, hub)
+
+	// The client connection must actually be closed: reading eventually fails
+	// with something other than a deadline timeout.
+	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for {
+		_, _, err := ws.ReadMessage()
+		if err == nil {
+			continue
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			t.Fatalf("websocket connection was not closed by Hub.Close: %v", err)
+		}
+		break
+	}
+
+	if got := hub.GetMetrics()["active_connections"].(int64); got != 0 {
+		t.Errorf("active_connections = %d, want 0 after Close", got)
+	}
+}
+
+func TestHub_Close_ClosesPTYSession(t *testing.T) {
+	fake := newFakePTYSession()
+	hub := websocket.NewHubWithOptions(websocket.HubOptions{
+		OpenPTY: func(ctx context.Context, target string, cols, rows int) (terminal.PTYSession, error) {
+			return fake, nil
+		},
+	})
+	go hub.Run()
+	ws := dialTestHub(t, hub)
+	sendTerminalInit(t, ws, "close-pty")
+	waitForMetric(t, hub, "active_pty_sessions", 1)
+
+	closeWithin(t, hub)
+
+	if !fake.isClosed() {
+		t.Fatal("Hub.Close did not close the PTY session")
+	}
+	if got := hub.GetMetrics()["active_pty_sessions"].(int64); got != 0 {
+		t.Errorf("active_pty_sessions = %d, want 0 after Close", got)
+	}
+}
+
+func TestHub_Close_CancelsBlockedPTYSpawn(t *testing.T) {
+	started := make(chan struct{})
+	returned := make(chan struct{})
+	hub := websocket.NewHubWithOptions(websocket.HubOptions{
+		OpenPTY: func(ctx context.Context, target string, cols, rows int) (terminal.PTYSession, error) {
+			close(started)
+			<-ctx.Done()
+			close(returned)
+			return nil, ctx.Err()
+		},
+	})
+	go hub.Run()
+	ws := dialTestHub(t, hub)
+	sendTerminalInit(t, ws, "blocked-spawn")
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("PTY spawn was never invoked")
+	}
+
+	closeWithin(t, hub)
+
+	select {
+	case <-returned:
+	case <-time.After(3 * time.Second):
+		t.Fatal("blocked PTY spawn did not return after Hub.Close")
+	}
+}
+
+func TestHub_Close_LateSpawnDoesNotLeakSession(t *testing.T) {
+	late := newFakePTYSession()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	hub := websocket.NewHubWithOptions(websocket.HubOptions{
+		OpenPTY: func(ctx context.Context, target string, cols, rows int) (terminal.PTYSession, error) {
+			close(started)
+			<-release // deliberately ignores ctx to simulate an uncancellable dial
+			return late, nil
+		},
+	})
+	go hub.Run()
+	ws := dialTestHub(t, hub)
+	sendTerminalInit(t, ws, "late-spawn")
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("PTY spawn was never invoked")
+	}
+
+	closeWithin(t, hub)
+	close(release)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for !late.isClosed() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !late.isClosed() {
+		t.Fatal("session created after Hub.Close was not closed")
+	}
+	if got := hub.GetMetrics()["active_pty_sessions"].(int64); got != 0 {
+		t.Errorf("active_pty_sessions = %d, want 0 (late session must not register)", got)
+	}
+}
+
+func TestHub_FailedPTYSpawnReportsExit(t *testing.T) {
+	hub := websocket.NewHubWithOptions(websocket.HubOptions{
+		OpenPTY: func(ctx context.Context, target string, cols, rows int) (terminal.PTYSession, error) {
+			return nil, errors.New("dial refused")
+		},
+	})
+	go hub.Run()
+	ws := dialTestHub(t, hub)
+	sendTerminalInit(t, ws, "failed-spawn")
+
+	_ = ws.SetReadDeadline(time.Now().Add(3 * time.Second))
+	gotExit := false
+	for i := 0; i < 20 && !gotExit; i++ {
+		_, raw, err := ws.ReadMessage()
+		if err != nil {
+			t.Fatalf("reading frames after failed spawn: %v", err)
+		}
+		var frame map[string]any
+		if json.Unmarshal(raw, &frame) == nil && frame["type"] == "terminal_exit" {
+			gotExit = true
+		}
+	}
+	if !gotExit {
+		t.Error("expected terminal_exit frame after failed PTY spawn")
+	}
+	if got := hub.GetMetrics()["active_pty_sessions"].(int64); got != 0 {
+		t.Errorf("active_pty_sessions = %d, want 0 after failed spawn", got)
+	}
+	if got := hub.GetMetrics()["failed_pty_spawns"].(int64); got != 1 {
+		t.Errorf("failed_pty_spawns = %d, want 1", got)
+	}
+}
+
+func TestHub_ServeWSAfterCloseRejected(t *testing.T) {
+	hub := websocket.NewHub()
+	go hub.Run()
+	closeWithin(t, hub)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hub.ServeWS(w, r)
+	}))
+	defer server.Close()
+
+	resp, err := http.Get(server.URL)
+	if err != nil {
+		t.Fatalf("GET after Close: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("status after Close = %d, want %d", resp.StatusCode, http.StatusServiceUnavailable)
+	}
+	metrics := hub.GetMetrics()
+	if got := metrics["active_connections"].(int64); got != 0 {
+		t.Errorf("active_connections = %d, want 0", got)
+	}
+	if got := metrics["total_connections"].(int64); got != 0 {
+		t.Errorf("total_connections = %d, want 0 (rejected before upgrade)", got)
+	}
+}
+
+func TestHub_Close_Idempotent(t *testing.T) {
+	hub := websocket.NewHub()
+	go hub.Run()
+	_ = dialTestHub(t, hub)
+	waitForMetric(t, hub, "active_connections", 1)
+
+	closeWithin(t, hub)
+	closeWithin(t, hub)
+
+	if got := hub.GetMetrics()["active_connections"].(int64); got != 0 {
+		t.Errorf("active_connections = %d, want 0 after double Close", got)
+	}
+}
+
+// hijackWriter lets ServeWS upgrade over a net.Pipe, so the test controls the
+// peer connection directly.
+type hijackWriter struct {
+	header http.Header
+	conn   net.Conn
+	rw     *bufio.ReadWriter
+}
+
+func (w *hijackWriter) Header() http.Header         { return w.header }
+func (w *hijackWriter) Write(p []byte) (int, error) { return w.rw.Write(p) }
+func (w *hijackWriter) WriteHeader(statusCode int)  {}
+func (w *hijackWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return w.conn, w.rw, nil
+}
+
+func TestHub_BroadcastDropsSlowClient(t *testing.T) {
+	hub := websocket.NewHub()
+	go hub.Run()
+
+	serverConn, clientConn := net.Pipe()
+	defer clientConn.Close()
+
+	// The gorilla client performs the handshake over the pipe and then stops
+	// reading, which blocks the server writePump and fills the send queue.
+	type clientResult struct {
+		ws  *gorilla.Conn
+		err error
+	}
+	clientCh := make(chan clientResult, 1)
+	go func() {
+		u, _ := url.Parse("ws://pipe.local/ws")
+		ws, _, err := gorilla.NewClient(clientConn, u, nil, 0, 0)
+		clientCh <- clientResult{ws: ws, err: err}
+	}()
+
+	br := bufio.NewReader(serverConn)
+	req, err := http.ReadRequest(br)
+	if err != nil {
+		t.Fatalf("reading handshake request: %v", err)
+	}
+	rw := bufio.NewReadWriter(br, bufio.NewWriter(serverConn))
+	go hub.ServeWS(&hijackWriter{header: http.Header{}, conn: serverConn, rw: rw}, req)
+
+	var ws *gorilla.Conn
+	select {
+	case res := <-clientCh:
+		if res.err != nil {
+			t.Fatalf("websocket handshake failed: %v", res.err)
+		}
+		ws = res.ws
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out during websocket handshake")
+	}
+	defer ws.Close()
+
+	waitForMetric(t, hub, "active_connections", 1)
+
+	// Flood the hub: the client never reads, so writePump blocks and the
+	// outbound queue overflows, making broadcast drop the client.
+	for i := 0; i < 600; i++ {
+		hub.BroadcastJSON(map[string]any{"type": "flood", "i": i})
+	}
+	waitForMetric(t, hub, "active_connections", 0)
+
+	// The drop closed the connection, so readPump unregisters next. The
+	// guarded release must not decrement a second time (which would give -1).
+	time.Sleep(100 * time.Millisecond)
+	if got := hub.GetMetrics()["active_connections"].(int64); got != 0 {
+		t.Fatalf("active_connections = %d, want 0 and never negative", got)
 	}
 }
