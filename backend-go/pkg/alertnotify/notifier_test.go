@@ -1,0 +1,975 @@
+package alertnotify
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"air-traffic-control/backend/pkg/alertsapi"
+)
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+type sourceFunc func(context.Context) (alertsapi.Result, error)
+
+func (f sourceFunc) Snapshot(ctx context.Context) (alertsapi.Result, error) {
+	return f(ctx)
+}
+
+// fakeSource is a controllable Source: Snapshot returns the current result or
+// error and counts calls.
+type fakeSource struct {
+	mu     sync.Mutex
+	calls  int
+	result alertsapi.Result
+	err    error
+}
+
+func (f *fakeSource) Snapshot(context.Context) (alertsapi.Result, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	return f.result, f.err
+}
+
+func (f *fakeSource) set(result alertsapi.Result, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.result = result
+	f.err = err
+}
+
+func (f *fakeSource) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+// webhook records the requests a notifier delivers and can fail the first N
+// of them.
+type webhook struct {
+	srv      *httptest.Server
+	mu       sync.Mutex
+	bodies   [][]byte
+	payloads []Payload
+	headers  []http.Header
+	failures int
+	status   int
+}
+
+func newWebhook(t *testing.T) *webhook {
+	t.Helper()
+	w := &webhook{status: http.StatusOK}
+	w.srv = httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			rw.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.mu.Lock()
+		w.bodies = append(w.bodies, body)
+		w.headers = append(w.headers, r.Header.Clone())
+		var payload Payload
+		if err := json.Unmarshal(body, &payload); err == nil {
+			w.payloads = append(w.payloads, payload)
+		}
+		status := w.status
+		if w.failures > 0 {
+			w.failures--
+			status = http.StatusInternalServerError
+		}
+		w.mu.Unlock()
+		rw.WriteHeader(status)
+	}))
+	t.Cleanup(w.srv.Close)
+	return w
+}
+
+func (w *webhook) url() string { return w.srv.URL }
+
+func (w *webhook) count() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.bodies)
+}
+
+func (w *webhook) failNext(n int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.failures = n
+}
+
+func (w *webhook) setStatus(status int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.status = status
+}
+
+func (w *webhook) lastPayload(t *testing.T) Payload {
+	t.Helper()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.payloads) == 0 {
+		t.Fatal("no payload delivered")
+	}
+	return w.payloads[len(w.payloads)-1]
+}
+
+func (w *webhook) lastBody(t *testing.T) []byte {
+	t.Helper()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.bodies) == 0 {
+		t.Fatal("no request body delivered")
+	}
+	return w.bodies[len(w.bodies)-1]
+}
+
+func alert(hostID, hostname, severity, kind, source, message string) alertsapi.Alert {
+	return alertsapi.Alert{
+		HostID:   hostID,
+		Hostname: hostname,
+		Severity: severity,
+		Kind:     kind,
+		Source:   source,
+		Message:  message,
+	}
+}
+
+// resultOf builds a snapshot with the totals the alerts API would compute.
+func resultOf(alerts ...alertsapi.Alert) alertsapi.Result {
+	totals := alertsapi.Totals{}
+	hosts := map[string]struct{}{}
+	for _, a := range alerts {
+		if a.Severity == alertsapi.SeverityCritical {
+			totals.Critical++
+		} else {
+			totals.Warning++
+		}
+		hosts[a.HostID] = struct{}{}
+	}
+	totals.Hosts = len(hosts)
+	return alertsapi.Result{Alerts: alerts, Totals: totals, Warnings: []string{}}
+}
+
+// newNotifier wires a notifier to a source and URL with a captured logger.
+func newNotifier(src Source, url string, buf *bytes.Buffer) *Notifier {
+	return &Notifier{
+		Source:     src,
+		WebhookURL: url,
+		Interval:   time.Hour,
+		Logger:     log.New(buf, "", 0),
+	}
+}
+
+// clock is a manually advanced clock for cooldown tests.
+type clock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newClock() *clock {
+	return &clock{now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
+}
+
+func (c *clock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *clock) advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+// ---------------------------------------------------------------------------
+// configuration
+// ---------------------------------------------------------------------------
+
+func TestDisabledWithoutWebhookURL(t *testing.T) {
+	src := &fakeSource{}
+	var logs bytes.Buffer
+	n := newNotifier(src, "", &logs)
+
+	out := n.RunOnce(context.Background())
+	if out.Err == nil {
+		t.Fatal("expected an error outcome when no URL is configured")
+	}
+	if src.callCount() != 0 {
+		t.Fatalf("source called %d times, want 0", src.callCount())
+	}
+	if !strings.Contains(logs.String(), "disabled") {
+		t.Fatalf("expected a disabled log line, got %q", logs.String())
+	}
+
+	done := make(chan struct{})
+	go func() {
+		n.Run(context.Background())
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return for a disabled notifier")
+	}
+}
+
+func TestInvalidWebhookURLIsDisabled(t *testing.T) {
+	cases := []string{
+		"not a url",
+		"://missing-scheme",
+		"ftp://example.com/hook",
+		"http://",
+		"https:///no-host",
+	}
+	for _, raw := range cases {
+		t.Run(raw, func(t *testing.T) {
+			hook := newWebhook(t)
+			src := &fakeSource{result: resultOf(alert("h1", "host-1", alertsapi.SeverityWarning, "disk_usage", "/", "full"))}
+			var logs bytes.Buffer
+			n := newNotifier(src, raw, &logs)
+
+			out := n.RunOnce(context.Background())
+			if out.Err == nil {
+				t.Fatal("expected an error outcome for an invalid URL")
+			}
+			if src.callCount() != 0 {
+				t.Fatalf("source called %d times, want 0", src.callCount())
+			}
+			if hook.count() != 0 {
+				t.Fatalf("webhook received %d requests, want 0", hook.count())
+			}
+			if !strings.Contains(logs.String(), "disabled") {
+				t.Fatalf("expected a disabled log line, got %q", logs.String())
+			}
+			if strings.Contains(logs.String(), raw) && strings.Contains(raw, "://") {
+				t.Fatalf("log leaked the configured URL: %q", logs.String())
+			}
+		})
+	}
+}
+
+func TestNilNotifier(t *testing.T) {
+	var n *Notifier
+	if err := n.Validate(); err == nil {
+		t.Fatal("expected Validate to fail on a nil notifier")
+	}
+	n.Run(context.Background())
+	if out := n.RunOnce(context.Background()); out.Err == nil {
+		t.Fatal("expected RunOnce to fail on a nil notifier")
+	}
+}
+
+// TestDefaultLogger exercises the nil Logger fallback without polluting the
+// test output.
+func TestDefaultLogger(t *testing.T) {
+	var buf bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(previous) })
+
+	n := &Notifier{Source: &fakeSource{}}
+	if out := n.RunOnce(context.Background()); out.Err == nil {
+		t.Fatal("expected an error outcome when no URL is configured")
+	}
+	if !strings.Contains(buf.String(), "disabled") {
+		t.Fatalf("expected a disabled log line, got %q", buf.String())
+	}
+}
+
+// ---------------------------------------------------------------------------
+// diffing and delivery
+// ---------------------------------------------------------------------------
+
+func TestFirstSnapshotDeliversActiveAlerts(t *testing.T) {
+	hook := newWebhook(t)
+	src := &fakeSource{result: resultOf(
+		alert("h1", "pve-1", alertsapi.SeverityCritical, "pool_usage", "tank", "pool tank is 96.0% full"),
+		alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "mount / is 91.0% full"),
+	)}
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+
+	out := n.RunOnce(context.Background())
+	if out.Err != nil {
+		t.Fatalf("RunOnce: %v", out.Err)
+	}
+	if !out.Delivered || out.Active != 2 || out.Resolved != 0 || out.Pending != 0 {
+		t.Fatalf("outcome = %+v, want 2 active delivered", out)
+	}
+
+	payload := hook.lastPayload(t)
+	if len(payload.Active) != 2 || len(payload.Resolved) != 0 {
+		t.Fatalf("payload active=%d resolved=%d, want 2/0", len(payload.Active), len(payload.Resolved))
+	}
+	if payload.Totals.Critical != 1 || payload.Totals.Warning != 1 || payload.Totals.Hosts != 1 {
+		t.Fatalf("totals = %+v", payload.Totals)
+	}
+	if payload.Text == "" || !strings.Contains(payload.Text, "ACTIVE") {
+		t.Fatalf("text = %q, want a human readable active section", payload.Text)
+	}
+}
+
+func TestUnchangedSnapshotSendsNothing(t *testing.T) {
+	hook := newWebhook(t)
+	src := &fakeSource{result: resultOf(alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "full"))}
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+
+	if out := n.RunOnce(context.Background()); out.Err != nil || !out.Delivered {
+		t.Fatalf("first tick = %+v", out)
+	}
+	before := hook.count()
+
+	out := n.RunOnce(context.Background())
+	if out.Err != nil {
+		t.Fatalf("second tick: %v", out.Err)
+	}
+	if out.Delivered || out.Active != 0 || out.Resolved != 0 {
+		t.Fatalf("second tick = %+v, want nothing delivered", out)
+	}
+	if hook.count() != before {
+		t.Fatalf("webhook received %d requests after an unchanged snapshot, want %d", hook.count(), before)
+	}
+}
+
+func TestEmptyFirstSnapshotSendsNothing(t *testing.T) {
+	hook := newWebhook(t)
+	src := &fakeSource{result: resultOf()}
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+
+	out := n.RunOnce(context.Background())
+	if out.Err != nil || out.Delivered {
+		t.Fatalf("outcome = %+v, want a silent tick", out)
+	}
+	if hook.count() != 0 {
+		t.Fatalf("webhook received %d requests, want 0", hook.count())
+	}
+}
+
+func TestNewAndResolvedAlertsDelivered(t *testing.T) {
+	hook := newWebhook(t)
+	src := &fakeSource{result: resultOf(
+		alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "full"),
+		alert("h2", "pve-2", alertsapi.SeverityCritical, "pool_usage", "tank", "full"),
+	)}
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+
+	if out := n.RunOnce(context.Background()); out.Err != nil || out.Active != 2 {
+		t.Fatalf("first tick = %+v", out)
+	}
+
+	// h1 disappears, h3 appears, h2 is unchanged.
+	src.set(resultOf(
+		alert("h2", "pve-2", alertsapi.SeverityCritical, "pool_usage", "tank", "full"),
+		alert("h3", "pve-3", alertsapi.SeverityWarning, "ups_on_battery", "ups0", "on battery"),
+	), nil)
+
+	out := n.RunOnce(context.Background())
+	if out.Err != nil {
+		t.Fatalf("second tick: %v", out.Err)
+	}
+	if !out.Delivered || out.Active != 1 || out.Resolved != 1 {
+		t.Fatalf("second tick = %+v, want 1 active and 1 resolved", out)
+	}
+
+	payload := hook.lastPayload(t)
+	if len(payload.Active) != 1 || payload.Active[0].HostID != "h3" {
+		t.Fatalf("active = %+v, want only h3", payload.Active)
+	}
+	if len(payload.Resolved) != 1 || payload.Resolved[0].HostID != "h1" {
+		t.Fatalf("resolved = %+v, want only h1", payload.Resolved)
+	}
+	if !strings.Contains(payload.Text, "RESOLVED") {
+		t.Fatalf("text = %q, want a resolved section", payload.Text)
+	}
+}
+
+func TestSeverityChangeIsTransition(t *testing.T) {
+	hook := newWebhook(t)
+	src := &fakeSource{result: resultOf(alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "91%"))}
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+
+	if out := n.RunOnce(context.Background()); out.Err != nil || out.Active != 1 {
+		t.Fatalf("first tick = %+v", out)
+	}
+
+	src.set(resultOf(alert("h1", "pve-1", alertsapi.SeverityCritical, "disk_usage", "/", "96%")), nil)
+	out := n.RunOnce(context.Background())
+	if out.Err != nil || !out.Delivered || out.Active != 1 {
+		t.Fatalf("severity change tick = %+v, want one active delivery", out)
+	}
+	payload := hook.lastPayload(t)
+	if len(payload.Active) != 1 || payload.Active[0].Severity != alertsapi.SeverityCritical {
+		t.Fatalf("active = %+v, want the critical severity", payload.Active)
+	}
+}
+
+func TestCooldownSuppressesReminders(t *testing.T) {
+	hook := newWebhook(t)
+	src := &fakeSource{result: resultOf(alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "full"))}
+	clk := newClock()
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+	n.Now = clk.Now
+	n.Cooldown = time.Hour
+	n.Reminders = true
+
+	if out := n.RunOnce(context.Background()); out.Err != nil || out.Active != 1 {
+		t.Fatalf("first tick = %+v", out)
+	}
+
+	clk.advance(30 * time.Minute)
+	if out := n.RunOnce(context.Background()); out.Delivered {
+		t.Fatalf("reminder delivered before cooldown: %+v", out)
+	}
+
+	clk.advance(31 * time.Minute) // 61m since the first delivery
+	if out := n.RunOnce(context.Background()); !out.Delivered || out.Active != 1 {
+		t.Fatalf("reminder not delivered after cooldown: %+v", out)
+	}
+
+	clk.advance(time.Minute)
+	if out := n.RunOnce(context.Background()); out.Delivered {
+		t.Fatalf("second reminder delivered inside cooldown: %+v", out)
+	}
+}
+
+func TestRemindersOffByDefault(t *testing.T) {
+	hook := newWebhook(t)
+	src := &fakeSource{result: resultOf(alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "full"))}
+	clk := newClock()
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+	n.Now = clk.Now
+
+	if out := n.RunOnce(context.Background()); out.Err != nil || out.Active != 1 {
+		t.Fatalf("first tick = %+v", out)
+	}
+	clk.advance(48 * time.Hour)
+	if out := n.RunOnce(context.Background()); out.Delivered {
+		t.Fatalf("unchanged alert re-sent without Reminders: %+v", out)
+	}
+}
+
+func TestReminderDefaultCooldown(t *testing.T) {
+	hook := newWebhook(t)
+	src := &fakeSource{result: resultOf(alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "full"))}
+	clk := newClock()
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+	n.Now = clk.Now
+	n.Reminders = true // Cooldown unset: 6h default
+
+	if out := n.RunOnce(context.Background()); out.Err != nil || out.Active != 1 {
+		t.Fatalf("first tick = %+v", out)
+	}
+	clk.advance(5 * time.Hour)
+	if out := n.RunOnce(context.Background()); out.Delivered {
+		t.Fatalf("reminder delivered before the default 6h cooldown: %+v", out)
+	}
+	clk.advance(2 * time.Hour)
+	if out := n.RunOnce(context.Background()); !out.Delivered {
+		t.Fatalf("reminder not delivered after the default cooldown: %+v", out)
+	}
+}
+
+func TestNon2xxKeepsPendingAndRetries(t *testing.T) {
+	hook := newWebhook(t)
+	hook.failNext(1)
+	src := &fakeSource{result: resultOf(alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "full"))}
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+
+	out := n.RunOnce(context.Background())
+	if out.Err == nil {
+		t.Fatal("expected the 500 response to be reported")
+	}
+	if out.Delivered || out.Pending != 1 {
+		t.Fatalf("failed tick = %+v, want one pending", out)
+	}
+
+	// The same unchanged snapshot must retry the pending transition.
+	out = n.RunOnce(context.Background())
+	if out.Err != nil || !out.Delivered || out.Active != 1 || out.Pending != 0 {
+		t.Fatalf("retry tick = %+v, want the pending active alert delivered", out)
+	}
+	if hook.count() != 2 {
+		t.Fatalf("webhook received %d requests, want 2", hook.count())
+	}
+}
+
+func TestPersistentNon2xxDoesNotStopLoop(t *testing.T) {
+	hook := newWebhook(t)
+	hook.setStatus(http.StatusBadGateway)
+	src := &fakeSource{result: resultOf(alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "full"))}
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+
+	for i := 0; i < 3; i++ {
+		if out := n.RunOnce(context.Background()); out.Err == nil || out.Pending != 1 {
+			t.Fatalf("tick %d = %+v, want a pending error", i, out)
+		}
+	}
+	if src.callCount() != 3 {
+		t.Fatalf("source called %d times, want 3", src.callCount())
+	}
+}
+
+func TestNetworkErrorKeepsPendingAndRetries(t *testing.T) {
+	hook := newWebhook(t)
+	src := &fakeSource{result: resultOf(alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "full"))}
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+
+	// A transport that always fails simulates an unreachable webhook.
+	n.Client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("dial tcp: connection refused")
+	})}
+
+	out := n.RunOnce(context.Background())
+	if out.Err == nil || out.Pending != 1 {
+		t.Fatalf("network error tick = %+v, want one pending", out)
+	}
+	if hook.count() != 0 {
+		t.Fatalf("webhook received %d requests, want 0", hook.count())
+	}
+
+	// Once the network recovers the pending transition goes out.
+	n.Client = hook.srv.Client()
+	out = n.RunOnce(context.Background())
+	if out.Err != nil || !out.Delivered || out.Active != 1 {
+		t.Fatalf("recovered tick = %+v", out)
+	}
+}
+
+func TestRequestTimeout(t *testing.T) {
+	var slow atomic.Bool
+	slow.Store(true)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if slow.Load() {
+			<-release // hold the response until the test releases the handler
+		}
+		rw.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	src := &fakeSource{result: resultOf(alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "full"))}
+	var logs bytes.Buffer
+	n := newNotifier(src, srv.URL, &logs)
+	n.Timeout = 20 * time.Millisecond
+	n.Client = &http.Client{Timeout: n.Timeout}
+
+	out := n.RunOnce(context.Background())
+	if out.Err == nil || out.Pending != 1 {
+		t.Fatalf("timeout tick = %+v, want a pending error", out)
+	}
+
+	slow.Store(false)
+	close(release)
+	out = n.RunOnce(context.Background())
+	if out.Err != nil || !out.Delivered {
+		t.Fatalf("after recovery = %+v", out)
+	}
+}
+
+func TestPayloadCap(t *testing.T) {
+	hook := newWebhook(t)
+	alerts := make([]alertsapi.Alert, 0, DefaultMaxAlerts+5)
+	for i := 0; i < DefaultMaxAlerts+5; i++ {
+		alerts = append(alerts, alert(fmt.Sprintf("h%02d", i), "host", alertsapi.SeverityWarning, "disk_usage", fmt.Sprintf("/mnt/%02d", i), "full"))
+	}
+	src := &fakeSource{result: resultOf(alerts...)}
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+
+	first := n.RunOnce(context.Background())
+	if first.Err != nil || !first.Delivered || first.Active != DefaultMaxAlerts || first.Pending != 5 {
+		t.Fatalf("first tick = %+v", first)
+	}
+	if got := len(hook.lastPayload(t).Active); got != DefaultMaxAlerts {
+		t.Fatalf("first payload carried %d alerts, want %d", got, DefaultMaxAlerts)
+	}
+
+	second := n.RunOnce(context.Background())
+	if second.Err != nil || !second.Delivered || second.Active != 5 || second.Pending != 0 {
+		t.Fatalf("second tick = %+v", second)
+	}
+
+	seen := map[string]int{}
+	for _, payload := range hook.payloads {
+		for _, a := range payload.Active {
+			seen[a.Source]++
+		}
+	}
+	if len(seen) != DefaultMaxAlerts+5 {
+		t.Fatalf("delivered %d distinct alerts, want %d", len(seen), DefaultMaxAlerts+5)
+	}
+	for source, count := range seen {
+		if count != 1 {
+			t.Fatalf("alert %s delivered %d times, want once", source, count)
+		}
+	}
+}
+
+func TestTextTruncation(t *testing.T) {
+	hook := newWebhook(t)
+	src := &fakeSource{result: resultOf(
+		alert("h1", "pve-1", alertsapi.SeverityCritical, "disk_usage", "/", strings.Repeat("x", 5000)),
+	)}
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+
+	if out := n.RunOnce(context.Background()); out.Err != nil || !out.Delivered {
+		t.Fatalf("tick = %+v", out)
+	}
+	text := hook.lastPayload(t).Text
+	if got := len([]rune(text)); got > DefaultMaxTextRunes {
+		t.Fatalf("text has %d runes, want at most %d", got, DefaultMaxTextRunes)
+	}
+	if !strings.HasSuffix(text, "… (truncated)") {
+		t.Fatalf("text does not end with the truncation marker: %q", text[len(text)-40:])
+	}
+}
+
+func TestTruncateText(t *testing.T) {
+	if got := truncateText("hello", 0); got != "" {
+		t.Fatalf("truncateText(_, 0) = %q, want empty", got)
+	}
+	if got := truncateText("hello", 5); got != "hello" {
+		t.Fatalf("short text changed: %q", got)
+	}
+	// limit smaller than the marker: hard cut to the limit.
+	if got := truncateText(strings.Repeat("a", 50), 5); got != "aaaaa" {
+		t.Fatalf("hard cut = %q", got)
+	}
+	// normal truncation keeps the marker inside the limit.
+	got := truncateText(strings.Repeat("a", 100), 20)
+	if len([]rune(got)) != 20 || !strings.HasSuffix(got, "… (truncated)") {
+		t.Fatalf("truncated = %q (%d runes)", got, len([]rune(got)))
+	}
+}
+
+func TestSourceErrorDoesNotStopLoop(t *testing.T) {
+	hook := newWebhook(t)
+	calls := 0
+	src := sourceFunc(func(context.Context) (alertsapi.Result, error) {
+		calls++
+		if calls == 1 {
+			return alertsapi.Result{}, errors.New("store exploded")
+		}
+		return resultOf(alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "full")), nil
+	})
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+
+	out := n.RunOnce(context.Background())
+	if out.Err == nil {
+		t.Fatal("expected the source error")
+	}
+	if hook.count() != 0 {
+		t.Fatalf("webhook received %d requests after a failed snapshot, want 0", hook.count())
+	}
+
+	out = n.RunOnce(context.Background())
+	if out.Err != nil || !out.Delivered || out.Active != 1 {
+		t.Fatalf("tick after recovery = %+v", out)
+	}
+}
+
+func TestMalformedSourceResultDoesNotPanic(t *testing.T) {
+	hook := newWebhook(t)
+	src := &fakeSource{result: alertsapi.Result{
+		// nil slices and entries with no identity, duplicates and an empty
+		// severity must all be tolerated.
+		Alerts: []alertsapi.Alert{
+			{},
+			alert("", "", alertsapi.SeverityCritical, "", "", "no identity"),
+			alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "warning"),
+			alert("h1", "pve-1", alertsapi.SeverityCritical, "disk_usage", "/", "critical"),
+			{HostID: "h2", Kind: "ups_on_battery", Source: "ups0", Message: "no severity"},
+		},
+	}}
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+
+	out := n.RunOnce(context.Background())
+	if out.Err != nil || !out.Delivered || out.Active != 2 {
+		t.Fatalf("tick = %+v, want the two identifiable alerts delivered", out)
+	}
+	payload := hook.lastPayload(t)
+	if len(payload.Active) != 2 {
+		t.Fatalf("active = %+v, want 2", payload.Active)
+	}
+	for _, a := range payload.Active {
+		if a.HostID == "h1" && a.Severity != alertsapi.SeverityCritical {
+			t.Fatalf("duplicate identity kept %q, want the critical severity", a.Severity)
+		}
+	}
+	if !strings.Contains(payload.Text, "[unknown]") {
+		t.Fatalf("text = %q, want the empty severity labelled", payload.Text)
+	}
+	if payload.Totals.Hosts != 0 {
+		// Totals come from the source verbatim; this result carries none.
+		t.Fatalf("totals = %+v, want the source's zero totals", payload.Totals)
+	}
+}
+
+func TestPendingActiveDroppedWhenNeverDelivered(t *testing.T) {
+	hook := newWebhook(t)
+	hook.failNext(1)
+	src := &fakeSource{result: resultOf(alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "full"))}
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+
+	if out := n.RunOnce(context.Background()); out.Err == nil || out.Pending != 1 {
+		t.Fatalf("failed tick = %+v", out)
+	}
+
+	src.set(resultOf(), nil)
+	out := n.RunOnce(context.Background())
+	if out.Err != nil || out.Delivered || out.Pending != 0 {
+		t.Fatalf("tick after disappearance = %+v, want no resolution delivery", out)
+	}
+	if hook.count() != 1 {
+		t.Fatalf("webhook received %d requests, want only the failed one", hook.count())
+	}
+}
+
+// ---------------------------------------------------------------------------
+// request shape and lifecycle
+// ---------------------------------------------------------------------------
+
+func TestRequestBodyIsJSONWithContentType(t *testing.T) {
+	hook := newWebhook(t)
+	src := &fakeSource{result: resultOf(alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "full"))}
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+
+	if out := n.RunOnce(context.Background()); out.Err != nil || !out.Delivered {
+		t.Fatalf("tick = %+v", out)
+	}
+
+	body := hook.lastBody(t)
+	var decoded map[string]any
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		t.Fatalf("body is not valid JSON: %v", err)
+	}
+	for _, field := range []string{"text", "active", "resolved", "totals"} {
+		if _, ok := decoded[field]; !ok {
+			t.Fatalf("body misses %q: %s", field, body)
+		}
+	}
+	hook.mu.Lock()
+	header := hook.headers[0].Get("Content-Type")
+	hook.mu.Unlock()
+	if header != "application/json" {
+		t.Fatalf("Content-Type = %q, want application/json", header)
+	}
+}
+
+// trackingBody records how much of a response body was read and whether it was
+// closed.
+type trackingBody struct {
+	reader io.Reader
+	read   int
+	closed bool
+}
+
+func (b *trackingBody) Read(p []byte) (int, error) {
+	n, err := b.reader.Read(p)
+	b.read += n
+	return n, err
+}
+
+func (b *trackingBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestResponseBodyClosedAndDrained(t *testing.T) {
+	src := &fakeSource{result: resultOf(alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "full"))}
+
+	t.Run("success", func(t *testing.T) {
+		body := &trackingBody{reader: strings.NewReader(strings.Repeat("y", responseReadLimit*3))}
+		var logs bytes.Buffer
+		n := newNotifier(src, "http://webhook.invalid/hook", &logs)
+		n.Client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Body: body, Header: http.Header{}}, nil
+		})}
+
+		if out := n.RunOnce(context.Background()); out.Err != nil || !out.Delivered {
+			t.Fatalf("tick = %+v", out)
+		}
+		if !body.closed {
+			t.Fatal("response body was not closed")
+		}
+		if body.read != responseReadLimit {
+			t.Fatalf("drained %d bytes, want the bounded %d", body.read, responseReadLimit)
+		}
+	})
+
+	t.Run("error status", func(t *testing.T) {
+		body := &trackingBody{reader: strings.NewReader("boom")}
+		var logs bytes.Buffer
+		n := newNotifier(src, "http://webhook.invalid/hook", &logs)
+		n.Client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusInternalServerError, Status: "500 Internal Server Error", Body: body, Header: http.Header{}}, nil
+		})}
+
+		if out := n.RunOnce(context.Background()); out.Err == nil {
+			t.Fatal("expected the 500 to be reported")
+		}
+		if !body.closed {
+			t.Fatal("response body was not closed on error")
+		}
+	})
+}
+
+func TestRunStopsOnContextCancel(t *testing.T) {
+	hook := newWebhook(t)
+	ticked := make(chan struct{}, 1)
+	src := sourceFunc(func(ctx context.Context) (alertsapi.Result, error) {
+		select {
+		case ticked <- struct{}{}:
+		default:
+		}
+		return resultOf(), nil
+	})
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+	n.Interval = 0 // exercise the 1m default; cancellation must still be prompt
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		n.Run(ctx)
+		close(done)
+	}()
+
+	select {
+	case <-ticked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run never took a snapshot")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after cancellation")
+	}
+}
+
+func TestRunWithCancelledContextReturns(t *testing.T) {
+	hook := newWebhook(t)
+	src := &fakeSource{}
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	n.Run(ctx)
+	if src.callCount() != 0 {
+		t.Fatalf("source called %d times with a cancelled context, want 0", src.callCount())
+	}
+}
+
+func TestOneDeliveryInFlight(t *testing.T) {
+	var inFlight, maxInFlight int32
+	release := make(chan struct{})
+	started := make(chan struct{}, 2)
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		current := atomic.AddInt32(&inFlight, 1)
+		for {
+			max := atomic.LoadInt32(&maxInFlight)
+			if current <= max || atomic.CompareAndSwapInt32(&maxInFlight, max, current) {
+				break
+			}
+		}
+		started <- struct{}{}
+		<-release
+		atomic.AddInt32(&inFlight, -1)
+		rw.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	var mu sync.Mutex
+	sequence := 0
+	src := sourceFunc(func(context.Context) (alertsapi.Result, error) {
+		mu.Lock()
+		sequence++
+		seq := sequence
+		mu.Unlock()
+		return resultOf(alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", fmt.Sprintf("/mnt/%d", seq), "full")), nil
+	})
+	var logs bytes.Buffer
+	n := newNotifier(src, srv.URL, &logs)
+
+	done := make(chan struct{}, 2)
+	go func() { _ = n.RunOnce(context.Background()); done <- struct{}{} }()
+	<-started
+	go func() { _ = n.RunOnce(context.Background()); done <- struct{}{} }()
+
+	select {
+	case <-started:
+		t.Fatal("a second delivery reached the webhook while one was in flight")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+	<-done
+	<-done
+	if got := atomic.LoadInt32(&maxInFlight); got != 1 {
+		t.Fatalf("max in-flight deliveries = %d, want 1", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// logging
+// ---------------------------------------------------------------------------
+
+func TestErrorLogsAreRateLimited(t *testing.T) {
+	hook := newWebhook(t)
+	hook.setStatus(http.StatusInternalServerError)
+	src := &fakeSource{result: resultOf(alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "full"))}
+	clk := newClock()
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+	n.Now = clk.Now
+
+	for i := 0; i < 3; i++ {
+		_ = n.RunOnce(context.Background())
+	}
+	if got := strings.Count(logs.String(), "delivery:"); got != 1 {
+		t.Fatalf("logged %d delivery errors within the window, want 1: %q", got, logs.String())
+	}
+
+	clk.advance(errorLogEvery + time.Minute)
+	_ = n.RunOnce(context.Background())
+	if got := strings.Count(logs.String(), "delivery:"); got != 2 {
+		t.Fatalf("logged %d delivery errors after the window, want 2: %q", got, logs.String())
+	}
+}
