@@ -44,6 +44,7 @@ import (
 	"air-traffic-control/backend/pkg/tailscale"
 	"air-traffic-control/backend/pkg/taskapi"
 	"air-traffic-control/backend/pkg/terminal"
+	"air-traffic-control/backend/pkg/topologyapi"
 	"air-traffic-control/backend/pkg/types"
 	"air-traffic-control/backend/pkg/vaultapi"
 	"air-traffic-control/backend/pkg/websocket"
@@ -551,6 +552,15 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 			log.Printf("ipam API disabled: %v", err)
 		} else {
 			iAPI.Register(mux)
+		}
+
+		// Mount the read-only topology map. Like IPAM it aggregates only state
+		// that is already cached (hosts, interfaces/vms sections, container
+		// lists and cached mesh peer sections) and never probes a host.
+		if tAPI, err := topologyapi.NewAPI(topologyapi.Options{Store: store}); err != nil {
+			log.Printf("topology API disabled: %v", err)
+		} else {
+			tAPI.Register(mux)
 		}
 
 		// Mount the node lifecycle and hardware probe API (CRUD, testSsh, probes).
