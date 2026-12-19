@@ -23,6 +23,9 @@ type fakeSSHOptions struct {
 	rejectChannelOpen bool
 	rejectPTY         bool
 	rejectShell       bool
+	// closeAfterPTY accepts the pty request and then closes the session
+	// channel, simulating a session that dies between pty setup and shell.
+	closeAfterPTY bool
 }
 
 // fakeSSHServer is a minimal in-process SSH server: it accepts session
@@ -143,6 +146,9 @@ func (s *fakeSSHServer) handleChannel(channel ssh.Channel, requests <-chan *ssh.
 			s.ptys = append(s.ptys, [2]int{int(payload.Cols), int(payload.Rows)})
 			s.mu.Unlock()
 			req.Reply(!s.opts.rejectPTY, nil)
+			if s.opts.closeAfterPTY {
+				return
+			}
 		case "shell":
 			ok := !s.opts.rejectShell
 			req.Reply(ok, nil)
