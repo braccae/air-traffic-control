@@ -121,7 +121,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ session, error, onLocalLog
             </div>
           )}
 
-          {session.oidcEnabled && !bootstrapMode && (
+          {session.oidcEnabled && (
             <div className="mb-4">
               <a
                 href={oidcLoginURL(returnToFromLocation())}
