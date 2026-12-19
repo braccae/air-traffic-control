@@ -355,7 +355,7 @@ export function getDatacenterNavSections(playbooksCount = 4, tasksCount = 0): Da
  *   #/datacenter/settings/automation/ansible-forks -> single setting page
  * ------------------------------------------------------------------ */
 
-export type DatacenterSettingCategoryId = 'playbooks' | 'automation' | 'variables' | 'storage' | 'terminal' | 'connection' | 'system' | 'security';
+export type DatacenterSettingCategoryId = 'playbooks' | 'automation' | 'variables' | 'storage' | 'terminal' | 'connection' | 'system' | 'security' | 'assistant';
 
 export type DatacenterSettingPageId =
   | 'playbook-editor'
@@ -372,6 +372,7 @@ export type DatacenterSettingPageId =
   | 'connection/tailscale'
   | 'system/clock'
   | 'auth/oidc'
+  | 'assistant-provider'
   | 'ssh-vault';
 
 export interface DatacenterSettingPage {
@@ -577,6 +578,22 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'admin_panel_settings',
         description: 'OIDC single sign-on, local fallback login and role mapping',
         slug: 'auth',
+      },
+    ],
+  },
+  {
+    id: 'assistant',
+    title: 'AI Assistant',
+    icon: 'smart_toy',
+    description: 'Read-only homelab copilot and its model provider',
+    pages: [
+      {
+        id: 'assistant-provider',
+        category: 'assistant',
+        title: 'Model Provider',
+        icon: 'smart_toy',
+        description: 'Provider, model, endpoint and vault-backed API key for the read-only assistant',
+        slug: 'provider',
       },
     ],
   },

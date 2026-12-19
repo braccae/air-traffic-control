@@ -18,6 +18,7 @@ interface HeaderProps {
   onToggleTheme?: () => void;
   onSelectTheme?: (theme: ThemeChoice) => void;
   onOpenClientSettings?: () => void;
+  onOpenAssistant?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -28,6 +29,7 @@ export const Header: React.FC<HeaderProps> = ({
   onToggleSidebar,
   isSidebarOpen,
   onOpenClientSettings,
+  onOpenAssistant,
 }) => {
   const { session, can, logout } = useAuth();
   const user = session.user;
@@ -102,6 +104,19 @@ export const Header: React.FC<HeaderProps> = ({
             >
               <span className="material-symbols-outlined text-[14px] text-[#d9b9ff]">lock_reset</span>
               <span>New Group Var</span>
+            </button>
+          )}
+
+          {onOpenAssistant && (
+            <button
+              type="button"
+              onClick={onOpenAssistant}
+              className="flex items-center gap-1.5 bg-[#26293c] hover:bg-[#35384c] text-[#dfe1fa] px-2.5 py-1 rounded font-mono text-xs border border-[#434750]/50 transition-colors cursor-pointer"
+              title="Open the read-only ATC Assistant"
+              aria-label="Open ATC Assistant"
+            >
+              <span className="material-symbols-outlined text-[14px] text-[#b0c9ff]">smart_toy</span>
+              <span className="hidden sm:inline">Assistant</span>
             </button>
           )}
 

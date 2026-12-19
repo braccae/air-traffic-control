@@ -23,6 +23,7 @@ import { PackageUpdatesView } from './components/PackageUpdatesView.tsx';
 import { SystemServicesView } from './components/SystemServicesView.tsx';
 import { HostModulesView } from './components/HostModulesView.tsx';
 import { getPluginView } from './plugins/views/index.ts';
+import { AssistantChatPanel } from './components/AssistantChatPanel.tsx';
 import { ToastNotification, type ToastItem } from './components/ToastNotification.tsx';
 import { useAuth } from './hooks/useAuth.tsx';
 
@@ -191,6 +192,7 @@ export default function App() {
   const [systemIsDark, setSystemIsDark] = useState<boolean>(() => getSystemTheme());
   const [accentColor, setAccentColor] = useState<AccentColor>(() => getStoredAccentColor());
   const [clientSettingsOpen, setClientSettingsOpen] = useState(false);
+  const [assistantOpen, setAssistantOpen] = useState(false);
   const [reducedMotion, setReducedMotion] = useState(false);
 
   useEffect(() => {
@@ -1190,6 +1192,7 @@ export default function App() {
         onToggleTheme={handleToggleTheme}
         onSelectTheme={handleSelectTheme}
         onOpenClientSettings={() => setClientSettingsOpen(true)}
+        onOpenAssistant={() => setAssistantOpen(open => !open)}
       />
 
       {/* Left Server View Sidebar */}
@@ -1806,6 +1809,8 @@ export default function App() {
         onOpenPlaybookEditor={() => handleOpenPlaybookEditor()}
         onOpenTerminal={() => setTerminalOpen(true)}
       />
+
+      <AssistantChatPanel open={assistantOpen} onClose={() => setAssistantOpen(false)} />
 
       <GroupVarsModal
         isOpen={groupVarsOpen}
