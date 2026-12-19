@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -11,6 +12,7 @@ import (
 	"os/exec"
 	"runtime"
 	"sync"
+	"syscall"
 	"time"
 
 	"air-traffic-control/backend/cmd/proxy"
@@ -45,8 +47,29 @@ import (
 	"air-traffic-control/backend/webui"
 )
 
+// defaultLocalExecTimeout bounds the localhost fallback command execution.
+// Without it a wedged podman/restic/docker child hangs the HTTP handler and its
+// goroutine forever.
+const defaultLocalExecTimeout = 60 * time.Second
+
+// localExecWaitDelay bounds how long the fallback waits for output pipes to
+// close after the process group has been killed, so a grandchild that escaped
+// the group cannot hold the handler open.
+const localExecWaitDelay = 2 * time.Second
+
 type sshWithLocalFallbackRunner struct {
 	sshMgr *ssh.ClientManager
+	// localTimeout overrides defaultLocalExecTimeout for the localhost
+	// fallback. Zero means the default; tests inject a short budget.
+	localTimeout time.Duration
+}
+
+// localExecBudget returns the configured local fallback budget or the default.
+func (r *sshWithLocalFallbackRunner) localExecBudget() time.Duration {
+	if r != nil && r.localTimeout > 0 {
+		return r.localTimeout
+	}
+	return defaultLocalExecTimeout
 }
 
 func (r *sshWithLocalFallbackRunner) RunCommand(cfg ssh.Config, command string) (string, error) {
@@ -56,13 +79,38 @@ func (r *sshWithLocalFallbackRunner) RunCommand(cfg ssh.Config, command string) 
 		}
 	}
 	if cfg.Host == "127.0.0.1" || cfg.Host == "localhost" || cfg.Host == "" {
-		out, err := exec.Command("sh", "-c", command).CombinedOutput()
-		if err != nil {
-			return string(out), fmt.Errorf("local exec failed (%w): %s", err, string(out))
-		}
-		return string(out), nil
+		return r.runLocal(command)
 	}
 	return "", fmt.Errorf("ssh and local fallback failed for host %s", cfg.Host)
+}
+
+// runLocal executes command on the controller host under a deadline. The shell
+// runs in its own process group so a wedged child is killed with it instead of
+// surviving as an orphan that keeps the output pipes open.
+func (r *sshWithLocalFallbackRunner) runLocal(command string) (string, error) {
+	budget := r.localExecBudget()
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "sh", "-c", command)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return nil
+		}
+		return err
+	}
+	cmd.WaitDelay = localExecWaitDelay
+
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return string(out), fmt.Errorf("local exec timed out after %s: %w", budget, context.DeadlineExceeded)
+		}
+		return string(out), fmt.Errorf("local exec failed (%w): %s", err, string(out))
+	}
+	return string(out), nil
 }
 
 func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, store *hostcache.Store) (*http.ServeMux, *plugin.API) {

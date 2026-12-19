@@ -2,14 +2,19 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -133,6 +138,73 @@ func TestPodmanProbeEndpoint_DirectUserPodmanFallback(t *testing.T) {
 	}
 	if users[0].Containers[0].Image != "localhost/alma:bug5-test" {
 		t.Errorf("expected full container image from podman ps json, got %q", users[0].Containers[0].Image)
+	}
+}
+
+// processRunning reports whether pid is a live, non-zombie process.
+func processRunning(pid int) bool {
+	if err := syscall.Kill(pid, 0); err != nil {
+		return false
+	}
+	// A zombie still answers signal 0; treat it as dead when /proc is available.
+	stat, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return true
+	}
+	fields := strings.Fields(string(stat))
+	return len(fields) < 3 || fields[2] != "Z"
+}
+
+func TestLocalFallbackRunner_FastCommandSucceeds(t *testing.T) {
+	runner := &sshWithLocalFallbackRunner{localTimeout: time.Second}
+	out, err := runner.RunCommand(ssh.Config{Host: "127.0.0.1"}, "printf local-ok")
+	if err != nil {
+		t.Fatalf("fast local command should succeed, got %v", err)
+	}
+	if out != "local-ok" {
+		t.Fatalf("expected output local-ok, got %q", out)
+	}
+}
+
+func TestLocalFallbackRunner_DeadlineKillsProcessTree(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	budget := 250 * time.Millisecond
+	runner := &sshWithLocalFallbackRunner{localTimeout: budget}
+
+	start := time.Now()
+	out, err := runner.RunCommand(ssh.Config{Host: "localhost"},
+		fmt.Sprintf("sleep 10 & echo $! > %q; wait", pidFile))
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatalf("expected deadline error, got success with output %q", out)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected error to wrap context.DeadlineExceeded, got %v", err)
+	}
+	if !strings.Contains(err.Error(), budget.String()) {
+		t.Fatalf("expected error to name the %s budget, got %v", budget, err)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("local fallback returned after %s; expected it to be killed near the %s budget", elapsed, budget)
+	}
+
+	raw, readErr := os.ReadFile(pidFile)
+	if readErr != nil {
+		t.Fatalf("child pid file missing: %v", readErr)
+	}
+	pid, convErr := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if convErr != nil {
+		t.Fatalf("invalid child pid %q: %v", raw, convErr)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for processRunning(pid) {
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+			t.Fatalf("child process %d survived the deadline; only the sh parent was killed", pid)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

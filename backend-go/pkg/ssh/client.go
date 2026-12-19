@@ -89,14 +89,34 @@ func getSSHAgentAuthMethod() (ssh.AuthMethod, io.Closer) {
 	return ssh.PublicKeysCallback(agentClient.Signers), conn
 }
 
+// defaultSSHTimeout bounds client setup and command execution when the caller
+// did not set Config.Timeout. Without it a caller that never configured a
+// timeout would inherit context.Background() and could wait forever.
+const defaultSSHTimeout = 60 * time.Second
+
+// boundedContext derives the deadline used for pool operations from the
+// config's Timeout, falling back to defaultSSHTimeout. The caller must always
+// cancel the returned context.
+func boundedContext(cfg Config) (context.Context, context.CancelFunc) {
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = defaultSSHTimeout
+	}
+	return context.WithTimeout(context.Background(), timeout)
+}
+
 // GetClient retrieves or dials an SSH client
 func (m *ClientManager) GetClient(cfg Config) (*ssh.Client, error) {
-	return m.pool.GetClient(context.Background(), cfg)
+	ctx, cancel := boundedContext(cfg)
+	defer cancel()
+	return m.pool.GetClient(ctx, cfg)
 }
 
 // RunCommand executes a command remotely and returns output using channel multiplexing
 func (m *ClientManager) RunCommand(cfg Config, command string) (string, error) {
-	return m.pool.RunCommand(context.Background(), cfg, command)
+	ctx, cancel := boundedContext(cfg)
+	defer cancel()
+	return m.pool.RunCommand(ctx, cfg, command)
 }
 
 // OpenPTY opens an interactive pseudo-terminal for web sockets / xterm.js
