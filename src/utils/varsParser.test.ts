@@ -177,6 +177,42 @@ message: 'Hello, Homelab: Ready'
       assert.equal(res.vars.find(v => v.key === 'force_reload')?.value, true);
       assert.equal(res.vars.find(v => v.key === 'ansible_port')?.value, 2222);
     });
+
+    it('falls back to the line parser when JSON-looking input is invalid', () => {
+      const res = parseYamlToVars('{not valid json}');
+      assert.equal(res.hasErrors, false);
+      assert.deepEqual(res.vars, []);
+      assert.deepEqual(res.rawObject, {});
+      assert.deepEqual(res.comments, []);
+    });
+
+    it('skips blank lines inside a block scalar', () => {
+      const res = parseYamlToVars('blob: |\n  first\n\n  second\n');
+      assert.equal(res.hasErrors, false);
+      assert.equal(res.vars.length, 1);
+      assert.equal(res.vars[0].key, 'blob');
+      assert.equal(res.vars[0].isVault, true);
+      assert.equal(res.vars[0].value, 'first\nsecond');
+    });
+
+    it('strips inline comments only from unquoted values', () => {
+      const plain = parseYamlToVars('db_host: localhost # the db\n');
+      const dbHost = plain.vars.find(v => v.key === 'db_host');
+      assert.ok(dbHost);
+      assert.equal(dbHost.value, 'localhost');
+      assert.equal(dbHost.type, 'string');
+
+      const quoted = parseYamlToVars('label: "a # b"\n');
+      assert.equal(quoted.vars[0].value, 'a # b');
+    });
+
+    it('skips lines that are not recognized YAML constructs', () => {
+      const res = parseYamlToVars('stray text\nok: 1\n');
+      assert.equal(res.hasErrors, false);
+      assert.equal(res.vars.length, 1);
+      assert.equal(res.vars[0].key, 'ok');
+      assert.equal(res.vars[0].value, 1);
+    });
   });
 
   describe('varsToYaml', () => {
@@ -257,6 +293,49 @@ message: 'Hello, Homelab: Ready'
       assert.equal(varsToYaml([{ id: '1', key: '', type: 'string', value: '' }]), '');
       assert.equal(varsToYaml([{ id: '2', key: '   ', type: 'number', value: 42 }]), '');
     });
+
+    it('emits a secret value containing a vault payload as a !vault block', () => {
+      const yaml = varsToYaml([
+        {
+          id: 'x',
+          key: 'vault_blob',
+          type: 'secret',
+          value: '$ANSIBLE_VAULT;1.1;AES256\n3132\n6162',
+        },
+      ]);
+      assert.ok(yaml.includes('vault_blob: !vault |'));
+      assert.ok(yaml.includes('  $ANSIBLE_VAULT;1.1;AES256'));
+      assert.ok(yaml.includes('  3132'));
+      assert.ok(yaml.includes('  6162'));
+
+      // A plain secret stays JSON-quoted instead of becoming a vault block.
+      const plain = varsToYaml([{ id: 'y', key: 'plain_secret', type: 'secret', value: 's3cr3t' }]);
+      assert.ok(plain.includes('plain_secret: "s3cr3t"'));
+    });
+
+    it('JSON-quotes string scalars that YAML would misread and leaves safe ones bare', () => {
+      const unsafe = ['a: b', '#hash', "quote'", 'line\nbreak', ' padded ', 'true', '42', ''];
+      for (const value of unsafe) {
+        const yaml = varsToYaml([{ id: 'x', key: 'k', type: 'string', value }]);
+        const line = yaml.split('\n').find(l => l.startsWith('k:'))!;
+        assert.ok(
+          line.startsWith('k: "') && line.endsWith('"'),
+          `expected ${JSON.stringify(value)} to be quoted, got ${line}`,
+        );
+      }
+
+      const safe = varsToYaml([{ id: 'x', key: 'k', type: 'string', value: 'plain' }]);
+      assert.ok(safe.includes('k: plain'));
+    });
+
+    it('emits an optional comment header after the document marker', () => {
+      const yaml = varsToYaml([{ id: 'x', key: 'a', type: 'string', value: 'b' }], {
+        header: 'managed by ATC',
+      });
+      const lines = yaml.split('\n');
+      assert.equal(lines[0], '---');
+      assert.equal(lines[1], '# managed by ATC');
+    });
   });
 
   describe('coerceValueByType', () => {
@@ -266,6 +345,13 @@ message: 'Hello, Homelab: Ready'
       assert.equal(coerceValueByType('number', undefined), '');
       assert.equal(coerceValueByType('number', 42), 42);
       assert.equal(coerceValueByType('number', '100'), 100);
+    });
+
+    it('passes objects through for string type but JSON-encodes them for secret', () => {
+      const obj = { a: 1 };
+      assert.deepEqual(coerceValueByType('string', obj), { a: 1 });
+      assert.equal(coerceValueByType('secret', obj), '{"a":1}');
+      assert.equal(coerceValueByType('string', null), '');
     });
   });
 
@@ -304,6 +390,50 @@ message: 'Hello, Homelab: Ready'
       const v2 = objectToVars(raw, '', existing);
       assert.equal(v2.find(v => v.key === 'port')?.id, 'custom_id_123');
       assert.equal(v2.find(v => v.key === 'host')?.id, 'var_host');
+    });
+
+    it('recurses into nested objects with dotted keys and stable IDs', () => {
+      const vars = objectToVars({ net: { host: 'h', port: 22 } });
+      assert.deepEqual(vars.map(v => v.key), ['net.host', 'net.port']);
+      assert.equal(vars.find(v => v.key === 'net.port')?.type, 'number');
+
+      const stable = objectToVars({ a: { b: 1 } }, '', [
+        { id: 'keep', key: 'a.b', type: 'number', value: 1 },
+      ]);
+      assert.equal(stable.find(v => v.key === 'a.b')?.id, 'keep');
+    });
+
+    it('builds nested objects from dotted keys and merges shared parents', () => {
+      assert.deepEqual(varsToObject([{ id: 'x', key: 'a.b.c', type: 'string', value: 'x' }]), {
+        a: { b: { c: 'x' } },
+      });
+      assert.deepEqual(
+        varsToObject([
+          { id: '1', key: 'a.b', type: 'string', value: '1' },
+          { id: '2', key: 'a.c', type: 'string', value: '2' },
+        ]),
+        { a: { b: '1', c: '2' } },
+      );
+    });
+
+    it('replaces a falsy scalar parent with an object, while truthy scalars throw', () => {
+      assert.deepEqual(
+        varsToObject([
+          { id: '1', key: 'a', type: 'string', value: '' },
+          { id: '2', key: 'a.b', type: 'string', value: 'x' },
+        ]),
+        { a: { b: 'x' } },
+      );
+
+      // Observed current behavior: a truthy scalar parent is not replaced.
+      assert.throws(
+        () =>
+          varsToObject([
+            { id: '1', key: 'a', type: 'string', value: 'scalar' },
+            { id: '2', key: 'a.b', type: 'string', value: 'x' },
+          ]),
+        TypeError,
+      );
     });
   });
 
@@ -357,6 +487,20 @@ secret_key: supersecret
       assert.equal(formatExtraVars([], 'json'), '');
       assert.deepEqual(parseExtraVars(''), []);
       assert.deepEqual(parseExtraVars('   '), []);
+    });
+
+    it('falls back safely when JSON-looking extra vars are invalid', () => {
+      assert.deepEqual(parseExtraVars('{bad}'), []);
+      assert.deepEqual(parseExtraVars('{bad: 1}'), []);
+    });
+
+    it('accepts a plain object and formats it as JSON or YAML', () => {
+      const json = formatExtraVars({ a: 1, b: 'x' });
+      assert.deepEqual(JSON.parse(json), { a: 1, b: 'x' });
+      assert.equal(formatExtraVars({}), '');
+
+      const yaml = formatExtraVars([{ id: 'x', key: 'a', type: 'string', value: 'x' }], 'yaml');
+      assert.equal(yaml, '---\na: x\n');
     });
   });
 });
