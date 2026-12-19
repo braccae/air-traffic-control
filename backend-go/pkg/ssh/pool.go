@@ -18,6 +18,7 @@ import (
 
 	"air-traffic-control/backend/pkg/secrets"
 	"air-traffic-control/backend/pkg/types"
+	"air-traffic-control/backend/pkg/winshell"
 )
 
 // Default limits and intervals
@@ -358,7 +359,13 @@ func (p *ClientPool) runCommandOnce(ctx context.Context, cfg Config, command str
 
 	formattedCmd := command
 	if cfg.NodeType == types.NodeTypeWindows {
-		formattedCmd = fmt.Sprintf("powershell.exe -NoProfile -NonInteractive -Command \"%s\"", command)
+		// Encode instead of splicing into a -Command string: quotes, $vars and
+		// newlines in the command can never break out of the PowerShell payload.
+		encoded, encErr := winshell.EncodedCommand(command)
+		if encErr != nil {
+			return "", encErr
+		}
+		formattedCmd = encoded
 	}
 
 	done := make(chan struct{})

@@ -81,9 +81,10 @@ func (p *Plugin) Meta() plugin.Meta {
 	}
 }
 
-// Compatible checks if host is Linux, BSD, or Darwin.
+// Compatible checks if host is Linux, BSD, Darwin, or Windows. Windows is
+// served by the Service Control Manager branch over WinRM/PowerShell.
 func (p *Plugin) Compatible(h plugin.HostFacts) bool {
-	if h.OSFamily == "windows" || h.OSFamily == "router_switch" {
+	if h.OSFamily == "router_switch" {
 		return false
 	}
 	return true
@@ -162,16 +163,23 @@ func (p *Plugin) ContextMenuEntries(ctx context.Context, h plugin.HostFacts) []n
 		return nil
 	}
 	meta := p.Meta()
-	return newapi.NewContextMenuBuilder(meta.ID).
+	builder := newapi.NewContextMenuBuilder(meta.ID).
 		WithTarget(newapi.TargetService).
 		WithGroup(string(meta.Kind)).
 		AddAction("start", "Start Service", "play_arrow", "start", 10).
 		AddAction("stop", "Stop Service", "stop", "stop", 20).
-		AddAction("restart", "Restart Service", "restart_alt", "restart", 30).
-		AddAction("reload", "Reload Service", "sync", "reload", 40).
+		AddAction("restart", "Restart Service", "restart_alt", "restart", 30)
+	if !isWindowsHost(h) {
+		builder = builder.
+			AddAction("reload", "Reload Service", "sync", "reload", 40)
+	}
+	builder = builder.
 		AddAction("enable", "Enable Service", "check_circle", "enable", 50).
-		AddAction("disable", "Disable Service", "block", "disable", 60).
-		AddAction("daemon-reload", "Reload Systemd Daemon", "refresh", "daemon-reload", 70).
+		AddAction("disable", "Disable Service", "block", "disable", 60)
+	if !isWindowsHost(h) {
+		builder = builder.AddAction("daemon-reload", "Reload Systemd Daemon", "refresh", "daemon-reload", 70)
+	}
+	return builder.
 		AddDangerAction("reboot", "Reboot Host", "power_settings_new", "reboot", "Safely reboot this host?", 90).
 		Build()
 }
@@ -218,6 +226,10 @@ func (p *Plugin) Probe(ctx context.Context, r plugin.Runner, h plugin.HostFacts)
 		}, nil
 	}
 
+	if isWindowsHost(h) {
+		return probeWindowsServices(ctx, r, h)
+	}
+
 	// Try systemctl first
 	out, err := r.RunCommand(ctx, "command -v systemctl")
 	if err == nil && strings.TrimSpace(out) != "" {
@@ -249,6 +261,10 @@ func (p *Plugin) Probe(ctx context.Context, r plugin.Runner, h plugin.HostFacts)
 func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) (any, error) {
 	if r == nil {
 		return nil, fmt.Errorf("runner is required")
+	}
+
+	if isWindowsHost(h) {
+		return readWindowsServices(ctx, r, h)
 	}
 
 	isSystemd := true
@@ -617,6 +633,10 @@ func scopeFromOpts(opts map[string]any) (systemd.Scope, error) {
 // Compile generates a declarative TaskSpec for service or reboot actions.
 func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any) (plugin.TaskSpec, error) {
 	normAction := strings.ToLower(strings.TrimSpace(action))
+
+	if isWindowsHost(h) {
+		return compileWindowsService(h, normAction, opts)
+	}
 
 	// Daemon reload action
 	if normAction == "daemon-reload" || normAction == "daemon_reload" {

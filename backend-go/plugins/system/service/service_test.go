@@ -58,8 +58,8 @@ func TestServicePlugin_RegistrationAndMeta(t *testing.T) {
 	if !p.Compatible(plugin.HostFacts{OSFamily: "linux"}) {
 		t.Error("expected system/service to be compatible with linux")
 	}
-	if p.Compatible(plugin.HostFacts{OSFamily: "windows"}) {
-		t.Error("expected system/service to be incompatible with windows")
+	if !p.Compatible(plugin.HostFacts{OSFamily: "windows"}) {
+		t.Error("expected system/service to be compatible with windows (Service Control Manager branch)")
 	}
 	if p.Compatible(plugin.HostFacts{OSFamily: "router_switch"}) {
 		t.Error("expected system/service to be incompatible with router_switch")
@@ -509,8 +509,14 @@ func TestServicePlugin_NewAPICompliance(t *testing.T) {
 	if entries[len(entries)-1].Action != "reboot" || !entries[len(entries)-1].Danger {
 		t.Errorf("expected last context menu entry to be danger reboot action, got %+v", entries[len(entries)-1])
 	}
-	if winEntries := cmp.ContextMenuEntries(context.Background(), plugin.HostFacts{OSFamily: "windows"}); len(winEntries) != 0 {
-		t.Errorf("expected nil/empty context menu entries for incompatible windows host, got %+v", winEntries)
+	if winEntries := cmp.ContextMenuEntries(context.Background(), plugin.HostFacts{OSFamily: "windows"}); len(winEntries) != 6 {
+		t.Errorf("expected 6 Windows-appropriate context menu entries (no reload/daemon-reload), got %d (%+v)", len(winEntries), winEntries)
+	} else {
+		for _, entry := range winEntries {
+			if entry.Action == "reload" || entry.Action == "daemon-reload" {
+				t.Errorf("systemd-only action %q must not be offered on Windows", entry.Action)
+			}
+		}
 	}
 	if routerEntries := cmp.ContextMenuEntries(context.Background(), plugin.HostFacts{OSFamily: "router_switch"}); len(routerEntries) != 0 {
 		t.Errorf("expected nil/empty context menu entries for incompatible router_switch host, got %+v", routerEntries)

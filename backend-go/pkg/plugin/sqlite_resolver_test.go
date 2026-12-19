@@ -66,7 +66,9 @@ func TestSQLiteNodeResolverWithTempDB(t *testing.T) {
 		if !ok {
 			t.Fatalf("ResolveNode(%q) not found", lookup)
 		}
-		if facts.NodeID != "node-a" || facts.HostRoute != "10.0.0.5" || facts.ActiveConnection != "connection/ssh" {
+		// Windows nodes default to the WinRM connection unless an explicit
+		// plugin override pins another transport.
+		if facts.NodeID != "node-a" || facts.HostRoute != "10.0.0.5" || facts.ActiveConnection != "connection/winrm" {
 			t.Errorf("ResolveNode(%q) = %+v", lookup, facts)
 		}
 		if facts.OSFamily != "windows" || facts.Overrides["port"] != "2222" || facts.Overrides["user"] != "core" {

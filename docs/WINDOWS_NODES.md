@@ -1,0 +1,193 @@
+# Windows Nodes
+
+Windows hosts are managed **agentlessly** with PowerShell over a Windows
+transport. Nothing is installed on the host: ATC speaks WinRM (or OpenSSH on
+Windows) from the daemon, and every mutation is staged as a declarative Ansible
+task in the mutation queue.
+
+| Layer | Plugin | Responsibility |
+|---|---|---|
+| Connection | `connection/winrm` | WinRM dial, authentication, PowerShell execution |
+| Services | `system/service` (Windows branch) | Service Control Manager inventory and lifecycle |
+| Virtualization | `vm/hyperv` | Hyper-V VM inventory and lifecycle |
+
+## 1. WinRM connection (`connection/winrm`)
+
+The plugin implements the same contracts as `connection/ssh`: it provides a
+`plugin.Runner`, a `Dialer`, a settings page, context-menu actions and compiled
+Ansible tasks. A node whose active connection is `connection/winrm` resolves
+its runner through this plugin.
+
+### Configuration
+
+Datacenter defaults live on the **WinRM Connection Defaults** settings page:
+
+| Field | Key | Default |
+|---|---|---|
+| WinRM user | `defaultUser` | `Administrator` |
+| WinRM port | `defaultPort` | `5985` |
+| Use HTTPS | `useHttps` | `false` |
+| Authentication | `authMethod` | `ntlm` |
+| Connection timeout | `connectTimeoutSeconds` | `15` |
+| Verify TLS certificates | `tlsVerify` | `true` |
+
+Per-node overrides are read from the node's override map (node JSON /
+*Edit Node*):
+
+| Override | Meaning |
+|---|---|
+| `user`, `winrm_user` | Windows account |
+| `winrm_port`, `port` | WinRM listener port |
+| `winrm_https` | `true`/`false`; port `5986` implies HTTPS unless set |
+| `winrm_transport`, `authMethod` | `ntlm`, `basic`, `kerberos` or `credssp` |
+| `winrm_tls_verify` | `false` sets `InsecureSkipVerify` (self-signed lab certs) |
+| `timeout` | Go duration, e.g. `30s` |
+| `password` | Literal password override (highest precedence, tests only) |
+| `password_env` | Name of an environment variable holding the password |
+| `vaultSecretId` | Ansible Vault variable holding the password |
+| `krb_realm`, `krb_config`, `krb_spn` | Kerberos realm, `krb5.conf` path, SPN |
+
+### Credentials
+
+The password is resolved in this order: literal `password` override →
+`password_env` environment variable → `vaultSecretId` via the Ansible Vault
+resolver. If none resolves, the connection fails loudly with the missing
+credential named. The password is never logged, serialized or returned: the
+read view exposes only the account, port, scheme and authentication method.
+
+### Authentication methods
+
+| Method | Notes |
+|---|---|
+| `ntlm` | Default; local or domain accounts, no domain controller needed |
+| `basic` | Local accounts only; requires `AllowUnencrypted` on HTTP or HTTPS |
+| `kerberos` | Domain accounts; requires `krb_realm` and `krb_config` overrides |
+| `credssp` | Credential delegation (double-hop); requires CredSSP enabled on the host |
+
+Certificate authentication is not supported by the Go transport and is
+rejected with an explicit error rather than silently downgraded.
+
+### Quoting and execution
+
+Every script is UTF-16LE encoded and sent as
+`powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand <base64>`.
+Operator text (`$variables`, quotes, backticks, newlines) is never spliced into
+a command line. stdout, stderr and the exit code are kept separate; a non-zero
+exit code is reported as an error with the real output.
+
+### TLS
+
+HTTPS uses the standard WinRM listener port `5986`. Certificate verification is
+on by default; set `winrm_tls_verify=false` only for self-signed lab
+certificates, and the read view reports the effective setting. A CA bundle can
+be supplied by the operator through the system trust store.
+
+### Tailnet routes
+
+WinRM dials the node route through the same transport selection as SSH: a
+`100.64.0.0/10` or `*.ts.net` address goes through ATC's own tsnet node when the
+controller has no host-level `tailscaled` route; otherwise the host stack is
+used.
+
+### The Windows administrator check
+
+There is no POSIX privilege ladder on Windows (`run0 → sudo -n → doas -n →
+none` does not apply, and Windows tasks never request Ansible `become`). WinRM
+itself authorizes the connection: the account must be a member of the local
+**Administrators** group (or be granted access through the WinRM SDDL). The
+`connection/winrm` read view evaluates
+`WindowsPrincipal.IsInRole(Administrators)` on the target and reports
+`isAdmin` plus a warning when it is false, so service and Hyper-V mutations that
+will be rejected by Windows are visible before they are staged.
+
+## 2. Windows services (`system/service`)
+
+For a Windows host the plugin:
+
+- probes `(Get-CimInstance Win32_Service | Measure-Object).Count`;
+- reads every service from `Win32_Service` (`Name`, `DisplayName`, `State`,
+  `StartMode`, `ProcessId`, `StartName`) and maps the Service Control Manager
+  state onto the existing view model (`Running` → `active/running`,
+  `Stopped` → `inactive/stopped`, pending states → `activating`/`deactivating`);
+- compiles lifecycle actions into **native** modules:
+
+| Action | Module | Parameters |
+|---|---|---|
+| start | `ansible.windows.win_service` | `state: started` |
+| stop | `ansible.windows.win_service` | `state: stopped` (+ optional `force_dependent_services`) |
+| restart | `ansible.windows.win_service` | `state: restarted` |
+| enable | `ansible.windows.win_service` | `start_mode: auto` |
+| disable | `ansible.windows.win_service` | `start_mode: disabled` |
+| reboot | `ansible.windows.win_reboot` | `msg`, `reboot_timeout` |
+
+systemd-only actions (`daemon-reload`, drop-in installation) are refused on
+Windows with an explicit error instead of being approximated.
+
+## 3. Hyper-V (`vm/hyperv`)
+
+The plugin is compatible with Windows hosts only. It:
+
+- probes that the Hyper-V PowerShell module can run `Get-VM`;
+- reads `Get-VM` (name, id, state, generation, version, vCPU count, assigned
+  memory, uptime) and reports the VMMS service state;
+- projects VMs into the same `vms` shape as the coordinator's VM endpoint, so
+  `GET /api/nodes/:id/vms` routes Windows hosts here and the existing VM view
+  renders them;
+- compiles lifecycle actions into the certified
+  `microsoft.hyperv.hv_vm_state` module:
+
+| Action | `hv_vm_state` |
+|---|---|
+| start, resume | `state: running` |
+| shutdown | `state: stopped` |
+| destroy / poweroff | `state: stopped`, `force: true` |
+| reboot / restart | `state: restarted` |
+| reset | `state: restarted`, `force: true` |
+| suspend / pause | `state: paused` |
+| save | `state: saved` |
+
+If the collection is missing, the existing Galaxy collection guard asks the
+operator to install it (`POST /api/ansible/collections/install`) before the task
+runs.
+
+## 4. Queue behaviour for Windows tasks
+
+`ansqueue` emits `ansible_connection: winrm` for WinRM tasks plus:
+
+- `ansible_winrm_transport` when the task connection carries a transport;
+- `ansible_winrm_scheme` (`http`/`https`, inferred from port `5986`);
+- `ansible_winrm_server_cert_validation: ignore` only when TLS verification was
+  explicitly disabled.
+
+It never emits POSIX `become` for a WinRM task, even when the queue task
+requests elevation. The queue still runs one task at a time and halts on the
+first failure (`ANSIBLE_STDOUT_CALLBACK=json`).
+
+Credentials for queue runs travel through Ansible's own WinRM variables. The
+queue runner materialises the coordinator vault variables to an ephemeral file
+(`--extra-vars @<file>`), so a vault variable named `ansible_password` (and,
+optionally, `ansible_winrm_transport`) is picked up by Ansible. No secret is
+written into the task JSON.
+
+## 5. Current limitations
+
+- The **Add Node → WinRM** tab is still disabled: there is no end-to-end
+  verify/save flow for a Windows host yet, so the form refuses to record one
+  (no fake success). Windows nodes can be registered through the node API /
+  *Edit Node* by setting `nodeType: windows`.
+- The interactive terminal is SSH-only; WinRM does not expose a PTY.
+- Windows event log collection is not implemented (the service detail drawer
+  says so instead of querying systemd endpoints).
+- Live validation on real Windows hardware is a later phase; the unit tests are
+  offline with fake runners.
+
+## 6. Verification
+
+```bash
+cd backend-go
+go test ./plugins/connection/winrm ./plugins/vm/hyperv ./plugins/system/service \
+        ./pkg/winshell ./pkg/ansqueue ./pkg/plugin ./pkg/readonlyapi ./pkg/nodeapi ./pkg/ssh
+```
+
+No Windows host or network access is required: the tests drive fake WinRM
+executors and fake PowerShell runners.

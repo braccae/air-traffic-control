@@ -6,6 +6,7 @@ import (
 	_ "air-traffic-control/backend/plugins/connection/local"
 	_ "air-traffic-control/backend/plugins/connection/ssh"
 	_ "air-traffic-control/backend/plugins/connection/tailscale"
+	_ "air-traffic-control/backend/plugins/connection/winrm"
 
 	// Elevation plugins
 	_ "air-traffic-control/backend/plugins/elevation/doas"
@@ -51,6 +52,7 @@ import (
 	_ "air-traffic-control/backend/plugins/disk/smart"
 
 	// Virtual machine plugins
+	_ "air-traffic-control/backend/plugins/vm/hyperv"
 	_ "air-traffic-control/backend/plugins/vm/libvirt"
 	_ "air-traffic-control/backend/plugins/vm/lxc"
 	_ "air-traffic-control/backend/plugins/vm/proxmox"

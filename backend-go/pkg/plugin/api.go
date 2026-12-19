@@ -283,21 +283,23 @@ func (r *SQLiteNodeResolver) Close() error {
 }
 
 type sqliteNodeRecord struct {
-	ID              string            `json:"id"`
-	Name            string            `json:"name"`
-	ShortName       string            `json:"shortName"`
-	IP              string            `json:"ip"`
-	Port            int               `json:"port"`
-	SSHUser         string            `json:"sshUser"`
-	TailscaleIP     string            `json:"tailscaleIp"`
-	TailscaleHost   string            `json:"tailscaleHost"`
-	NodeType        string            `json:"nodeType"`
-	PrivilegeMethod string            `json:"privilegeMethod"`
-	APIPort         int               `json:"apiPort"`
-	APIUser         string            `json:"apiUser"`
-	VaultSecretID   string            `json:"vaultSecretId"`
-	AuthMethod      string            `json:"authMethod"`
-	PluginOverrides map[string]string `json:"pluginOverrides"`
+	ID                 string            `json:"id"`
+	Name               string            `json:"name"`
+	ShortName          string            `json:"shortName"`
+	IP                 string            `json:"ip"`
+	Port               int               `json:"port"`
+	SSHUser            string            `json:"sshUser"`
+	TailscaleIP        string            `json:"tailscaleIp"`
+	TailscaleHost      string            `json:"tailscaleHost"`
+	NodeType           string            `json:"nodeType"`
+	PrivilegeMethod    string            `json:"privilegeMethod"`
+	APIPort            int               `json:"apiPort"`
+	APIUser            string            `json:"apiUser"`
+	VaultSecretID      string            `json:"vaultSecretId"`
+	AuthMethod         string            `json:"authMethod"`
+	ConnectionProtocol string            `json:"connectionProtocol"`
+	WinRMPort          int               `json:"winrmPort"`
+	PluginOverrides    map[string]string `json:"pluginOverrides"`
 
 	// Explicit HostFacts fields (supported when NodeJSON carries direct HostFacts)
 	OSFamily         string            `json:"osFamily"`
@@ -382,12 +384,25 @@ func buildHostFacts(id, ip, portStr, sshUser, tailscaleIP, tailscaleHost, vaultS
 	if parsed.PluginOverrides != nil && parsed.PluginOverrides["connection"] != "" {
 		activeConn = parsed.PluginOverrides["connection"]
 	} else if activeConn == "" {
-		if isLocalHost || route == "127.0.0.1" || route == "localhost" {
-			activeConn = "connection/local"
-		} else if strings.Contains(route, ".ts.net") || strings.HasPrefix(route, "100.") {
-			activeConn = "connection/tailscale"
-		} else {
+		switch strings.ToLower(strings.TrimSpace(parsed.ConnectionProtocol)) {
+		case "winrm":
+			activeConn = "connection/winrm"
+		case "ssh":
 			activeConn = "connection/ssh"
+		case "tailscale_ssh", "tailscale":
+			activeConn = "connection/tailscale"
+		default:
+			if osFamily == "windows" {
+				// Windows hosts are managed over WinRM unless an explicit
+				// override pins another connection.
+				activeConn = "connection/winrm"
+			} else if isLocalHost || route == "127.0.0.1" || route == "localhost" {
+				activeConn = "connection/local"
+			} else if strings.Contains(route, ".ts.net") || strings.HasPrefix(route, "100.") {
+				activeConn = "connection/tailscale"
+			} else {
+				activeConn = "connection/ssh"
+			}
 		}
 	}
 
@@ -433,6 +448,12 @@ func buildHostFacts(id, ip, portStr, sshUser, tailscaleIP, tailscaleHost, vaultS
 	}
 	if parsed.Port > 0 {
 		overrides["port"] = fmt.Sprintf("%d", parsed.Port)
+	}
+	if parsed.WinRMPort > 0 {
+		overrides["winrm_port"] = fmt.Sprintf("%d", parsed.WinRMPort)
+	}
+	if parsed.ConnectionProtocol != "" {
+		overrides["connection_protocol"] = parsed.ConnectionProtocol
 	}
 	if parsed.APIPort > 0 {
 		overrides["api_port"] = fmt.Sprintf("%d", parsed.APIPort)

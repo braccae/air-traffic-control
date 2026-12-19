@@ -50,3 +50,26 @@ test('SystemServicesView renders header, daemon reload, reboot, and metric cards
   assert.ok(html.includes('Running'), 'Must render Running stat');
   assert.ok(html.includes('Failed'), 'Must render Failed stat');
 });
+
+test('Windows nodes render the Service Control Manager branch without systemd controls', () => {
+  const windowsNode: NodeItem = {
+    ...mockNode,
+    nodeType: 'windows',
+    osDescription: 'Windows Server 2022',
+    winrmPort: 5986,
+    authMethod: 'ntlm',
+  };
+
+  const html = renderToString(React.createElement(SystemServicesView, { node: windowsNode }));
+
+  assert.ok(html.includes('Windows Services'), 'Must render the Windows services title');
+  assert.ok(
+    !html.includes('Daemon Reload'),
+    'systemd daemon reload must not be offered on a Windows host'
+  );
+  assert.ok(html.includes('Reboot'), 'Reboot stays available through win_reboot');
+  assert.ok(
+    !html.includes('systemd-user-selector'),
+    'the per-user systemd selector must not render on Windows'
+  );
+});

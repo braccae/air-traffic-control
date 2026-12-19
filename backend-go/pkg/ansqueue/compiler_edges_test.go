@@ -6,14 +6,23 @@ import (
 )
 
 func TestCompileOnTheFlyPlaybookWinrmConnection(t *testing.T) {
+	force := true
 	task := Task{
 		Title:           "Windows ping",
 		TargetHostRoute: "10.20.0.4",
-		Connection:      &Connection{Plugin: "connection/winrm", Host: "10.20.0.4"},
+		Connection:      &Connection{Plugin: "connection/winrm", Host: "10.20.0.4", Port: 5986, Transport: "ntlm", HTTPS: &force},
 		Steps:           []Step{{Name: "Ping", Module: "ansible.windows.win_ping", Parameters: map[string]any{}}},
 	}
-	if out := CompileOnTheFlyPlaybook(task); !strings.Contains(out, `ansible_connection: "winrm"`) {
-		t.Fatalf("winrm connection line missing:\n%s", out)
+	out := CompileOnTheFlyPlaybook(task)
+	for _, want := range []string{
+		`ansible_connection: "winrm"`,
+		`ansible_winrm_transport: "ntlm"`,
+		`ansible_winrm_scheme: "https"`,
+		`become: false`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("%q missing:\n%s", want, out)
+		}
 	}
 }
 

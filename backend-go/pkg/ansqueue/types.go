@@ -38,6 +38,14 @@ type Connection struct {
 	BecomeMethod string   `json:"becomeMethod,omitempty"`
 	ExtraArgs    []string `json:"extraArgs,omitempty"`
 	ProxyCommand string   `json:"proxyCommand,omitempty"`
+	// Transport is the WinRM authentication transport (ntlm/basic/kerberos/
+	// credssp). It is emitted as ansible_winrm_transport for WinRM tasks.
+	Transport string `json:"transport,omitempty"`
+	// HTTPS selects the WinRM URL scheme. When nil, port 5986 implies HTTPS.
+	HTTPS *bool `json:"https,omitempty"`
+	// TLSVerify controls WinRM server certificate validation. When explicitly
+	// false the playbook sets ansible_winrm_server_cert_validation=ignore.
+	TLSVerify *bool `json:"tlsVerify,omitempty"`
 }
 
 // Step is one declarative Ansible task inside a queued task.
