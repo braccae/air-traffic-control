@@ -19,9 +19,11 @@ import (
 // It lets the SQL query paths run offline against a scripted result set.
 type fakePostgres struct {
 	columns []string
-	rows    [][]any
-	tag     string
-	errText string
+	// columnOIDs optionally overrides the type OID per column (default: text).
+	columnOIDs []uint32
+	rows       [][]any
+	tag        string
+	errText    string
 	// errAfterRows makes Execute stream the rows and then fail, exercising the
 	// rows.Err branch of the read loop.
 	errAfterRows string
@@ -146,7 +148,7 @@ func (s *fakePostgresServer) handle(conn net.Conn) {
 			}
 			writePGMessage(w, 't', []byte{0, 0}) // ParameterDescription: no params
 			if pgIsRead(q) {
-				writePGMessage(w, 'T', pgRowDescription(s.cfg.columns))
+				writePGMessage(w, 'T', pgRowDescription(s.cfg.columns, s.cfg.columnOIDs))
 			} else {
 				writePGMessage(w, 'n', nil) // NoData
 			}
@@ -185,7 +187,7 @@ func (s *fakePostgresServer) simpleQuery(w *bufio.Writer, q string) {
 		return
 	}
 	if pgIsRead(q) {
-		writePGMessage(w, 'T', pgRowDescription(s.cfg.columns))
+		writePGMessage(w, 'T', pgRowDescription(s.cfg.columns, s.cfg.columnOIDs))
 		for _, row := range s.cfg.rows {
 			writePGMessage(w, 'D', pgDataRow(row))
 		}
@@ -266,16 +268,20 @@ func pgInt16(b []byte, v int16) []byte { return binary.BigEndian.AppendUint16(b,
 
 func pgInt32(b []byte, v int32) []byte { return binary.BigEndian.AppendUint32(b, uint32(v)) }
 
-func pgRowDescription(columns []string) []byte {
+func pgRowDescription(columns []string, oids []uint32) []byte {
 	b := pgInt16(nil, int16(len(columns)))
-	for _, name := range columns {
+	for i, name := range columns {
+		oid := uint32(25) // text by default
+		if i < len(oids) {
+			oid = oids[i]
+		}
 		b = append(b, pgCString(name)...)
-		b = pgInt32(b, 0)  // table OID
-		b = pgInt16(b, 0)  // column attribute
-		b = pgInt32(b, 25) // type OID: text
-		b = pgInt16(b, -1) // type size
-		b = pgInt32(b, -1) // type modifier
-		b = pgInt16(b, 0)  // text format
+		b = pgInt32(b, 0)          // table OID
+		b = pgInt16(b, 0)          // column attribute
+		b = pgInt32(b, int32(oid)) // type OID
+		b = pgInt16(b, -1)         // type size
+		b = pgInt32(b, -1)         // type modifier
+		b = pgInt16(b, 0)          // text format
 	}
 	return b
 }
