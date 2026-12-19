@@ -36,6 +36,14 @@ describe('Firewall Rules & Network Interface Configuration Utilities', () => {
       assert.strictEqual(validatePortOrRange('').valid, false);
     });
 
+    it('rejects whitespace-only and non-string ports', () => {
+      assert.deepStrictEqual(validatePortOrRange('   '), { valid: false, error: 'Port or range is required' });
+      assert.deepStrictEqual(validatePortOrRange(12345 as unknown as string), {
+        valid: false,
+        error: 'Port or range is required',
+      });
+    });
+
     it('rejects invalid port ranges', () => {
       // start >= end
       assert.strictEqual(validatePortOrRange('8080-8000').valid, false);
@@ -43,6 +51,8 @@ describe('Firewall Rules & Network Interface Configuration Utilities', () => {
       // out of bounds
       assert.strictEqual(validatePortOrRange('0-100').valid, false);
       assert.strictEqual(validatePortOrRange('100-70000').valid, false);
+      assert.strictEqual(validatePortOrRange('70000-80000').valid, false);
+      assert.strictEqual(validatePortOrRange('100-0').valid, false);
       // malformed
       assert.strictEqual(validatePortOrRange('8000-').valid, false);
       assert.strictEqual(validatePortOrRange('-8080').valid, false);
@@ -64,6 +74,12 @@ describe('Firewall Rules & Network Interface Configuration Utilities', () => {
       assert.strictEqual(validateProtocol('ssh').valid, false);
       assert.strictEqual(validateProtocol('; rm -rf').valid, false);
     });
+
+    it('rejects empty and non-string protocols', () => {
+      assert.deepStrictEqual(validateProtocol(''), { valid: false, error: 'Protocol is required' });
+      assert.deepStrictEqual(validateProtocol(null as unknown as string), { valid: false, error: 'Protocol is required' });
+      assert.deepStrictEqual(validateProtocol(42 as unknown as string), { valid: false, error: 'Protocol is required' });
+    });
   });
 
   describe('Source CIDR / IP Validation', () => {
@@ -71,6 +87,11 @@ describe('Firewall Rules & Network Interface Configuration Utilities', () => {
       assert.deepStrictEqual(validateCidrOrIp(''), { valid: true, normalized: 'any' });
       assert.deepStrictEqual(validateCidrOrIp('any'), { valid: true, normalized: 'any' });
       assert.deepStrictEqual(validateCidrOrIp('0.0.0.0/0'), { valid: true, normalized: 'any' });
+    });
+
+    it('treats non-string and blank input as any', () => {
+      assert.deepStrictEqual(validateCidrOrIp(1234 as unknown as string), { valid: true, normalized: 'any' });
+      assert.deepStrictEqual(validateCidrOrIp('   '), { valid: true, normalized: 'any' });
     });
 
     it('accepts valid IPv4 and CIDR blocks', () => {
@@ -100,6 +121,10 @@ describe('Firewall Rules & Network Interface Configuration Utilities', () => {
       assert.deepStrictEqual(validateInterfaceName(''), { valid: true, normalized: 'any' });
     });
 
+    it('treats non-string interface input as any', () => {
+      assert.deepStrictEqual(validateInterfaceName(42 as unknown as string), { valid: true, normalized: 'any' });
+    });
+
     it('rejects illegal interface characters and injection strings', () => {
       assert.strictEqual(validateInterfaceName('eth 0').valid, false);
       assert.strictEqual(validateInterfaceName('eth0; reboot').valid, false);
@@ -116,6 +141,11 @@ describe('Firewall Rules & Network Interface Configuration Utilities', () => {
       assert.strictEqual(validateZone('trusted').normalized, 'trusted');
       assert.strictEqual(validateZone('dmz').normalized, 'dmz');
       assert.strictEqual(validateZone('drop').normalized, 'drop');
+    });
+
+    it('defaults whitespace-only and non-string zones to public', () => {
+      assert.deepStrictEqual(validateZone('   '), { valid: true, normalized: 'public' });
+      assert.deepStrictEqual(validateZone(42 as unknown as string), { valid: true, normalized: 'public' });
     });
 
     it('rejects invalid zones', () => {
@@ -214,6 +244,75 @@ describe('Firewall Rules & Network Interface Configuration Utilities', () => {
         'sudo firewall-cmd --permanent --zone=public --add-service=cockpit && sudo firewall-cmd --reload'
       );
     });
+
+    it('appends interface binding to a rich rule command', () => {
+      const cmd = buildFirewallAddCommand({
+        port: '23',
+        protocol: 'tcp',
+        inInterface: 'eth1',
+        zone: 'public',
+        policy: 'DROP',
+      });
+      assert.strictEqual(
+        cmd,
+        'sudo firewall-cmd --permanent --zone=public --add-rich-rule=\'rule family="ipv4" port port="23" protocol="tcp" drop\' && sudo firewall-cmd --permanent --zone=public --add-interface=eth1 && sudo firewall-cmd --reload'
+      );
+    });
+
+    it('falls back to port 80 when no port is given', () => {
+      const cmd = buildFirewallAddCommand({ zone: 'public' });
+      assert.strictEqual(
+        cmd,
+        'sudo firewall-cmd --permanent --zone=public --add-port=80/tcp && sudo firewall-cmd --reload'
+      );
+    });
+
+    it('keeps an unparseable port in the rich rule', () => {
+      const cmd = buildFirewallAddCommand({
+        port: 'not-a-port',
+        protocol: 'tcp',
+        zone: 'public',
+        policy: 'REJECT',
+      });
+      assert.strictEqual(
+        cmd,
+        'sudo firewall-cmd --permanent --zone=public --add-rich-rule=\'rule family="ipv4" port port="not-a-port" protocol="tcp" reject\' && sudo firewall-cmd --reload'
+      );
+    });
+
+    it('ignores whitespace-only service names', () => {
+      const cmd = buildFirewallAddCommand({
+        service: '   ',
+        port: '81',
+        zone: 'public',
+      });
+      assert.strictEqual(
+        cmd,
+        'sudo firewall-cmd --permanent --zone=public --add-port=81/tcp && sudo firewall-cmd --reload'
+      );
+    });
+
+    it('falls back to tcp for an unsupported protocol and any for invalid source or interface', () => {
+      assert.strictEqual(
+        buildFirewallAddCommand({ port: '82', protocol: 'bogus', zone: 'public' }),
+        'sudo firewall-cmd --permanent --zone=public --add-port=82/tcp && sudo firewall-cmd --reload'
+      );
+      assert.strictEqual(
+        buildFirewallAddCommand({ port: '83', source: 'not-an-ip', zone: 'public' }),
+        'sudo firewall-cmd --permanent --zone=public --add-port=83/tcp && sudo firewall-cmd --reload'
+      );
+      assert.strictEqual(
+        buildFirewallAddCommand({ port: '84', inInterface: 'bad name!', zone: 'public' }),
+        'sudo firewall-cmd --permanent --zone=public --add-port=84/tcp && sudo firewall-cmd --reload'
+      );
+    });
+
+    it('keeps the raw port text when it cannot be normalized', () => {
+      assert.strictEqual(
+        buildFirewallAddCommand({ port: 'not-a-port', zone: 'public' }),
+        'sudo firewall-cmd --permanent --zone=public --add-port=not-a-port/tcp && sudo firewall-cmd --reload'
+      );
+    });
   });
 
   describe('buildFirewallDeleteCommand', () => {
@@ -273,6 +372,37 @@ describe('Firewall Rules & Network Interface Configuration Utilities', () => {
       assert.strictEqual(
         cmd,
         'sudo firewall-cmd --permanent --zone=public --remove-service=cockpit && sudo firewall-cmd --reload'
+      );
+    });
+
+    it('deletes service rule by service name', () => {
+      const cmd = buildFirewallDeleteCommand({
+        service: 'http',
+        zone: 'internal',
+      });
+      assert.strictEqual(
+        cmd,
+        'sudo firewall-cmd --permanent --zone=internal --remove-service=http && sudo firewall-cmd --reload'
+      );
+    });
+
+    it('ignores whitespace-only raw rules and removes the port', () => {
+      const cmd = buildFirewallDeleteCommand({
+        rawRule: '   ',
+        port: '8080',
+        zone: 'public',
+      });
+      assert.strictEqual(
+        cmd,
+        'sudo firewall-cmd --permanent --zone=public --remove-port=8080 && sudo firewall-cmd --reload'
+      );
+    });
+
+    it('falls back to an empty port spec when no identifier is given', () => {
+      const cmd = buildFirewallDeleteCommand({ zone: 'public' });
+      assert.strictEqual(
+        cmd,
+        'sudo firewall-cmd --permanent --zone=public --remove-port= && sudo firewall-cmd --reload'
       );
     });
   });
@@ -360,6 +490,85 @@ describe('Firewall Rules & Network Interface Configuration Utilities', () => {
         });
       }, /IP Address \/ CIDR is required/);
     });
+
+    it('throws on invalid interface names', () => {
+      assert.throws(
+        () => buildConnectNetworkCommand({ type: 'dhcp', name: 'bad name!' }),
+        { name: 'Error', message: "Invalid interface name 'bad name!'. Must be 1-15 characters, alphanumeric with ., -, or _" }
+      );
+      assert.throws(
+        () => buildConnectNetworkCommand({ type: 'dhcp', name: 'eth0; rm -rf /' }),
+        { name: 'Error', message: "Invalid interface name 'eth0; rm -rf /'. Must be 1-15 characters, alphanumeric with ., -, or _" }
+      );
+    });
+
+    it('throws on out-of-range VLAN IDs', () => {
+      for (const vlanId of [0, 4095, Number.NaN]) {
+        assert.throws(
+          () => buildConnectNetworkCommand({ type: 'vlan', name: 'vlan99', parent: 'eth0', vlanId }),
+          { name: 'Error', message: 'VLAN ID must be an integer between 1 and 4094' }
+        );
+      }
+    });
+
+    it('defaults the VLAN ID to 10', () => {
+      const cmd = buildConnectNetworkCommand({ type: 'vlan', name: 'vlan10', parent: 'eth0' });
+      assert.strictEqual(
+        cmd,
+        'sudo ip link add link eth0 name vlan10 type vlan id 10 && sudo ip link set dev vlan10 up'
+      );
+    });
+
+    it('throws on invalid CIDR, gateway and parent values', () => {
+      assert.throws(
+        () => buildConnectNetworkCommand({ type: 'wireguard', name: 'wg2', cidr: '10.0.0.1/33' }),
+        /Invalid CIDR prefix/
+      );
+      assert.throws(
+        () => buildConnectNetworkCommand({ type: 'wireguard', name: 'wg2', gateway: '10.0.0.999' }),
+        /Invalid IP octet/
+      );
+      assert.throws(
+        () => buildConnectNetworkCommand({ type: 'bridge', name: 'br1', parent: 'bad parent' }),
+        /Invalid interface name/
+      );
+      assert.throws(
+        () => buildConnectNetworkCommand({ type: 'vlan', name: 'vlan12', parent: 'bad parent' }),
+        /Invalid interface name/
+      );
+      assert.throws(
+        () => buildConnectNetworkCommand({ type: 'bridge', name: 'br1', cidr: 'not-a-cidr' }),
+        /Invalid IP address or CIDR/
+      );
+      assert.throws(
+        () => buildConnectNetworkCommand({ type: 'vlan', name: 'vlan11', parent: 'eth0', cidr: 'not-a-cidr' }),
+        /Invalid IP address or CIDR/
+      );
+      assert.throws(
+        () => buildConnectNetworkCommand({ type: 'static', name: 'eth5', cidr: 'not-a-cidr' }),
+        /Invalid IP address or CIDR/
+      );
+      assert.throws(
+        () => buildConnectNetworkCommand({ type: 'static', name: 'eth5', cidr: '10.0.0.5/24', gateway: '999.0.0.1' }),
+        /Invalid IP octet/
+      );
+    });
+
+    it('skips DNS entries that are not valid IPs', () => {
+      const cmd = buildConnectNetworkCommand({
+        type: 'dhcp',
+        name: 'eth4',
+        dns: ['not-an-ip', 'any'],
+      });
+      assert.strictEqual(cmd, 'sudo ip link set dev eth4 up && (sudo dhclient -v eth4 || sudo udhcpc -i eth4 || true)');
+    });
+
+    it('throws on unsupported network types', () => {
+      assert.throws(
+        () => buildConnectNetworkCommand({ type: 'bogus' as unknown as 'dhcp', name: 'eth0' }),
+        { name: 'Error', message: "Unsupported network type 'bogus'" }
+      );
+    });
   });
 
   describe('parseFirewallListAll', () => {
@@ -416,6 +625,113 @@ trusted
       const richDrop = result.rules.find(r => r.port === '23');
       assert.ok(richDrop);
       assert.strictEqual(richDrop?.policy, 'DROP');
+    });
+
+    it('parses interfaces and sources for every zone', () => {
+      const zonesMock = `
+public
+  interfaces: eth0 eth1
+  sources: 10.0.0.0/8 192.168.1.0/24
+trusted
+  interfaces: tailscale0
+      `;
+
+      const result = parseFirewallListAll('', zonesMock);
+
+      assert.deepStrictEqual(result.zones, {
+        public: { interfaces: ['eth0', 'eth1'], sources: ['10.0.0.0/8', '192.168.1.0/24'] },
+        trusted: { interfaces: ['tailscale0'], sources: [] },
+      });
+      const tsRule = result.rules.find(r => r.id === 'fw-ts');
+      assert.ok(tsRule);
+      assert.strictEqual(tsRule?.zone, 'trusted');
+    });
+
+    it('uses the internal zone for the tailscale rule when trusted has no tailscale0', () => {
+      const zonesMock = `
+trusted
+  interfaces: eth0
+internal
+  interfaces: tailscale0
+      `;
+
+      const result = parseFirewallListAll('', zonesMock);
+
+      const tsRule = result.rules.find(r => r.id === 'fw-ts');
+      assert.ok(tsRule);
+      assert.strictEqual(tsRule?.zone, 'internal');
+    });
+
+    it('resets rich-rule parsing at the next zone header and keeps later services and ports', () => {
+      const listAllRaw = `
+public (active)
+  services: ssh
+  ports: 22/tcp
+  rich rules:
+	rule family="ipv4" port port="9090" protocol="tcp" accept
+internal (active)
+  services: cockpit
+  ports: 8080/tcp
+      `;
+
+      const result = parseFirewallListAll(listAllRaw);
+
+      assert.deepStrictEqual(result.richRules, [
+        'rule family="ipv4" port port="9090" protocol="tcp" accept',
+      ]);
+      assert.deepStrictEqual(result.services, ['cockpit']);
+      assert.deepStrictEqual(result.ports, ['8080/tcp']);
+    });
+
+    it('parses icmp, reject and bare-port entries', () => {
+      const listAllRaw = `
+public (active)
+  ports: 8080
+  services: 
+  rich rules:
+	rule family="ipv4" protocol value="icmp" accept
+	rule family="ipv4" port port="25" protocol="tcp" reject
+      `;
+
+      const result = parseFirewallListAll(listAllRaw);
+
+      assert.deepStrictEqual(result.ports, ['8080']);
+      assert.deepStrictEqual(result.services, []);
+      assert.deepStrictEqual(result.richRules, [
+        'rule family="ipv4" protocol value="icmp" accept',
+        'rule family="ipv4" port port="25" protocol="tcp" reject',
+      ]);
+
+      const icmpRule = result.rules.find(r => r.proto === 'icmp');
+      assert.ok(icmpRule);
+      assert.strictEqual(icmpRule?.port, 'icmp');
+      assert.strictEqual(icmpRule?.policy, 'ACCEPT');
+
+      const rejectRule = result.rules.find(r => r.port === '25');
+      assert.ok(rejectRule);
+      assert.strictEqual(rejectRule?.policy, 'REJECT');
+
+      const barePortRule = result.rules.find(r => r.id === '8080');
+      assert.ok(barePortRule);
+      assert.strictEqual(barePortRule?.proto, 'tcp');
+      assert.strictEqual(barePortRule?.port, '8080');
+    });
+
+    it('parses a source-only rich rule with default proto and port', () => {
+      const listAllRaw = `
+public (active)
+  rich rules:
+	rule family="ipv4" source address="10.0.0.0/8" accept
+      `;
+
+      const result = parseFirewallListAll(listAllRaw);
+
+      assert.deepStrictEqual(result.richRules, ['rule family="ipv4" source address="10.0.0.0/8" accept']);
+      const sourceOnlyRule = result.rules.find(r => r.source === '10.0.0.0/8');
+      assert.ok(sourceOnlyRule);
+      assert.strictEqual(sourceOnlyRule?.proto, 'any');
+      assert.strictEqual(sourceOnlyRule?.port, '-');
+      assert.strictEqual(sourceOnlyRule?.policy, 'ACCEPT');
     });
   });
 });
