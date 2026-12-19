@@ -63,6 +63,7 @@ import (
 	_ "air-traffic-control/backend/plugins/firewall/ufw"
 	_ "air-traffic-control/backend/plugins/network/interfaces"
 	_ "air-traffic-control/backend/plugins/network/tailscale"
+	_ "air-traffic-control/backend/plugins/network/wireguard"
 
 	// Database & NoSQL plugins
 	_ "air-traffic-control/backend/plugins/database/nosql"

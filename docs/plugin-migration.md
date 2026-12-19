@@ -316,7 +316,7 @@ Every compile-time plugin in `backend-go/plugins/` is registered in `backend-go/
 | `container` | `container/podman`, `container/docker` | `DataCollectionPlugin`, `ManagementPlugin`, `CategorizedSettingsProvider`, `ContextMenuProvider`, `TaskCompileProvider` |
 | `firewall` | `firewall/firewalld`, `firewall/ufw`, `firewall/nftables`, `firewall/iptables` | `DataCollectionPlugin`, `ManagementPlugin`, `CategorizedSettingsProvider`, `ContextMenuProvider`, `TaskCompileProvider` |
 | `database` | `database/sql`, `database/nosql` | `DataCollectionPlugin`, `ManagementPlugin`, `CategorizedSettingsProvider`, `ContextMenuProvider`, `TaskCompileProvider` |
-| `network` | `network/tailscale`, `network/interfaces` | `DataCollectionPlugin`, `ManagementPlugin`, `CategorizedSettingsProvider`, `ContextMenuProvider`, `TaskCompileProvider` |
+| `network` | `network/tailscale`, `network/interfaces`, `network/wireguard` | `DataCollectionPlugin`, `ManagementPlugin`, `CategorizedSettingsProvider`, `ContextMenuProvider`, `TaskCompileProvider` |
 | `mount` | `mount/rclone` | `DataCollectionPlugin`, `ManagementPlugin`, `CategorizedSettingsProvider`, `ContextMenuProvider`, `TaskCompileProvider` |
 | `backup` | `backup/restic` | `DataCollectionPlugin`, `ManagementPlugin`, `CategorizedSettingsProvider`, `ContextMenuProvider`, `TaskCompileProvider` |
 | `vm` | `vm/proxmox`, `vm/libvirt`, `vm/lxc` | `DataCollectionPlugin`, `ManagementPlugin`, `CategorizedSettingsProvider`, `ContextMenuProvider`, `TaskCompileProvider` |

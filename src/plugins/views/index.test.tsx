@@ -130,6 +130,7 @@ test('related plugin ids share one adapter and unrelated ids do not', () => {
 
   // Sibling kinds that intentionally have their own views.
   assert.notEqual(getPluginView('network/tailscale'), getPluginView('network/interfaces'));
+  assert.notEqual(getPluginView('network/wireguard'), getPluginView('network/interfaces'));
   assert.notEqual(getPluginView('vm/proxmox'), getPluginView('vm/libvirt'));
   assert.notEqual(getPluginView('vm/lxc'), getPluginView('vm/libvirt'));
   assert.notEqual(getPluginView('database/nosql'), getPluginView('database/sql'));
@@ -172,6 +173,7 @@ test('the public adapter aliases are the registry components', () => {
   assert.equal(views.NetworkInterfacesView, PLUGIN_VIEW_REGISTRY['network']);
   assert.equal(views.FirewallView, PLUGIN_VIEW_REGISTRY['firewall']);
   assert.equal(views.TailscaleExplorerView, PLUGIN_VIEW_REGISTRY['network/tailscale']);
+  assert.equal(views.WireGuardView, PLUGIN_VIEW_REGISTRY['network/wireguard']);
   // TailscaleMeshCard is exported for direct use but has no registry key.
   assert.equal(typeof views.TailscaleMeshCard, 'function');
   assert.equal(views.VirtualMachinesKVM, PLUGIN_VIEW_REGISTRY['vm/libvirt']);
@@ -207,6 +209,7 @@ test('representative registry entries render their own view content', () => {
     ['disk/smart', 'Physical Disks & SMART Health'],
     ['network/interfaces', 'Network Interfaces & Link Aggregation'],
     ['network/tailscale', 'Tailscale Mesh'],
+    ['network/wireguard', 'WireGuard Tunnels'],
     ['firewall/firewalld', 'Firewall & Packet Filtering'],
     ['vm/proxmox', 'Querying Proxmox API'],
     ['vm/libvirt', 'Virtual Machines (KVM/QEMU)'],

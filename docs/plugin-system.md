@@ -61,7 +61,7 @@ Every plugin declares a `plugin.Kind` in `Meta().Kind` that **must** match the `
 | `KindMount` | `"mount"` | **60s** | `rclone` |
 | `KindBackup` | `"backup"` | **60s** | `restic` |
 | `KindLogs` | `"logs"` | 60s (Realtime) | `journald` |
-| `KindNetwork` | `"network"` | **30s** | `interfaces`, `tailscale` |
+| `KindNetwork` | `"network"` | **30s** | `interfaces`, `tailscale`, `wireguard` |
 | `KindFirewall` | `"firewall"` | **45s** | `firewalld`, `ufw`, `nftables`, `iptables` |
 | `KindTelemetry` | `"telemetry"` | **15s** (Realtime) | `glances` |
 | `KindDisk` | `"disk"` | **60s** | `smart` |
