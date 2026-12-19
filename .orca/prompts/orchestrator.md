@@ -40,7 +40,7 @@ Create a single Orca **Run** and decompose **1–6 non-overlapping tasks** using
 1. **P0 — Fix `main`:** If `main` fails build, `go test -race ./...`, or CI, schedule 1 task solely to restore `main`. Do not schedule parallel tasks.
 2. **P1 — Unblock Open PRs:** If an open non-draft PR has review comments, conflicts, or unaddressed issues, dispatch 1 worker to its existing branch.
 3. **P2 — Bugs, Races, & Host Security:** Fix real bugs, data races, goroutine/FD/socket leaks, missing `context.Context` timeouts, panics on missing host binaries, or command-injection/path-traversal flaws.
-4. **P3 — Test Coverage & Determinism:** Add fast, rootless, offline unit/integration tests for the plugin loader, dynamic host detector, HTTP handlers, or untested plugins.
+4. **P3 — Test Coverage & Determinism:** Add fast, rootless, offline unit/integration tests for the plugin loader, dynamic host detector, HTTP handlers, or untested plugins. When planning a coverage task, split the package into one task per file group (store/admin/helpers, or one source file each when the package has more than two source files), and cap each worker spec at roughly 600 test lines with an explicit follow-up list for the remainder.
 5. **P4 — Open Issues & `ROADMAP.md`:** Pick the highest-priority scoped GitHub issue (prefer `agent-ready`) or next roadmap item.
 6. **P5 — New Modular Plugins & Capabilities:** Build one self-contained host/device plugin with dynamic capability detection, or extend telemetry/actions on an existing plugin.
 
