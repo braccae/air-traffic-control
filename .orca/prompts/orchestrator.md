@@ -44,6 +44,8 @@ Create a single Orca **Run** and decompose **1–6 non-overlapping tasks** using
 5. **P4 — Open Issues & `ROADMAP.md`:** Pick the highest-priority scoped GitHub issue (prefer `agent-ready`) or next roadmap item.
 6. **P5 — New Modular Plugins & Capabilities:** Build one self-contained host/device plugin with dynamic capability detection, or extend telemetry/actions on an existing plugin.
 
+**Spec reachability check (issue #149).** Before claiming, walk every uncovered block the spec names: open the helper behind that error return and write down the concrete failing input that reaches it. If no input can reach the block, make the spec ask for a documented ceiling (exact file:line, the guarding condition, and why it is unreachable) instead of "cover to 100%". Every spec must name either a target the worker can hit or a ceiling it can prove.
+
 **Claim the pick before any baseline (race guard, issue #30).** Rank the candidates for the chosen priority first, then claim the top pick immediately and keep the next 2–3 ranked packages as a fallback ladder; a concurrent ATC chat that takes a package between rank and dispatch otherwise costs a full re-rank. Check the shared item queue, then create the item and start its worker in one shell invocation, before any baseline profile, Run notes or history bookkeeping. The first start creates and binds the Run when none exists; later claims join it:
 
 ```bash
