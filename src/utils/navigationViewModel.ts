@@ -371,6 +371,7 @@ export type DatacenterSettingPageId =
   | 'quick-commands'
   | 'connection/tailscale'
   | 'ipam'
+  | 'topology'
   | 'system/clock'
   | 'auth/oidc'
   | 'assistant-provider'
@@ -563,6 +564,14 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'lan',
         description: 'Read-only address map with duplicate IP and MAC detection',
         slug: 'ipam',
+      },
+      {
+        id: 'topology',
+        category: 'network',
+        title: 'Topology Map',
+        icon: 'account_tree',
+        description: 'Read-only host, VM, container and network-link graph',
+        slug: 'topology',
       },
     ],
   },
