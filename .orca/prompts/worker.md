@@ -38,7 +38,7 @@ You are an `opencode` worker executing inside an isolated Orca git worktree for 
 
 ---
 
-## Local Verification Gate (Must Pass Before Push)
+## Local Verification Gate (Must Pass Before the PR Is Marked Ready)
 
 Only one compile/test runs on this host at a time: every worker shares one lock file, so wait your turn instead of competing for CPU.
 
@@ -89,7 +89,7 @@ If the remaining work in your spec would grow the PR past ~600 test lines, finis
       gh pr create --draft --title "<conventional PR title>" --body "<body>"
       ```
       Use the four body sections below, with placeholders for results not yet known:
-      - **Summary:** what changed and why
+      - **Summary:** what changed and why. When the PR fully resolves a GitHub issue, end the Summary with `Closes #<issue>` so the issue closes on merge; use `Addresses #<issue>` only when part of the issue remains
       - **Dynamic Detection & Host Impact:** how availability is probed and how it behaves when absent
       - **Verification:** `in progress` until the final gate finishes, then the exact commands run and results
       - **Risk:** `Risk: Low` or `Risk: High` (justify if High)
