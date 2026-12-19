@@ -374,6 +374,7 @@ export type DatacenterSettingPageId =
   | 'ingress'
   | 'topology'
   | 'system/clock'
+  | 'system/ups'
   | 'auth/oidc'
   | 'assistant-provider'
   | 'ssh-vault';
@@ -597,6 +598,14 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'schedule',
         description: 'Timezone default and the manual clock-change guard',
         slug: 'clock',
+      },
+      {
+        id: 'system/ups',
+        category: 'system',
+        title: 'UPS & Power',
+        icon: 'battery_alert',
+        description: 'Read-only UPS devices, battery charge, runtime and load across hosts',
+        slug: 'ups',
       },
     ],
   },

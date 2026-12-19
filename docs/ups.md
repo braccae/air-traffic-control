@@ -35,14 +35,61 @@ cancellation or deadline expiry is returned as an error.
 
 ## Read-only by design
 
-Increment 1 has no `Actor`, no actions, no context menu, no settings page and no
-frontend. It never stops a service, switches a UPS outlet, or shuts a host down. There
-is no Ansible playbook and no mutation path in this plugin.
+There is no `Actor`, no actions, no context menu, no settings page in the plugin
+itself and no mutation path. It never stops a service, switches a UPS outlet, or shuts
+a host down. There is no Ansible playbook in this plugin.
+
+## Cross-host aggregation API (`GET /api/ups`)
+
+The daemon mounts a read-only aggregation route next to the other read-only APIs
+(IPAM, topology). It gathers input only from state it already has: the cached `ups`
+section of every host, written by this plugin. It never probes a host, opens SSH, runs
+a command or mutates anything.
+
+Response:
+
+```json
+{
+  "success": true,
+  "hosts": [
+    {
+      "hostId": "host-1",
+      "hostname": "pve-1",
+      "datacenter": "dc-1",
+      "devices": [ { "name": "ups", "status": ["OL"], "batteryCharge": 100, "batteryRuntime": 3600, "load": 12, "onBattery": false, "lowBattery": false, "overloaded": false } ],
+      "warnings": []
+    }
+  ],
+  "totals": { "hosts": 1, "hostsWithDevices": 1, "devices": 1, "onBattery": 0, "lowBattery": 0, "overloaded": 0 },
+  "warnings": []
+}
+```
+
+- `totals.onBattery`, `lowBattery` and `overloaded` count **devices**, not hosts.
+- A host without a cached section is skipped silently. Malformed or partial section
+  JSON becomes a per-host warning (flattened into the top-level `warnings` list) and
+  never a 500 for the whole response; unknown fields are ignored and numeric strings
+  are accepted. A store failure is a JSON 500.
+- Output is deterministic: hosts sort by hostname then host id, devices by name.
+
+## Datacenter view
+
+Datacenter Settings → System & Clock → **UPS & Power**
+(`#/datacenter/settings/system/ups`) renders the aggregation API:
+
+- summary cards for hosts reporting, devices, on battery, low battery and overloaded;
+- one card per host listing each device with its status badges (`OL`, `OB`, `LB`,
+  `CHRG`, `OVER`, …), battery charge and runtime, load, and voltages/temperature when
+  reported;
+- a free-text filter and an "on battery only" toggle;
+- distinct loading, error, empty and no-match states.
+
+The view is strictly read-only, like the API behind it. It shows what the hosts last
+reported; a host that has never cached UPS state simply does not appear.
 
 ## Planned follow-ups
 
-- API aggregation (`GET /api/ups`) across hosts.
-- A frontend view under Datacenter Settings.
 - Per-host NUT server settings (host/port/credentials for a remote `upsd`).
 - Graceful shutdown wiring on low battery. That is destructive, so it needs an
   explicit approval gate and a separate increment.
+- Any UPS action or context-menu command (outlet switching, self-test, …).
