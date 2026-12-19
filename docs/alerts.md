@@ -78,17 +78,33 @@ threshold is not decided by floating point noise.
 - A store failure is a JSON `500`. Every store call is preceded by a context
   check under the request's 5s timeout.
 
+## Alerts view
+
+The read-only Alerts view lives in Datacenter Settings under **System & Clock →
+Alerts** (`#/datacenter/settings/system/alerts`, `src/components/AlertsView.tsx`).
+It fetches `GET /api/alerts` once and shows summary cards for critical alerts,
+warning alerts and hosts with alerts; the alerts themselves are grouped by host
+(hostname and datacenter) with severity, kind, source and message, and can be
+filtered by severity (all / critical / warning) or free text over hostname,
+kind, source and message. When the API returns `warnings[]` they are shown in a
+collapsible block.
+
+The view is strictly read-only: it does not acknowledge or silence alerts, does
+not configure delivery, and never probes a host. It is a thin renderer of the
+same daemon snapshot described above.
+
 ## What it does not do
 
 This increment does not deliver alerts anywhere (Slack, email, webhook), does
-not persist history, does not acknowledge or silence alerts, has no settings or
-configurable thresholds, and has no frontend view. It adds no rule whose data
-source is not a cached section.
+not persist history, does not acknowledge or silence alerts, and has no
+settings or configurable thresholds. It adds no rule whose data source is not a
+cached section. The Alerts view only displays the snapshot; it adds no
+mutation.
 
 ## Follow-ups
 
 - Alert delivery (Slack/email/webhook) and a datacenter settings page for it.
-- An Alerts frontend view, alert history and acknowledge/silence state.
+- Alert history and acknowledge/silence state (the Alerts view is read-only).
 - Configurable thresholds instead of the fixed 90%/95%.
 - Disk usage from a dedicated source: the `disks` section would need usage
   columns (or a filesystem-usage section) before a rule can read it.

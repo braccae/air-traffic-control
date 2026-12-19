@@ -375,6 +375,7 @@ export type DatacenterSettingPageId =
   | 'topology'
   | 'kubernetes'
   | 'hardware'
+  | 'alerts'
   | 'system/clock'
   | 'system/ups'
   | 'auth/oidc'
@@ -616,6 +617,14 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'memory',
         description: 'Read-only CPU, memory, GPU, disk and system identity aggregated from cached host sections',
         slug: 'hardware',
+      },
+      {
+        id: 'alerts',
+        category: 'system',
+        title: 'Alerts',
+        icon: 'notification_important',
+        description: 'Read-only active alerts evaluated from cached storage and UPS state',
+        slug: 'alerts',
       },
       {
         id: 'system/ups',
