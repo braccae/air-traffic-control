@@ -546,35 +546,97 @@ func TestNodeResolver_NoLocalhostFallback(t *testing.T) {
 	}
 }
 
-func TestResolveRunner_SelectsSshForNonLocal(t *testing.T) {
+// stubConnectionPlugin is a connection plugin that hands back a prebuilt
+// runner instead of dialing a real transport.
+type stubConnectionPlugin struct {
+	fakePlugin
+	runner plugin.Runner
+}
+
+func (p *stubConnectionPlugin) NewRunner(h plugin.HostFacts) (plugin.Runner, error) {
+	return p.runner, nil
+}
+
+const stubConnectionPluginID = "connection/resolve-runner-stub"
+
+// registerStubConnectionPlugin makes the stub available in the global registry
+// used by DefaultRunnerResolver. It tolerates repeat runs (-count=N) by
+// reusing an already-registered instance.
+func registerStubConnectionPlugin(t *testing.T) {
+	t.Helper()
+	if _, ok := plugin.Get(stubConnectionPluginID); ok {
+		return
+	}
+	err := plugin.Register(&stubConnectionPlugin{
+		fakePlugin: fakePlugin{
+			meta: plugin.Meta{
+				ID:   stubConnectionPluginID,
+				Kind: plugin.KindConnection,
+				Name: "resolve-runner-stub",
+			},
+		},
+		runner: &dummyRunner{},
+	})
+	if err != nil {
+		t.Fatalf("register stub connection plugin: %v", err)
+	}
+}
+
+// TestResolveRunner_SelectsLocalForLoopbackRoutes exercises the real resolver:
+// loopback routes must resolve to connection/local, whose NewRunner only
+// builds a local runner and never dials the network.
+func TestResolveRunner_SelectsLocalForLoopbackRoutes(t *testing.T) {
 	resolver := &plugin.DefaultRunnerResolver{}
-	type want struct {
-		route    string
-		conn     string
-		runnerOk bool
-	}
-	tests := []want{
-		{route: "10.0.0.5", conn: "connection/ssh", runnerOk: true},
-		{route: "node.ts.net", conn: "connection/tailscale", runnerOk: true},
-		{route: "localhost", conn: "connection/local", runnerOk: true},
-		{route: "127.0.0.1", conn: "connection/local", runnerOk: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.route, func(t *testing.T) {
-			facts := plugin.HostFacts{
-				NodeID:           "dev-pc",
-				HostRoute:        tt.route,
-				ActiveConnection: "",
-			}
-			runner, err := resolver.ResolveRunner(context.Background(), facts)
+	for _, route := range []string{"", "127.0.0.1", "localhost", "::1"} {
+		route := route
+		t.Run(route, func(t *testing.T) {
+			runner, err := resolver.ResolveRunner(context.Background(), plugin.HostFacts{
+				NodeID:    "dev-pc",
+				HostRoute: route,
+			})
 			if err != nil {
-				// Dialing remote endpoints is expected to fail in unit tests without live SSH/tailscale targets.
-				t.Logf("ResolveRunner(%q) network connect error (expected in unit test): %v", tt.route, err)
-				return
+				t.Fatalf("ResolveRunner(%q): %v", route, err)
 			}
 			if runner == nil {
-				t.Fatalf("ResolveRunner(%q) returned nil runner", tt.route)
+				t.Fatalf("ResolveRunner(%q) returned nil runner", route)
 			}
 		})
+	}
+}
+
+// TestResolveRunner_PrefersActiveConnection asserts the explicit connection
+// plugin wins over the route without starting tsnet for the tailnet route.
+func TestResolveRunner_PrefersActiveConnection(t *testing.T) {
+	registerStubConnectionPlugin(t)
+
+	resolver := &plugin.DefaultRunnerResolver{}
+	runner, err := resolver.ResolveRunner(context.Background(), plugin.HostFacts{
+		NodeID:           "dev-pc",
+		HostRoute:        "node.ts.net",
+		ActiveConnection: stubConnectionPluginID,
+	})
+	if err != nil {
+		t.Fatalf("ResolveRunner with explicit connection: %v", err)
+	}
+	if runner == nil {
+		t.Fatal("ResolveRunner with explicit connection returned nil runner")
+	}
+}
+
+// TestResolveRunner_FallsBackWhenPluginMissing covers the fallback branch: an
+// unregistered ActiveConnection falls back to the route's default plugin
+// (connection/local here, so no dial).
+func TestResolveRunner_FallsBackWhenPluginMissing(t *testing.T) {
+	resolver := &plugin.DefaultRunnerResolver{}
+	runner, err := resolver.ResolveRunner(context.Background(), plugin.HostFacts{
+		NodeID:           "dev-pc",
+		HostRoute:        "127.0.0.1",
+		ActiveConnection: "connection/not-registered",
+	})
+	if err != nil {
+		t.Fatalf("ResolveRunner fallback: %v", err)
+	}
+	if runner == nil {
+		t.Fatal("ResolveRunner fallback returned nil runner")
 	}
 }
