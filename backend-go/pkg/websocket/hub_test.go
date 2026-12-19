@@ -411,16 +411,10 @@ func TestHub_Metrics(t *testing.T) {
 	}
 	defer ws.Close()
 
-	// Wait for connection to register
-	time.Sleep(50 * time.Millisecond)
-
-	metrics = hub.GetMetrics()
-	if metrics["total_connections"].(int64) != 1 {
-		t.Errorf("expected total_connections=1 after connect, got %v", metrics["total_connections"])
-	}
-	if metrics["active_connections"].(int64) != 1 {
-		t.Errorf("expected active_connections=1 after connect, got %v", metrics["active_connections"])
-	}
+	// Wait for connection to register: ServeWS bumps the gauges after the
+	// upgrade handshake, so the dial returning does not mean they are visible.
+	waitForActiveConnections(t, hub, 1)
+	waitForMetric(t, hub, "total_connections", 1)
 
 	// Send terminal_init to spawn PTY
 	sessionID := "metrics-test-session"
@@ -436,27 +430,13 @@ func TestHub_Metrics(t *testing.T) {
 	}
 
 	// Wait for PTY to spawn
-	time.Sleep(100 * time.Millisecond)
-
-	metrics = hub.GetMetrics()
-	if metrics["total_pty_sessions"].(int64) != 1 {
-		t.Errorf("expected total_pty_sessions=1 after PTY spawn, got %v", metrics["total_pty_sessions"])
-	}
-	if metrics["active_pty_sessions"].(int64) != 1 {
-		t.Errorf("expected active_pty_sessions=1 after PTY spawn, got %v", metrics["active_pty_sessions"])
-	}
+	waitForActivePTYSessions(t, hub, 1)
+	waitForMetric(t, hub, "total_pty_sessions", 1)
 
 	// Close websocket
 	ws.Close()
-	time.Sleep(50 * time.Millisecond)
-
-	metrics = hub.GetMetrics()
-	if metrics["active_connections"].(int64) != 0 {
-		t.Errorf("expected active_connections=0 after disconnect, got %v", metrics["active_connections"])
-	}
-	if metrics["active_pty_sessions"].(int64) != 0 {
-		t.Errorf("expected active_pty_sessions=0 after disconnect, got %v", metrics["active_pty_sessions"])
-	}
+	waitForActiveConnections(t, hub, 0)
+	waitForActivePTYSessions(t, hub, 0)
 }
 
 // --- lifecycle regression tests ---
@@ -569,6 +549,26 @@ func waitForActiveConnections(t *testing.T, hub *websocket.Hub, want int64) {
 	}
 }
 
+// waitForActivePTYSessions waits (bounded) for the PTY gauge to reach want and
+// fails if it ever goes negative.
+func waitForActivePTYSessions(t *testing.T, hub *websocket.Hub, want int64) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		got := hub.GetMetrics()["active_pty_sessions"].(int64)
+		if got < 0 {
+			t.Fatalf("active_pty_sessions = %d, must never be negative", got)
+		}
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("active_pty_sessions = %d, want %d", got, want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func closeWithin(t *testing.T, hub *websocket.Hub) {
 	t.Helper()
 	done := make(chan struct{})
@@ -626,9 +626,7 @@ func TestHub_Close_ClosesPTYSession(t *testing.T) {
 	if !fake.isClosed() {
 		t.Fatal("Hub.Close did not close the PTY session")
 	}
-	if got := hub.GetMetrics()["active_pty_sessions"].(int64); got != 0 {
-		t.Errorf("active_pty_sessions = %d, want 0 after Close", got)
-	}
+	waitForActivePTYSessions(t, hub, 0)
 }
 
 func TestHub_Close_CancelsBlockedPTYSpawn(t *testing.T) {
@@ -692,9 +690,7 @@ func TestHub_Close_LateSpawnDoesNotLeakSession(t *testing.T) {
 	if !late.isClosed() {
 		t.Fatal("session created after Hub.Close was not closed")
 	}
-	if got := hub.GetMetrics()["active_pty_sessions"].(int64); got != 0 {
-		t.Errorf("active_pty_sessions = %d, want 0 (late session must not register)", got)
-	}
+	waitForActivePTYSessions(t, hub, 0)
 }
 
 func TestHub_FailedPTYSpawnReportsExit(t *testing.T) {
@@ -722,12 +718,8 @@ func TestHub_FailedPTYSpawnReportsExit(t *testing.T) {
 	if !gotExit {
 		t.Error("expected terminal_exit frame after failed PTY spawn")
 	}
-	if got := hub.GetMetrics()["active_pty_sessions"].(int64); got != 0 {
-		t.Errorf("active_pty_sessions = %d, want 0 after failed spawn", got)
-	}
-	if got := hub.GetMetrics()["failed_pty_spawns"].(int64); got != 1 {
-		t.Errorf("failed_pty_spawns = %d, want 1", got)
-	}
+	waitForActivePTYSessions(t, hub, 0)
+	waitForMetric(t, hub, "failed_pty_spawns", 1)
 }
 
 func TestHub_ServeWSAfterCloseRejected(t *testing.T) {
@@ -748,13 +740,8 @@ func TestHub_ServeWSAfterCloseRejected(t *testing.T) {
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Errorf("status after Close = %d, want %d", resp.StatusCode, http.StatusServiceUnavailable)
 	}
-	metrics := hub.GetMetrics()
-	if got := metrics["active_connections"].(int64); got != 0 {
-		t.Errorf("active_connections = %d, want 0", got)
-	}
-	if got := metrics["total_connections"].(int64); got != 0 {
-		t.Errorf("total_connections = %d, want 0 (rejected before upgrade)", got)
-	}
+	waitForActiveConnections(t, hub, 0)
+	waitForMetric(t, hub, "total_connections", 0)
 }
 
 func TestHub_Close_Idempotent(t *testing.T) {
