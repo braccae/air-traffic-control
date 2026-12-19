@@ -28,6 +28,7 @@ import { DatacenterClockPage } from './DatacenterClockPage.tsx';
 import { DatacenterAuthPage } from './DatacenterAuthPage.tsx';
 import { AssistantProviderSettings } from './AssistantProviderSettings.tsx';
 import { IpamView } from './IpamView.tsx';
+import { IngressView } from './IngressView.tsx';
 import { TopologyView } from './TopologyView.tsx';
 import { UpsView } from './UpsView.tsx';
 
@@ -2186,6 +2187,13 @@ export const DatacenterSettingsView: React.FC<DatacenterSettingsViewProps> = ({
     return (
       <SettingsPageFrame page={meta.id}>
         <IpamView />
+      </SettingsPageFrame>
+    );
+  }
+  if (meta.id === 'ingress') {
+    return (
+      <SettingsPageFrame page={meta.id}>
+        <IngressView />
       </SettingsPageFrame>
     );
   }

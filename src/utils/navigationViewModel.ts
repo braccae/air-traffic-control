@@ -371,6 +371,7 @@ export type DatacenterSettingPageId =
   | 'quick-commands'
   | 'connection/tailscale'
   | 'ipam'
+  | 'ingress'
   | 'topology'
   | 'system/clock'
   | 'system/ups'
@@ -565,6 +566,14 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'lan',
         description: 'Read-only address map with duplicate IP and MAC detection',
         slug: 'ipam',
+      },
+      {
+        id: 'ingress',
+        category: 'network',
+        title: 'Certificates & Ingress',
+        icon: 'security',
+        description: 'Read-only certificate expiry and reverse-proxy route inventory',
+        slug: 'ingress',
       },
       {
         id: 'topology',

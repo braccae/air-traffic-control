@@ -1,0 +1,464 @@
+// Package kubernetes is the compile-time `system/kubernetes` plugin: it
+// inventories Kubernetes/K3s cluster nodes, workloads and versions through the
+// portable kubectl client (K3s ships the same client as `k3s kubectl`).
+//
+// This increment is deliberately READ-ONLY: it only runs `kubectl version`,
+// `kubectl get` and `kubectl config current-context`. No action is declared, so
+// nothing in this package can mutate the cluster.
+package kubernetes
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+
+	"air-traffic-control/backend/pkg/plugin"
+	"air-traffic-control/backend/pkg/plugin/newapi"
+)
+
+const (
+	// PluginID is the canonical identifier of the Kubernetes/K3s inventory plugin.
+	PluginID = "system/kubernetes"
+
+	kubectlBinary = "kubectl"
+
+	// maxItems caps each inventory list so a huge cluster cannot blow up the payload.
+	maxItems = 500
+
+	// roleLabelPrefix is the well-known prefix for Kubernetes node role labels.
+	roleLabelPrefix = "node-role.kubernetes.io/"
+)
+
+// fixedCommand is one fixed argv. Commands are package constants and are only
+// ever rendered by joining the argv with single spaces; no host or cluster
+// input is interpolated into a shell string.
+type fixedCommand []string
+
+// String renders the argv for the shell runner.
+func (c fixedCommand) String() string { return strings.Join(c, " ") }
+
+var (
+	cmdLookPath       = fixedCommand{"command", "-v", kubectlBinary}
+	cmdVersion        = fixedCommand{kubectlBinary, "version", "-o", "json"}
+	cmdNodes          = fixedCommand{kubectlBinary, "get", "nodes", "-o", "json"}
+	cmdWorkloads      = fixedCommand{kubectlBinary, "get", "deployments,statefulsets,daemonsets", "--all-namespaces", "-o", "json"}
+	cmdCurrentContext = fixedCommand{kubectlBinary, "config", "current-context"}
+)
+
+var (
+	_ plugin.Plugin               = (*Plugin)(nil)
+	_ plugin.Reader               = (*Plugin)(nil)
+	_ newapi.DataCollectionPlugin = (*Plugin)(nil)
+)
+
+func init() {
+	_ = plugin.Register(New())
+}
+
+// Plugin implements read-only Kubernetes/K3s cluster inventory.
+type Plugin struct{}
+
+// New returns a new Kubernetes plugin.
+func New() *Plugin { return &Plugin{} }
+
+// Node is one cluster node parsed from `kubectl get nodes -o json`.
+type Node struct {
+	Name             string   `json:"name"`
+	Ready            bool     `json:"ready"`
+	Roles            []string `json:"roles,omitempty"` // from node-role.kubernetes.io/* labels, sorted
+	KubeletVersion   string   `json:"kubeletVersion,omitempty"`
+	OSImage          string   `json:"osImage,omitempty"`
+	ContainerRuntime string   `json:"containerRuntime,omitempty"`
+	InternalIP       string   `json:"internalIP,omitempty"`
+	Conditions       []string `json:"conditions,omitempty"` // abnormal conditions that are True (e.g. MemoryPressure), sorted
+}
+
+// Workload is one Deployment, StatefulSet or DaemonSet replica summary.
+type Workload struct {
+	Kind      string `json:"kind"` // Deployment, StatefulSet, DaemonSet
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+	Desired   int    `json:"desired"`
+	Ready     int    `json:"ready"`
+	Available int    `json:"available"`
+}
+
+// State is the JSON-serializable snapshot returned by Read.
+type State struct {
+	ServerVersion string     `json:"serverVersion,omitempty"`
+	Context       string     `json:"context,omitempty"` // kubectl config current-context, empty if unavailable
+	Nodes         []Node     `json:"nodes"`
+	Workloads     []Workload `json:"workloads"`
+	Warnings      []string   `json:"warnings,omitempty"`
+}
+
+// Meta returns metadata for the Kubernetes/K3s inventory plugin.
+func (p *Plugin) Meta() plugin.Meta {
+	return plugin.Meta{
+		ID:          PluginID,
+		Kind:        plugin.KindSystem,
+		Name:        "kubernetes",
+		Label:       "Kubernetes",
+		Icon:        "hub",
+		Description: "Kubernetes/K3s cluster nodes, workloads and versions",
+		Order:       40,
+	}
+}
+
+// Compatible reports whether the host OS can run kubectl. Availability of the
+// binary and a reachable cluster is decided by Probe.
+func (p *Plugin) Compatible(h plugin.HostFacts) bool {
+	return h.OSFamily != "windows"
+}
+
+// Requirements declares no host package or Galaxy collection: kubectl
+// installation varies by distribution (and K3s ships it as `k3s kubectl`), so
+// it is documented in docs/kubernetes.md instead of guessed per package manager.
+func (p *Plugin) Requirements() plugin.Requirements {
+	return plugin.Requirements{HostPackages: map[string][]string{}}
+}
+
+// CollectionSchedule returns the standard system-kind polling cadence.
+func (p *Plugin) CollectionSchedule() newapi.CollectionSchedule {
+	return newapi.DefaultScheduleForKind(plugin.KindSystem)
+}
+
+// CollectionSchema documents the v2 payload emitted by Read.
+func (p *Plugin) CollectionSchema() newapi.CollectionSchema {
+	return newapi.CollectionSchema{
+		Version:     "v2",
+		RootKey:     "kubernetes",
+		Description: "Cluster nodes, workload replica health, server version and current context",
+	}
+}
+
+// Probe checks for kubectl and then asks the cluster for its version. The
+// caller bounds the context; this probe adds no timeout of its own and never
+// returns an error.
+func (p *Plugin) Probe(ctx context.Context, r plugin.Runner, h plugin.HostFacts) (plugin.Detection, error) {
+	if r == nil {
+		return plugin.Detection{Detected: false, Status: "OFFLINE", Error: "runner is nil"}, nil
+	}
+
+	out, err := r.RunCommand(ctx, cmdLookPath.String())
+	if err != nil || strings.TrimSpace(out) == "" {
+		return plugin.Detection{
+			Detected: false,
+			Status:   "UNAVAILABLE",
+			Error:    "kubectl not found on host",
+		}, nil
+	}
+
+	if _, err := r.RunCommand(ctx, cmdVersion.String()); err != nil {
+		return plugin.Detection{
+			Detected: false,
+			Status:   "UNAVAILABLE",
+			Error:    fmt.Sprintf("kubectl present but cluster unreachable: %v", err),
+		}, nil
+	}
+
+	return plugin.Detection{Detected: true, Status: "ONLINE", Details: strings.TrimSpace(out)}, nil
+}
+
+// Read collects one read-only cluster snapshot. Each kubectl section is parsed
+// independently; a section that fails is reported in Warnings with its real
+// error text and the other sections are kept. If no section yields data, Read
+// returns an error instead of an empty "healthy" payload.
+func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) (any, error) {
+	if r == nil {
+		return nil, fmt.Errorf("runner is nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	state := State{}
+	var firstFailure string
+	warn := func(section string, err error) {
+		msg := fmt.Sprintf("%s: %v", section, err)
+		state.Warnings = append(state.Warnings, msg)
+		if firstFailure == "" {
+			firstFailure = msg
+		}
+	}
+
+	out, err := r.RunCommand(ctx, cmdVersion.String())
+	if err != nil {
+		warn("version", err)
+	} else if version, parseErr := parseServerVersion(out); parseErr != nil {
+		warn("version", parseErr)
+	} else {
+		state.ServerVersion = version
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	out, err = r.RunCommand(ctx, cmdNodes.String())
+	if err != nil {
+		warn("nodes", err)
+	} else if nodes, parseErr := parseNodes(out); parseErr != nil {
+		warn("nodes", parseErr)
+	} else {
+		if len(nodes) > maxItems {
+			state.Warnings = append(state.Warnings, fmt.Sprintf("nodes: truncated to %d of %d", maxItems, len(nodes)))
+			nodes = nodes[:maxItems]
+		}
+		state.Nodes = nodes
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	out, err = r.RunCommand(ctx, cmdWorkloads.String())
+	if err != nil {
+		warn("workloads", err)
+	} else if workloads, parseErr := parseWorkloads(out); parseErr != nil {
+		warn("workloads", parseErr)
+	} else {
+		if len(workloads) > maxItems {
+			state.Warnings = append(state.Warnings, fmt.Sprintf("workloads: truncated to %d of %d", maxItems, len(workloads)))
+			workloads = workloads[:maxItems]
+		}
+		state.Workloads = workloads
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	state.Context = currentContext(ctx, r)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if state.ServerVersion == "" && state.Nodes == nil && state.Workloads == nil {
+		if firstFailure == "" {
+			firstFailure = "kubectl returned no usable output"
+		}
+		return nil, fmt.Errorf("no Kubernetes data readable: %s", firstFailure)
+	}
+	return state, nil
+}
+
+// currentContext returns the active kubeconfig context, or "" when kubectl
+// cannot determine one. It is optional metadata, so a failure is not a warning.
+func currentContext(ctx context.Context, r plugin.Runner) string {
+	out, err := r.RunCommand(ctx, cmdCurrentContext.String())
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
+// versionOutput is the subset of `kubectl version -o json` we consume.
+type versionOutput struct {
+	ServerVersion struct {
+		GitVersion string `json:"gitVersion"`
+		Major      string `json:"major"`
+		Minor      string `json:"minor"`
+	} `json:"serverVersion"`
+}
+
+// parseServerVersion extracts the server version, preferring gitVersion and
+// falling back to major.minor.
+func parseServerVersion(out string) (string, error) {
+	var v versionOutput
+	if err := json.Unmarshal([]byte(out), &v); err != nil {
+		return "", fmt.Errorf("malformed version JSON: %w", err)
+	}
+	if git := strings.TrimSpace(v.ServerVersion.GitVersion); git != "" {
+		return git, nil
+	}
+	major := strings.TrimSpace(v.ServerVersion.Major)
+	minor := strings.TrimSpace(v.ServerVersion.Minor)
+	if major != "" && minor != "" {
+		return major + "." + minor, nil
+	}
+	return "", fmt.Errorf("server version missing from kubectl output")
+}
+
+// condition is one node condition entry.
+type condition struct {
+	Type   string `json:"type"`
+	Status string `json:"status"`
+}
+
+// address is one node address entry.
+type address struct {
+	Type    string `json:"type"`
+	Address string `json:"address"`
+}
+
+// nodeItem is the subset of a Node object we consume.
+type nodeItem struct {
+	Metadata struct {
+		Name   string            `json:"name"`
+		Labels map[string]string `json:"labels"`
+	} `json:"metadata"`
+	Status struct {
+		Addresses  []address   `json:"addresses"`
+		Conditions []condition `json:"conditions"`
+		NodeInfo   struct {
+			KubeletVersion          string `json:"kubeletVersion"`
+			OSImage                 string `json:"osImage"`
+			ContainerRuntimeVersion string `json:"containerRuntimeVersion"`
+		} `json:"nodeInfo"`
+	} `json:"status"`
+}
+
+// parseNodes parses `kubectl get nodes -o json` and returns nodes sorted by
+// name. Missing fields are tolerated; malformed JSON is an error.
+func parseNodes(out string) ([]Node, error) {
+	var list struct {
+		Items []nodeItem `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(out), &list); err != nil {
+		return nil, fmt.Errorf("malformed nodes JSON: %w", err)
+	}
+	nodes := make([]Node, 0, len(list.Items))
+	for _, item := range list.Items {
+		name := strings.TrimSpace(item.Metadata.Name)
+		if name == "" {
+			continue
+		}
+		ready, abnormal := nodeHealth(item.Status.Conditions)
+		nodes = append(nodes, Node{
+			Name:             name,
+			Ready:            ready,
+			Roles:            nodeRoles(item.Metadata.Labels),
+			KubeletVersion:   strings.TrimSpace(item.Status.NodeInfo.KubeletVersion),
+			OSImage:          strings.TrimSpace(item.Status.NodeInfo.OSImage),
+			ContainerRuntime: strings.TrimSpace(item.Status.NodeInfo.ContainerRuntimeVersion),
+			InternalIP:       internalIP(item.Status.Addresses),
+			Conditions:       abnormal,
+		})
+	}
+	sort.Slice(nodes, func(i, j int) bool { return nodes[i].Name < nodes[j].Name })
+	return nodes, nil
+}
+
+// nodeRoles extracts sorted role names from node-role.kubernetes.io/* labels.
+func nodeRoles(labels map[string]string) []string {
+	roles := make([]string, 0, len(labels))
+	for key := range labels {
+		role, ok := strings.CutPrefix(key, roleLabelPrefix)
+		if !ok || role == "" {
+			continue
+		}
+		roles = append(roles, role)
+	}
+	sort.Strings(roles)
+	return roles
+}
+
+// nodeHealth reports whether the Ready condition is True and lists the other
+// conditions that are True (pressure or other abnormal states), sorted.
+func nodeHealth(conditions []condition) (bool, []string) {
+	ready := false
+	abnormal := make([]string, 0, len(conditions))
+	seen := make(map[string]bool, len(conditions))
+	for _, c := range conditions {
+		typ := strings.TrimSpace(c.Type)
+		if typ == "" {
+			continue
+		}
+		isTrue := strings.EqualFold(strings.TrimSpace(c.Status), "true")
+		if typ == "Ready" {
+			if isTrue {
+				ready = true
+			}
+			continue
+		}
+		if isTrue && !seen[typ] {
+			seen[typ] = true
+			abnormal = append(abnormal, typ)
+		}
+	}
+	sort.Strings(abnormal)
+	return ready, abnormal
+}
+
+// internalIP returns the first InternalIP address, or "".
+func internalIP(addresses []address) string {
+	for _, a := range addresses {
+		if a.Type == "InternalIP" {
+			if ip := strings.TrimSpace(a.Address); ip != "" {
+				return ip
+			}
+		}
+	}
+	return ""
+}
+
+// workloadItem is the subset of a Deployment/StatefulSet/DaemonSet we consume.
+type workloadItem struct {
+	Kind     string `json:"kind"`
+	Metadata struct {
+		Name      string `json:"name"`
+		Namespace string `json:"namespace"`
+	} `json:"metadata"`
+	Spec struct {
+		Replicas *int `json:"replicas"`
+	} `json:"spec"`
+	Status struct {
+		ReadyReplicas          *int `json:"readyReplicas"`
+		AvailableReplicas      *int `json:"availableReplicas"`
+		DesiredNumberScheduled *int `json:"desiredNumberScheduled"`
+		NumberReady            *int `json:"numberReady"`
+		NumberAvailable        *int `json:"numberAvailable"`
+	} `json:"status"`
+}
+
+// parseWorkloads parses the combined deployments/statefulsets/daemonsets list
+// and returns workloads sorted by (kind, namespace, name).
+func parseWorkloads(out string) ([]Workload, error) {
+	var list struct {
+		Items []workloadItem `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(out), &list); err != nil {
+		return nil, fmt.Errorf("malformed workloads JSON: %w", err)
+	}
+	workloads := make([]Workload, 0, len(list.Items))
+	for _, item := range list.Items {
+		w := Workload{
+			Kind:      strings.TrimSpace(item.Kind),
+			Namespace: strings.TrimSpace(item.Metadata.Namespace),
+			Name:      strings.TrimSpace(item.Metadata.Name),
+		}
+		if w.Name == "" {
+			continue
+		}
+		if w.Kind == "DaemonSet" {
+			w.Desired = intOr(item.Status.DesiredNumberScheduled, 0)
+			w.Ready = intOr(item.Status.NumberReady, 0)
+			w.Available = intOr(item.Status.NumberAvailable, 0)
+		} else {
+			// Deployments and StatefulSets default to one replica when unset.
+			w.Desired = intOr(item.Spec.Replicas, 1)
+			w.Ready = intOr(item.Status.ReadyReplicas, 0)
+			w.Available = intOr(item.Status.AvailableReplicas, 0)
+		}
+		workloads = append(workloads, w)
+	}
+	sort.Slice(workloads, func(i, j int) bool {
+		a, b := workloads[i], workloads[j]
+		if a.Kind != b.Kind {
+			return a.Kind < b.Kind
+		}
+		if a.Namespace != b.Namespace {
+			return a.Namespace < b.Namespace
+		}
+		return a.Name < b.Name
+	})
+	return workloads, nil
+}
+
+// intOr dereferences v, returning fallback when it is nil.
+func intOr(v *int, fallback int) int {
+	if v == nil {
+		return fallback
+	}
+	return *v
+}

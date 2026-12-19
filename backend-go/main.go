@@ -31,6 +31,7 @@ import (
 	"air-traffic-control/backend/pkg/glances"
 	"air-traffic-control/backend/pkg/hostcache"
 	"air-traffic-control/backend/pkg/httplimit"
+	"air-traffic-control/backend/pkg/ingressapi"
 	"air-traffic-control/backend/pkg/ipamapi"
 	"air-traffic-control/backend/pkg/nodeapi"
 	"air-traffic-control/backend/pkg/plugin"
@@ -575,6 +576,10 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 		} else {
 			tAPI.Register(mux)
 		}
+
+		// Mount the read-only certificate & ingress overview. Like IPAM it
+		// aggregates cached host-cache sections and never probes a host.
+		ingressapi.NewAPI(ingressapi.Options{Cache: store}).Register(mux)
 
 		// Mount the read-only UPS & power overview. It reads only the cached
 		// "ups" sections written by the system/ups plugin: no host is probed,

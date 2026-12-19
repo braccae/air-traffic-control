@@ -27,6 +27,8 @@ import (
 	_ "air-traffic-control/backend/plugins/system/auth"
 	_ "air-traffic-control/backend/plugins/system/bmc"
 	_ "air-traffic-control/backend/plugins/system/clock"
+	_ "air-traffic-control/backend/plugins/system/hardware"
+	_ "air-traffic-control/backend/plugins/system/kubernetes"
 	_ "air-traffic-control/backend/plugins/system/service"
 	_ "air-traffic-control/backend/plugins/system/ups"
 
@@ -70,6 +72,7 @@ import (
 	_ "air-traffic-control/backend/plugins/firewall/nftables"
 	_ "air-traffic-control/backend/plugins/firewall/ufw"
 	_ "air-traffic-control/backend/plugins/network/dhcpdns"
+	_ "air-traffic-control/backend/plugins/network/ingress"
 	_ "air-traffic-control/backend/plugins/network/interfaces"
 	_ "air-traffic-control/backend/plugins/network/snmp"
 	_ "air-traffic-control/backend/plugins/network/tailscale"

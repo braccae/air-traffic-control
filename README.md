@@ -120,3 +120,4 @@ npm run build
 - [docs/os-updates.md](docs/os-updates.md): Read-only cross-host OS update plan with drain, update, reboot and verify steps.
 - [docs/bmc.md](docs/bmc.md): Read-only BMC/IPMI inventory (`system/bmc`): chassis power, controller firmware, sensors and FRU.
 - [docs/ups.md](docs/ups.md): Read-only NUT UPS status (battery, runtime, load) with no shutdown path.
+- [docs/kubernetes.md](docs/kubernetes.md): Read-only Kubernetes/K3s inventory (`system/kubernetes`): nodes, workloads, versions and kubeconfig expectations.

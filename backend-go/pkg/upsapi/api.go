@@ -376,14 +376,6 @@ func (d devicePayload) build() (Device, []string) {
 	return device, warnings
 }
 
-// Label names a device in warnings, falling back to a placeholder.
-func (d Device) Label() string {
-	if d.Name != "" {
-		return d.Name
-	}
-	return "unnamed device"
-}
-
 // statusWords accepts a JSON array of strings or one whitespace/comma
 // separated string ("OL CHRG").
 type statusWords []string
