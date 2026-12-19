@@ -355,7 +355,7 @@ export function getDatacenterNavSections(playbooksCount = 4, tasksCount = 0): Da
  *   #/datacenter/settings/automation/ansible-forks -> single setting page
  * ------------------------------------------------------------------ */
 
-export type DatacenterSettingCategoryId = 'playbooks' | 'automation' | 'variables' | 'storage' | 'terminal' | 'connection' | 'system' | 'security' | 'assistant';
+export type DatacenterSettingCategoryId = 'playbooks' | 'automation' | 'variables' | 'storage' | 'terminal' | 'connection' | 'network' | 'system' | 'security' | 'assistant';
 
 export type DatacenterSettingPageId =
   | 'playbook-editor'
@@ -370,6 +370,7 @@ export type DatacenterSettingPageId =
   | 'ansible-schedules'
   | 'quick-commands'
   | 'connection/tailscale'
+  | 'ipam'
   | 'system/clock'
   | 'auth/oidc'
   | 'assistant-provider'
@@ -546,6 +547,22 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'hub',
         description: "Auth key for ATC's own Tailscale node and the local host-socket fallback toggle",
         slug: 'tailscale',
+      },
+    ],
+  },
+  {
+    id: 'network',
+    title: 'Network & Addressing',
+    icon: 'lan',
+    description: 'Address inventory across hosts, Tailscale, interfaces and workloads',
+    pages: [
+      {
+        id: 'ipam',
+        category: 'network',
+        title: 'IP Address Map',
+        icon: 'lan',
+        description: 'Read-only address map with duplicate IP and MAC detection',
+        slug: 'ipam',
       },
     ],
   },
