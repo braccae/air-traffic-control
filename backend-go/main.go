@@ -44,6 +44,7 @@ import (
 	"air-traffic-control/backend/pkg/plugin/newapi"
 	"air-traffic-control/backend/pkg/plugin/settingsframework"
 	"air-traffic-control/backend/pkg/podman"
+	"air-traffic-control/backend/pkg/proxmoxapi"
 	"air-traffic-control/backend/pkg/rcloneapi"
 	"air-traffic-control/backend/pkg/readonlyapi"
 	"air-traffic-control/backend/pkg/restic"
@@ -612,6 +613,16 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 			log.Printf("ups API disabled: %v", err)
 		} else {
 			uAPI.Register(mux)
+		}
+
+		// Mount the read-only cross-host Proxmox VE cluster overview. It
+		// aggregates only the cached "proxmox" sections written by the
+		// vm/proxmox plugin: no PVE endpoint is contacted, no command runs and
+		// nothing is mutated.
+		if pxAPI, err := proxmoxapi.NewAPI(proxmoxapi.Options{Store: store}); err != nil {
+			log.Printf("proxmox API disabled: %v", err)
+		} else {
+			pxAPI.Register(mux)
 		}
 
 		// Mount the read-only alert evaluation engine. It evaluates only the
