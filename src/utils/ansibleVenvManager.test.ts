@@ -11,6 +11,11 @@ import {
   getAnsibleExecutionEnv,
 } from './ansibleVenvManager.ts';
 
+function writeExecutable(filePath: string, contents: string): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, contents, { mode: 0o755 });
+}
+
 describe('ansibleVenvManager', () => {
   let tempDir: string;
   const originalEnv = { ...process.env };
@@ -85,10 +90,142 @@ describe('ansibleVenvManager', () => {
       );
     });
 
-    it('downloads standalone uv to customDataDir/bin/uv when missing and download enabled', async () => {
-      process.env.PATH = path.join(tempDir, 'empty-bin');
+    it('returns a uv found in the standard HOME fallback paths when which fails', async () => {
+      const fakeHome = path.join(tempDir, 'fake-home');
+      const fallbackUv = path.join(fakeHome, '.local', 'bin', 'uv');
+      writeExecutable(fallbackUv, '#!/bin/sh\n');
+      const emptyBin = path.join(tempDir, 'empty-bin');
+      fs.mkdirSync(emptyBin, { recursive: true });
+
+      process.env.HOME = fakeHome;
+      // Include an empty PATH segment to exercise the `dir.trim()` guard.
+      process.env.PATH = `${emptyBin}::${path.join(tempDir, 'another-empty-bin')}`;
+
+      const uv = await findOrBootstrapUv({ customDataDir: tempDir, downloadIfMissing: false });
+      assert.equal(uv, fallbackUv);
+    });
+
+    it('returns the uv reported by which when it exists', async () => {
+      const fakeBin = path.join(tempDir, 'fake-bin');
+      const fakeUv = path.join(fakeBin, 'uv');
+      writeExecutable(fakeUv, '#!/bin/sh\n');
+
       process.env.HOME = path.join(tempDir, 'fake-home');
-      fs.mkdirSync(process.env.PATH, { recursive: true });
+      process.env.PATH = `${fakeBin}${path.delimiter}${originalEnv.PATH ?? ''}`;
+
+      const uv = await findOrBootstrapUv({ customDataDir: tempDir, downloadIfMissing: false });
+      assert.equal(uv, fakeUv);
+    });
+
+    it('continues past which when it prints nothing', async () => {
+      const fakeBin = path.join(tempDir, 'fake-bin');
+      writeExecutable(path.join(fakeBin, 'which'), '#!/bin/sh\nexit 0\n');
+      const fakeHome = path.join(tempDir, 'fake-home');
+      const fallbackUv = path.join(fakeHome, '.cargo', 'bin', 'uv');
+      writeExecutable(fallbackUv, '#!/bin/sh\n');
+
+      process.env.HOME = fakeHome;
+      process.env.PATH = fakeBin;
+
+      const uv = await findOrBootstrapUv({ customDataDir: tempDir, downloadIfMissing: false });
+      assert.equal(uv, fallbackUv);
+    });
+
+    it('continues past which when the reported path does not exist', async () => {
+      const fakeBin = path.join(tempDir, 'fake-bin');
+      const missingUv = path.join(tempDir, 'missing', 'uv');
+      writeExecutable(path.join(fakeBin, 'which'), `#!/bin/sh\necho "${missingUv}"\n`);
+      const fakeHome = path.join(tempDir, 'fake-home');
+      const fallbackUv = path.join(fakeHome, '.local', 'bin', 'uv');
+      writeExecutable(fallbackUv, '#!/bin/sh\n');
+
+      process.env.HOME = fakeHome;
+      process.env.PATH = fakeBin;
+
+      const uv = await findOrBootstrapUv({ customDataDir: tempDir, downloadIfMissing: false });
+      assert.equal(uv, fallbackUv);
+    });
+
+    it('throws when PATH is empty and no uv candidate exists', async () => {
+      process.env.HOME = path.join(tempDir, 'fake-home');
+      process.env.PATH = '';
+
+      await assert.rejects(
+        () => findOrBootstrapUv({ customDataDir: tempDir, downloadIfMissing: false }),
+        /uv binary not found/i
+      );
+    });
+
+    it('wraps installer failures in an informative error', async () => {
+      const fakeBin = path.join(tempDir, 'fake-bin');
+      writeExecutable(path.join(fakeBin, 'curl'), '#!/bin/sh\necho "#!/bin/sh"\n');
+      writeExecutable(path.join(fakeBin, 'sh'), '#!/bin/sh\nexit 1\n');
+
+      process.env.HOME = path.join(tempDir, 'fake-home');
+      process.env.PATH = fakeBin;
+
+      await assert.rejects(
+        () => findOrBootstrapUv({ customDataDir: tempDir, downloadIfMissing: true }),
+        /Failed to bootstrap uv standalone binary/
+      );
+    });
+
+    it('throws when the installer succeeds but the uv binary is missing', async () => {
+      const fakeBin = path.join(tempDir, 'fake-bin');
+      writeExecutable(path.join(fakeBin, 'curl'), '#!/bin/sh\necho "#!/bin/sh"\n');
+      writeExecutable(path.join(fakeBin, 'sh'), '#!/bin/sh\nexit 0\n');
+
+      process.env.HOME = path.join(tempDir, 'fake-home');
+      process.env.PATH = fakeBin;
+
+      await assert.rejects(
+        () => findOrBootstrapUv({ customDataDir: tempDir, downloadIfMissing: true }),
+        /uv installation completed but binary not found/
+      );
+    });
+
+    it('returns the downloaded uv even when chmod fails', async (t) => {
+      const fakeBin = path.join(tempDir, 'fake-bin');
+      writeExecutable(
+        path.join(fakeBin, 'curl'),
+        `#!/bin/sh
+cat <<'INSTALL'
+mkdir -p "$UV_INSTALL_DIR"
+printf '#!/bin/sh\\necho uv\\n' > "$UV_INSTALL_DIR/uv"
+INSTALL
+`
+      );
+
+      process.env.HOME = path.join(tempDir, 'fake-home');
+      process.env.PATH = fakeBin;
+
+      t.mock.method(fs, 'chmodSync', () => {
+        throw new Error('EACCES: permission denied');
+      });
+
+      const downloadedUv = await findOrBootstrapUv({
+        customDataDir: tempDir,
+        downloadIfMissing: true,
+      });
+
+      assert.equal(downloadedUv, path.join(tempDir, 'bin', 'uv'));
+      assert.equal(fs.existsSync(downloadedUv), true);
+    });
+
+    it('downloads standalone uv to customDataDir/bin/uv when missing and download enabled', async () => {
+      const fakeBin = path.join(tempDir, 'fake-bin');
+      writeExecutable(
+        path.join(fakeBin, 'curl'),
+        `#!/bin/sh
+cat <<'INSTALL'
+mkdir -p "$UV_INSTALL_DIR"
+printf '#!/bin/sh\\necho uv\\n' > "$UV_INSTALL_DIR/uv"
+INSTALL
+`
+      );
+
+      process.env.HOME = path.join(tempDir, 'fake-home');
+      process.env.PATH = fakeBin;
 
       const downloadedUv = await findOrBootstrapUv({
         customDataDir: tempDir,
@@ -180,6 +317,103 @@ fi
 
       assert.equal(info.venvPath, fakeVenvDir);
       assert.equal(info.ansibleBinary, path.join(binDir, 'ansible'));
+    });
+
+    it('falls back to ANSIBLE_VENV_PATH when no venv path is passed', async () => {
+      const existingVenv = path.join(tempDir, 'env-venv');
+      const binDir = path.join(existingVenv, 'bin');
+      fs.mkdirSync(binDir, { recursive: true });
+      fs.writeFileSync(path.join(binDir, 'ansible'), '#!/bin/sh\n', { mode: 0o755 });
+      process.env.ANSIBLE_VENV_PATH = existingVenv;
+
+      const info = await ensureAnsibleVenv({ uvPath: '/non/existent/uv' });
+
+      assert.equal(info.venvPath, existingVenv);
+      assert.equal(info.binDir, binDir);
+    });
+
+    it('rejects when uv venv fails and passes the venv path through', async () => {
+      const fakeVenvDir = path.join(tempDir, 'broken-venv');
+      const logFile = path.join(tempDir, 'uv-venv.log');
+      const fakeUv = path.join(tempDir, 'uv-fail-venv');
+      writeExecutable(
+        fakeUv,
+        `#!/bin/sh
+echo "$@" >> "${logFile}"
+if [ "$1" = "venv" ]; then
+  exit 1
+fi
+exit 0
+`
+      );
+
+      await assert.rejects(
+        () => ensureAnsibleVenv({ uvPath: fakeUv, venvPath: fakeVenvDir }),
+        /Command failed/
+      );
+
+      const log = fs.readFileSync(logFile, 'utf-8');
+      assert.match(log, /^venv /m);
+      assert.ok(log.includes(fakeVenvDir), 'uv venv must receive the requested venv path');
+    });
+
+    it('rejects when uv pip install fails and passes the python binary and packages through', async () => {
+      const fakeVenvDir = path.join(tempDir, 'pip-fail-venv');
+      const binDir = path.join(fakeVenvDir, 'bin');
+      const logFile = path.join(tempDir, 'uv-pip.log');
+      const fakeUv = path.join(tempDir, 'uv-fail-pip');
+      writeExecutable(
+        fakeUv,
+        `#!/bin/sh
+echo "$@" >> "${logFile}"
+if [ "$1" = "venv" ]; then
+  mkdir -p "$2/bin"
+  touch "$2/bin/python"
+  exit 0
+fi
+if [ "$1" = "pip" ]; then
+  exit 1
+fi
+exit 0
+`
+      );
+
+      await assert.rejects(
+        () => ensureAnsibleVenv({ uvPath: fakeUv, venvPath: fakeVenvDir }),
+        /Command failed/
+      );
+
+      const log = fs.readFileSync(logFile, 'utf-8');
+      assert.match(log, /^pip install --python /m);
+      assert.ok(log.includes(path.join(binDir, 'python')), 'uv pip must target the venv python');
+      for (const pkg of REQUIRED_VENV_PACKAGES) {
+        assert.ok(log.includes(pkg), `uv pip must install ${pkg}`);
+      }
+    });
+
+    it('resolves uv via findOrBootstrapUv when no uv path is passed', async () => {
+      const originalCwd = process.cwd();
+      const fakeUv = path.join(tempDir, 'data', 'bin', 'uv');
+      writeExecutable(
+        fakeUv,
+        `#!/bin/sh
+if [ "$1" = "venv" ]; then
+  mkdir -p "$2/bin"
+  touch "$2/bin/python"
+fi
+exit 0
+`
+      );
+      const freshVenv = path.join(tempDir, 'fresh-venv');
+
+      process.chdir(tempDir);
+      try {
+        const info = await ensureAnsibleVenv({ venvPath: freshVenv });
+        assert.equal(info.venvPath, freshVenv);
+        assert.equal(info.binDir, path.join(freshVenv, 'bin'));
+      } finally {
+        process.chdir(originalCwd);
+      }
     });
   });
 });
