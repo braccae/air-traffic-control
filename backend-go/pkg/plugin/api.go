@@ -1085,6 +1085,11 @@ func (a *API) handlePluginRead(w http.ResponseWriter, r *http.Request, nodeID st
 	_ = json.NewEncoder(w).Encode(data)
 }
 
+// maxJSONBodyBytes caps JSON request bodies read by this package's handlers so
+// an oversized or malicious request cannot exhaust daemon memory. Action
+// option maps are small; 1 MiB is far above any legitimate payload.
+const maxJSONBodyBytes = 1 << 20
+
 // ActionRequestBody holds the options map sent in POST action compile request
 type ActionRequestBody struct {
 	Options map[string]any `json:"options"`
@@ -1122,7 +1127,15 @@ func (a *API) handlePluginAction(w http.ResponseWriter, r *http.Request, nodeID 
 
 	var reqBody ActionRequestBody
 	if r.Body != nil {
-		rawBytes, _ := io.ReadAll(r.Body)
+		r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+		rawBytes, err := io.ReadAll(r.Body)
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+		}
 		if len(rawBytes) > 0 {
 			_ = json.Unmarshal(rawBytes, &reqBody)
 			if len(reqBody.Options) == 0 {

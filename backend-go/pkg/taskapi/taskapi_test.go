@@ -296,4 +296,26 @@ func TestHTTPHandlers(t *testing.T) {
 	if recBad.Code != http.StatusBadRequest {
 		t.Errorf("expected 400 for missing required param, got %d", recBad.Code)
 	}
+
+	// 5. POST /api/task-types/execute with an oversized body -> 413
+	oversizedPayload, _ := json.Marshal(map[string]any{
+		"type":   "ansible_playbook",
+		"nodeId": "node-web-1",
+		"options": map[string]any{
+			"playbook": string(bytes.Repeat([]byte("x"), (1<<20)+1)),
+		},
+	})
+	reqOversized := httptest.NewRequest(http.MethodPost, "/api/task-types/execute", bytes.NewReader(oversizedPayload))
+	recOversized := httptest.NewRecorder()
+	mux.ServeHTTP(recOversized, reqOversized)
+	if recOversized.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized body, got %d: %s", recOversized.Code, recOversized.Body.String())
+	}
+	var oversizedResult map[string]any
+	if err := json.Unmarshal(recOversized.Body.Bytes(), &oversizedResult); err != nil {
+		t.Fatalf("decode 413 body: %v", err)
+	}
+	if oversizedResult["success"] != false {
+		t.Errorf("success = %v, want false", oversizedResult["success"])
+	}
 }

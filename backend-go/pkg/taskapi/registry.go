@@ -3,6 +3,7 @@ package taskapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -376,6 +377,11 @@ func (a *API) HandleTaskTypeSubroutes(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, spec)
 }
 
+// maxJSONBodyBytes caps JSON request bodies read by this package's handlers so
+// an oversized or malicious request cannot exhaust daemon memory. Task
+// parameters are small; 1 MiB is far above any legitimate payload.
+const maxJSONBodyBytes = 1 << 20
+
 func (a *API) handleExecute(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{
@@ -385,7 +391,18 @@ func (a *API) handleExecute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+				"success": false,
+				"error":   "request body too large",
+			})
+			return
+		}
+	}
 	if err != nil || len(raw) == 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]any{
 			"success": false,

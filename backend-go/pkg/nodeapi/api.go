@@ -169,6 +169,12 @@ type boundProbeHostResponse struct {
 	RawOutput string         `json:"rawOutput"`
 }
 
+// maxJSONBodyBytes caps JSON request bodies read by this package's handlers so
+// an oversized or malicious request cannot exhaust daemon memory. Node CRUD and
+// probe payloads are small (a few KiB at most); 1 MiB leaves ample headroom for
+// large specs blobs while bounding worst-case allocation.
+const maxJSONBodyBytes = 1 << 20
+
 var reUpPrefix = regexp.MustCompile(`(?i)^up\s+`)
 
 // ---------------------------------------------------------------------------
@@ -377,8 +383,14 @@ func (a *API) HandleCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	bodyBytes, err := io.ReadAll(r.Body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"success": false, "error": "request body too large"})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "failed to read body"})
 		return
 	}
@@ -661,8 +673,14 @@ func (a *API) handleUpdate(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	bodyBytes, err := io.ReadAll(r.Body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "request body too large"})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "failed to read body"})
 		return
 	}
@@ -871,7 +889,15 @@ func (a *API) handleProbeHostUnbound(w http.ResponseWriter, r *http.Request) {
 	req.SSHUser = "core"
 	req.AuthMethod = "ssh-ed25519 (ssh-agent)"
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	bodyBytes, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"success": false, "error": "request body too large"})
+			return
+		}
+	}
 	if err == nil && len(bodyBytes) > 0 {
 		_ = json.Unmarshal(bodyBytes, &req)
 	}
