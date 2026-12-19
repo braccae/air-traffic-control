@@ -122,18 +122,121 @@ otherwise mutate the cluster.
 
 ---
 
-## 5. Planned follow-ups
+## 5. Aggregation API (`GET /api/kubernetes`)
 
-- API aggregation (`GET /api/kubernetes`) and a frontend view under
-  Datacenter Settings.
+`backend-go/pkg/kubernetesapi` exposes a read-only cross-host overview of the
+cached payloads from section 1, so cluster health can be inspected once for the
+whole inventory instead of host by host.
+
+| Piece | Location |
+| --- | --- |
+| API | `backend-go/pkg/kubernetesapi/api.go` |
+| Tests | `backend-go/pkg/kubernetesapi/api_test.go` |
+| Route | `GET /api/kubernetes` (registered in `backend-go/main.go`) |
+
+It reads **only** existing state through `hostcache`: the `hosts` table
+(`GetAllHosts`) and `host_section_cache` rows with `section = kubernetes`
+(`GetHostSection`). It never probes a host, runs `kubectl`, opens SSH, executes
+a shell command or mutates a cluster. The handler bounds the request with a
+10 second context and checks it around every store call.
+
+Response shape:
+
+```json
+{
+  "success": true,
+  "hosts": [
+    {
+      "hostId": "node-a",
+      "hostname": "alpha",
+      "datacenter": "dc-1",
+      "serverVersion": "v1.29.4+k3s1",
+      "context": "k3s-default",
+      "nodes": [
+        { "name": "worker-a", "ready": true, "roles": ["worker"], "kubeletVersion": "v1.29.4+k3s1", "internalIP": "192.0.2.12" }
+      ],
+      "workloads": [
+        { "kind": "Deployment", "namespace": "apps", "name": "web", "desired": 3, "ready": 2, "available": 2 }
+      ],
+      "warnings": ["workloads: invalid character 'o' in literal null"]
+    }
+  ],
+  "totals": {
+    "hosts": 1,
+    "hostsWithCluster": 1,
+    "nodes": 1,
+    "nodesReady": 1,
+    "workloads": 1,
+    "workloadsReady": 0,
+    "workloadsUnavailable": 1
+  },
+  "warnings": []
+}
+```
+
+Parsing and aggregation rules:
+
+- **Cached-only, tolerant decode.** Each section is decoded into local structs
+  owned by the API (not the plugin package), so unknown fields are ignored and
+  the API keeps working when the plugin payload evolves.
+- **Per-host isolation.** A host with no cached section is skipped silently. A
+  malformed section becomes a per-host `warnings` entry with empty cluster
+  fields; a partial section keeps the fields that did parse (for example nodes
+  survive when only the workloads list is malformed). Neither can turn the
+  whole response into an error.
+- **Totals.** `hosts` counts the hosts listed in the response (those with a
+  cached section, even a malformed one) and `hostsWithCluster` the subset that
+  yielded usable cluster data. `nodes`/`nodesReady` count node entries,
+  `workloads`/`workloadsReady` count workload entries whose ready replicas
+  cover the desired ones, and `workloadsUnavailable` sums the missing available
+  replicas (`max(desired - available, 0)`).
+- **Deterministic output.** Hosts are sorted by hostname (case-insensitive)
+  then host id, nodes by name and workloads by `(kind, namespace, name)`; no
+  map iteration reaches the JSON, so the same cache contents produce
+  byte-identical responses.
+- **Errors.** A store failure returns `500` with a JSON
+  `{success:false, error}` body; a non-`GET` request returns `405`.
+
+---
+
+## 6. Datacenter view
+
+`src/components/KubernetesView.tsx` is the datacenter-level page for the API
+above, reachable from **Datacenter Settings → System & Clock → Kubernetes /
+K3s** (`#/datacenter/settings/system/kubernetes`).
+
+- **Summary cards:** hosts reporting (with the cached host count),
+  nodes, nodes ready, workloads, workloads ready and unavailable replicas.
+- **Per-host cards:** server version and context, one row per node (name,
+  ready badge, roles, kubelet version, internal IP, abnormal conditions) and one
+  row per workload (kind, namespace, name, desired/ready/available with a
+  `Degraded` badge when `ready < desired`).
+- **Filters:** free text across hosts, nodes, namespaces, workloads, versions
+  and warnings, plus a "Not ready only" toggle (not-ready node, degraded
+  workload or host warning).
+- **States:** loading, error, empty (no cached cluster) and no-match are
+  distinct.
+- **SSR-safe:** the fetch happens in an effect and the presentational
+  `KubernetesOverview` plus the pure `parseKubernetesResponse`,
+  `computeKubernetesTotals` and `filterKubernetesHosts` helpers are exported for
+  tests that render with `renderToString` and never touch `window`/`document`.
+
+The view is strictly read-only: it displays cached state and offers no cluster
+action.
+
+---
+
+## 7. Planned follow-ups
+
 - Multi-cluster / kubeconfig selection (per-node overrides).
 - K3s upgrade plan based on `system-upgrade-controller` `Plan` resources.
 - Mutations (cordon, drain, scale) only behind an approval gate with the
   Ansible mutation queue.
+- Live cluster queries from the UI (the current view is cached-only).
 
 ---
 
-## 6. Tests
+## 8. Tests
 
 Offline only, with a fake runner (no host, no cluster, no `kubectl`):
 
@@ -146,3 +249,19 @@ unreachable cluster), the happy path with deterministic sorting, nodes without
 a `Ready` condition, role extraction from labels, malformed JSON in one
 section, one failing command, every command failing, empty output, context
 cancellation (before and during a read), and the 500-entry truncation caps.
+
+The aggregation API is tested over a seeded SQLite store in a temp directory
+(empty store, sorted healthy hosts, malformed and partial sections, a host
+without a section, 405/500 paths and byte-identical repeated responses):
+
+```bash
+cd backend-go && go test -race -count=1 -cover ./pkg/kubernetesapi/
+```
+
+The datacenter view is tested with `renderToString` fixtures (loading shell,
+full overview, empty, error, no-match, partial host and the parser/filter
+helpers):
+
+```bash
+node --import tsx --test src/components/KubernetesView.test.tsx
+```

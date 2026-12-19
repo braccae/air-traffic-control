@@ -30,6 +30,7 @@ import { AssistantProviderSettings } from './AssistantProviderSettings.tsx';
 import { IpamView } from './IpamView.tsx';
 import { IngressView } from './IngressView.tsx';
 import { TopologyView } from './TopologyView.tsx';
+import { KubernetesView } from './KubernetesView.tsx';
 
 interface VaultVariable {
   name: string;
@@ -2193,6 +2194,13 @@ export const DatacenterSettingsView: React.FC<DatacenterSettingsViewProps> = ({
     return (
       <SettingsPageFrame page={meta.id}>
         <TopologyView />
+      </SettingsPageFrame>
+    );
+  }
+  if (meta.id === 'kubernetes') {
+    return (
+      <SettingsPageFrame page={meta.id}>
+        <KubernetesView />
       </SettingsPageFrame>
     );
   }

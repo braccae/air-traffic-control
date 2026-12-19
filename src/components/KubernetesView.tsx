@@ -1,0 +1,689 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { safeFetchJson } from '../utils/apiDefensive.ts';
+
+/**
+ * Cross-host Kubernetes / K3s overview as returned by `GET /api/kubernetes`.
+ *
+ * The daemon aggregates the cached `kubernetes` section of every host and
+ * never probes a cluster for this view. Every field is optional on the wire
+ * except the identifying ones, because an older daemon may not send newer
+ * fields yet; {@link parseKubernetesResponse} normalizes them.
+ */
+export interface KubernetesNode {
+  name: string;
+  ready: boolean;
+  roles: string[];
+  kubeletVersion?: string;
+  osImage?: string;
+  containerRuntime?: string;
+  internalIP?: string;
+  conditions: string[];
+}
+
+export interface KubernetesWorkload {
+  kind: string;
+  namespace: string;
+  name: string;
+  desired: number;
+  ready: number;
+  available: number;
+}
+
+export interface KubernetesHost {
+  hostId: string;
+  hostname: string;
+  datacenter?: string;
+  serverVersion?: string;
+  context?: string;
+  nodes: KubernetesNode[];
+  workloads: KubernetesWorkload[];
+  warnings: string[];
+}
+
+export interface KubernetesTotals {
+  hosts: number;
+  hostsWithCluster: number;
+  nodes: number;
+  nodesReady: number;
+  workloads: number;
+  workloadsReady: number;
+  workloadsUnavailable: number;
+}
+
+export interface KubernetesData {
+  hosts: KubernetesHost[];
+  totals: KubernetesTotals;
+  warnings: string[];
+}
+
+export const EMPTY_KUBERNETES_TOTALS: KubernetesTotals = {
+  hosts: 0,
+  hostsWithCluster: 0,
+  nodes: 0,
+  nodesReady: 0,
+  workloads: 0,
+  workloadsReady: 0,
+  workloadsUnavailable: 0,
+};
+
+export const EMPTY_KUBERNETES_DATA: KubernetesData = {
+  hosts: [],
+  totals: EMPTY_KUBERNETES_TOTALS,
+  warnings: [],
+};
+
+function asRecord(raw: unknown): Record<string, unknown> {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  return {};
+}
+
+function toText(value: unknown): string {
+  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return '';
+}
+
+function toNumber(value: unknown): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return Math.max(0, value);
+  if (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) {
+    return Math.max(0, Number(value));
+  }
+  return 0;
+}
+
+function toBoolean(value: unknown): boolean {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'string') return value.trim().toLowerCase() === 'true';
+  return false;
+}
+
+function toStringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((entry): entry is string => typeof entry === 'string')
+    .map(entry => entry.trim())
+    .filter(Boolean);
+}
+
+/** Tolerant parser for one cluster node. Nodes without a name are dropped. */
+export function parseKubernetesNode(raw: unknown): KubernetesNode | null {
+  const obj = asRecord(raw);
+  const name = toText(obj.name);
+  if (!name) return null;
+  return {
+    name,
+    ready: toBoolean(obj.ready),
+    roles: toStringList(obj.roles),
+    kubeletVersion: toText(obj.kubeletVersion) || undefined,
+    osImage: toText(obj.osImage) || undefined,
+    containerRuntime: toText(obj.containerRuntime) || undefined,
+    internalIP: toText(obj.internalIP) || undefined,
+    conditions: toStringList(obj.conditions),
+  };
+}
+
+/** Tolerant parser for one workload. Workloads without a name are dropped. */
+export function parseKubernetesWorkload(raw: unknown): KubernetesWorkload | null {
+  const obj = asRecord(raw);
+  const name = toText(obj.name);
+  if (!name) return null;
+  return {
+    kind: toText(obj.kind),
+    namespace: toText(obj.namespace),
+    name,
+    desired: toNumber(obj.desired),
+    ready: toNumber(obj.ready),
+    available: toNumber(obj.available),
+  };
+}
+
+/**
+ * Tolerant parser for one host entry. Hosts without any identity are dropped;
+ * a hostname falls back to the host id so a card is never nameless.
+ */
+export function parseKubernetesHost(raw: unknown): KubernetesHost | null {
+  const obj = asRecord(raw);
+  const hostId = toText(obj.hostId);
+  const hostname = toText(obj.hostname) || hostId;
+  if (!hostId && !hostname) return null;
+
+  const nodes = Array.isArray(obj.nodes)
+    ? obj.nodes.map(parseKubernetesNode).filter((n): n is KubernetesNode => n !== null)
+    : [];
+  nodes.sort((a, b) => a.name.localeCompare(b.name));
+
+  const workloads = Array.isArray(obj.workloads)
+    ? obj.workloads.map(parseKubernetesWorkload).filter((w): w is KubernetesWorkload => w !== null)
+    : [];
+  workloads.sort(
+    (a, b) => a.kind.localeCompare(b.kind) || a.namespace.localeCompare(b.namespace) || a.name.localeCompare(b.name),
+  );
+
+  return {
+    hostId: hostId || hostname,
+    hostname,
+    datacenter: toText(obj.datacenter) || undefined,
+    serverVersion: toText(obj.serverVersion) || undefined,
+    context: toText(obj.context) || undefined,
+    nodes,
+    workloads,
+    warnings: toStringList(obj.warnings),
+  };
+}
+
+/** Totals recomputed from the host entries, used when the daemon omits them. */
+export function computeKubernetesTotals(hosts: KubernetesHost[]): KubernetesTotals {
+  const totals: KubernetesTotals = { ...EMPTY_KUBERNETES_TOTALS, hosts: hosts.length };
+  for (const host of hosts) {
+    if (host.serverVersion || host.context || host.nodes.length > 0 || host.workloads.length > 0) {
+      totals.hostsWithCluster += 1;
+    }
+    totals.nodes += host.nodes.length;
+    for (const node of host.nodes) {
+      if (node.ready) totals.nodesReady += 1;
+    }
+    totals.workloads += host.workloads.length;
+    for (const workload of host.workloads) {
+      if (workload.ready >= workload.desired) totals.workloadsReady += 1;
+      if (workload.desired > workload.available) {
+        totals.workloadsUnavailable += workload.desired - workload.available;
+      }
+    }
+  }
+  return totals;
+}
+
+/**
+ * Tolerant normalizer for the `/api/kubernetes` payload. Never throws: a
+ * daemon that is down, returns HTML or omits fields all collapse to an empty
+ * overview.
+ */
+export function parseKubernetesResponse(raw: unknown): KubernetesData {
+  const obj = asRecord(raw);
+
+  const hosts = Array.isArray(obj.hosts)
+    ? obj.hosts.map(parseKubernetesHost).filter((h): h is KubernetesHost => h !== null)
+    : [];
+  hosts.sort(
+    (a, b) =>
+      a.hostname.toLowerCase().localeCompare(b.hostname.toLowerCase()) ||
+      a.hostname.localeCompare(b.hostname) ||
+      a.hostId.localeCompare(b.hostId),
+  );
+
+  const computed = computeKubernetesTotals(hosts);
+  const totalsRaw = asRecord(obj.totals);
+  const totals: KubernetesTotals = {
+    hosts: toNumber(totalsRaw.hosts) || computed.hosts,
+    hostsWithCluster: toNumber(totalsRaw.hostsWithCluster) || computed.hostsWithCluster,
+    nodes: toNumber(totalsRaw.nodes) || computed.nodes,
+    nodesReady: toNumber(totalsRaw.nodesReady) || computed.nodesReady,
+    workloads: toNumber(totalsRaw.workloads) || computed.workloads,
+    workloadsReady: toNumber(totalsRaw.workloadsReady) || computed.workloadsReady,
+    workloadsUnavailable: toNumber(totalsRaw.workloadsUnavailable) || computed.workloadsUnavailable,
+  };
+
+  return {
+    hosts,
+    totals,
+    warnings: toStringList(obj.warnings),
+  };
+}
+
+/** A workload is degraded when fewer replicas are ready than desired. */
+export function workloadDegraded(workload: KubernetesWorkload): boolean {
+  return workload.ready < workload.desired;
+}
+
+/** A node is unhealthy when it is not ready or reports abnormal conditions. */
+export function nodeUnhealthy(node: KubernetesNode): boolean {
+  return !node.ready || node.conditions.length > 0;
+}
+
+/** Whether a host has anything worth flagging (nodes, replicas or warnings). */
+export function hostHasIssues(host: KubernetesHost): boolean {
+  return (
+    host.warnings.length > 0 ||
+    host.nodes.some(nodeUnhealthy) ||
+    host.workloads.some(workloadDegraded)
+  );
+}
+
+export interface KubernetesFilters {
+  query?: string;
+  /** Keep only hosts with a not-ready node, a degraded workload or a warning. */
+  notReadyOnly?: boolean;
+}
+
+function hostSearchText(host: KubernetesHost): string {
+  const parts: string[] = [
+    host.hostname,
+    host.hostId,
+    host.datacenter || '',
+    host.serverVersion || '',
+    host.context || '',
+    ...host.warnings,
+  ];
+  for (const node of host.nodes) {
+    parts.push(
+      node.name,
+      node.kubeletVersion || '',
+      node.internalIP || '',
+      node.osImage || '',
+      node.containerRuntime || '',
+      ...node.roles,
+      ...node.conditions,
+    );
+  }
+  for (const workload of host.workloads) {
+    parts.push(workload.kind, workload.namespace, workload.name);
+  }
+  return parts.join(' ').toLowerCase();
+}
+
+/** Pure filter used by the host list. Exported so it is testable without a DOM. */
+export function filterKubernetesHosts(
+  hosts: KubernetesHost[],
+  filters: KubernetesFilters = {},
+): KubernetesHost[] {
+  const query = (filters.query || '').trim().toLowerCase();
+  return hosts.filter(host => {
+    if (filters.notReadyOnly && !hostHasIssues(host)) return false;
+    if (!query) return true;
+    return hostSearchText(host).includes(query);
+  });
+}
+
+const cellDash = <span className="text-[#575a68]">—</span>;
+
+const filterInputClass =
+  'bg-[#0a0d1f] border border-[#26293c] rounded px-2 py-1.5 text-[#dfe1fa] text-[11px] font-mono placeholder-[#575a68] focus:border-[#b0c9ff] outline-none';
+
+const readyBadge = 'bg-[#1b2a38] text-[#8cd6cb] border-[#8cd6cb]/30';
+const notReadyBadge = 'bg-[#311c1c] text-[#ffb4ab] border-[#ffb4ab]/30';
+const warnBadge = 'bg-[#2d281b] text-[#ffd580] border-[#ffd580]/30';
+
+/**
+ * Presentational cross-host overview. Takes already-parsed data plus the
+ * loading/error flags so it renders (and is asserted) without a DOM, fetch or
+ * effects. `initialQuery`/`initialNotReadyOnly` seed the filter state for deep
+ * links and SSR tests.
+ */
+export const KubernetesOverview: React.FC<{
+  data: KubernetesData;
+  loading?: boolean;
+  error?: string;
+  initialQuery?: string;
+  initialNotReadyOnly?: boolean;
+}> = ({ data, loading = false, error = '', initialQuery = '', initialNotReadyOnly = false }) => {
+  const [query, setQuery] = useState(initialQuery);
+  const [notReadyOnly, setNotReadyOnly] = useState(initialNotReadyOnly);
+
+  const visible = useMemo(
+    () => filterKubernetesHosts(data.hosts, { query, notReadyOnly }),
+    [data.hosts, query, notReadyOnly],
+  );
+
+  const summary = data.totals;
+  const stats = [
+    {
+      label: 'Hosts reporting',
+      value: summary.hostsWithCluster,
+      hint: `${summary.hosts} cached`,
+      color: 'text-[#b0c9ff]',
+    },
+    { label: 'Nodes', value: summary.nodes, hint: '', color: 'text-[#dfe1fa]' },
+    {
+      label: 'Nodes ready',
+      value: summary.nodesReady,
+      hint: `${Math.max(0, summary.nodes - summary.nodesReady)} not ready`,
+      color: summary.nodesReady < summary.nodes ? 'text-[#ffd580]' : 'text-[#8cd6cb]',
+    },
+    { label: 'Workloads', value: summary.workloads, hint: '', color: 'text-[#dfe1fa]' },
+    {
+      label: 'Workloads ready',
+      value: summary.workloadsReady,
+      hint: `${Math.max(0, summary.workloads - summary.workloadsReady)} degraded`,
+      color: summary.workloadsReady < summary.workloads ? 'text-[#ffd580]' : 'text-[#8cd6cb]',
+    },
+    {
+      label: 'Unavailable replicas',
+      value: summary.workloadsUnavailable,
+      hint: '',
+      color: summary.workloadsUnavailable > 0 ? 'text-[#ffb4ab]' : 'text-[#8cd6cb]',
+    },
+  ];
+
+  return (
+    <div className="flex flex-col gap-4 w-full" data-testid="kubernetes-view">
+      {/* Aggregate stats */}
+      <div
+        className="rounded-lg bg-[#121528] border border-[#26293c] p-4 shadow-md flex flex-col gap-3"
+        data-testid="kubernetes-summary"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <span className="material-symbols-outlined text-[18px] text-[#8cd6cb]">hub</span>
+            <h2 className="text-xs font-mono font-bold text-[#dfe1fa] uppercase tracking-wider">
+              Kubernetes Clusters
+            </h2>
+            <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase tracking-wider bg-[#1b2a38] text-[#8cd6cb] border border-[#8cd6cb]/30">
+              Read-only
+            </span>
+          </div>
+          <div className="text-[10px] font-mono text-[#8d909b]">
+            aggregated from cached host sections • no cluster is queried
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 pt-2 border-t border-[#26293c]/60">
+          {stats.map(stat => (
+            <div
+              key={stat.label}
+              className="bg-[#171a2d] px-3 py-2 rounded border border-[#26293c] flex flex-col gap-0.5"
+            >
+              <span className="text-[10px] font-mono text-[#8d909b] uppercase tracking-wide">{stat.label}</span>
+              <div className="flex items-baseline gap-1.5">
+                <span className={`text-sm font-mono font-bold ${stat.color}`}>{stat.value}</span>
+                {stat.hint && <span className="text-[9px] font-mono text-[#575a68]">{stat.hint}</span>}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Inventory-level warnings (reserved today, rendered when present) */}
+      {data.warnings.length > 0 && (
+        <div
+          className="rounded-lg bg-[#121528] border border-[#ffd580]/30 p-3 shadow-md flex flex-col gap-1"
+          data-testid="kubernetes-warnings"
+        >
+          {data.warnings.map((warning, index) => (
+            <div key={index} className="text-[11px] font-mono text-[#ffd580] flex items-center gap-1.5">
+              <span className="material-symbols-outlined text-[14px]">warning</span>
+              <span>{warning}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Filters + host list */}
+      <div className="rounded-lg bg-[#121528] border border-[#26293c] p-4 shadow-md flex flex-col gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5 flex-1 min-w-[220px]">
+            <span className="material-symbols-outlined text-[16px] text-[#8d909b]">search</span>
+            <input
+              type="text"
+              value={query}
+              onChange={e => setQuery(e.target.value)}
+              placeholder="Filter host, node, namespace, workload, version…"
+              data-testid="kubernetes-filter-query"
+              className={`${filterInputClass} w-full`}
+            />
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setNotReadyOnly(prev => !prev)}
+            aria-pressed={notReadyOnly}
+            data-testid="kubernetes-filter-not-ready"
+            className={`px-2.5 py-1.5 rounded text-[11px] font-mono border transition-colors cursor-pointer ${
+              notReadyOnly
+                ? 'bg-[#311c1c] text-[#ffb4ab] border-[#ffb4ab]/40'
+                : 'bg-[#171a2d] text-[#8d909b] border-[#26293c] hover:text-[#dfe1fa]'
+            }`}
+          >
+            Not ready only
+          </button>
+        </div>
+
+        {loading ? (
+          <div
+            data-testid="kubernetes-loading"
+            className="p-6 text-center text-xs font-mono text-[#8d909b] bg-[#171a2d] rounded border border-[#26293c] animate-pulse"
+          >
+            Reading the Kubernetes overview from the daemon…
+          </div>
+        ) : error ? (
+          <div
+            data-testid="kubernetes-error"
+            role="alert"
+            className="p-4 text-xs font-mono text-[#ffb4ab] bg-[#311c1c] rounded border border-[#ffb4ab]/30 flex items-center gap-2"
+          >
+            <span className="material-symbols-outlined text-[16px]">error</span>
+            <span>{error}</span>
+          </div>
+        ) : data.hosts.length === 0 ? (
+          <div
+            data-testid="kubernetes-empty"
+            className="p-6 text-center text-xs font-mono text-[#8d909b] bg-[#171a2d] rounded border border-[#26293c]"
+          >
+            No Kubernetes or K3s clusters cached yet. A host appears here after its read-only Kubernetes
+            inventory has run (kubectl and a reachable kubeconfig are required on that host).
+          </div>
+        ) : visible.length === 0 ? (
+          <div
+            data-testid="kubernetes-no-matches"
+            className="p-6 text-center text-xs font-mono text-[#8d909b] bg-[#171a2d] rounded border border-[#26293c]"
+          >
+            No hosts match the current filters.
+          </div>
+        ) : (
+          <div className="flex flex-col gap-3">
+            {visible.map(host => (
+              <div
+                key={host.hostId}
+                data-testid="kubernetes-host-card"
+                data-host-id={host.hostId}
+                className="rounded bg-[#171a2d] border border-[#26293c] p-3 flex flex-col gap-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="material-symbols-outlined text-[16px] text-[#8cd6cb]">dns</span>
+                    <span className="text-xs font-mono font-bold text-[#dfe1fa] truncate" title={host.hostname}>
+                      {host.hostname}
+                    </span>
+                    {host.datacenter && (
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-[#182030] text-[#b0c9ff] border border-[#b0c9ff]/30">
+                        {host.datacenter}
+                      </span>
+                    )}
+                    <span className="text-[10px] font-mono text-[#575a68] truncate" title={host.hostId}>
+                      {host.hostId}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-[#121528] text-[#c3c6d2] border border-[#26293c]">
+                      server <span className="text-[#8cd6cb]">{host.serverVersion || 'unknown'}</span>
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-[#121528] text-[#c3c6d2] border border-[#26293c]">
+                      context <span className="text-[#b0c9ff]">{host.context || 'unknown'}</span>
+                    </span>
+                  </div>
+                </div>
+
+                {host.warnings.length > 0 && (
+                  <div className="flex flex-col gap-1">
+                    {host.warnings.map((warning, index) => (
+                      <div
+                        key={index}
+                        data-testid="kubernetes-host-warning"
+                        className="text-[10px] font-mono text-[#ffd580] bg-[#2d281b] border border-[#ffd580]/30 rounded px-2 py-1 flex items-center gap-1.5"
+                      >
+                        <span className="material-symbols-outlined text-[12px]">warning</span>
+                        <span>{warning}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Nodes */}
+                <div className="flex flex-col gap-1.5">
+                  <div className="text-[10px] font-mono text-[#8d909b] uppercase tracking-wider">
+                    Nodes ({host.nodes.length})
+                  </div>
+                  {host.nodes.length === 0 ? (
+                    <div className="text-[10px] font-mono text-[#575a68]">No nodes cached for this host.</div>
+                  ) : (
+                    <div className="overflow-x-auto rounded border border-[#26293c]">
+                      <table className="w-full text-left border-collapse font-mono text-[11px]">
+                        <thead>
+                          <tr className="bg-[#121528] text-[#8d909b] text-[9px] uppercase border-b border-[#26293c]">
+                            <th className="py-1.5 px-2">Node</th>
+                            <th className="py-1.5 px-2">Ready</th>
+                            <th className="py-1.5 px-2">Roles</th>
+                            <th className="py-1.5 px-2">Kubelet</th>
+                            <th className="py-1.5 px-2">Internal IP</th>
+                            <th className="py-1.5 px-2">Conditions</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#26293c]/60">
+                          {host.nodes.map(node => (
+                            <tr key={node.name} data-testid="kubernetes-node-row" data-node-name={node.name}>
+                              <td className="py-1.5 px-2 text-[#dfe1fa] font-bold">{node.name}</td>
+                              <td className="py-1.5 px-2">
+                                <span
+                                  data-testid={
+                                    node.ready ? 'kubernetes-node-ready' : 'kubernetes-node-not-ready'
+                                  }
+                                  className={`px-1.5 py-0.5 rounded text-[9px] font-bold border uppercase ${node.ready ? readyBadge : notReadyBadge}`}
+                                >
+                                  {node.ready ? 'Ready' : 'Not ready'}
+                                </span>
+                              </td>
+                              <td className="py-1.5 px-2 text-[#c3c6d2]">
+                                {node.roles.length > 0 ? node.roles.join(', ') : cellDash}
+                              </td>
+                              <td className="py-1.5 px-2 text-[#c3c6d2]">{node.kubeletVersion || cellDash}</td>
+                              <td className="py-1.5 px-2 text-[#b0c9ff]">{node.internalIP || cellDash}</td>
+                              <td className="py-1.5 px-2">
+                                {node.conditions.length > 0 ? (
+                                  <span className="text-[#ffd580]">{node.conditions.join(', ')}</span>
+                                ) : (
+                                  <span className="text-[#575a68]">none</span>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                {/* Workloads */}
+                <div className="flex flex-col gap-1.5">
+                  <div className="text-[10px] font-mono text-[#8d909b] uppercase tracking-wider">
+                    Workloads ({host.workloads.length})
+                  </div>
+                  {host.workloads.length === 0 ? (
+                    <div className="text-[10px] font-mono text-[#575a68]">No workloads cached for this host.</div>
+                  ) : (
+                    <div className="overflow-x-auto rounded border border-[#26293c]">
+                      <table className="w-full text-left border-collapse font-mono text-[11px]">
+                        <thead>
+                          <tr className="bg-[#121528] text-[#8d909b] text-[9px] uppercase border-b border-[#26293c]">
+                            <th className="py-1.5 px-2">Kind</th>
+                            <th className="py-1.5 px-2">Namespace</th>
+                            <th className="py-1.5 px-2">Name</th>
+                            <th className="py-1.5 px-2">Desired</th>
+                            <th className="py-1.5 px-2">Ready</th>
+                            <th className="py-1.5 px-2">Available</th>
+                            <th className="py-1.5 px-2">Health</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#26293c]/60">
+                          {host.workloads.map(workload => {
+                            const degraded = workloadDegraded(workload);
+                            return (
+                              <tr
+                                key={`${workload.kind}:${workload.namespace}:${workload.name}`}
+                                data-testid="kubernetes-workload-row"
+                                data-workload-name={workload.name}
+                              >
+                                <td className="py-1.5 px-2 text-[#c3c6d2]">{workload.kind || cellDash}</td>
+                                <td className="py-1.5 px-2 text-[#8d909b]">{workload.namespace || cellDash}</td>
+                                <td className="py-1.5 px-2 text-[#dfe1fa] font-bold">{workload.name}</td>
+                                <td className="py-1.5 px-2 text-[#c3c6d2]">{workload.desired}</td>
+                                <td className="py-1.5 px-2 text-[#c3c6d2]">{workload.ready}</td>
+                                <td className="py-1.5 px-2 text-[#c3c6d2]">{workload.available}</td>
+                                <td className="py-1.5 px-2">
+                                  {degraded ? (
+                                    <span
+                                      data-testid="kubernetes-workload-degraded"
+                                      className={`px-1.5 py-0.5 rounded text-[9px] font-bold border uppercase ${warnBadge}`}
+                                    >
+                                      Degraded
+                                    </span>
+                                  ) : (
+                                    <span
+                                      className={`px-1.5 py-0.5 rounded text-[9px] font-bold border uppercase ${readyBadge}`}
+                                    >
+                                      Ready
+                                    </span>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-[#8d909b]">
+          <span>
+            Showing {visible.length} of {data.hosts.length} host{data.hosts.length === 1 ? '' : 's'}
+            {data.totals.workloadsUnavailable > 0
+              ? ` • ${data.totals.workloadsUnavailable} unavailable replica${data.totals.workloadsUnavailable === 1 ? '' : 's'}`
+              : ''}
+          </span>
+          <span>Read-only • gathered from cached Kubernetes sections • no host or cluster is queried</span>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+/**
+ * Datacenter-level Kubernetes page. Fetches once from the read-only daemon
+ * route and renders {@link KubernetesOverview}; all DOM access stays inside the
+ * effect so the view is SSR-safe.
+ */
+export const KubernetesView: React.FC = () => {
+  const [data, setData] = useState<KubernetesData>(EMPTY_KUBERNETES_DATA);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    let cancelled = false;
+
+    safeFetchJson<unknown>('/api/kubernetes', { timeoutMs: 15000 }).then(res => {
+      if (cancelled) return;
+      if (!res.success) {
+        setError(res.error || 'Failed to load the Kubernetes overview from the daemon');
+        setLoading(false);
+        return;
+      }
+      setData(parseKubernetesResponse(res.data));
+      setError('');
+      setLoading(false);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  return <KubernetesOverview data={data} loading={loading} error={error} />;
+};
+
+export default KubernetesView;
