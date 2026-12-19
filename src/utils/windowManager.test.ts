@@ -209,4 +209,164 @@ describe('WindowManager Unit Tests', () => {
     manager.close('init');
     assert.equal(notificationCount, 4); // No new notification after unsubscribe
   });
+
+  it('restores only the matching window and leaves others untouched', () => {
+    const list: ManagedWindow[] = [
+      { id: 'win-1', title: 'Window 1', type: 'modal', isOpen: false, isMinimized: true },
+      { id: 'win-2', title: 'Window 2', type: 'terminal', isOpen: false, isMinimized: true },
+    ];
+
+    const restored = restoreWindow(list, 'win-1');
+    assert.equal(restored[0].isMinimized, false);
+    assert.equal(restored[0].isOpen, true);
+    assert.equal(restored[1].isMinimized, true);
+    assert.equal(restored[1].isOpen, false);
+    assert.deepEqual(restored[1], list[1]);
+  });
+
+  it('toggles only the matching window when the id is not first', () => {
+    const list: ManagedWindow[] = [
+      { id: 'win-1', title: 'Window 1', type: 'modal', isOpen: true, isMinimized: false },
+      { id: 'win-2', title: 'Window 2', type: 'terminal', isOpen: true, isMinimized: true },
+    ];
+
+    const toggled = toggleMinimizeWindow(list, 'win-2');
+    assert.equal(toggled.length, 2);
+    assert.deepEqual(toggled[0], list[0]);
+    assert.equal(toggled[0].isMinimized, false);
+    assert.equal(toggled[1].isMinimized, false);
+    assert.equal(toggled[1].isOpen, true);
+  });
+
+  it('updates metadata only for the matching window when the id is not first', () => {
+    const list: ManagedWindow<{ line: number }>[] = [
+      { id: 'win-1', title: 'Window 1', type: 'modal', isOpen: true, isMinimized: false, meta: { line: 1 } },
+      { id: 'win-2', title: 'Window 2', type: 'terminal', isOpen: true, isMinimized: false, meta: { line: 2 } },
+    ];
+
+    const updated = updateWindowMeta<{ line: number }>(list, 'win-2', { line: 20 });
+    assert.equal(updated.length, 2);
+    assert.deepEqual(updated[0], list[0]);
+    assert.equal(updated[0].meta?.line, 1);
+    assert.equal(updated[1].meta?.line, 20);
+  });
+
+  it('getOpen returns only windows marked as open', () => {
+    const manager = new WindowManager([
+      { id: 'open-active', title: 'Open Active', type: 'terminal', isOpen: true, isMinimized: false },
+      { id: 'closed', title: 'Closed', type: 'modal', isOpen: false, isMinimized: false },
+      { id: 'open-minimized', title: 'Open Minimized', type: 'modal', isOpen: true, isMinimized: true },
+    ]);
+
+    const open = manager.getOpen();
+    assert.deepEqual(open.map((w) => w.id), ['open-active', 'open-minimized']);
+    assert.deepEqual(open, getOpenWindows(manager.getWindows()));
+  });
+
+  it('WindowManager toggleMinimize flips state and notifies on every call', () => {
+    const manager = new WindowManager([
+      { id: 'win-1', title: 'Window 1', type: 'modal', isOpen: true, isMinimized: false },
+    ]);
+
+    let notificationCount = 0;
+    const unsubscribe = manager.subscribe(() => {
+      notificationCount++;
+    });
+
+    const first = manager.toggleMinimize('win-1');
+    assert.equal(notificationCount, 1);
+    assert.equal(first[0].isMinimized, true);
+    assert.deepEqual(first, manager.getWindows());
+
+    const second = manager.toggleMinimize('win-1');
+    assert.equal(notificationCount, 2);
+    assert.equal(second[0].isMinimized, false);
+    assert.deepEqual(second, manager.getWindows());
+
+    unsubscribe();
+  });
+
+  it('WindowManager updateMeta merges metadata, notifies, and ignores unknown ids', () => {
+    const manager = new WindowManager<{ line?: number; unsaved?: boolean }>([
+      { id: 'editor', title: 'site.yml', type: 'modal', isOpen: true, isMinimized: false, meta: { line: 10 } },
+    ]);
+
+    let notificationCount = 0;
+    const unsubscribe = manager.subscribe(() => {
+      notificationCount++;
+    });
+
+    const updated = manager.updateMeta('editor', { unsaved: true });
+    assert.equal(notificationCount, 1);
+    assert.equal(updated[0].meta?.line, 10);
+    assert.equal(updated[0].meta?.unsaved, true);
+
+    const beforeUnknown = manager.getWindows();
+    const unchanged = manager.updateMeta('missing', { line: 99 });
+    assert.equal(notificationCount, 2);
+    assert.deepEqual(unchanged, beforeUnknown);
+    assert.equal(unchanged[0].meta?.line, 10);
+
+    unsubscribe();
+  });
+
+  it('defaults new terminal windows to the terminal icon', () => {
+    const updated = registerWindow([], { id: 'term-x', title: 'Terminal X', type: 'terminal' });
+    assert.equal(updated[0].icon, 'terminal');
+  });
+
+  it('applies default flags and preserves metadata when re-registering without them', () => {
+    const initial: ManagedWindow[] = [
+      {
+        id: 'win-1',
+        title: 'Window 1',
+        type: 'modal',
+        isOpen: false,
+        isMinimized: true,
+        meta: { pinned: true },
+      },
+    ];
+
+    const updated = registerWindow(initial, { id: 'win-1', title: 'Window 1 (updated)', type: 'modal' });
+    assert.equal(updated.length, 1);
+    assert.equal(updated[0].title, 'Window 1 (updated)');
+    assert.equal(updated[0].isOpen, true);
+    assert.equal(updated[0].isMinimized, false);
+    assert.deepEqual(updated[0].meta, { pinned: true });
+  });
+
+  it('merges metadata from an empty base when re-registering a window without meta', () => {
+    const initial: ManagedWindow[] = [
+      { id: 'win-1', title: 'Window 1', type: 'modal', isOpen: true, isMinimized: false },
+    ];
+
+    const updated = registerWindow(initial, {
+      id: 'win-1',
+      title: 'Window 1',
+      type: 'modal',
+      meta: { tab: 'logs' },
+    });
+    assert.deepEqual(updated[0].meta, { tab: 'logs' });
+
+    const merged = registerWindow(updated, {
+      id: 'win-1',
+      title: 'Window 1',
+      type: 'modal',
+      meta: { pinned: true },
+    });
+    assert.deepEqual(merged[0].meta, { tab: 'logs', pinned: true });
+  });
+
+  it('honors explicit isOpen and isMinimized for newly registered windows', () => {
+    const updated = registerWindow([], {
+      id: 'hidden',
+      title: 'Hidden',
+      type: 'modal',
+      isOpen: false,
+      isMinimized: true,
+    });
+
+    assert.equal(updated[0].isOpen, false);
+    assert.equal(updated[0].isMinimized, true);
+  });
 });
