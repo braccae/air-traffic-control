@@ -31,6 +31,7 @@ import (
 	"air-traffic-control/backend/pkg/contextmenu"
 	"air-traffic-control/backend/pkg/cronapi"
 	"air-traffic-control/backend/pkg/glances"
+	"air-traffic-control/backend/pkg/hardwareapi"
 	"air-traffic-control/backend/pkg/hostcache"
 	"air-traffic-control/backend/pkg/httplimit"
 	"air-traffic-control/backend/pkg/ingressapi"
@@ -588,6 +589,15 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 			log.Printf("kubernetes API disabled: %v", err)
 		} else {
 			kAPI.Register(mux)
+		}
+
+		// Mount the read-only hardware inventory overview. It aggregates only
+		// the cached `hardware` host sections written by the system/hardware
+		// plugin and never probes a host or runs a command.
+		if hwAPI, err := hardwareapi.NewAPI(hardwareapi.Options{Store: store}); err != nil {
+			log.Printf("hardware API disabled: %v", err)
+		} else {
+			hwAPI.Register(mux)
 		}
 
 		// Mount the read-only certificate & ingress overview. Like IPAM it
