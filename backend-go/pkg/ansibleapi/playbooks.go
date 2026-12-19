@@ -478,7 +478,9 @@ func (r *PlaybookRunnerState) Run(ctx context.Context, req RunRequest) (string, 
 	r.processes[taskId] = cmd
 	r.mu.Unlock()
 
-	go func() {
+	// The goroutine owns a copy: the caller receives the task value from the
+	// return below, and mutating the same struct from both goroutines raced.
+	go func(task hostcache.Task) {
 		stdoutPipe, errOut := cmd.StdoutPipe()
 		if errOut != nil {
 			// fallback if pipe fails
@@ -642,7 +644,7 @@ func (r *PlaybookRunnerState) Run(ctx context.Context, req RunRequest) (string, 
 				"task":   task,
 			})
 		}
-	}()
+	}(task)
 
 	return taskId, task, nil
 }
