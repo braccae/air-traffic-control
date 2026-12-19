@@ -256,16 +256,18 @@ func isDuplicateColumn(err error) bool {
 // Path returns the database path this store was opened with.
 func (s *Store) Path() string { return s.path }
 
-// Close releases the underlying database handle.
+// Close releases the underlying database handle. It is idempotent and safe to
+// call on a zero-value Store. The handle is intentionally kept instead of being
+// set to nil: a caller that uses the Store after Close (for example a wedged
+// in-flight handler during shutdown) must get database/sql's "database is
+// closed" error back, not a nil-pointer panic.
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.db == nil {
 		return nil
 	}
-	err := s.db.Close()
-	s.db = nil
-	return err
+	return s.db.Close()
 }
 
 // ---------------------------------------------------------------------------
