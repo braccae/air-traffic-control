@@ -1,0 +1,186 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { ZfsManagementView } from './ZfsManagementView.tsx';
+import type { NodeItem } from '../types/index.ts';
+
+/**
+ * Offline SSR coverage for ZfsManagementView. Under react-dom/server the
+ * effects never run, so every fetch-driven block (pools, datasets, Btrfs
+ * filesystems, LVM report, mounts, notice) stays in its initial state and only
+ * the prop-driven header/native-section markup is observable. We assert that
+ * markup per targetType arm and never fake a DOM or invoke onClick handlers.
+ */
+
+/** Decodes the handful of entities React emits so text assertions read naturally. */
+function textOf(html: string): string {
+  return html
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#x27;/g, "'")
+    .replace(/&#39;/g, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const node: NodeItem = {
+  id: 'node-1', name: 'atc-node', shortName: 'atc-node', group: 'tag:host',
+  datacenter: 'homelab', nodeType: 'linux', ip: '192.168.16.50', port: 22,
+  sshUser: 'core', tailscaleIp: '100.64.1.10', tailscaleHost: 'atc-node.ts.net',
+  osDescription: 'Fedora CoreOS', status: 'online', uptime: '10d',
+  hasGlances: false, hasCockpit: false, hasPodman: true, hasRestic: false,
+  specs: { cpu: 'Intel', vcpus: 4, ramGiB: 16, motherboard: 'B650', bios: '', ipmi: '', ecc: '', secureBoot: '', iommu: '' },
+} as NodeItem;
+
+type TargetType = 'zfs' | 'btrfs' | 'lvm' | 'all';
+
+function render(targetType?: TargetType, extra: Record<string, unknown> = {}): string {
+  const props: Record<string, unknown> = { node, ...extra };
+  if (targetType !== undefined) props.targetType = targetType;
+  return renderToStaticMarkup(React.createElement(ZfsManagementView, props as never));
+}
+
+const ARMS: Array<{ label: string; targetType?: TargetType }> = [
+  { label: 'zfs', targetType: 'zfs' },
+  { label: 'btrfs', targetType: 'btrfs' },
+  { label: 'lvm', targetType: 'lvm' },
+  { label: 'all', targetType: 'all' },
+  { label: 'default (omitted)', targetType: undefined },
+];
+
+test('renders only the "No node selected" card for node={null}', () => {
+  const html = renderToStaticMarkup(React.createElement(ZfsManagementView, { node: null }));
+  const text = textOf(html);
+
+  assert.ok(text.includes('No node selected'), 'Must render the no-node message');
+  assert.strictEqual(text.includes('Refresh Storage'), false, 'No header action without a node');
+  assert.strictEqual(text.includes('Engine:'), false, 'No engine badge without a node');
+  assert.strictEqual(html.includes('<section'), false, 'No storage section without a node');
+  assert.strictEqual(html.includes('<button'), false, 'No buttons without a node');
+});
+
+test('renders only the "No node selected" card when the node prop is missing', () => {
+  const html = renderToStaticMarkup(React.createElement(ZfsManagementView, {} as never));
+  const text = textOf(html);
+
+  assert.ok(text.includes('No node selected'), 'Must render the no-node message');
+  assert.strictEqual(text.includes('atc-node'), false, 'Must not leak a node name');
+  assert.strictEqual(html.includes('<section'), false, 'No storage section without a node');
+});
+
+test('the zfs arm renders its own header, badge and refresh action', () => {
+  const html = render('zfs');
+  const text = textOf(html);
+
+  assert.ok(text.includes('ZFS Pools & Storage Architecture (atc-node)'), 'Must render the ZFS title');
+  assert.ok(text.includes('Kernel OpenZFS pools, dataset hierarchies, and scrub telemetry'), 'Must render the ZFS subtitle');
+  assert.ok(text.includes('Engine: OpenZFS'), 'Must render the OpenZFS badge');
+  assert.ok(text.includes('Refresh Storage'), 'Must render the refresh action');
+  assert.ok(html.includes('inventory_2'), 'Must render the ZFS header icon');
+  assert.ok(html.includes('<section'), 'Must render the storage section');
+  assert.strictEqual((html.match(/type="button"/g) || []).length, 1, 'Refresh is the only button');
+  assert.strictEqual(html.includes('disabled=""'), false, 'Refresh is enabled while loading is false');
+  assert.strictEqual(html.includes('animate-spin'), false, 'Refresh icon does not spin while loading is false');
+});
+
+test('the zfs arm never renders the native-storage section or empty-state card', () => {
+  const html = render('zfs');
+  const text = textOf(html);
+
+  assert.strictEqual(text.includes('Native Storage & Filesystem Allocation'), false, 'No native heading for zfs');
+  assert.strictEqual(text.includes('Btrfs Storage Pools & Subvolumes'), false, 'No Btrfs heading for zfs');
+  assert.strictEqual(text.includes('LVM Volume Mounts & Filesystem Allocation'), false, 'No LVM heading for zfs');
+  assert.strictEqual(text.includes('No active filesystems or storage pools detected on this host.'), false, 'No empty-state card for zfs');
+});
+
+test('the btrfs arm renders the Btrfs header and native section', () => {
+  const html = render('btrfs');
+  const text = textOf(html);
+
+  assert.ok(text.includes('Btrfs Storage Architecture (atc-node)'), 'Must render the Btrfs title');
+  assert.ok(text.includes('Btrfs multi-device storage pools, subvolumes, and active mounts'), 'Must render the Btrfs subtitle');
+  assert.ok(text.includes('Engine: Btrfs'), 'Must render the Btrfs badge');
+  assert.ok(text.includes('Btrfs Storage Pools & Subvolumes'), 'Must render the Btrfs native heading');
+  assert.ok(text.includes('Host Btrfs multi-device storage pools, member drives, and subvolume mounts'), 'Must render the Btrfs native subtitle');
+  assert.ok(text.includes('No active filesystems or storage pools detected on this host.'), 'Must render the empty-state card');
+  assert.ok(html.includes('folder_managed'), 'Must render the Btrfs header icon');
+  assert.strictEqual(text.includes('data-testid="lvm-report"'), false, 'No LVM report wrapper for btrfs');
+});
+
+test('the lvm arm renders the LVM header, report wrapper and native section', () => {
+  const html = render('lvm');
+  const text = textOf(html);
+
+  assert.ok(text.includes('LVM Storage Architecture (atc-node)'), 'Must render the LVM title');
+  assert.ok(text.includes('Logical Volume Manager volume groups, thin pools, and active mounts'), 'Must render the LVM subtitle');
+  assert.ok(text.includes('Engine: LVM / XFS / ext4'), 'Must render the LVM badge');
+  assert.ok(text.includes('LVM Volume Mounts & Filesystem Allocation'), 'Must render the LVM native heading');
+  assert.ok(text.includes('Host block storage devices, logical volume partitions, and active filesystem mounts'), 'Must render the LVM native subtitle');
+  assert.ok(html.includes('data-testid="lvm-report"'), 'Must render the LVM report wrapper');
+  assert.ok(text.includes('No active filesystems or storage pools detected on this host.'), 'Must render the empty-state card');
+  assert.ok(html.includes('>storage<'), 'Must render the generic storage header icon');
+});
+
+test('the all arm renders the native header and standard-storage badge', () => {
+  const html = render('all');
+  const text = textOf(html);
+
+  assert.ok(text.includes('Native Storage & Filesystems (atc-node)'), 'Must render the native title');
+  assert.ok(text.includes('Native Linux filesystems, LVM volumes, and mountpoint allocation'), 'Must render the native subtitle');
+  assert.ok(text.includes('Engine: Standard Storage'), 'Must render the standard-storage badge');
+  assert.ok(text.includes('Native Storage & Filesystem Allocation'), 'Must render the native heading');
+  assert.ok(text.includes('Host block storage devices, Btrfs subvolumes, and Linux filesystem mountpoints'), 'Must render the native subtitle line');
+  assert.ok(text.includes('No active filesystems or storage pools detected on this host.'), 'Must render the empty-state card');
+  assert.ok(html.includes('>storage<'), 'Must render the generic storage header icon');
+  assert.strictEqual(html.includes('data-testid="lvm-report"'), false, 'No LVM report wrapper before lvmData.present');
+});
+
+test('an omitted targetType defaults to the all arm', () => {
+  const omitted = render(undefined);
+  const explicitAll = render('all');
+
+  assert.strictEqual(omitted, explicitAll, 'Default targetType must behave exactly like "all"');
+  assert.ok(textOf(omitted).includes('Native Storage & Filesystems (atc-node)'), 'Must render the native title');
+});
+
+test('passing onEngineDetected does not change the markup', () => {
+  let calls = 0;
+  const withCallback = render('all', { onEngineDetected: () => { calls += 1; } });
+  const without = render('all');
+
+  assert.strictEqual(withCallback, without, 'The callback prop must not affect SSR markup');
+  assert.strictEqual(calls, 0, 'The effect that calls it never runs under SSR');
+});
+
+test('no state-gated storage table renders in any arm', () => {
+  const forbidden = [
+    'Active ZFS Storage Pools',
+    'ZFS Datasets & Mountpoints',
+    'Btrfs Storage Pools (',
+    'Volume Groups (',
+    'Logical Volumes (',
+    'Physical Volumes (',
+    'Mounted Filesystem Allocation',
+    'Reading LVM metadata (vgs / lvs / pvs)…',
+    'LVM report unavailable:',
+    'Storage Engine Notice',
+    'Scrub:',
+  ];
+
+  for (const arm of ARMS) {
+    const text = textOf(render(arm.targetType));
+    for (const marker of forbidden) {
+      assert.strictEqual(text.includes(marker), false, `${arm.label}: must not render "${marker}" under SSR`);
+    }
+  }
+});
+
+test('rendering is deterministic for identical props', () => {
+  for (const arm of ARMS) {
+    const first = render(arm.targetType);
+    const second = render(arm.targetType);
+    assert.strictEqual(second, first, `${arm.label}: identical props must produce identical markup`);
+  }
+});
