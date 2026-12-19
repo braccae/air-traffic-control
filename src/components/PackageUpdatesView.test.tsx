@@ -2,8 +2,25 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToString } from 'react-dom/server';
-import { BootcImageSwitchPanel, stageBootcImageSwitch } from './PackageUpdatesView.tsx';
+import { BootcImageSwitchPanel, PackageUpdatesView, stageBootcImageSwitch } from './PackageUpdatesView.tsx';
 import type { NodeItem } from '../types/index.ts';
+
+/**
+ * Flattens server-rendered HTML into its visible text so assertions can match
+ * across element boundaries (e.g. `Showing <strong>0</strong> of ...`).
+ */
+function textOf(html: string): string {
+  return html
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&mdash;/g, '—')
+    .replace(/&times;/g, '×')
+    .replace(/&rarr;/g, '→')
+    .replace(/&quot;/g, '"')
+    .replace(/&#x27;/g, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 
 const mockNode: NodeItem = {
   id: 'node-bootc-1',
@@ -188,4 +205,94 @@ test('stageBootcImageSwitch reports a queue staging failure honestly', async () 
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('stageBootcImageSwitch surfaces a thrown transport error honestly', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () => {
+      throw new Error('socket hang up');
+    }) as any;
+
+    const res = await stageBootcImageSwitch(mockNode, 'quay.io/acme/os:latest');
+    assert.strictEqual(res.success, false);
+    assert.strictEqual(res.error, 'socket hang up', 'Must surface the thrown transport error message');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('PackageUpdatesView renders the no-node empty state without the management header', () => {
+  const html = renderToString(React.createElement(PackageUpdatesView, { node: null }));
+
+  assert.ok(html.includes('No node selected'), 'Must render the no-node message');
+  assert.strictEqual(html.includes('System Image Management'), false, 'Must not render the header without a node');
+  assert.strictEqual(html.includes('Check for Updates'), false, 'Must not render the refresh action without a node');
+});
+
+test('PackageUpdatesView renders the header bar and hides queue/apply actions with zero updates', () => {
+  const html = renderToString(
+    React.createElement(PackageUpdatesView, { node: mockNode, onOpenTask: () => {} })
+  );
+  const text = textOf(html);
+
+  assert.ok(text.includes('System Image Management'), 'Must render the header title');
+  assert.ok(text.includes('Probing...'), 'Must render the default manager badge while no check result exists');
+  assert.ok(text.includes('Check for Updates'), 'Must render the refresh button');
+  assert.ok(
+    html.includes('title="Force refresh updates from remote repositories"'),
+    'Must render the refresh button title'
+  );
+  assert.strictEqual(text.includes('Queue Updates'), false, 'Must not offer queueing with zero updates');
+  assert.strictEqual(text.includes('Apply All Updates'), false, 'Must not offer applying with zero updates');
+  assert.strictEqual(text.includes('View Task'), false, 'Must not render a task link without an applied task');
+});
+
+test('PackageUpdatesView renders summary cards, filter bar, table header and empty state', () => {
+  const html = renderToString(React.createElement(PackageUpdatesView, { node: mockNode }));
+  const text = textOf(html);
+
+  // Summary cards
+  assert.ok(text.includes('AVAILABLE UPDATES'));
+  assert.ok(text.includes('SECURITY ADVISORIES'));
+  assert.ok(text.includes('KERNEL & CORE SYSTEM'));
+  assert.ok(text.includes('LAST CHECKED'));
+  assert.ok(text.includes('0 packages'), 'Must show zero available packages');
+  assert.ok(text.includes('0 patches'), 'Must show zero security patches');
+  assert.ok(text.includes('0 critical'), 'Must show zero kernel/core updates');
+  assert.ok(text.includes('Never'), 'Must show Never when no check has run');
+  assert.ok(text.includes('local'));
+
+  // Filter and search bar
+  assert.ok(
+    html.includes('Filter by package name, version, arch, repository...'),
+    'Must render the search placeholder'
+  );
+  assert.ok(text.includes('Security Only'));
+  assert.ok(text.includes('Showing 0 of 0 updates'));
+
+  // Table header and empty state
+  assert.ok(text.includes('PACKAGE NAME'));
+  assert.ok(text.includes('VERSION TRANSITION'));
+  assert.ok(text.includes('ARCH'));
+  assert.ok(text.includes('REPOSITORY / CHANNEL'));
+  assert.ok(text.includes('TYPE'));
+  assert.ok(text.includes('System is fully up to date'));
+
+  // States that only appear after an interaction or a completed check
+  assert.strictEqual(
+    text.includes('Probing host and checking repository updates...'),
+    false,
+    'Must not render the loading row once loading is false'
+  );
+  assert.strictEqual(text.includes('Confirm System Updates'), false, 'Must not render the confirm modal initially');
+});
+
+test('PackageUpdatesView initial render only requires id and name on the node', () => {
+  const minimalNode = { id: 'node-minimal-1', name: 'minimal-host' } as unknown as NodeItem;
+  const html = renderToString(React.createElement(PackageUpdatesView, { node: minimalNode }));
+  const text = textOf(html);
+
+  assert.ok(text.includes('System Image Management'));
+  assert.ok(text.includes('System is fully up to date'));
 });
