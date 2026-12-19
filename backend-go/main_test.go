@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	gws "github.com/gorilla/websocket"
+
 	"air-traffic-control/backend/pkg/contextmenu"
 	"air-traffic-control/backend/pkg/hostcache"
 	"air-traffic-control/backend/pkg/nodeapi"
@@ -27,6 +30,7 @@ import (
 	"air-traffic-control/backend/pkg/ssh"
 	"air-traffic-control/backend/pkg/taskapi"
 	"air-traffic-control/backend/pkg/types"
+	"air-traffic-control/backend/pkg/websocket"
 )
 
 type testSSHRunner struct{}
@@ -560,5 +564,101 @@ func TestHostDataUpdater_BackupCallsAndErrorLogging(t *testing.T) {
 
 	if !strings.Contains(logBuf.String(), "host updater: backup error: simulated backup failure") {
 		t.Errorf("expected backup error to be logged, got log output: %q", logBuf.String())
+	}
+}
+
+// TestServeAndShutdown_ClosesHubAndWebsocketClients exercises the real
+// shutdown path: a loopback HTTP server upgrades a client through hub.ServeWS,
+// then the shutdown context is cancelled. hub.Close must tear the websocket
+// down (Shutdown alone does not track hijacked connections) and a second close
+// must stay a no-op.
+func TestServeAndShutdown_ClosesHubAndWebsocketClients(t *testing.T) {
+	hub := websocket.NewHub()
+	go hub.Run()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", hub.ServeWS)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen loopback: %v", err)
+	}
+	srv := &http.Server{Handler: mux}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	helperErr := make(chan error, 1)
+	go func() { helperErr <- serveAndShutdownListener(ctx, srv, ln, hub) }()
+
+	dialer := gws.Dialer{HandshakeTimeout: 3 * time.Second}
+	wsURL := "ws://" + ln.Addr().String() + "/ws"
+	conn, resp, err := dialer.Dial(wsURL, nil)
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	if err != nil {
+		t.Fatalf("dial websocket: %v", err)
+	}
+	defer conn.Close()
+
+	// The upgrade happened; make sure the hub accounted for the client before
+	// pulling it out from under the server.
+	deadline := time.Now().Add(2 * time.Second)
+	for hub.GetMetrics()["active_connections"].(int64) != 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("client never registered with hub: %+v", hub.GetMetrics())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	cancel()
+
+	select {
+	case err := <-helperErr:
+		if err != nil {
+			t.Fatalf("serveAndShutdown returned %v, want nil on signal-driven stop", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serveAndShutdown did not return within 5s of cancellation")
+	}
+
+	// The client must be closed by hub.Close, not merely left idle. Drain any
+	// queued init frames: a read that ends in a timeout means the connection
+	// is still open.
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	var readErr error
+	for {
+		if _, _, err := conn.ReadMessage(); err != nil {
+			readErr = err
+			break
+		}
+	}
+	if ne, ok := readErr.(net.Error); ok && ne.Timeout() {
+		t.Fatalf("client connection was not closed by shutdown (read timed out): %v", readErr)
+	}
+
+	if got := hub.GetMetrics()["active_connections"].(int64); got != 0 {
+		t.Fatalf("active_connections = %d after shutdown, want 0", got)
+	}
+
+	// Once closed, ServeWS rejects further upgrades.
+	req := httptest.NewRequest(http.MethodGet, "/ws", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("ServeWS after shutdown = %d, want %d", rec.Code, http.StatusServiceUnavailable)
+	}
+
+	// A second close is idempotent: no panic, no deadlock.
+	closed := make(chan struct{})
+	go func() {
+		hub.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second hub.Close deadlocked")
 	}
 }
