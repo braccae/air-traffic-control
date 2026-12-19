@@ -46,6 +46,7 @@ import (
 	"air-traffic-control/backend/pkg/terminal"
 	"air-traffic-control/backend/pkg/topologyapi"
 	"air-traffic-control/backend/pkg/types"
+	"air-traffic-control/backend/pkg/updateplan"
 	"air-traffic-control/backend/pkg/vaultapi"
 	"air-traffic-control/backend/pkg/websocket"
 	_ "air-traffic-control/backend/plugins/all"
@@ -403,6 +404,15 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 			log.Printf("readonly API disabled: %v", err)
 		} else {
 			roAPI.Register(mux)
+		}
+
+		// Mount the read-only OS update plan API. It aggregates the cached
+		// per-host package and container data into a drain/update/reboot/verify
+		// plan and never executes anything.
+		if upAPI, err := updateplan.NewHandler(updateplan.HandlerOptions{Store: store}); err != nil {
+			log.Printf("update plan API disabled: %v", err)
+		} else {
+			upAPI.Register(mux)
 		}
 
 		// Mount plugin framework REST API routes - with working node resolver from store

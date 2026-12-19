@@ -1,0 +1,129 @@
+# OS Update Orchestration
+
+ATC's OS update orchestration turns the cached per-host package state into one
+cross-host plan: what to drain, update, reboot and verify. This document covers
+**increment 1**, which is deliberately read-only: it produces a plan and never
+executes a command, stages an Ansible task, reboots a host or changes any state.
+
+## Where the data comes from
+
+`GET /api/updates/plan` reads only the local `data/hosts-cache.sqlite` store:
+
+| Input | Source | Used for |
+|---|---|---|
+| Host inventory | `hostcache.Store.GetAllHosts` | host ID and display name |
+| Package payload | `hostcache.Store.GetHostSection(hostID, "packages")`, falling back to the legacy `"package"` section | manager, pending updates, immutable flag, reboot-required |
+| Container cache | `hostcache.Store.GetHostContainers` | running workloads that need a drain |
+
+Workload counts are conservative: every cached container or pod entry counts,
+so a host is drained rather than missed when a status field is absent.
+
+The package payload is written by the package check path
+(`POST /api/nodes/:id/packages/check`) and the TypeScript coordinator. Its
+shared shape is:
+
+```json
+{
+  "manager": "apt",
+  "isImmutable": false,
+  "updates": [
+    { "name": "curl", "currentVersion": "8.5.0", "newVersion": "8.9.1", "security": true }
+  ],
+  "updatesCount": 1,
+  "rebootRequired": false
+}
+```
+
+Immutable managers add their own fields: `bootc` reports staged/booted image
+references, and `rpm-ostree` reports `pendingDeployment`, `stagedOrigin` and
+`stagedVersion`. A pending `rpm-ostree` deployment is normalized into one update
+with reboot-required set.
+
+Decoding is defensive per host. A missing section, malformed JSON, a wrong
+`updates` type or a payload with no recognizable field becomes a **per-host
+blocker** ("no cached package data for this host"), never a 500 for the whole
+plan. Missing or unknown manager names become warnings. Field-by-field decoding
+means older or partial payloads still contribute what they do have.
+
+Every request bounds its cache reads with a `context.Context` timeout
+(`DefaultTimeout`, 10s). Only an unreadable host inventory or an expired read
+deadline fails the request, with a JSON 500.
+
+## The plan
+
+```json
+{
+  "hosts": [
+    {
+      "hostId": "node-1",
+      "hostname": "alpha",
+      "manager": "apt",
+      "risk": "high",
+      "steps": [
+        { "kind": "drain", "title": "Drain running workloads", "detail": "Stop or migrate 3 running workloads before touching this host." },
+        { "kind": "update", "title": "Apply 2 package updates", "detail": "Apply pending updates with apt: 2 packages (1 security)." },
+        { "kind": "reboot", "title": "Reboot the host", "detail": "Reboot to finish kernel or system updates, then confirm the host is back online." },
+        { "kind": "verify", "title": "Verify updates applied", "detail": "Expect 0 pending updates, reboot-required cleared and the host reachable." }
+      ],
+      "blockers": [],
+      "warnings": []
+    }
+  ],
+  "totals": {
+    "hosts": 1,
+    "updates": 2,
+    "securityUpdates": 1,
+    "reboots": 1,
+    "drains": 1,
+    "blockedHosts": 0,
+    "highRiskHosts": 1,
+    "mediumRiskHosts": 0,
+    "lowRiskHosts": 0
+  },
+  "overallRisk": "high",
+  "generatedAt": "2026-01-02T03:04:05Z"
+}
+```
+
+`GET /api/updates/plan?drain=false` turns off drain steps for that request;
+draining is enabled by default. An empty inventory returns HTTP 200 with
+`"hosts": []`, zero totals and `"overallRisk": "low"`.
+
+## Planner rules
+
+`BuildHostPlan` is a pure function; the same state always produces the same
+plan.
+
+| Condition | Result |
+|---|---|
+| No cached data (`HasData == false`) | One blocker, no steps, risk `low` |
+| No pending updates and no reboot required | A single `verify` step: the host is already current |
+| Pending updates | `update` step |
+| Manager is immutable (`bootc`, `rpm-ostree`) or reboot required | `reboot` step |
+| Anything happened or is still needed | `verify` step describing post-conditions: 0 pending updates, reboot-required cleared, host reachable |
+| Running workloads > 0 and draining enabled | `drain` step before the disruptive steps |
+| Unknown manager | Warning only; generic update steps are still planned |
+
+Updates are trimmed, empty entries dropped and sorted by name and version, so
+host order and step order are stable. `BuildPlan` orders hosts by risk
+(descending), then hostname, then host ID, and aggregates fixed totals. There
+are no maps in the output, so equal input marshals to byte-identical JSON.
+
+## Risk rules
+
+- `high`: a security update, or any plan that needs a reboot (kernel update,
+  reboot-required flag, or an immutable image deployment).
+- `medium`: pending updates without security or reboot.
+- `low`: nothing pending, or no usable data (the blocker carries the problem).
+
+`overallRisk` is the highest host risk.
+
+## Explicitly not in increment 1
+
+- Any execution: no drain, update, reboot or verify command is run, and the
+  endpoint creates no tasks.
+- Ansible task compilation for update workflows.
+- A frontend updates page.
+- Approval gates before a plan can be executed.
+
+Those are follow-up increments; this one only plans.
