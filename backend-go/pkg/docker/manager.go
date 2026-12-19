@@ -356,6 +356,17 @@ func toInt(v any) int {
 	return 0
 }
 
+// isPauseOrInfraContainer reports whether a container is a Kubernetes pause
+// pod or a Podman/Docker infra container, which are hidden from the UI.
+func isPauseOrInfraContainer(name, image string) bool {
+	nameLower := strings.ToLower(name)
+	imgLower := strings.ToLower(image)
+	return strings.Contains(nameLower, "pause") ||
+		strings.HasSuffix(nameLower, "-infra") ||
+		strings.Contains(imgLower, "pause") ||
+		strings.Contains(imgLower, "podman-pause")
+}
+
 // ParseDockerContainersJSON parses either:
 //  1. A JSON array from the Docker Engine socket API (`GET /containers/json?all=1`),
 //  2. Newline-delimited JSON objects from `docker ps -a --format '{{json .}}'`, or
@@ -408,12 +419,7 @@ func ParseDockerContainersJSON(out, user string, uid int) []types.PodmanContaine
 					continue
 				}
 
-				nameLower := strings.ToLower(name)
-				imgLower := strings.ToLower(rc.Image)
-				if strings.Contains(nameLower, "pause") ||
-					strings.HasSuffix(nameLower, "-infra") ||
-					strings.Contains(imgLower, "pause") ||
-					strings.Contains(imgLower, "podman-pause") {
+				if isPauseOrInfraContainer(name, rc.Image) {
 					continue
 				}
 
@@ -468,12 +474,7 @@ func parseContainerLines(out, user string, uid int) []types.PodmanContainer {
 				if id == "" || name == "" {
 					continue
 				}
-				nameLower := strings.ToLower(name)
-				imgLower := strings.ToLower(image)
-				if strings.Contains(nameLower, "pause") ||
-					strings.HasSuffix(nameLower, "-infra") ||
-					strings.Contains(imgLower, "pause") ||
-					strings.Contains(imgLower, "podman-pause") {
+				if isPauseOrInfraContainer(name, image) {
 					continue
 				}
 				if len(id) > 12 {
@@ -539,6 +540,9 @@ func parseContainerLines(out, user string, uid int) []types.PodmanContainer {
 			}
 		}
 		if cid == "" && name == "" {
+			continue
+		}
+		if isPauseOrInfraContainer(name, raw.Image) {
 			continue
 		}
 		status := raw.Status
