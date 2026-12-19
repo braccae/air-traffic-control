@@ -7,8 +7,8 @@ interface NetworkInterfacesViewProps {
   onRefresh?: () => void;
 }
 
-export const NetworkInterfacesView: React.FC<NetworkInterfacesViewProps> = ({ node }) => {
-  if (!node) {
+export const NetworkInterfacesView: React.FC<NetworkInterfacesViewProps> = props => {
+  if (!props.node) {
     return (
       <div className="flex flex-col gap-3 font-mono">
         <div className="bg-[#171a2d] border border-[#26293c] rounded p-3">
@@ -17,6 +17,10 @@ export const NetworkInterfacesView: React.FC<NetworkInterfacesViewProps> = ({ no
       </div>
     );
   }
+  return <NetworkInterfacesViewContent {...props} node={props.node} />;
+};
+
+const NetworkInterfacesViewContent: React.FC<NetworkInterfacesViewProps & { node: NodeItem }> = ({ node }) => {
   const [interfaces, setInterfaces] = useState<Array<{
     name: string;
     type: string;
