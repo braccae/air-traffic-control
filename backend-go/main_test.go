@@ -721,6 +721,66 @@ func TestHostDataUpdater_BackupCallsAndErrorLogging(t *testing.T) {
 	}
 }
 
+// waitFor polls cond on a short tick until it reports true and fails with msg
+// once timeout expires. It is the bounded-wait primitive for asynchronous hub
+// state in this package, mirroring the helper in pkg/websocket's tests so no
+// assertion depends on a fixed sleep to observe a post-condition.
+func waitFor(t *testing.T, timeout time.Duration, cond func() bool, msg func() string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if cond() {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatal(msg())
+		}
+		<-ticker.C
+	}
+}
+
+// assertStableFor checks the state every tick for the whole window and fails on
+// the first problem check reports.
+func assertStableFor(t *testing.T, window time.Duration, check func() string) {
+	t.Helper()
+	deadline := time.Now().Add(window)
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for time.Now().Before(deadline) {
+		if problem := check(); problem != "" {
+			t.Fatal(problem)
+		}
+		<-ticker.C
+	}
+}
+
+// waitForActiveConnections waits (bounded) for the connection gauge to reach
+// want and fails if it ever goes negative. Hub.Close intentionally does not wait
+// for per-client goroutines, so the final release of an accepted client can
+// land just after Close returns; it then verifies the gauge stays at want while
+// any late release settles.
+func waitForActiveConnections(t *testing.T, hub *websocket.Hub, want int64) {
+	t.Helper()
+	active := func() int64 { return hub.GetMetrics()["active_connections"].(int64) }
+	waitFor(t, 3*time.Second, func() bool {
+		got := active()
+		if got < 0 {
+			t.Fatalf("active_connections = %d, must never be negative", got)
+		}
+		return got == want
+	}, func() string {
+		return fmt.Sprintf("active_connections = %d, want %d", active(), want)
+	})
+	assertStableFor(t, 100*time.Millisecond, func() string {
+		if got := active(); got != want {
+			return fmt.Sprintf("active_connections = %d after settling, want %d (must never be negative)", got, want)
+		}
+		return ""
+	})
+}
+
 // TestServeAndShutdown_ClosesHubAndWebsocketClients exercises the real
 // shutdown path: a loopback HTTP server upgrades a client through hub.ServeWS,
 // then the shutdown context is cancelled. hub.Close must tear the websocket
@@ -758,13 +818,7 @@ func TestServeAndShutdown_ClosesHubAndWebsocketClients(t *testing.T) {
 
 	// The upgrade happened; make sure the hub accounted for the client before
 	// pulling it out from under the server.
-	deadline := time.Now().Add(2 * time.Second)
-	for hub.GetMetrics()["active_connections"].(int64) != 1 {
-		if time.Now().After(deadline) {
-			t.Fatalf("client never registered with hub: %+v", hub.GetMetrics())
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitForActiveConnections(t, hub, 1)
 
 	cancel()
 
@@ -792,9 +846,10 @@ func TestServeAndShutdown_ClosesHubAndWebsocketClients(t *testing.T) {
 		t.Fatalf("client connection was not closed by shutdown (read timed out): %v", readErr)
 	}
 
-	if got := hub.GetMetrics()["active_connections"].(int64); got != 0 {
-		t.Fatalf("active_connections = %d after shutdown, want 0", got)
-	}
+	// The gauge is released by the client teardown, which can land just after
+	// Hub.Close returns (it intentionally does not wait for per-client
+	// goroutines), so wait for it bounded instead of sampling once.
+	waitForActiveConnections(t, hub, 0)
 
 	// Once closed, ServeWS rejects further upgrades.
 	req := httptest.NewRequest(http.MethodGet, "/ws", nil)
