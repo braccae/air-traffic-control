@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import type { NodeItem } from '../types/index.ts';
 import { PluginActionForm, type ActionSpec } from '../plugins/kit/index.ts';
+import { ProxmoxClusterPanel, type ProxmoxClusterOverview } from './ProxmoxClusterPanel.tsx';
 
 interface ProxmoxViewProps {
   node: NodeItem;
@@ -40,6 +41,8 @@ interface ProxmoxReadData {
   nodes?: Array<{ node: string; status: string; maxcpu: number; maxmem: number; mem: number }>;
   vms?: ProxmoxGuest[];
   containers?: ProxmoxGuest[];
+  /** Additive read-only cluster overview (quorum, HA state, migrations). */
+  cluster?: ProxmoxClusterOverview;
   summary?: { node?: string; nodes: number; vms: number; containers: number; running: number; excluded?: number; filteredTo?: string };
   errors?: string[];
 }
@@ -431,9 +434,11 @@ export const ProxmoxView: React.FC<ProxmoxViewProps> = ({ node }) => {
 
       {data?.errors && data.errors.length > 0 && (
         <div className="p-2 rounded text-[11px] border bg-[#2b2310] text-[#ffd479] border-[#ffd479]/30">
-          {data.errors.map((e, i) => <div key={i}>console probe: {e}</div>)}
+          {data.errors.map((e, i) => <div key={i}>{e}</div>)}
         </div>
       )}
+
+      {data && <ProxmoxClusterPanel cluster={data.cluster} />}
 
       {data && (
         <ProxmoxGuestsPanel

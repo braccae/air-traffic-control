@@ -12,6 +12,7 @@ import (
 	"air-traffic-control/backend/pkg/plugin"
 	"air-traffic-control/backend/pkg/plugin/newapi"
 	"air-traffic-control/backend/pkg/plugin/settingsframework"
+	"air-traffic-control/backend/pkg/proxmoxcluster"
 )
 
 const (
@@ -465,6 +466,8 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 		"filteredTo": nodeName,
 	}
 
+	cluster := readClusterOverview(ctx, c, nodes, allGuests, &readErrors)
+
 	return map[string]any{
 		"endpoint":   fmt.Sprintf("%s://%s:%d", cfg.scheme(), cfg.Host, cfg.Port),
 		"version":    strAny(ver["version"]),
@@ -474,6 +477,7 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 		"vms":        vms,
 		"containers": containers,
 		"summary":    summary,
+		"cluster":    cluster,
 		"errors":     readErrors,
 	}, nil
 }
@@ -486,6 +490,151 @@ func countRunning(gs []guestSummary) int {
 		}
 	}
 	return n
+}
+
+// readClusterOverview builds the additive, read-only cluster section. HA and
+// task endpoints are optional: when HA is disabled (404) or the token lacks
+// permission (403) the failure is recorded as a warning and the rest of the
+// read still returns. Primary reachability/auth failures already failed Read
+// before this runs.
+func readClusterOverview(ctx context.Context, c *Client, nodes []NodeInfo, guests []GuestResource, errs *[]string) proxmoxcluster.Overview {
+	// NodeStatus is one API call per member: cap it so a large cluster cannot
+	// turn one Read into hundreds of requests.
+	const maxNodeStatus = 8
+
+	in := proxmoxcluster.Input{}
+
+	entries, err := c.ClusterStatus(ctx)
+	if err != nil {
+		*errs = append(*errs, "cluster status: "+err.Error())
+	} else {
+		for _, e := range entries {
+			in.ClusterStatus = append(in.ClusterStatus, proxmoxcluster.ClusterStatusEntry{
+				Type:    e.Type,
+				Name:    e.Name,
+				Online:  e.Online,
+				Local:   e.Local,
+				Quorate: e.Quorate,
+			})
+		}
+	}
+
+	names := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		if name := strings.TrimSpace(n.Node); name != "" {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	if len(names) > maxNodeStatus {
+		names = names[:maxNodeStatus]
+	}
+	for _, name := range names {
+		status, err := c.NodeStatus(ctx, name)
+		if err != nil {
+			*errs = append(*errs, fmt.Sprintf("node status %s: %v", name, err))
+			continue
+		}
+		in.Nodes = append(in.Nodes, nodeInfoFromStatus(name, status))
+	}
+
+	if haResources, err := c.HAResources(ctx); err != nil {
+		*errs = append(*errs, "ha resources: "+err.Error())
+	} else {
+		in.HAResources = haResources
+	}
+	if haStatus, err := c.HAStatus(ctx); err != nil {
+		*errs = append(*errs, "ha status: "+err.Error())
+	} else {
+		in.HAStatus = haStatus
+	}
+	if tasks, err := c.ClusterTasks(ctx, maxClusterTasks); err != nil {
+		*errs = append(*errs, "cluster tasks: "+err.Error())
+	} else {
+		guestNames := map[int]string{}
+		for _, g := range guests {
+			if g.VMID > 0 && strings.TrimSpace(g.Name) != "" {
+				guestNames[g.VMID] = g.Name
+			}
+		}
+		for i := range tasks {
+			if tasks[i].VMName == "" {
+				tasks[i].VMName = guestNames[proxmoxcluster.ParseVMID(tasks[i].ID)]
+			}
+		}
+		in.Tasks = tasks
+	}
+
+	return proxmoxcluster.Build(in)
+}
+
+// nodeInfoFromStatus maps the free-form /nodes/{node}/status payload onto the
+// pure cluster package's typed fields. Missing or malformed values keep their
+// zero value; nothing is guessed.
+func nodeInfoFromStatus(name string, status map[string]any) proxmoxcluster.NodeInfo {
+	return proxmoxcluster.NodeInfo{
+		Name:       name,
+		Online:     true, // the API answered for this node
+		CPUUsage:   floatAny(status["cpu"]),
+		CPUCores:   int(floatAny(status["maxcpu"])),
+		MemUsed:    int64Any(status["mem"]),
+		MemTotal:   int64Any(status["maxmem"]),
+		LoadAvg:    floatSliceAny(status["loadavg"]),
+		Uptime:     int64Any(status["uptime"]),
+		PVEVersion: strAny(status["pveversion"]),
+	}
+}
+
+func floatAny(v any) float64 {
+	switch t := v.(type) {
+	case float64:
+		return t
+	case float32:
+		return float64(t)
+	case int:
+		return float64(t)
+	case int64:
+		return float64(t)
+	case json.Number:
+		f, _ := t.Float64()
+		return f
+	case string:
+		f, _ := strconv.ParseFloat(strings.TrimSpace(t), 64)
+		return f
+	}
+	return 0
+}
+
+func int64Any(v any) int64 {
+	switch t := v.(type) {
+	case float64:
+		return int64(t)
+	case int64:
+		return t
+	case int:
+		return int64(t)
+	case json.Number:
+		i, _ := t.Int64()
+		return i
+	case string:
+		i, _ := strconv.ParseInt(strings.TrimSpace(t), 10, 64)
+		return i
+	}
+	return 0
+}
+
+func floatSliceAny(v any) []float64 {
+	switch t := v.(type) {
+	case []float64:
+		return t
+	case []any:
+		out := make([]float64, 0, len(t))
+		for _, item := range t {
+			out = append(out, floatAny(item))
+		}
+		return out
+	}
+	return nil
 }
 
 // staticConsole builds the Proxmox web UI console URLs for a guest. These are
