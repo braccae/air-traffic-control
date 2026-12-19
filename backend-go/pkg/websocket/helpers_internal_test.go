@@ -93,16 +93,23 @@ func newClientForTest(h *Hub) *Client {
 	}
 }
 
+// waitForCondition polls cond on a short tick until it reports true and fails
+// once timeout expires. The deadline is the bound; the tick only controls how
+// often the condition is re-checked.
 func waitForCondition(t *testing.T, timeout time.Duration, cond func() bool, format string, args ...any) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
 		if cond() {
 			return
 		}
-		time.Sleep(5 * time.Millisecond)
+		if !time.Now().Before(deadline) {
+			t.Fatalf(format, args...)
+		}
+		<-ticker.C
 	}
-	t.Fatalf(format, args...)
 }
 
 // nextFrame pops one queued JSON frame from the client's send channel.
