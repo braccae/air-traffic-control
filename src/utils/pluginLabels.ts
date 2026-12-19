@@ -64,6 +64,7 @@ const SHORT_NAMES: Record<string, string> = {
   glances: 'Glances',
   interfaces: 'Interfaces',
   tailscale: 'Tailscale',
+  snmp: 'SNMP',
 };
 
 function capitalize(value: string): string {
