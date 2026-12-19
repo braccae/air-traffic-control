@@ -117,3 +117,4 @@ npm run build
 - [docs/dhcp-dns.md](docs/dhcp-dns.md): DHCP & DNS plugin sources, Pi-hole API mutations, settings, and secret handling.
 - [docs/ipam.md](docs/ipam.md): Read-only IP address map (IPAM): data sources, conflict detection, and what is out of scope.
 - [docs/os-updates.md](docs/os-updates.md): Read-only cross-host OS update plan with drain, update, reboot and verify steps.
+- [docs/bmc.md](docs/bmc.md): Read-only BMC/IPMI inventory (`system/bmc`): chassis power, controller firmware, sensors and FRU.
