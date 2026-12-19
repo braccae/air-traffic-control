@@ -64,6 +64,89 @@ not replace any of them:
 `quorumKnown` is false when `/cluster/status` has no usable `quorate` field;
 the UI then shows *Quorum unknown* instead of claiming quorum was lost.
 
+## Aggregation API (`GET /api/proxmox`, increment 2)
+
+`backend-go/pkg/proxmoxapi` exposes a read-only, cross-host view of every
+Proxmox cluster ATC already watches. It is mounted next to the other read-only
+APIs in `backend-go/main.go`.
+
+### Source: cached state only
+
+The API reads only `host_section_cache` section `proxmox` (the payload
+described above, written by the `vm/proxmox` plugin) through
+`hostcache.GetAllHosts` and `hostcache.GetHostSection`. It never contacts a PVE
+endpoint, opens SSH, runs a command or changes a host or cluster. A host with
+no cached section is skipped silently. Sections are decoded into local tolerant
+structs (the plugin package is not imported), accepting the plain cached
+object, a `{"data":{...}}` envelope and a `{"success":true,"data":{...}}`
+envelope; unknown fields are ignored and absent numeric fields are zero. A
+malformed or partial section becomes a per-host warning, never a 500 for the
+whole response.
+
+### Merge rule: one entry per `endpoint`
+
+Several ATC hosts can watch the same PVE cluster, so contributions are merged
+by `endpoint` (trailing slash trimmed):
+
+- `hostIds` / `hostnames`: union, sorted and deduplicated.
+- `nodes`: by node name. The richer row wins (more non-zero fields, then
+  online state, then the most recently updated section) and the other row only
+  fills fields the winner lacks; a member is online when any host reports it
+  online.
+- `guests`: by `type+vmid`, so the same VM or container is counted once.
+- HA resources: by `id`; migrations: by `taskId`. The newest section wins for
+  conflicting values, the older one fills empty fields, and an HA error
+  reported by either section is kept.
+- `quorate` / `quorumKnown`: from the most recently updated section that
+  actually knows quorum. This was chosen over "true wins" so a stale
+  `quorate: true` cannot hide a real quorum loss reported by a newer read.
+
+Every merged host warning is prefixed with the reporting hostname.
+
+### Response
+
+```json
+{
+  "success": true,
+  "generatedAt": "2026-12-19T10:00:00Z",
+  "readOnly": true,
+  "summary": { "clusters": 1, "hosts": 2, "nodes": 3, "nodesOnline": 2,
+               "guests": 12, "guestsRunning": 9, "haResources": 4,
+               "migrations": 2, "warnings": 0 },
+  "clusters": [
+    { "endpoint": "https://pve.example:8006", "version": "8.2.4", "release": "8.2",
+      "hostIds": ["node-a", "node-b"], "hostnames": ["pve1-atc", "pve2-atc"],
+      "quorate": true, "quorumKnown": true,
+      "nodes": [ { "name": "pve1", "online": true, "level": "ok",
+                   "haState": "online", "cpuCores": 8, "memUsed": 1024,
+                   "memTotal": 2048, "pveVersion": "pve-manager/8.2.4" } ],
+      "guests": { "vms": 10, "containers": 2, "running": 9 },
+      "haResources": [ { "id": "vm:100", "type": "vm", "state": "started",
+                         "activeNode": "pve1", "statusText": "started",
+                         "error": false } ],
+      "migrations": [ { "taskId": "UPID:pve1:...", "type": "qmigrate",
+                        "vmid": 100, "vmName": "web01", "sourceNode": "pve1",
+                        "targetNode": "pve2", "running": false,
+                        "failed": false, "ok": true } ],
+      "warnings": [] }
+  ],
+  "warnings": []
+}
+```
+
+`summary.warnings` equals the number of entries in the top-level `warnings`
+list. Lists are always `[]` rather than `null`.
+
+### Caps and determinism
+
+The response is bounded: 64 contributing hosts, 8 clusters, 64 nodes per
+cluster, 1000 HA resources and 500 migrations. When a cap is hit the omitted
+count is reported as a warning. Clusters are sorted by endpoint, nodes by name,
+HA resources by id, and migrations newest first with the task id as tiebreak,
+so repeated requests over the same cache return identical JSON (only
+`generatedAt` moves). Only `GET` is served; any other method returns `405`, and
+a store error returns `500` with a JSON error body.
+
 ## What the states mean
 
 - **Node `level`**: `offline` when PVE reports the member offline,
@@ -98,8 +181,9 @@ the UI then shows *Quorum unknown* instead of claiming quorum was lost.
 - No HA actions: no migrate, failover, resource enable/disable, fencing or
   configuration changes.
 - No manual guest migration or backup job management.
-- No cross-host aggregation API: the section is part of each node's existing
-  plugin read.
+- No cross-host aggregation API in increment 1: the section is part of each
+  node's existing plugin read. Increment 2 adds the read-only
+  `GET /api/proxmox` aggregation described above.
 - No confirmation/audit flow for mutations; that is a product decision for a
   later increment.
 
@@ -107,6 +191,5 @@ the UI then shows *Quorum unknown* instead of claiming quorum was lost.
 
 - HA actions (migrate, failover, resource configuration) with confirmation
   and audit.
-- Cross-host aggregation endpoint for a datacenter-wide view.
 - Proxmox backup job management.
 - Migration target enrichment from task logs when PVE exposes it.
