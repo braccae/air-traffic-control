@@ -2,15 +2,17 @@
 // over HTTP.
 //
 // It gathers input only from state the daemon already has: the hosts table,
-// cached interfaces/VM sections, cached container lists and cached
-// tailscale/wireguard peer sections. It never probes a host, opens SSH or runs
-// a command, and it never fabricates a node or a link: the pure topology.Build
-// core skips unusable entries and counts them by reason.
+// cached interfaces/VM sections, cached container lists, cached
+// tailscale/wireguard peer sections and cached ARP/LLDP neighbor sections. It
+// never probes a host, opens SSH or runs a command, and it never fabricates a
+// node or a link: the pure topology.Build core skips unusable entries and
+// counts them by reason.
 package topologyapi
 
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"sort"
 	"strings"
@@ -104,6 +106,14 @@ func (a *API) Snapshot() (topology.Result, error) {
 			return topology.Result{}, fmt.Errorf("read wireguard section for %s: %w", h.ID, err)
 		} else if ok {
 			in.Peers = append(in.Peers, decodePeers(h.ID, topology.SourceWireguard, entry.DataJSON)...)
+		}
+
+		// ARP/NDP and LLDP neighbors are another optional source: a
+		// malformed section contributes no links instead of failing.
+		if entry, ok, err := a.store.GetHostSection(h.ID, "neighbors"); err != nil {
+			return topology.Result{}, fmt.Errorf("read neighbors section for %s: %w", h.ID, err)
+		} else if ok {
+			in.Neighbors = append(in.Neighbors, decodeNeighbors(h.ID, entry.DataJSON)...)
 		}
 	}
 
@@ -303,6 +313,80 @@ func decodePeers(nodeID string, source topology.Source, raw json.RawMessage) []t
 		})
 	}
 	return out
+}
+
+// neighborEntry is the tolerant shape of one ARP/NDP row in the cached
+// neighbors section.
+type neighborEntry struct {
+	IP  string `json:"ip"`
+	MAC string `json:"mac"`
+}
+
+// lldpEntry is the tolerant shape of one LLDP remote neighbor row.
+type lldpEntry struct {
+	ChassisID string   `json:"chassisId"`
+	MgmtIPs   []string `json:"mgmtIps"`
+}
+
+// decodeNeighbors accepts the neighbors plugin's
+// {"neighbors":[...],"lldp":[...]} envelope and, for older/foreign writers, a
+// bare array of ARP rows. ARP/NDP rows carry their IP and MAC; LLDP rows carry
+// the first management IP and the chassis id when it parses as a MAC. Wrong
+// shapes and unknown fields are tolerated: a malformed blob yields no records
+// instead of an error.
+func decodeNeighbors(nodeID string, raw json.RawMessage) []topology.NeighborRecord {
+	if len(raw) == 0 {
+		return nil
+	}
+
+	var out []topology.NeighborRecord
+	var payload struct {
+		Neighbors []neighborEntry `json:"neighbors"`
+		LLDP      []lldpEntry     `json:"lldp"`
+	}
+	if err := json.Unmarshal(raw, &payload); err == nil {
+		for _, e := range payload.Neighbors {
+			out = append(out, topology.NeighborRecord{
+				NodeID: nodeID,
+				IP:     strings.TrimSpace(e.IP),
+				MAC:    strings.TrimSpace(e.MAC),
+				Source: topology.SourceARP,
+			})
+		}
+		for _, e := range payload.LLDP {
+			out = append(out, topology.NeighborRecord{
+				NodeID: nodeID,
+				IP:     firstText(e.MgmtIPs...),
+				MAC:    macIfValid(e.ChassisID),
+				Source: topology.SourceLLDP,
+			})
+		}
+		return out
+	}
+
+	var rows []neighborEntry
+	if err := json.Unmarshal(raw, &rows); err == nil {
+		for _, e := range rows {
+			out = append(out, topology.NeighborRecord{
+				NodeID: nodeID,
+				IP:     strings.TrimSpace(e.IP),
+				MAC:    strings.TrimSpace(e.MAC),
+				Source: topology.SourceARP,
+			})
+		}
+		return out
+	}
+	return nil
+}
+
+// macIfValid returns the canonical MAC when raw parses as a 6-byte hardware
+// address, otherwise "".
+func macIfValid(raw string) string {
+	hw, err := net.ParseMAC(strings.TrimSpace(raw))
+	if err != nil || len(hw) != 6 {
+		return ""
+	}
+	return hw.String()
 }
 
 // decodeListOrEnvelope accepts either a bare JSON array of entries or an

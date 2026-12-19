@@ -74,6 +74,7 @@ import (
 	_ "air-traffic-control/backend/plugins/network/dhcpdns"
 	_ "air-traffic-control/backend/plugins/network/ingress"
 	_ "air-traffic-control/backend/plugins/network/interfaces"
+	_ "air-traffic-control/backend/plugins/network/neighbors"
 	_ "air-traffic-control/backend/plugins/network/snmp"
 	_ "air-traffic-control/backend/plugins/network/tailscale"
 	_ "air-traffic-control/backend/plugins/network/wireguard"

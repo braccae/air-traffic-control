@@ -233,3 +233,116 @@ func nodeByName(nodes []topology.Node, name string) (topology.Node, bool) {
 	}
 	return topology.Node{}, false
 }
+
+func TestTopologyGraphLinksNeighbors(t *testing.T) {
+	api, store := newTestAPI(t)
+
+	seedHost(t, store, `{"id":"node-a","name":"alpha","ip":"10.0.0.5"}`)
+	seedHost(t, store, `{"id":"node-b","name":"beta","ip":"10.0.0.6"}`)
+
+	// The interface section is what claims a host's MAC for neighbor
+	// resolution.
+	if err := store.UpsertHostSection("node-b", "interfaces", json.RawMessage(
+		`{"interfaces":[{"name":"eth0","ip":"10.0.0.6/24","mac":"aa:bb:cc:dd:ee:02"}]}`,
+	)); err != nil {
+		t.Fatalf("seed interfaces: %v", err)
+	}
+
+	// node-a sees node-b through both ARP (MAC) and LLDP (management IP).
+	if err := store.UpsertHostSection("node-a", "neighbors", json.RawMessage(
+		`{"neighbors":[{"ip":"10.0.0.6","mac":"aa:bb:cc:dd:ee:02","dev":"eth0","family":"inet","state":"reachable"}],
+		  "lldp":[{"localPort":"eth0","systemName":"switch1","chassisId":"aa:bb:cc:dd:ee:02","portId":"Gi0/1","mgmtIps":["10.0.0.6"]}],
+		  "source":"ip neigh + optional lldpctl","readOnly":true}`,
+	)); err != nil {
+		t.Fatalf("seed neighbors: %v", err)
+	}
+
+	rec, body := getTopology(t, api)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/topology = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	links := make(map[string]int)
+	for _, edge := range body.Edges {
+		if edge.Kind == topology.EdgeNetworkLink {
+			links[edge.Label]++
+			if edge.From != topology.HostNodeID("node-a") || edge.To != topology.HostNodeID("node-b") {
+				t.Errorf("neighbor edge = %+v", edge)
+			}
+		}
+	}
+	if links["arp"] != 1 || links["lldp"] != 1 {
+		t.Fatalf("network links = %+v, want one arp and one lldp edge: %+v", links, body.Edges)
+	}
+	if body.Summary.Skipped != 0 {
+		t.Fatalf("skipped = %+v", body.Summary.SkippedByReason)
+	}
+}
+
+func TestTopologyGraphNeighborsBareArray(t *testing.T) {
+	api, store := newTestAPI(t)
+
+	seedHost(t, store, `{"id":"node-a","name":"alpha"}`)
+	seedHost(t, store, `{"id":"node-b","name":"beta","ip":"10.0.0.6"}`)
+	if err := store.UpsertHostSection("node-b", "interfaces", json.RawMessage(
+		`{"interfaces":[{"name":"eth0","ip":"10.0.0.6/24","mac":"aa:bb:cc:dd:ee:02"}]}`,
+	)); err != nil {
+		t.Fatalf("seed interfaces: %v", err)
+	}
+
+	// Legacy/foreign writers may store a bare array of ARP rows.
+	if err := store.UpsertHostSection("node-a", "neighbors", json.RawMessage(
+		`[{"ip":"10.0.0.6","mac":"aa:bb:cc:dd:ee:99"}]`,
+	)); err != nil {
+		t.Fatalf("seed neighbors: %v", err)
+	}
+
+	_, body := getTopology(t, api)
+	if len(body.Edges) != 1 || body.Edges[0].Label != "arp" {
+		t.Fatalf("edges = %+v, want one arp link resolved by IP", body.Edges)
+	}
+}
+
+func TestTopologyGraphMalformedNeighborsSection(t *testing.T) {
+	api, store := newTestAPI(t)
+
+	seedHost(t, store, `{"id":"node-a","name":"alpha","ip":"10.0.0.5"}`)
+	seedHost(t, store, `{"id":"node-b","name":"beta","ip":"10.0.0.6"}`)
+
+	for _, blob := range []string{`{not json`, `{"neighbors":"nope"}`, `{"lldp":[{"chassisId":"aa:bb:cc:dd:ee:02","mgmtIps":"not-a-list"}]}`, `42`} {
+		if err := store.UpsertHostSection("node-a", "neighbors", json.RawMessage(blob)); err != nil {
+			t.Fatalf("seed neighbors %s: %v", blob, err)
+		}
+		rec, body := getTopology(t, api)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/topology (%s) = %d: %s", blob, rec.Code, rec.Body.String())
+		}
+		if len(body.Edges) != 0 {
+			t.Fatalf("malformed %s produced edges: %+v", blob, body.Edges)
+		}
+	}
+}
+
+func TestDecodeNeighborsTolerant(t *testing.T) {
+	got := decodeNeighbors("node-a", json.RawMessage(
+		`{"neighbors":[{"ip":" 10.0.0.6 ","mac":"AA:BB:CC:DD:EE:02"}],"lldp":[{"chassisId":"aa:bb:cc:dd:ee:03","mgmtIps":["","10.0.0.7"]},{"chassisId":"not-a-mac","mgmtIps":[]}]}`,
+	))
+	if len(got) != 3 {
+		t.Fatalf("records = %+v, want 3", got)
+	}
+	if got[0].Source != topology.SourceARP || got[0].IP != "10.0.0.6" || got[0].MAC != "AA:BB:CC:DD:EE:02" {
+		t.Errorf("arp = %+v", got[0])
+	}
+	if got[1].Source != topology.SourceLLDP || got[1].IP != "10.0.0.7" || got[1].MAC != "aa:bb:cc:dd:ee:03" {
+		t.Errorf("lldp = %+v", got[1])
+	}
+	if got[2].MAC != "" {
+		t.Errorf("non-MAC chassis id must be dropped: %+v", got[2])
+	}
+	if rows := decodeNeighbors("node-a", json.RawMessage(`[]`)); len(rows) != 0 {
+		t.Errorf("empty array = %+v", rows)
+	}
+	if rows := decodeNeighbors("node-a", nil); len(rows) != 0 {
+		t.Errorf("nil = %+v", rows)
+	}
+}
