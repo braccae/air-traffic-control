@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -538,16 +539,49 @@ func sendTerminalInit(t *testing.T, ws *gorilla.Conn, sessionID string) {
 	}
 }
 
-func waitForMetric(t *testing.T, hub *websocket.Hub, key string, want int64) {
+// waitFor polls cond on a short tick until it reports true and fails with msg
+// once timeout expires. It is the single bounded-wait primitive for
+// asynchronous hub state, so no test depends on a fixed sleep to observe a
+// post-condition.
+func waitFor(t *testing.T, timeout time.Duration, cond func() bool, msg func() string) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if got, ok := hub.GetMetrics()[key].(int64); ok && got == want {
+	deadline := time.Now().Add(timeout)
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if cond() {
 			return
 		}
-		time.Sleep(5 * time.Millisecond)
+		if !time.Now().Before(deadline) {
+			t.Fatal(msg())
+		}
+		<-ticker.C
 	}
-	t.Fatalf("metric %s = %v, want %d", key, hub.GetMetrics()[key], want)
+}
+
+// assertStableFor checks the state every tick for the whole window and fails on
+// the first problem check reports.
+func assertStableFor(t *testing.T, window time.Duration, check func() string) {
+	t.Helper()
+	deadline := time.Now().Add(window)
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for time.Now().Before(deadline) {
+		if problem := check(); problem != "" {
+			t.Fatal(problem)
+		}
+		<-ticker.C
+	}
+}
+
+func waitForMetric(t *testing.T, hub *websocket.Hub, key string, want int64) {
+	t.Helper()
+	waitFor(t, 3*time.Second, func() bool {
+		got, ok := hub.GetMetrics()[key].(int64)
+		return ok && got == want
+	}, func() string {
+		return fmt.Sprintf("metric %s = %v, want %d", key, hub.GetMetrics()[key], want)
+	})
 }
 
 // waitForActiveConnections waits (bounded) for the connection gauge to reach
@@ -557,47 +591,38 @@ func waitForMetric(t *testing.T, hub *websocket.Hub, key string, want int64) {
 // while any late release settles.
 func waitForActiveConnections(t *testing.T, hub *websocket.Hub, want int64) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		got := hub.GetMetrics()["active_connections"].(int64)
+	active := func() int64 { return hub.GetMetrics()["active_connections"].(int64) }
+	waitFor(t, 3*time.Second, func() bool {
+		got := active()
 		if got < 0 {
 			t.Fatalf("active_connections = %d, must never be negative", got)
 		}
-		if got == want {
-			break
+		return got == want
+	}, func() string {
+		return fmt.Sprintf("active_connections = %d, want %d", active(), want)
+	})
+	assertStableFor(t, 100*time.Millisecond, func() string {
+		if got := active(); got != want {
+			return fmt.Sprintf("active_connections = %d after settling, want %d (must never be negative)", got, want)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("active_connections = %d, want %d", got, want)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	settleUntil := time.Now().Add(100 * time.Millisecond)
-	for time.Now().Before(settleUntil) {
-		if got := hub.GetMetrics()["active_connections"].(int64); got != want {
-			t.Fatalf("active_connections = %d after settling, want %d (must never be negative)", got, want)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+		return ""
+	})
 }
 
 // waitForActivePTYSessions waits (bounded) for the PTY gauge to reach want and
 // fails if it ever goes negative.
 func waitForActivePTYSessions(t *testing.T, hub *websocket.Hub, want int64) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		got := hub.GetMetrics()["active_pty_sessions"].(int64)
+	active := func() int64 { return hub.GetMetrics()["active_pty_sessions"].(int64) }
+	waitFor(t, 3*time.Second, func() bool {
+		got := active()
 		if got < 0 {
 			t.Fatalf("active_pty_sessions = %d, must never be negative", got)
 		}
-		if got == want {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("active_pty_sessions = %d, want %d", got, want)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+		return got == want
+	}, func() string {
+		return fmt.Sprintf("active_pty_sessions = %d, want %d", active(), want)
+	})
 }
 
 func closeWithin(t *testing.T, hub *websocket.Hub) {
@@ -654,7 +679,12 @@ func TestHub_Close_ClosesPTYSession(t *testing.T) {
 
 	closeWithin(t, hub)
 
-	if !fake.isClosed() {
+	// Hub.Close tears registered clients down synchronously, but the session
+	// close itself is an asynchronous post-condition of that teardown: block on
+	// the PTY's own closed signal instead of assuming it already happened.
+	select {
+	case <-fake.closed:
+	case <-time.After(3 * time.Second):
 		t.Fatal("Hub.Close did not close the PTY session")
 	}
 	waitForActivePTYSessions(t, hub, 0)
@@ -714,11 +744,9 @@ func TestHub_Close_LateSpawnDoesNotLeakSession(t *testing.T) {
 	closeWithin(t, hub)
 	close(release)
 
-	deadline := time.Now().Add(3 * time.Second)
-	for !late.isClosed() && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if !late.isClosed() {
+	select {
+	case <-late.closed:
+	case <-time.After(3 * time.Second):
 		t.Fatal("session created after Hub.Close was not closed")
 	}
 	waitForActivePTYSessions(t, hub, 0)
