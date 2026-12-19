@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"air-traffic-control/backend/cmd/proxy"
+	agenttransport "air-traffic-control/backend/pkg/agent"
 	"air-traffic-control/backend/pkg/ansibleapi"
 	"air-traffic-control/backend/pkg/ansqueue"
 	"air-traffic-control/backend/pkg/assistant"
@@ -49,6 +50,7 @@ import (
 	"air-traffic-control/backend/pkg/vaultapi"
 	"air-traffic-control/backend/pkg/websocket"
 	_ "air-traffic-control/backend/plugins/all"
+	agentconn "air-traffic-control/backend/plugins/connection/agent"
 	tsconn "air-traffic-control/backend/plugins/connection/tailscale"
 	"air-traffic-control/backend/webui"
 )
@@ -673,6 +675,28 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 	settingsHandler := settingsframework.NewHandler(pluginAPI.Registry(), pluginAPI.SettingsStore())
 	settingsHandler.RegisterRoutes(mux)
 
+	// Opt-in agent transport: a reverse mTLS gRPC listener that hosts where
+	// SSH is unwanted dial into. SSH stays the default; nothing listens unless
+	// the connection/agent settings page (or ATC_AGENT_ENABLED) enables it.
+	if agentconn.AgentEnabled() {
+		agentCfg := agentconn.EffectiveServerConfig()
+		agentSrv, err := agenttransport.NewServer(agentCfg)
+		if err != nil {
+			log.Printf("agent transport disabled: %v", err)
+		} else if err := agentSrv.Start(); err != nil {
+			log.Printf("agent transport disabled: %v", err)
+			agentSrv.Stop()
+		} else {
+			agenttransport.SetDefaultServer(agentSrv)
+			if agentAPI, apiErr := agentconn.NewAPI(agentSrv); apiErr != nil {
+				log.Printf("agent control API disabled: %v", apiErr)
+			} else {
+				agentAPI.Register(mux)
+			}
+			services.agent = agentSrv
+		}
+	}
+
 	cmRenderer := contextmenu.NewRenderer(contextmenu.RendererOptions{
 		Registry:     pluginAPI.Registry(),
 		NodeResolver: pluginAPI.NodeResolver(),
@@ -935,6 +959,7 @@ type closer interface{ Close() error }
 type daemonServices struct {
 	cron        stopper
 	cache       stopper
+	agent       stopper
 	sshPool     closer
 	collections context.CancelFunc
 	updater     stopper
@@ -987,6 +1012,12 @@ func (d *daemonServices) stopBackground(ctx context.Context) {
 		{"cache manager", func() error {
 			if d.cache != nil {
 				d.cache.Stop()
+			}
+			return nil
+		}},
+		{"agent transport", func() error {
+			if d.agent != nil {
+				d.agent.Stop()
 			}
 			return nil
 		}},
