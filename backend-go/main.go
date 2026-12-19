@@ -115,9 +115,10 @@ func (r *sshWithLocalFallbackRunner) runLocal(command string) (string, error) {
 	return string(out), nil
 }
 
-func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, store *hostcache.Store) (*http.ServeMux, *plugin.API) {
+func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, store *hostcache.Store) (*http.ServeMux, *plugin.API, *daemonServices) {
 	mux := http.NewServeMux()
 	var pluginAPI *plugin.API
+	services := &daemonServices{}
 
 	if hub != nil {
 		mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
@@ -136,6 +137,7 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 	})
 
 	sshManager := ssh.NewClientManager()
+	services.sshPool = sshManager.Pool()
 	runner := &sshWithLocalFallbackRunner{sshMgr: sshManager}
 	var nodeAPI *nodeapi.API
 
@@ -471,6 +473,7 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 			Broadcast:  queueBroadcast,
 		})
 		cronScheduler.Start()
+		services.cron = cronScheduler
 		if cAPI, err := cronapi.NewAPI(cronapi.APIOptions{
 			Store:     store,
 			Scheduler: cronScheduler,
@@ -640,7 +643,7 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 	// an API route or a WebSocket upgrade.
 	mux.Handle("/", webui.SPAHandler())
 
-	return mux, pluginAPI
+	return mux, pluginAPI, services
 }
 
 func readProcLoadAvg() (float64, error) {
@@ -736,9 +739,16 @@ func main() {
 	updater := NewHostDataUpdater(300 * time.Second)
 	updater.SetStore(hostStore)
 	updater.Start()
-	defer updater.Stop()
 
-	mux, pluginAPI := newServerMux(hub, podmanMgr, *dbFlag, hostStore)
+	mux, pluginAPI, services := newServerMux(hub, podmanMgr, *dbFlag, hostStore)
+	services.updater = updater
+	services.hostStore = hostStore
+
+	// Collections work is derived from the shutdown context (through its own
+	// cancellable child) so SIGINT/SIGTERM aborts ansible-galaxy subprocesses
+	// instead of letting them outlive the daemon.
+	collectionsCtx, cancelCollections := context.WithCancel(shutdownCtx)
+	services.collections = cancelCollections
 
 	// Keep the controller's Galaxy collections in sync with what the
 	// coordinator can do: baseline catalog first, then anything a detected host
@@ -749,7 +759,7 @@ func main() {
 	collections.SetDefault(collectionMgr)
 	plugin.SetCollectionsManager(collectionMgr)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		ctx, cancel := context.WithTimeout(collectionsCtx, 30*time.Minute)
 		defer cancel()
 		if installed := collectionMgr.EnsureCatalog(ctx); len(installed) > 0 {
 			log.Printf("ansible collections: installed baseline catalog entries: %v", installed)
@@ -758,16 +768,9 @@ func main() {
 
 	// Opt-in weekly upgrade pass. It no-ops unless the operator enabled it, and
 	// it skips pinned and disabled collections.
-	go func() {
-		ticker := time.NewTicker(6 * time.Hour)
-		defer ticker.Stop()
-		for {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
-			collectionMgr.MaybeAutoUpdate(ctx)
-			cancel()
-			<-ticker.C
-		}
-	}()
+	go runCollectionUpdater(collectionsCtx, collectionUpdateInterval, func(ctx context.Context) {
+		collectionMgr.MaybeAutoUpdate(ctx)
+	})
 
 	log.Printf("Air Traffic Control backend listening on :%d", *port)
 
@@ -780,6 +783,7 @@ func main() {
 	if nodeResolver != nil && runnerResolver != nil {
 		cacheMgr := cache.NewCacheManager(hostStore, nodeResolver, runnerResolver, pluginAPI.Cache())
 		cacheMgr.Start()
+		services.cache = cacheMgr
 	} else {
 		log.Printf("background cache manager disabled: no node resolver available")
 	}
@@ -788,7 +792,7 @@ func main() {
 		Addr:    fmt.Sprintf(":%d", *port),
 		Handler: httplimit.BodyLimit(mux, maxRequestBodyBytes),
 	}
-	if err := serveAndShutdown(shutdownCtx, srv, hub); err != nil {
+	if err := serveAndShutdown(shutdownCtx, srv, hub, services); err != nil {
 		log.Fatalf("Server stopped: %v", err)
 	}
 }
@@ -798,18 +802,156 @@ func main() {
 // of it, but neither step may hang the daemon when a handler is stuck.
 const shutdownTimeout = 10 * time.Second
 
+// collectionUpdateInterval is how often the opt-in collection upgrade pass
+// runs. MaybeAutoUpdate itself skips the pass unless the operator enabled it
+// and a week has elapsed since the last one.
+const collectionUpdateInterval = 6 * time.Hour
+
+// runCollectionUpdater runs update immediately and then once per tick until
+// ctx is done. It is extracted from main so the loop's cancellation is
+// testable: a plain `<-ticker.C` loop would survive SIGINT/SIGTERM.
+func runCollectionUpdater(ctx context.Context, interval time.Duration, update func(context.Context)) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		// A hung ansible-galaxy run must not outlive the daemon either, so the
+		// per-pass deadline derives from ctx instead of context.Background().
+		passCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+		update(passCtx)
+		cancel()
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// stopper is a long-lived background service with an idempotent Stop.
+type stopper interface{ Stop() }
+
+// closer releases a resource. Close must be idempotent.
+type closer interface{ Close() error }
+
+// daemonServices collects the services started outside the HTTP server's own
+// lifecycle so shutdown can stop every one of them exactly once, in order.
+// Fields are nil when a service was not started (for example cron when no host
+// store is configured).
+type daemonServices struct {
+	cron        stopper
+	cache       stopper
+	sshPool     closer
+	collections context.CancelFunc
+	updater     stopper
+	hostStore   closer
+}
+
+// cleanupStep is one bounded shutdown action.
+type cleanupStep struct {
+	name string
+	stop func() error
+}
+
+// runCleanupSteps runs steps in order under ctx. A step whose stop outlives ctx
+// is abandoned (logged, not fatal) and later steps are skipped, so a wedged
+// service can never hold shutdown open past its budget.
+func runCleanupSteps(ctx context.Context, steps []cleanupStep) {
+	for _, step := range steps {
+		if err := ctx.Err(); err != nil {
+			log.Printf("graceful shutdown: skipping %s: %v", step.name, err)
+			return
+		}
+		done := make(chan error, 1)
+		go func(stop func() error) { done <- stop() }(step.stop)
+		select {
+		case err := <-done:
+			if err != nil {
+				log.Printf("graceful shutdown: %s: %v", step.name, err)
+			}
+		case <-ctx.Done():
+			log.Printf("graceful shutdown: %s did not stop before the shutdown timeout: %v", step.name, ctx.Err())
+			return
+		}
+	}
+}
+
+// stopBackground stops the services that back HTTP handlers. It runs before
+// the HTTP server finishes draining so cron runs are cancelled and probes stop
+// while handlers can still use them.
+func (d *daemonServices) stopBackground(ctx context.Context) {
+	if d == nil {
+		return
+	}
+	runCleanupSteps(ctx, []cleanupStep{
+		{"cron scheduler", func() error {
+			if d.cron != nil {
+				d.cron.Stop()
+			}
+			return nil
+		}},
+		{"cache manager", func() error {
+			if d.cache != nil {
+				d.cache.Stop()
+			}
+			return nil
+		}},
+		{"ssh client pool", func() error {
+			if d.sshPool != nil {
+				return d.sshPool.Close()
+			}
+			return nil
+		}},
+		{"collections updater", func() error {
+			if d.collections != nil {
+				d.collections()
+			}
+			return nil
+		}},
+		{"host data updater", func() error {
+			if d.updater != nil {
+				d.updater.Stop()
+			}
+			return nil
+		}},
+	})
+}
+
+// closeStore closes the host cache. It runs only after HTTP handlers have
+// drained, so no in-flight request can observe a closed store.
+func (d *daemonServices) closeStore(ctx context.Context) {
+	if d == nil {
+		return
+	}
+	runCleanupSteps(ctx, []cleanupStep{
+		{"host cache", func() error {
+			if d.hostStore != nil {
+				return d.hostStore.Close()
+			}
+			return nil
+		}},
+	})
+}
+
+// Stop runs the whole cleanup sequence: background services first, host cache
+// last.
+func (d *daemonServices) Stop(ctx context.Context) {
+	d.stopBackground(ctx)
+	d.closeStore(ctx)
+}
+
 // serveAndShutdown serves srv until ctx is done or the listener fails, then
 // runs a bounded shutdown. A signal-driven stop returns nil; only an
 // unexpected serve error (for example the port already being in use) is
 // reported.
-func serveAndShutdown(ctx context.Context, srv *http.Server, hub *websocket.Hub) error {
-	return serveAndShutdownListener(ctx, srv, nil, hub)
+func serveAndShutdown(ctx context.Context, srv *http.Server, hub *websocket.Hub, services *daemonServices) error {
+	return serveAndShutdownListener(ctx, srv, nil, hub, services)
 }
 
 // serveAndShutdownListener is serveAndShutdown with an explicit listener so
 // tests can bind an ephemeral loopback port. A nil listener makes srv bind its
 // own Addr.
-func serveAndShutdownListener(ctx context.Context, srv *http.Server, ln net.Listener, hub *websocket.Hub) error {
+func serveAndShutdownListener(ctx context.Context, srv *http.Server, ln net.Listener, hub *websocket.Hub, services *daemonServices) error {
 	serveErr := make(chan error, 1)
 	go func() {
 		if ln != nil {
@@ -833,12 +975,30 @@ func serveAndShutdownListener(ctx context.Context, srv *http.Server, ln net.List
 	shutCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 
+	// Start the HTTP drain first: Shutdown closes the listener (no new
+	// connections or requests) and then waits for in-flight handlers. Running
+	// it in the background lets the hub and background services be stopped
+	// within the same budget instead of queueing behind a stuck handler.
+	httpDone := make(chan error, 1)
+	go func() { httpDone <- srv.Shutdown(shutCtx) }()
+
 	if err := closeHub(shutCtx, hub); err != nil {
 		log.Printf("graceful shutdown: websocket hub: %v", err)
 	}
-	if err := srv.Shutdown(shutCtx); err != nil {
-		log.Printf("graceful shutdown: http server: %v", err)
+
+	services.stopBackground(shutCtx)
+
+	select {
+	case err := <-httpDone:
+		if err != nil {
+			log.Printf("graceful shutdown: http server: %v", err)
+		}
+	case <-shutCtx.Done():
+		log.Printf("graceful shutdown: http server did not stop before the shutdown timeout: %v", shutCtx.Err())
 	}
+
+	// Close the store last, only once handlers have drained.
+	services.closeStore(shutCtx)
 
 	// Drain the serve goroutine so a clean stop is observed before returning.
 	select {

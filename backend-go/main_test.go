@@ -34,6 +34,15 @@ import (
 	"air-traffic-control/backend/pkg/websocket"
 )
 
+// newTestServerMux builds a mux and stops the background services it starts
+// when the test finishes.
+func newTestServerMux(t *testing.T, hub *websocket.Hub, mgr *podman.Manager, dbPath string, store *hostcache.Store) *http.ServeMux {
+	t.Helper()
+	mux, _, services := newServerMux(hub, mgr, dbPath, store)
+	t.Cleanup(func() { services.Stop(context.Background()) })
+	return mux
+}
+
 type testSSHRunner struct{}
 
 func (r *testSSHRunner) RunCommand(cfg ssh.Config, cmd string) (string, error) {
@@ -97,7 +106,7 @@ func pinTailscaleDialer(t *testing.T) *recordingDialer {
 
 func TestPodmanProbeEndpoint_ReturnsUnprivilegedUsers(t *testing.T) {
 	mgr := podman.NewManager(&testSSHRunner{}, ssh.Config{Host: "192.168.1.150", Port: 22, User: "root"})
-	mux, _ := newServerMux(nil, mgr, "", nil)
+	mux := newTestServerMux(t, nil, mgr, "", nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/podman/probe", nil)
 	rec := httptest.NewRecorder()
@@ -159,7 +168,7 @@ func (r *failingSSHWithLocalFallback) RunCommand(cfg ssh.Config, cmd string) (st
 
 func TestPodmanProbeEndpoint_DirectUserPodmanFallback(t *testing.T) {
 	mgr := podman.NewManager(&failingSSHWithLocalFallback{}, ssh.Config{Host: "127.0.0.1", Port: 22, User: "pants"})
-	mux, _ := newServerMux(nil, mgr, "", nil)
+	mux := newTestServerMux(t, nil, mgr, "", nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/podman/probe", nil)
 	rec := httptest.NewRecorder()
@@ -254,7 +263,7 @@ func TestLocalFallbackRunner_DeadlineKillsProcessTree(t *testing.T) {
 }
 
 func TestAPINotFoundCatchAll_ReturnsJSON(t *testing.T) {
-	mux, _ := newServerMux(nil, nil, "", nil)
+	mux := newTestServerMux(t, nil, nil, "", nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/does/not/exist", nil)
 	rec := httptest.NewRecorder()
@@ -281,7 +290,7 @@ func TestAPINotFoundCatchAll_ReturnsJSON(t *testing.T) {
 }
 
 func TestAPINotFoundCatchAll_DoesNotShadowRealRoutes(t *testing.T) {
-	mux, _ := newServerMux(nil, nil, "", nil)
+	mux := newTestServerMux(t, nil, nil, "", nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
 	rec := httptest.NewRecorder()
@@ -293,7 +302,7 @@ func TestAPINotFoundCatchAll_DoesNotShadowRealRoutes(t *testing.T) {
 }
 
 func TestUnknownNonAPIPath_ServesSPAFallback(t *testing.T) {
-	mux, _ := newServerMux(nil, nil, "", nil)
+	mux := newTestServerMux(t, nil, nil, "", nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/some/client/route", nil)
 	rec := httptest.NewRecorder()
@@ -315,7 +324,7 @@ func TestGETNodesEndpoint_ReturnsPopulatedSpecsForAllNodes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open host cache: %v", err)
 	}
-	mux, _ := newServerMux(nil, nil, dbPath, store)
+	mux := newTestServerMux(t, nil, nil, dbPath, store)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/nodes", nil)
 	rec := httptest.NewRecorder()
@@ -391,7 +400,7 @@ func TestNewAPIsWiredInServerMux(t *testing.T) {
 	// node. Pin the plugin to a recording offline dialer: the route is still
 	// exercised, but nothing starts tsnet or dials the control plane.
 	tsDialer := pinTailscaleDialer(t)
-	mux, _ := newServerMux(nil, nil, dbPath, store)
+	mux := newTestServerMux(t, nil, nil, dbPath, store)
 
 	// 1. Verify all 29 registered plugins via GET /api/plugins
 	t.Run("PluginsEndpoint", func(t *testing.T) {
@@ -557,7 +566,7 @@ func TestNewAPIsWiredInServerMux(t *testing.T) {
 			"host":    "node-dev-pc",
 			"nodeId":  "node-dev-pc",
 		})
-		storelessMux, _ := newServerMux(nil, nil, "", nil)
+		storelessMux := newTestServerMux(t, nil, nil, "", nil)
 		reqStoreless := httptest.NewRequest(http.MethodPost, "/api/terminal/exec", bytes.NewReader(execBody))
 		recStoreless := httptest.NewRecorder()
 		storelessMux.ServeHTTP(recStoreless, reqStoreless)
@@ -584,6 +593,92 @@ func TestNewAPIsWiredInServerMux(t *testing.T) {
 		if addr != "100.105.71.49:22" {
 			t.Errorf("unexpected dial target %q, want %q", addr, "100.105.71.49:22")
 		}
+	}
+}
+
+// shutdownTestListener is a net.Listener whose Accept blocks until Close, so a
+// test can drive serveAndShutdownListener without binding a real port.
+type shutdownTestListener struct {
+	accepted  chan struct{}
+	closed    chan struct{}
+	acceptOne sync.Once
+	closeOnce sync.Once
+}
+
+func newShutdownTestListener() *shutdownTestListener {
+	return &shutdownTestListener{accepted: make(chan struct{}), closed: make(chan struct{})}
+}
+
+func (l *shutdownTestListener) Accept() (net.Conn, error) {
+	l.acceptOne.Do(func() { close(l.accepted) })
+	<-l.closed
+	return nil, net.ErrClosed
+}
+
+func (l *shutdownTestListener) Close() error {
+	l.closeOnce.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *shutdownTestListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}
+}
+
+// TestServeAndShutdown_StopsDaemonServices proves the shutdown path actually
+// runs the daemonServices cleanup: if stopBackground or closeStore is dropped,
+// every fake stays at zero calls.
+func TestServeAndShutdown_StopsDaemonServices(t *testing.T) {
+	ln := newShutdownTestListener()
+	srv := &http.Server{}
+	cron := &fakeServiceStopper{}
+	cacheMgr := &fakeServiceStopper{}
+	updater := &fakeServiceStopper{}
+	sshPool := &fakeServiceCloser{}
+	hostStore := &fakeServiceCloser{}
+	collectionStops := 0
+	services := &daemonServices{
+		cron:        cron,
+		cache:       cacheMgr,
+		sshPool:     sshPool,
+		updater:     updater,
+		hostStore:   hostStore,
+		collections: func() { collectionStops++ },
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- serveAndShutdownListener(ctx, srv, ln, nil, services) }()
+
+	select {
+	case <-ln.accepted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("http server never started accepting")
+	}
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("serveAndShutdownListener returned %v, want nil after cancellation", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serveAndShutdownListener did not return after cancellation")
+	}
+
+	for name, calls := range map[string]int32{
+		"cron":    cron.calls.Load(),
+		"cache":   cacheMgr.calls.Load(),
+		"ssh":     sshPool.calls.Load(),
+		"updater": updater.calls.Load(),
+		"store":   hostStore.calls.Load(),
+	} {
+		if calls != 1 {
+			t.Errorf("%s stopped %d times during shutdown, want exactly 1", name, calls)
+		}
+	}
+	if collectionStops != 1 {
+		t.Errorf("collections cancelled %d times during shutdown, want exactly 1", collectionStops)
 	}
 }
 
@@ -648,7 +743,7 @@ func TestServeAndShutdown_ClosesHubAndWebsocketClients(t *testing.T) {
 	defer cancel()
 
 	helperErr := make(chan error, 1)
-	go func() { helperErr <- serveAndShutdownListener(ctx, srv, ln, hub) }()
+	go func() { helperErr <- serveAndShutdownListener(ctx, srv, ln, hub, nil) }()
 
 	dialer := gws.Dialer{HandshakeTimeout: 3 * time.Second}
 	wsURL := "ws://" + ln.Addr().String() + "/ws"
@@ -719,5 +814,185 @@ func TestServeAndShutdown_ClosesHubAndWebsocketClients(t *testing.T) {
 	case <-closed:
 	case <-time.After(2 * time.Second):
 		t.Fatal("second hub.Close deadlocked")
+	}
+}
+
+type fakeServiceStopper struct {
+	name  string
+	order *[]string
+	calls atomic.Int32
+}
+
+func (f *fakeServiceStopper) Stop() {
+	f.calls.Add(1)
+	if f.order != nil {
+		*f.order = append(*f.order, f.name)
+	}
+}
+
+type fakeServiceCloser struct {
+	name  string
+	order *[]string
+	err   error
+	calls atomic.Int32
+}
+
+func (f *fakeServiceCloser) Close() error {
+	f.calls.Add(1)
+	if f.order != nil {
+		*f.order = append(*f.order, f.name)
+	}
+	return f.err
+}
+
+// TestDaemonServicesStop_StopsEveryServiceInOrder proves the cleanup helper
+// stops all six long-lived services exactly once, with the host cache last.
+func TestDaemonServicesStop_StopsEveryServiceInOrder(t *testing.T) {
+	var order []string
+	cron := &fakeServiceStopper{name: "cron", order: &order}
+	cacheMgr := &fakeServiceStopper{name: "cache", order: &order}
+	updater := &fakeServiceStopper{name: "updater", order: &order}
+	sshPool := &fakeServiceCloser{name: "ssh", order: &order}
+	hostStore := &fakeServiceCloser{name: "store", order: &order}
+	collectionStops := 0
+	services := &daemonServices{
+		cron:      cron,
+		cache:     cacheMgr,
+		sshPool:   sshPool,
+		updater:   updater,
+		hostStore: hostStore,
+		collections: func() {
+			collectionStops++
+			order = append(order, "collections")
+		},
+	}
+
+	services.Stop(context.Background())
+
+	if got, want := strings.Join(order, ","), "cron,cache,ssh,collections,updater,store"; got != want {
+		t.Fatalf("cleanup order = %q, want %q", got, want)
+	}
+	for name, calls := range map[string]int32{
+		"cron":    cron.calls.Load(),
+		"cache":   cacheMgr.calls.Load(),
+		"ssh":     sshPool.calls.Load(),
+		"updater": updater.calls.Load(),
+		"store":   hostStore.calls.Load(),
+	} {
+		if calls != 1 {
+			t.Errorf("%s stopped %d times, want exactly 1", name, calls)
+		}
+	}
+	if collectionStops != 1 {
+		t.Errorf("collections cancelled %d times, want exactly 1", collectionStops)
+	}
+}
+
+// TestDaemonServicesStop_StopsShortWhenContextAlreadyDone proves cleanup does
+// nothing once its budget is gone instead of starting new stop calls.
+func TestDaemonServicesStop_StopsShortWhenContextAlreadyDone(t *testing.T) {
+	cron := &fakeServiceStopper{}
+	cacheMgr := &fakeServiceStopper{}
+	updater := &fakeServiceStopper{}
+	sshPool := &fakeServiceCloser{}
+	hostStore := &fakeServiceCloser{}
+	collectionStops := 0
+	services := &daemonServices{
+		cron:        cron,
+		cache:       cacheMgr,
+		sshPool:     sshPool,
+		updater:     updater,
+		hostStore:   hostStore,
+		collections: func() { collectionStops++ },
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	services.Stop(ctx)
+
+	if got := cron.calls.Load() + cacheMgr.calls.Load() + sshPool.calls.Load() + updater.calls.Load() + hostStore.calls.Load(); got != 0 {
+		t.Fatalf("cleanup called %d stop/close functions with a done context, want 0", got)
+	}
+	if collectionStops != 0 {
+		t.Fatalf("collections cancelled %d times with a done context, want 0", collectionStops)
+	}
+}
+
+type blockingStopper struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingStopper) Stop() {
+	close(b.started)
+	<-b.release
+}
+
+// TestDaemonServicesStop_DoesNotBlockOnWedgedService proves one stuck service
+// cannot hold shutdown past the context deadline or run later steps.
+func TestDaemonServicesStop_DoesNotBlockOnWedgedService(t *testing.T) {
+	wedged := &blockingStopper{started: make(chan struct{}), release: make(chan struct{})}
+	later := &fakeServiceStopper{}
+	services := &daemonServices{cron: wedged, cache: later}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	services.Stop(ctx)
+	elapsed := time.Since(start)
+
+	select {
+	case <-wedged.started:
+	case <-time.After(time.Second):
+		close(wedged.release)
+		t.Fatal("cron stop never started")
+	}
+	close(wedged.release)
+
+	if elapsed > 2*time.Second {
+		t.Fatalf("Stop took %s with a wedged service, want it bounded by the context", elapsed)
+	}
+	if got := later.calls.Load(); got != 0 {
+		t.Fatalf("cache stop ran %d times after a wedged step, want 0", got)
+	}
+}
+
+// TestRunCollectionUpdater_ReturnsOnContextCancel proves the 6h collections
+// loop exits when the shutdown context is cancelled instead of waiting for the
+// next tick forever.
+func TestRunCollectionUpdater_ReturnsOnContextCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var calls atomic.Int32
+	firstRun := make(chan struct{}, 1)
+	done := make(chan struct{})
+	go func() {
+		runCollectionUpdater(ctx, time.Hour, func(context.Context) {
+			calls.Add(1)
+			select {
+			case firstRun <- struct{}{}:
+			default:
+			}
+		})
+		close(done)
+	}()
+
+	select {
+	case <-firstRun:
+	case <-time.After(2 * time.Second):
+		t.Fatal("collection updater never ran")
+	}
+
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("collection updater did not return after context cancel")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("expected exactly one update pass before cancel, got %d", got)
 	}
 }
