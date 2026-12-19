@@ -1,0 +1,307 @@
+package alertsapi
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"air-traffic-control/backend/pkg/hostcache"
+)
+
+type alertsResponseBody struct {
+	Success  bool     `json:"success"`
+	Alerts   []Alert  `json:"alerts"`
+	Totals   Totals   `json:"totals"`
+	Warnings []string `json:"warnings"`
+	Error    string   `json:"error"`
+}
+
+func newTestAPI(t *testing.T) (*API, *hostcache.Store) {
+	t.Helper()
+	store, err := hostcache.Open(filepath.Join(t.TempDir(), "hosts-cache.sqlite"))
+	if err != nil {
+		t.Fatalf("open hostcache store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	api, err := NewAPI(Options{Store: store})
+	if err != nil {
+		t.Fatalf("NewAPI: %v", err)
+	}
+	return api, store
+}
+
+func getAlerts(t *testing.T, api *API) (*httptest.ResponseRecorder, alertsResponseBody) {
+	t.Helper()
+	mux := http.NewServeMux()
+	api.Register(mux)
+	req := httptest.NewRequest(http.MethodGet, "/api/alerts", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	var body alertsResponseBody
+	if rec.Code == http.StatusOK {
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode response %q: %v", rec.Body.String(), err)
+		}
+	}
+	return rec, body
+}
+
+func seedHost(t *testing.T, store *hostcache.Store, nodeJSON string) {
+	t.Helper()
+	if err := store.UpsertHost(hostcache.NodeRecord{NodeJSON: json.RawMessage(nodeJSON)}); err != nil {
+		t.Fatalf("seed host: %v", err)
+	}
+}
+
+func seedSection(t *testing.T, store *hostcache.Store, hostID, section string, raw json.RawMessage) {
+	t.Helper()
+	if err := store.UpsertHostSection(hostID, section, raw); err != nil {
+		t.Fatalf("seed %s section for %s: %v", section, hostID, err)
+	}
+}
+
+func TestNewAPIRequiresStore(t *testing.T) {
+	if _, err := NewAPI(Options{}); err == nil {
+		t.Fatal("expected an error for a nil store")
+	}
+}
+
+func TestAlertsEmptyStore(t *testing.T) {
+	api, _ := newTestAPI(t)
+
+	rec, body := getAlerts(t, api)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/alerts = %d: %s", rec.Code, rec.Body.String())
+	}
+	if !body.Success {
+		t.Fatalf("expected success, got %+v", body)
+	}
+	if len(body.Alerts) != 0 || len(body.Warnings) != 0 || body.Totals != (Totals{}) {
+		t.Fatalf("empty-store payload = %+v", body)
+	}
+	// An empty snapshot must encode slices as [] rather than null.
+	text := rec.Body.String()
+	if !strings.Contains(text, `"alerts":[]`) || !strings.Contains(text, `"warnings":[]`) {
+		t.Fatalf("empty payload has null lists: %s", text)
+	}
+	if !strings.Contains(text, `"totals":{"critical":0,"warning":0,"hosts":0}`) {
+		t.Fatalf("empty totals = %s", text)
+	}
+}
+
+func TestAlertsTwoHostsSortedAcrossSeverities(t *testing.T) {
+	api, store := newTestAPI(t)
+
+	// Seeded out of order: the response must sort critical first, then by
+	// hostname, kind and source.
+	seedHost(t, store, `{"id":"node-b","name":"beta","datacenter":"dc-2"}`)
+	seedSection(t, store, "node-b", sectionStorage, storageJSON(t,
+		findmntText(t, map[string]any{"target": "/data", "source": "/dev/sdb1", "size": "100G", "used": "91G"}),
+		zpoolLine("tank", "100G", "96G")))
+	seedSection(t, store, "node-b", sectionUPS, upsJSON(t, map[string]any{"name": "ups-b", "onBattery": true}))
+
+	seedHost(t, store, `{"id":"node-a","name":"alpha","datacenter":"dc-1"}`)
+	seedSection(t, store, "node-a", sectionUPS, upsJSON(t, map[string]any{"name": "ups-a", "lowBattery": true}))
+
+	seedHost(t, store, `{"id":"node-c","name":"gamma"}`)
+	seedSection(t, store, "node-c", sectionStorage, storageJSON(t,
+		findmntText(t, map[string]any{"target": "/", "source": "/dev/sda1", "size": "100G", "used": "99G"}), ""))
+
+	// Host without any cached section: skipped silently.
+	seedHost(t, store, `{"id":"node-d","name":"delta"}`)
+
+	rec, body := getAlerts(t, api)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/alerts = %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(body.Warnings) != 0 {
+		t.Fatalf("warnings = %v, want none", body.Warnings)
+	}
+
+	got := make([]string, 0, len(body.Alerts))
+	for _, alert := range body.Alerts {
+		got = append(got, alert.Severity+"/"+alert.Kind+"/"+alert.Source+"@"+alert.Hostname)
+	}
+	want := []string{
+		"critical/ups_low_battery/ups-a@alpha",
+		"critical/pool_usage/tank@beta",
+		"critical/disk_usage//@gamma",
+		"warning/disk_usage//data@beta",
+		"warning/ups_on_battery/ups-b@beta",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("alert order:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+
+	if body.Totals != (Totals{Critical: 3, Warning: 2, Hosts: 3}) {
+		t.Fatalf("totals = %+v", body.Totals)
+	}
+	if body.Alerts[0].Datacenter != "dc-1" {
+		t.Fatalf("first alert datacenter = %q, want dc-1", body.Alerts[0].Datacenter)
+	}
+}
+
+func TestAlertsHostWithoutSectionIsSkipped(t *testing.T) {
+	api, store := newTestAPI(t)
+
+	seedHost(t, store, `{"id":"node-a","name":"alpha"}`)
+	seedHost(t, store, `{"id":"node-b","name":"beta"}`)
+	seedSection(t, store, "node-b", sectionUPS, upsJSON(t, map[string]any{"name": "ups", "overloaded": true}))
+
+	_, body := getAlerts(t, api)
+	if len(body.Alerts) != 1 || body.Alerts[0].HostID != "node-b" {
+		t.Fatalf("alerts = %+v, want only node-b", body.Alerts)
+	}
+	if len(body.Warnings) != 0 {
+		t.Fatalf("warnings = %v, want none", body.Warnings)
+	}
+}
+
+func TestAlertsMalformedSectionIsPerHostWarning(t *testing.T) {
+	api, store := newTestAPI(t)
+
+	seedHost(t, store, `{"id":"node-a","name":"alpha"}`)
+	seedSection(t, store, "node-a", sectionUPS, json.RawMessage(`{not json`))
+
+	seedHost(t, store, `{"id":"node-b","name":"beta"}`)
+	seedSection(t, store, "node-b", sectionUPS, upsJSON(t, map[string]any{"name": "ups", "onBattery": true}))
+
+	rec, body := getAlerts(t, api)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/alerts = %d, want 200 even with malformed sections: %s", rec.Code, rec.Body.String())
+	}
+	if len(body.Alerts) != 1 || body.Alerts[0].Hostname != "beta" {
+		t.Fatalf("alerts = %+v, want only beta", body.Alerts)
+	}
+	if len(body.Warnings) != 1 || !strings.HasPrefix(body.Warnings[0], "alpha: ") {
+		t.Fatalf("warnings = %v, want one alpha warning", body.Warnings)
+	}
+	if !strings.Contains(body.Warnings[0], "ups section") {
+		t.Fatalf("warning = %q, want it to name the ups section", body.Warnings[0])
+	}
+}
+
+func TestAlertsMethodNotAllowed(t *testing.T) {
+	api, _ := newTestAPI(t)
+
+	mux := http.NewServeMux()
+	api.Register(mux)
+	req := httptest.NewRequest(http.MethodPost, "/api/alerts", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /api/alerts = %d, want 405", rec.Code)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode error body: %v", err)
+	}
+	if body["success"] != false || body["error"] == "" {
+		t.Fatalf("error payload = %+v", body)
+	}
+}
+
+func TestAlertsStoreErrorIsReported(t *testing.T) {
+	api, store := newTestAPI(t)
+
+	if err := store.SQLDB().Close(); err != nil {
+		t.Fatalf("close store db: %v", err)
+	}
+
+	rec, _ := getAlerts(t, api)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("GET /api/alerts on closed store = %d, want 500: %s", rec.Code, rec.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode error body: %v", err)
+	}
+	if body["success"] != false || body["error"] == "" {
+		t.Fatalf("error payload = %+v", body)
+	}
+}
+
+func TestAlertsDeterministicAcrossRuns(t *testing.T) {
+	api, store := newTestAPI(t)
+
+	seedHost(t, store, `{"id":"node-b","name":"beta"}`)
+	seedSection(t, store, "node-b", sectionStorage, storageJSON(t,
+		findmntText(t,
+			map[string]any{"target": "/var", "size": "100G", "used": "94G"},
+			map[string]any{"target": "/", "size": "100G", "used": "96G"}),
+		zpoolLine("tank", "100G", "91G")+"\n"+zpoolLine("backup", "100G", "97G")))
+	seedSection(t, store, "node-b", sectionUPS, upsJSON(t,
+		map[string]any{"name": "ups-z", "onBattery": true},
+		map[string]any{"name": "ups-a", "lowBattery": true}))
+
+	seedHost(t, store, `{"id":"node-a","name":"alpha"}`)
+	seedSection(t, store, "node-a", sectionUPS, json.RawMessage(`{broken`))
+
+	first, err := api.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("first snapshot: %v", err)
+	}
+	second, err := api.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("second snapshot: %v", err)
+	}
+	firstJSON, err := json.Marshal(first)
+	if err != nil {
+		t.Fatalf("marshal first: %v", err)
+	}
+	secondJSON, err := json.Marshal(second)
+	if err != nil {
+		t.Fatalf("marshal second: %v", err)
+	}
+	if string(firstJSON) != string(secondJSON) {
+		t.Fatalf("snapshots differ:\n%s\n%s", firstJSON, secondJSON)
+	}
+
+	// And through the wire twice, byte for byte.
+	mux := http.NewServeMux()
+	api.Register(mux)
+	do := func() string {
+		req := httptest.NewRequest(http.MethodGet, "/api/alerts", nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec.Body.String()
+	}
+	if a, b := do(), do(); a != b {
+		t.Fatalf("wire responses differ:\n%s\n%s", a, b)
+	}
+}
+
+func TestSnapshotHonorsCancelledContext(t *testing.T) {
+	api, _ := newTestAPI(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := api.Snapshot(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Snapshot(cancelled) error = %v, want context.Canceled", err)
+	}
+
+	// The handler reports a cancelled request as a JSON error, never a panic.
+	mux := http.NewServeMux()
+	api.Register(mux)
+	req := httptest.NewRequest(http.MethodGet, "/api/alerts", nil).WithContext(ctx)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("GET /api/alerts with cancelled context = %d, want 500: %s", rec.Code, rec.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode error body: %v", err)
+	}
+	if body["success"] != false || body["error"] == "" {
+		t.Fatalf("error payload = %+v", body)
+	}
+}

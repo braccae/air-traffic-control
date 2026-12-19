@@ -19,6 +19,7 @@ import (
 
 	"air-traffic-control/backend/cmd/proxy"
 	agenttransport "air-traffic-control/backend/pkg/agent"
+	"air-traffic-control/backend/pkg/alertsapi"
 	"air-traffic-control/backend/pkg/ansibleapi"
 	"air-traffic-control/backend/pkg/ansqueue"
 	"air-traffic-control/backend/pkg/assistant"
@@ -598,6 +599,15 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 			log.Printf("ups API disabled: %v", err)
 		} else {
 			uAPI.Register(mux)
+		}
+
+		// Mount the read-only alert evaluation engine. It evaluates only the
+		// cached storage/ups sections of every host: no host is probed, no
+		// command runs and nothing is mutated or delivered.
+		if alAPI, err := alertsapi.NewAPI(alertsapi.Options{Store: store}); err != nil {
+			log.Printf("alerts API disabled: %v", err)
+		} else {
+			alAPI.Register(mux)
 		}
 
 		// Mount the node lifecycle and hardware probe API (CRUD, testSsh, probes).
