@@ -27,6 +27,7 @@ import (
 	_ "air-traffic-control/backend/plugins/system/auth"
 	_ "air-traffic-control/backend/plugins/system/bmc"
 	_ "air-traffic-control/backend/plugins/system/clock"
+	_ "air-traffic-control/backend/plugins/system/kubernetes"
 	_ "air-traffic-control/backend/plugins/system/service"
 	_ "air-traffic-control/backend/plugins/system/ups"
 
