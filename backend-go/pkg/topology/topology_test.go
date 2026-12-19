@@ -272,3 +272,186 @@ func TestBuildDeterministicOutput(t *testing.T) {
 		t.Fatalf("hosts are not name-sorted: %+v", first.Nodes)
 	}
 }
+
+func networkLinks(edges []Edge) []Edge {
+	var out []Edge
+	for _, e := range edges {
+		if e.Kind == EdgeNetworkLink {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func TestBuildNeighborsResolveByMACThenIP(t *testing.T) {
+	result := Build(Input{
+		Hosts: []HostRecord{
+			{ID: "node-a", Name: "alpha"},
+			{ID: "node-b", Name: "beta"},
+			{ID: "node-c", Name: "gamma"},
+		},
+		Interfaces: []InterfaceRecord{
+			{NodeID: "node-a", Name: "eth0", IP: "10.0.0.5/24", MAC: "aa:bb:cc:dd:ee:01"},
+			{NodeID: "node-b", Name: "eth0", IP: "10.0.0.6/24", MAC: "aa:bb:cc:dd:ee:02"},
+			{NodeID: "node-c", Name: "eth0", IP: "10.0.0.7/24", MAC: "aa:bb:cc:dd:ee:03"},
+		},
+		Neighbors: []NeighborRecord{
+			// The MAC matches beta even though the IP belongs to gamma.
+			{NodeID: "node-a", IP: "10.0.0.7", MAC: "aa:bb:cc:dd:ee:02", Source: SourceARP},
+			// No MAC owner: resolve by IP instead.
+			{NodeID: "node-a", IP: "10.0.0.7", MAC: "aa:bb:cc:dd:ee:99", Source: SourceARP},
+			// LLDP sightings keep their own label.
+			{NodeID: "node-b", MAC: "aa:bb:cc:dd:ee:03", Source: SourceLLDP},
+		},
+	})
+
+	links := networkLinks(result.Edges)
+	if len(links) != 3 {
+		t.Fatalf("network links = %+v, want 3", links)
+	}
+	want := []Edge{
+		{From: HostNodeID("node-a"), To: HostNodeID("node-b"), Kind: EdgeNetworkLink, Label: "arp"},
+		{From: HostNodeID("node-a"), To: HostNodeID("node-c"), Kind: EdgeNetworkLink, Label: "arp"},
+		{From: HostNodeID("node-b"), To: HostNodeID("node-c"), Kind: EdgeNetworkLink, Label: "lldp"},
+	}
+	for i, edge := range links {
+		if edge != want[i] {
+			t.Errorf("links[%d] = %+v, want %+v", i, edge, want[i])
+		}
+	}
+	if result.Summary.Skipped != 0 {
+		t.Errorf("skipped = %+v", result.Summary.SkippedByReason)
+	}
+}
+
+func TestBuildNeighborSelfAndAmbiguous(t *testing.T) {
+	self := Build(Input{
+		Hosts: []HostRecord{{ID: "node-a", Name: "alpha"}},
+		Interfaces: []InterfaceRecord{
+			{NodeID: "node-a", Name: "eth0", IP: "10.0.0.5", MAC: "aa:bb:cc:dd:ee:01"},
+		},
+		Neighbors: []NeighborRecord{{NodeID: "node-a", IP: "10.0.0.5", Source: SourceARP}},
+	})
+	if got := skipCount(self.Summary, SkipSelfPeer); got != 1 {
+		t.Errorf("self skips = %d, want 1 (%+v)", got, self.Summary.SkippedByReason)
+	}
+	if len(self.Edges) != 0 {
+		t.Errorf("self edge = %+v", self.Edges)
+	}
+
+	ambiguous := Build(Input{
+		Hosts: []HostRecord{
+			{ID: "node-a", Name: "alpha"},
+			{ID: "node-b", Name: "beta"},
+			{ID: "node-c", Name: "gamma"},
+		},
+		Interfaces: []InterfaceRecord{
+			{NodeID: "node-b", Name: "eth0", MAC: "aa:bb:cc:dd:ee:02"},
+			{NodeID: "node-c", Name: "eth0", MAC: "aa:bb:cc:dd:ee:02"},
+		},
+		Neighbors: []NeighborRecord{{NodeID: "node-a", MAC: "aa:bb:cc:dd:ee:02", Source: SourceARP}},
+	})
+	if got := skipCount(ambiguous.Summary, SkipAmbiguousPeer); got != 1 {
+		t.Errorf("ambiguous skips = %d, want 1 (%+v)", got, ambiguous.Summary.SkippedByReason)
+	}
+	if len(ambiguous.Edges) != 0 {
+		t.Errorf("ambiguous edge must never be guessed: %+v", ambiguous.Edges)
+	}
+}
+
+func TestBuildNeighborUnknownHostAndDuplicateCollapse(t *testing.T) {
+	result := Build(Input{
+		Hosts: []HostRecord{
+			{ID: "node-a", Name: "alpha"},
+			{ID: "node-b", Name: "beta"},
+		},
+		Interfaces: []InterfaceRecord{
+			{NodeID: "node-a", Name: "eth0", IP: "10.0.0.5", MAC: "aa:bb:cc:dd:ee:01"},
+			{NodeID: "node-b", Name: "eth0", IP: "10.0.0.6", MAC: "aa:bb:cc:dd:ee:02"},
+		},
+		Neighbors: []NeighborRecord{
+			{NodeID: "ghost", MAC: "aa:bb:cc:dd:ee:02", Source: SourceARP},
+			// The same link seen twice from one side...
+			{NodeID: "node-a", MAC: "aa:bb:cc:dd:ee:02", Source: SourceARP},
+			{NodeID: "node-a", MAC: "aa:bb:cc:dd:ee:02", Source: SourceARP},
+			// ...and once from the other side collapses to one edge.
+			{NodeID: "node-b", MAC: "aa:bb:cc:dd:ee:01", Source: SourceARP},
+		},
+	})
+
+	links := networkLinks(result.Edges)
+	if len(links) != 1 || links[0].From != HostNodeID("node-a") || links[0].To != HostNodeID("node-b") {
+		t.Fatalf("links = %+v, want one canonical edge", links)
+	}
+	if got := skipCount(result.Summary, SkipUnknownHost); got != 1 {
+		t.Errorf("unknown host skips = %d, want 1", got)
+	}
+	if got := skipCount(result.Summary, SkipDuplicate); got != 2 {
+		t.Errorf("duplicate skips = %d, want 2 (%+v)", got, result.Summary.SkippedByReason)
+	}
+}
+
+func TestBuildNeighborMalformedAddresses(t *testing.T) {
+	result := Build(Input{
+		Hosts: []HostRecord{
+			{ID: "node-a", Name: "alpha"},
+			{ID: "node-b", Name: "beta"},
+		},
+		Interfaces: []InterfaceRecord{
+			{NodeID: "node-b", Name: "eth0", IP: "10.0.0.6", MAC: "aa:bb:cc:dd:ee:02"},
+		},
+		Neighbors: []NeighborRecord{
+			{NodeID: "node-a", MAC: "not-a-mac", Source: SourceARP},                         // no usable identity
+			{NodeID: "node-a", IP: "not-an-ip", Source: SourceARP},                          // no usable identity
+			{NodeID: "node-a", MAC: "", IP: "", Source: SourceARP},                          // empty
+			{NodeID: "node-a", MAC: "aa:bb:cc:dd:ee:02", Source: ""},                        // invalid source
+			{NodeID: "node-a", MAC: "00:00:00:00:00:00", IP: "10.0.0.6", Source: SourceARP}, // zero MAC falls back to IP
+			{NodeID: "node-a", MAC: "not-a-mac", IP: "10.0.0.6", Source: SourceLLDP},        // bad MAC, good IP
+		},
+	})
+
+	links := networkLinks(result.Edges)
+	if len(links) != 2 {
+		t.Fatalf("links = %+v, want the two IP-resolved edges", links)
+	}
+	if links[0].Label != "arp" || links[1].Label != "lldp" {
+		t.Errorf("links = %+v", links)
+	}
+	if got := skipCount(result.Summary, SkipUnknownPeer); got != 3 {
+		t.Errorf("unknown peer skips = %d, want 3 (%+v)", got, result.Summary.SkippedByReason)
+	}
+	if got := skipCount(result.Summary, SkipInvalidSource); got != 1 {
+		t.Errorf("invalid source skips = %d, want 1", got)
+	}
+}
+
+func TestBuildNeighborsDeterministic(t *testing.T) {
+	records := []NeighborRecord{
+		{NodeID: "node-b", MAC: "aa:bb:cc:dd:ee:01", Source: SourceLLDP},
+		{NodeID: "node-a", IP: "10.0.0.6", Source: SourceARP},
+		{NodeID: "node-a", MAC: "aa:bb:cc:dd:ee:02", Source: SourceARP},
+		{NodeID: "node-b", IP: "10.0.0.5", Source: SourceARP},
+	}
+	base := Input{
+		Hosts: []HostRecord{
+			{ID: "node-a", Name: "alpha"},
+			{ID: "node-b", Name: "beta"},
+		},
+		Interfaces: []InterfaceRecord{
+			{NodeID: "node-a", Name: "eth0", IP: "10.0.0.5", MAC: "aa:bb:cc:dd:ee:01"},
+			{NodeID: "node-b", Name: "eth0", IP: "10.0.0.6", MAC: "aa:bb:cc:dd:ee:02"},
+		},
+		Neighbors: records,
+	}
+	first := Build(base)
+	for i := 0; i < 5; i++ {
+		reversed := make([]NeighborRecord, len(records))
+		for j := range records {
+			reversed[j] = records[len(records)-1-j]
+		}
+		base.Neighbors = reversed
+		if next := Build(base); !reflect.DeepEqual(first, next) {
+			t.Fatalf("Build is not deterministic:\n%+v\n%+v", first, next)
+		}
+	}
+}

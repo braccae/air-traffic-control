@@ -3,8 +3,9 @@
 //
 // Everything here is pure: no database, HTTP, SSH, subprocess or filesystem
 // access. The caller (the daemon's topology API) gathers host rows, cached
-// interface/VM sections, container blobs and cached mesh peer sections,
-// decodes them into the tolerant structs below, and hands them to Build.
+// interface/VM/neighbor sections, container blobs and cached mesh peer
+// sections, decodes them into the tolerant structs below, and hands them to
+// Build.
 //
 // Zero-mock rule: an entry without a usable identity is skipped and counted by
 // reason. Build never invents a node, a link, an address or a MAC. Missing or
@@ -36,8 +37,9 @@ const (
 	// EdgeHostContainer links a host to a container it runs.
 	EdgeHostContainer EdgeKind = "host-container"
 	// EdgeNetworkLink links two hosts when a cached peer section explicitly
-	// reports they are mesh/tunnel peers. The edge label names the source
-	// (tailscale, wireguard, ...).
+	// reports they are mesh/tunnel peers, or when a cached neighbor section
+	// shows one host seeing the other on the network. The edge label names
+	// the source (tailscale, wireguard, arp, lldp).
 	EdgeNetworkLink EdgeKind = "network-link"
 )
 
@@ -51,6 +53,8 @@ const (
 	SourceInterface Source = "interface"
 	SourceTailscale Source = "tailscale"
 	SourceWireguard Source = "wireguard"
+	SourceARP       Source = "arp"
+	SourceLLDP      Source = "lldp"
 )
 
 // Node is one vertex of the graph.
@@ -125,6 +129,16 @@ type PeerRecord struct {
 	Endpoint string
 }
 
+// NeighborRecord is one decoded ARP/NDP or LLDP neighbor reported by a host's
+// cached neighbors section. The reporting host sees the peer at IP/MAC;
+// Source names the discovery protocol (arp, lldp).
+type NeighborRecord struct {
+	NodeID string
+	IP     string
+	MAC    string
+	Source Source
+}
+
 // Input is everything Build needs. The caller has already fetched and decoded
 // it; absent sources are simply empty slices.
 type Input struct {
@@ -133,6 +147,7 @@ type Input struct {
 	VMs        []VMRecord
 	Containers []ContainerRecord
 	Peers      []PeerRecord
+	Neighbors  []NeighborRecord
 }
 
 // SkippedCount is the number of input entries dropped for one reason.
@@ -172,16 +187,17 @@ type Result struct {
 
 // Build aggregates the input records into a deduplicated graph. Hosts become
 // host nodes; VMs and containers become child nodes linked to their host; a
-// cached peer section adds a network-link edge between two known hosts.
-// Identical nodes/edges are collapsed, unusable entries are skipped and
+// cached peer or neighbor section adds a network-link edge between two known
+// hosts. Identical nodes/edges are collapsed, unusable entries are skipped and
 // counted by reason, and the result is sorted deterministically.
 func Build(in Input) Result {
 	b := builder{
-		nodes:  map[string]Node{},
-		edges:  map[string]Edge{},
-		skips:  map[string]int{},
-		hostIP: map[string]map[string]bool{},
-		hosts:  map[string]HostRecord{},
+		nodes:   map[string]Node{},
+		edges:   map[string]Edge{},
+		skips:   map[string]int{},
+		hostIP:  map[string]map[string]bool{},
+		hostMAC: map[string]map[string]bool{},
+		hosts:   map[string]HostRecord{},
 	}
 
 	b.addHosts(in.Hosts)
@@ -189,6 +205,7 @@ func Build(in Input) Result {
 	b.addVMs(in.VMs)
 	b.addContainers(in.Containers)
 	b.addPeers(in.Peers)
+	b.addNeighbors(in.Neighbors)
 
 	return b.result()
 }
@@ -203,6 +220,9 @@ type builder struct {
 	hosts map[string]HostRecord
 	// hostIP maps a normalized address to the host node ids that own it.
 	hostIP map[string]map[string]bool
+	// hostMAC maps a normalized MAC to the host node ids whose interfaces
+	// report it.
+	hostMAC map[string]map[string]bool
 	// hostName maps a lowercase name/alias to the host node ids that use it.
 	hostName map[string]map[string]bool
 }
@@ -261,6 +281,9 @@ func (b *builder) addInterfaces(ifaces []InterfaceRecord) {
 		}
 		if ip := normalizeIP(iface.IP); ip != "" {
 			b.claimIP(nodeID, ip)
+		}
+		if mac := normalizeMAC(iface.MAC); mac != "" {
+			b.claimMAC(nodeID, mac)
 		}
 	}
 
@@ -431,6 +454,87 @@ func (b *builder) addPeers(peers []PeerRecord) {
 	}
 }
 
+// addNeighbors turns ARP/NDP and LLDP sightings into network-link edges. The
+// input is sorted first so skip counts and edge creation are deterministic.
+// A neighbor resolves to exactly one known host - by MAC first, then by IP -
+// and anything less certain is skipped, never guessed.
+func (b *builder) addNeighbors(neighbors []NeighborRecord) {
+	sorted := make([]NeighborRecord, len(neighbors))
+	copy(sorted, neighbors)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		a, c := sorted[i], sorted[j]
+		if a.NodeID != c.NodeID {
+			return a.NodeID < c.NodeID
+		}
+		if a.Source != c.Source {
+			return a.Source < c.Source
+		}
+		if a.IP != c.IP {
+			return a.IP < c.IP
+		}
+		return a.MAC < c.MAC
+	})
+
+	for _, neighbor := range sorted {
+		fromID := HostNodeID(strings.TrimSpace(neighbor.NodeID))
+		if _, ok := b.hosts[fromID]; !ok {
+			b.skip(SkipUnknownHost)
+			continue
+		}
+		if neighbor.Source != SourceARP && neighbor.Source != SourceLLDP {
+			b.skip(SkipInvalidSource)
+			continue
+		}
+		ip := normalizeIP(neighbor.IP)
+		mac := normalizeMAC(neighbor.MAC)
+		// An all-zero MAC is a placeholder, not an identity: fall back to IP.
+		if mac == "00:00:00:00:00:00" {
+			mac = ""
+		}
+		if ip == "" && mac == "" {
+			b.skip(SkipUnknownPeer)
+			continue
+		}
+
+		matches := map[string]bool{}
+		if mac != "" && len(b.hostMAC[mac]) > 0 {
+			for id := range b.hostMAC[mac] {
+				matches[id] = true
+			}
+		} else if ip != "" {
+			for id := range b.hostIP[ip] {
+				matches[id] = true
+			}
+		}
+
+		switch len(matches) {
+		case 0:
+			b.skip(SkipUnknownPeer)
+			continue
+		case 1:
+		default:
+			b.skip(SkipAmbiguousPeer)
+			continue
+		}
+
+		var toID string
+		for id := range matches {
+			toID = id
+		}
+		if toID == fromID {
+			b.skip(SkipSelfPeer)
+			continue
+		}
+		// Same canonical orientation as addPeers so a sighting from either
+		// side collapses into one edge.
+		from, to := fromID, toID
+		if from > to {
+			from, to = to, from
+		}
+		b.addEdge(from, to, EdgeNetworkLink, strings.TrimSpace(string(neighbor.Source)))
+	}
+}
+
 func (b *builder) addEdge(from, to string, kind EdgeKind, label string) {
 	key := string(kind) + "\x00" + from + "\x00" + to + "\x00" + label
 	if _, exists := b.edges[key]; exists {
@@ -448,6 +552,18 @@ func (b *builder) claimIP(hostID, ip string) {
 	if owners == nil {
 		owners = map[string]bool{}
 		b.hostIP[ip] = owners
+	}
+	owners[hostID] = true
+}
+
+func (b *builder) claimMAC(hostID, mac string) {
+	if mac == "" {
+		return
+	}
+	owners := b.hostMAC[mac]
+	if owners == nil {
+		owners = map[string]bool{}
+		b.hostMAC[mac] = owners
 	}
 	owners[hostID] = true
 }
