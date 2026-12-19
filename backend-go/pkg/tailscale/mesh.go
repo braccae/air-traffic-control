@@ -1,10 +1,23 @@
 package tailscale
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"time"
 )
+
+// statusTimeout bounds a single `tailscale status --json` invocation so a
+// wedged tailscaled or hung CLI cannot block callers forever.
+const statusTimeout = 10 * time.Second
+
+// statusCommand builds the tailscale status command for the given context. It
+// is a package variable so tests can inject a deterministic fake instead of
+// requiring a real tailscale binary.
+var statusCommand = func(ctx context.Context) *exec.Cmd {
+	return exec.CommandContext(ctx, "tailscale", "status", "--json")
+}
 
 type PeerStatus struct {
 	ID           string   `json:"ID"`
@@ -41,11 +54,24 @@ type Status struct {
 	Peer         map[string]PeerStatus `json:"Peer"`
 }
 
-// GetLocalStatus queries tailscale status via the tailscale CLI or local socket
+// GetLocalStatus queries tailscale status via the tailscale CLI or local socket.
+// The query is bounded by statusTimeout.
 func GetLocalStatus() (*Status, error) {
-	cmd := exec.Command("tailscale", "status", "--json")
+	ctx, cancel := context.WithTimeout(context.Background(), statusTimeout)
+	defer cancel()
+
+	return GetLocalStatusContext(ctx)
+}
+
+// GetLocalStatusContext queries tailscale status, honouring ctx so a hung
+// subprocess is killed when the context is done.
+func GetLocalStatusContext(ctx context.Context) (*Status, error) {
+	cmd := statusCommand(ctx)
 	out, err := cmd.Output()
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("tailscale status timed out: %w", ctxErr)
+		}
 		return nil, fmt.Errorf("failed to execute tailscale status: %w", err)
 	}
 
