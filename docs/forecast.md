@@ -9,7 +9,7 @@ The feature is backend only in this increment: no UI, no settings page, no
 alerting and no mutation path.
 
 The package lives in `backend-go/pkg/forecast`. It is pure math (`forecast.go`)
-plus one read-only HTTP route (`api.go`).
+plus read-only HTTP routes (`api.go`, `capacity.go`).
 
 ## Data source
 
@@ -106,6 +106,90 @@ the honest counts and an explicit flag instead of failing:
 }
 ```
 
+### `GET /api/forecast/capacity`
+
+Read-only. Pairs every `used` metric of a host with its matching `total`
+metric, so a caller gets "how full is it, how fast is it growing, when will it
+be full" without knowing the threshold in advance. Any method other than `GET`
+returns `405` with `Allow: GET`; invalid parameters return `400` and a store or
+fit failure returns `500`, always as JSON
+`{"success":false,"error":"..."}`.
+
+| Parameter | Required | Meaning |
+| --- | --- | --- |
+| `host` | yes | Host id (the `hosts.id` value). |
+| `from` | no | Window start, RFC3339 or Unix seconds. Default `to - 24h`. |
+| `to` | no | Window end (exclusive), RFC3339 or Unix seconds. Default now. |
+| `step` | no | Bucket width as a Go duration (`30s`, `5m`). Default `(to-from)/500` rounded up to whole seconds, minimum `1s`. |
+| `horizon` | no | How far past the last sample to project, as a Go duration. Default `24h`, capped at `720h` (30 days). |
+| `minUsedPct` | no | Finite percentage in `[0,100]`, default `0`. Pairs whose used percentage is below it are omitted. |
+
+`from`, `to`, `step` and `horizon` are parsed exactly like `GET /api/forecast`
+(the same defaults, validation and error messages). `to` must be after `from`.
+
+#### Pairing rule
+
+The newest sample per metric comes from the metrics store summary. A metric
+pairs when its name has a whole `used` component after splitting on `.` and `_`:
+the first such component is replaced with `total` (the original separators are
+kept), so `memory.used_gib` pairs with `memory.total_gib` and
+`zfs.tank_used_tb` with `zfs.tank_total_tb`. `unused.thing` has no whole `used`
+component and never pairs.
+
+A pair is kept only when the total metric exists in the same summary, is finite
+and greater than zero. Unpaired used metrics are ignored without an error. The
+pairs are sorted by used metric name and capped at 50.
+
+For each pair the used series is bucketed over the window, fitted with
+`Linear(points, horizon, &total)` and reported with the summary's newest `used`
+and `total` values. `usedPct = used / total * 100` is **not clamped**: a host
+over its capacity is reported honestly as a value above `100`.
+
+#### Response
+
+Field order is fixed (a struct, not a map).
+
+```json
+{
+  "success": true,
+  "host": "host-1",
+  "from": 1700000000,
+  "to": 1700086400,
+  "step": 3600,
+  "horizon": 86400,
+  "minUsedPct": 0,
+  "count": 2,
+  "pairs": [
+    {
+      "metric": "memory.used_gib",
+      "totalMetric": "memory.total_gib",
+      "used": 3,
+      "total": 10,
+      "usedPct": 30,
+      "forecast": {
+        "samples": 3,
+        "from": 1699988400,
+        "to": 1699996400,
+        "current": 3,
+        "slopePerHour": 1,
+        "rSquared": 1,
+        "projected": 27,
+        "eta": 1700021600
+      }
+    }
+  ]
+}
+```
+
+- `count` is `len(pairs)` and `pairs` is always an array: `[]` when nothing
+  pairs, never `null`.
+- `forecast` embeds the same fields as `GET /api/forecast`. `eta` is the Unix
+  time the used value is projected to reach `total` (the threshold), or `null`
+  when it is flat, shrinking or already at/over the total.
+- Too few usable points are not an error: the pair is kept with
+  `insufficientData: true`, the honest sample counts, zero slope,
+  `projected == current` and `eta: null`.
+
 ## Math
 
 Points are `(x = timestamp in seconds, y = value)`. Non-finite values and
@@ -135,7 +219,5 @@ rejects non-positive horizons and applies the 30 day cap.
 
 - No UI graphs or views yet.
 - No alerting, notifications or actions of any kind.
-- No capacity pairing yet: the projection is in the metric's own unit and does
-  not yet compare a used value against a total/capacity metric.
 - No host probing: it only reads the metrics SQLite store.
 - No writes, settings or schema changes.
