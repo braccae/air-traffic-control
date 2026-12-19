@@ -51,12 +51,8 @@ interface ZfsManagementViewProps {
   targetType?: 'zfs' | 'btrfs' | 'lvm' | 'all';
 }
 
-export const ZfsManagementView: React.FC<ZfsManagementViewProps> = ({
-  node,
-  onEngineDetected,
-  targetType = 'all',
-}) => {
-  if (!node) {
+export const ZfsManagementView: React.FC<ZfsManagementViewProps> = props => {
+  if (!props.node) {
     return (
       <div className="flex flex-col gap-3 font-mono">
         <div className="bg-[#171a2d] border border-[#26293c] rounded p-3">
@@ -65,6 +61,14 @@ export const ZfsManagementView: React.FC<ZfsManagementViewProps> = ({
       </div>
     );
   }
+  return <ZfsManagementViewContent {...props} node={props.node} />;
+};
+
+const ZfsManagementViewContent: React.FC<ZfsManagementViewProps & { node: NodeItem }> = ({
+  node,
+  onEngineDetected,
+  targetType = 'all',
+}) => {
   const [loading, setLoading] = useState(false);
   const [pools, setPools] = useState<ZfsPoolItem[]>([]);
   const [datasets, setDatasets] = useState<ZfsDatasetItem[]>([]);

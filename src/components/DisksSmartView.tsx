@@ -28,8 +28,8 @@ interface DisksSmartViewProps {
   node: NodeItem | null;
 }
 
-export const DisksSmartView: React.FC<DisksSmartViewProps> = ({ node }) => {
-  if (!node) {
+export const DisksSmartView: React.FC<DisksSmartViewProps> = props => {
+  if (!props.node) {
     return (
       <div className="flex flex-col gap-3 font-mono">
         <div className="bg-[#171a2d] border border-[#26293c] rounded p-3">
@@ -38,6 +38,10 @@ export const DisksSmartView: React.FC<DisksSmartViewProps> = ({ node }) => {
       </div>
     );
   }
+  return <DisksSmartViewContent {...props} node={props.node} />;
+};
+
+const DisksSmartViewContent: React.FC<DisksSmartViewProps & { node: NodeItem }> = ({ node }) => {
   const [disks, setDisks] = useState<DiskDeviceItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [selectedDisk, setSelectedDisk] = useState<DiskDeviceItem | null>(null);

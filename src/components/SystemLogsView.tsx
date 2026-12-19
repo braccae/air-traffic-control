@@ -30,8 +30,8 @@ const PRIORITIES = [
 ];
 const LINE_LIMITS = [50, 100, 250, 500, 1000];
 
-export const SystemLogsView: React.FC<SystemLogsViewProps> = ({ node, initialUnit }) => {
-  if (!node) {
+export const SystemLogsView: React.FC<SystemLogsViewProps> = props => {
+  if (!props.node) {
     return (
       <div className="flex flex-col gap-3 font-mono">
         <div className="bg-[#171a2d] border border-[#26293c] rounded p-3">
@@ -40,6 +40,10 @@ export const SystemLogsView: React.FC<SystemLogsViewProps> = ({ node, initialUni
       </div>
     );
   }
+  return <SystemLogsViewContent {...props} node={props.node} />;
+};
+
+const SystemLogsViewContent: React.FC<SystemLogsViewProps & { node: NodeItem }> = ({ node, initialUnit }) => {
   // Filter states
   const [source, setSource] = useState<'journald' | 'dmesg' | 'audit' | 'sshd'>('journald');
   const [unit, setUnit] = useState<string>(initialUnit || '');

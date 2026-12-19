@@ -80,11 +80,8 @@ interface SystemServicesViewProps {
   onOpenTask?: (taskId: string) => void;
 }
 
-export const SystemServicesView: React.FC<SystemServicesViewProps> = ({
-  node,
-  onRefresh,
-}) => {
-  if (!node) {
+export const SystemServicesView: React.FC<SystemServicesViewProps> = props => {
+  if (!props.node) {
     return (
       <div className="flex flex-col gap-3 font-mono">
         <div className="bg-[#171a2d] border border-[#26293c] rounded p-3">
@@ -93,6 +90,13 @@ export const SystemServicesView: React.FC<SystemServicesViewProps> = ({
       </div>
     );
   }
+  return <SystemServicesViewContent {...props} node={props.node} />;
+};
+
+const SystemServicesViewContent: React.FC<SystemServicesViewProps & { node: NodeItem }> = ({
+  node,
+  onRefresh,
+}) => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [services, setServices] = useState<ServiceUnitItem[]>([]);
