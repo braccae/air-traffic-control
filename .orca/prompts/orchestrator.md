@@ -44,6 +44,31 @@ Create a single Orca **Run** and decompose **1–6 non-overlapping tasks** using
 5. **P4 — Open Issues & `ROADMAP.md`:** Pick the highest-priority scoped GitHub issue (prefer `agent-ready`) or next roadmap item.
 6. **P5 — New Modular Plugins & Capabilities:** Build one self-contained host/device plugin with dynamic capability detection, or extend telemetry/actions on an existing plugin.
 
+**Claim the pick before any baseline (race guard, issue #30).** Rank the candidates for the chosen priority first, then claim the top pick immediately and keep the next 2–3 ranked packages as a fallback ladder; a concurrent ATC chat that takes a package between rank and dispatch otherwise costs a full re-rank. Check the shared item queue, then create the item and start its worker in one shell invocation, before any baseline profile, Run notes or history bookkeeping. The first start creates and binds the Run when none exists; later claims join it:
+
+```bash
+picks=(plugins/database/unified pkg/readonlyapi pkg/glances)   # this cycle's ranked picks, lowest real coverage first
+$ORCA bot item list                                            # drop picks already named by an open item
+claimed=
+for pkg in "${picks[@]}"; do
+  slug=${pkg//\//-}
+  item=
+  # one shell invocation: create the item, then start the worker bound to it
+  if item=$($ORCA bot item add --title "Coverage: $pkg" --status in-progress --json | jq -r '.result.item.number') \
+     && $ORCA orchestration worker-start --environment local \
+          --spec-file ".agent/specs/$slug.md" \
+          --item "$item" --worktree new-child --name "$slug" --agent opencode --json; then
+    claimed=$pkg
+    break
+  fi
+  [ -z "$item" ] || $ORCA bot item cancel "$item" --reason "claim lost to a concurrent chat"
+  echo "claim lost on $pkg; trying next pick" >&2
+done
+[ -n "$claimed" ] || { echo "fallback ladder exhausted; re-rank once" >&2; exit 1; }
+```
+
+The start receipt names the Run, Task and Dispatch IDs. Only after it arrives: record those IDs, take the baseline for `$claimed`, and write Run notes/history. If the baseline shows the package is no longer a real gap, stop the worker (`worker-stop --dispatch <dispatch_id>`) and cancel the item (`$ORCA bot item cancel <n> --reason "not a gap"`), then take the next package from the ladder.
+
 **Concurrency & Scope Limits:**
 - Max `MAX_WORKERS` (default **6**) concurrent workers total; drop to **2 workers** if touching core plugin interfaces, shared registries, routing, or `go.mod`.
 - Compiles and race tests are serialized by the shared `.agent/build.lock` (see `worker.md`), so worker count does not multiply build load.
@@ -55,7 +80,7 @@ Create a single Orca **Run** and decompose **1–6 non-overlapping tasks** using
 ## Phase 3: Dispatch Workers & Hand Off to Event Loop
 
 For each planned task:
-1. Start an `opencode` worker in an isolated Orca git worktree (passing `--host "$EXEC_HOST"` if `EXEC_HOST != local`).
+1. Start each remaining `opencode` worker with the same atomic claim as Phase 2 (`worker-start --spec-file ... --item <n>` in one shell invocation); the first pick is already running. Create its item first if it has none, and pass `--host "$EXEC_HOST"` if `EXEC_HOST != local`.
 2. Build the worker prompt from `.orca/prompts/worker.md`, filling in:
    - `TASK_ID`, `DISPATCH_ID`, `MODE=feature|fix`, `BRANCH_NAME`
    - Exact objective, file/package boundaries, and acceptance criteria
