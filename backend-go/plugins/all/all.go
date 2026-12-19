@@ -24,6 +24,7 @@ import (
 
 	// System service plugins
 	_ "air-traffic-control/backend/plugins/system/auth"
+	_ "air-traffic-control/backend/plugins/system/bmc"
 	_ "air-traffic-control/backend/plugins/system/clock"
 	_ "air-traffic-control/backend/plugins/system/service"
 
