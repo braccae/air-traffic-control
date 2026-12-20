@@ -55,10 +55,12 @@ func NewHandler(opts HandlerOptions) (*Handler, error) {
 	return &Handler{store: opts.Store, timeout: timeout, now: now}, nil
 }
 
-// Register mounts the plan route on mux. The daemon's auth middleware wraps
-// every /api route, so this inherits the same protection as the other APIs.
+// Register mounts the plan and playbook routes on mux. The daemon's auth
+// middleware wraps every /api route, so these inherit the same protection as
+// the other APIs.
 func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/api/updates/plan", h.HandlePlan)
+	mux.HandleFunc("/api/updates/playbook", h.HandlePlaybook)
 }
 
 // HandlePlan answers GET /api/updates/plan with a Plan built from the cached
@@ -87,15 +89,65 @@ func (h *Handler) HandlePlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	opts := DefaultOptions()
+	opts := planOptions(r)
 	opts.Now = h.now
+
+	writeJSON(w, http.StatusOK, BuildPlan(states, opts))
+}
+
+// HandlePlaybook answers GET /api/updates/playbook with the same plan compiled
+// to a reviewable Ansible playbook. It executes nothing: the response is YAML
+// text an operator reviews before running.
+func (h *Handler) HandlePlaybook(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{
+			"success": false,
+			"error":   "method not allowed",
+		})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), h.timeout)
+	defer cancel()
+
+	states, err := h.collectStates(ctx)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"success": false,
+			"error":   fmt.Sprintf("read host inventory: %v", err),
+		})
+		return
+	}
+
+	opts := planOptions(r)
+	opts.Now = h.now
+
+	document, err := BuildPlaybook(BuildPlan(states, opts), PlaybookOptions{})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"success": false,
+			"error":   fmt.Sprintf("render playbook: %v", err),
+		})
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/x-yaml; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="atc-os-updates.yaml"`)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(document)
+}
+
+// planOptions parses the query parameters shared by the plan and playbook
+// endpoints. An unparsable drain value is ignored, keeping the default (on).
+func planOptions(r *http.Request) Options {
+	opts := DefaultOptions()
 	if raw := strings.TrimSpace(r.URL.Query().Get("drain")); raw != "" {
 		if enabled, parseErr := strconv.ParseBool(raw); parseErr == nil {
 			opts.DrainEnabled = enabled
 		}
 	}
-
-	writeJSON(w, http.StatusOK, BuildPlan(states, opts))
+	return opts
 }
 
 // collectStates reads every host's cached state under the request deadline.
