@@ -125,6 +125,7 @@ npm run build
 - [docs/kernel.md](docs/kernel.md): Read-only kernel state (`system/kernel`): running release, loaded modules, taint flags, uptime, boot cmdline and pending reboot/update.
 - [docs/listeners.md](docs/listeners.md): Read-only listening-socket inventory (`network/listeners`) from `ss`: address, port, owning process and external exposure.
 - [docs/processes.md](docs/processes.md): Read-only running-process inventory (`system/processes`) from `ps`: per-process CPU/memory, state counts and load average.
+- [docs/sensors.md](docs/sensors.md): Read-only hwmon sensor inventory (`system/sensors`): chips, temperatures, fans, voltages, power and current with thresholds and alarms.
 - [docs/alerts.md](docs/alerts.md): Read-only alert evaluation over cached host state (disk/pool usage, UPS) exposed at `GET /api/alerts`.
 - [docs/kubernetes.md](docs/kubernetes.md): Read-only Kubernetes/K3s inventory (`system/kubernetes`): nodes, workloads, versions and kubeconfig expectations.
 - [docs/proxmox-cluster.md](docs/proxmox-cluster.md): Read-only Proxmox VE cluster overview: quorum, node health, HA resource state and recent migrations.
