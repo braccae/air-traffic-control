@@ -93,6 +93,14 @@ test('AlertsView is SSR-safe: it renders the loading shell without touching wind
   assert.ok(html.includes('data-testid="alert-history-panel"'));
   assert.ok(html.includes('data-testid="alert-history-loading"'));
   assert.ok(html.indexOf('data-testid="alerts-view"') < html.indexOf('data-testid="alert-history-panel"'));
+  // Its client-side filter row and export buttons render with default filters
+  // (the export stays disabled until rows are loaded).
+  assert.ok(html.includes('data-testid="alert-history-filter-transition"'));
+  assert.ok(html.includes('data-testid="alert-history-filter-severity"'));
+  assert.ok(html.includes('data-testid="alert-history-filter-query"'));
+  assert.ok(html.includes('data-testid="alert-history-export-csv"'));
+  assert.ok(html.includes('data-testid="alert-history-export-json"'));
+  assert.equal(html.includes('data-testid="alert-history-filter-clear"'), false);
 });
 
 test('renders the populated payload with summary cards, severity badges and per-host groups', () => {

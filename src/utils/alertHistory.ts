@@ -136,6 +136,147 @@ export function formatAlertHistoryTime(recordedAt: string): string {
   );
 }
 
+/** Transition filter as offered by the panel; `all` disables it. */
+export type AlertHistoryTransitionFilter = AlertHistoryTransition | 'all';
+
+/** Severity filter as offered by the panel; `all` disables it. */
+export type AlertHistorySeverityFilter = AlertDisplaySeverity | 'all';
+
+/** Everything the history panel can narrow on. Pure data, no hooks. */
+export interface AlertHistoryFilters {
+  transition: AlertHistoryTransitionFilter;
+  severity: AlertHistorySeverityFilter;
+  /** Free text matched over hostname, datacenter, kind, source and message. */
+  query: string;
+}
+
+export const DEFAULT_ALERT_HISTORY_FILTERS: AlertHistoryFilters = {
+  transition: 'all',
+  severity: 'all',
+  query: '',
+};
+
+/** Entry fields the free-text query searches; id and time are deliberately out. */
+const ALERT_HISTORY_QUERY_FIELDS = ['hostname', 'datacenter', 'kind', 'source', 'message'] as const;
+
+/**
+ * Narrow the loaded history without touching the daemon or the input array.
+ * Order is preserved and entries are the same objects; a blank query matches
+ * everything and each non-`all` filter is an exact match.
+ */
+export function filterAlertHistoryEntries(
+  entries: AlertHistoryEntry[],
+  filters: AlertHistoryFilters,
+): AlertHistoryEntry[] {
+  const query = filters.query.trim().toLowerCase();
+  return entries.filter(entry => {
+    if (filters.transition !== 'all' && entry.transition !== filters.transition) return false;
+    if (filters.severity !== 'all' && entry.severity !== filters.severity) return false;
+    if (!query) return true;
+    return ALERT_HISTORY_QUERY_FIELDS.some(field => entry[field].toLowerCase().includes(query));
+  });
+}
+
+/** True when at least one filter differs from its default (drives `Clear`). */
+export function hasActiveAlertHistoryFilters(filters: AlertHistoryFilters): boolean {
+  return (
+    filters.transition !== 'all' ||
+    filters.severity !== 'all' ||
+    filters.query.trim() !== ''
+  );
+}
+
+export type AlertHistoryExportFormat = 'csv' | 'json';
+
+/** Fixed export column order shared by the CSV header and the JSON rows. */
+const ALERT_HISTORY_EXPORT_FIELDS = [
+  'id',
+  'recordedAt',
+  'transition',
+  'severity',
+  'hostname',
+  'datacenter',
+  'kind',
+  'source',
+  'message',
+] as const;
+
+/** RFC 4180: quote only when needed and double the inner quotes. */
+function csvField(value: string | number): string {
+  const text = String(value);
+  if (!/[",\r\n]/.test(text)) return text;
+  return `"${text.replace(/"/g, '""')}"`;
+}
+
+/**
+ * Serialize the given entries in their order. CSV gets the fixed header and
+ * RFC 4180 quoting; JSON is the same field order, two-space indented, with a
+ * trailing newline. Deterministic: no clock and no DOM.
+ */
+export function formatAlertHistoryExport(
+  entries: AlertHistoryEntry[],
+  format: AlertHistoryExportFormat,
+): string {
+  if (format === 'json') {
+    // Mapping the fixed field list keeps the JSON keys in the same order as the CSV header.
+    const rows = entries.map(entry =>
+      Object.fromEntries(ALERT_HISTORY_EXPORT_FIELDS.map(field => [field, entry[field]])),
+    );
+    return `${JSON.stringify(rows, null, 2)}\n`;
+  }
+
+  const lines = [ALERT_HISTORY_EXPORT_FIELDS.join(',')];
+  for (const entry of entries) {
+    lines.push(ALERT_HISTORY_EXPORT_FIELDS.map(field => csvField(entry[field])).join(','));
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Download file name for one export, stamped from `now` in UTC so the caller
+ * (and the test) owns the clock. Colons and dots of the time become dashes.
+ */
+export function alertHistoryExportFilename(format: AlertHistoryExportFormat, now: Date): string {
+  const stamp = now
+    .toISOString()
+    .replace(/\.\d{3}Z$/, 'Z')
+    .replace(/[:.]/g, '-');
+  return `alert-history-${stamp}.${format}`;
+}
+
+/**
+ * Trigger a browser download of the entries. Returns `false` without touching
+ * anything during SSR (no `document`) or when the DOM work fails; the view
+ * decides what the operator sees, so this never throws.
+ */
+export function downloadAlertHistory(
+  entries: AlertHistoryEntry[],
+  format: AlertHistoryExportFormat,
+  now: Date = new Date(),
+): boolean {
+  if (typeof document === 'undefined') return false;
+  try {
+    const content = formatAlertHistoryExport(entries, format);
+    const blob = new Blob([content], {
+      type: format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    try {
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = alertHistoryExportFilename(format, now);
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Fetch the newest `limit` transitions once. Never throws: HTTP and network
  * failures come back as a plain error line, a `503` as "history unavailable".

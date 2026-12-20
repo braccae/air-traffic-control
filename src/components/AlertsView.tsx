@@ -15,7 +15,10 @@ import { AlertThresholdsPanel } from './AlertThresholdsPanel.tsx';
 import { AlertHistoryPanel } from './AlertHistoryPanel.tsx';
 import { AlertSilencesPanel } from './AlertSilencesPanel.tsx';
 import {
+  DEFAULT_ALERT_HISTORY_FILTERS,
   DEFAULT_ALERT_HISTORY_LIMIT,
+  downloadAlertHistory,
+  filterAlertHistoryEntries,
   loadAlertHistory,
   type AlertHistoryEntry,
 } from '../utils/alertHistory.ts';
@@ -586,6 +589,7 @@ export const AlertsView: React.FC = () => {
   const [historyEntries, setHistoryEntries] = useState<AlertHistoryEntry[]>([]);
   const [historyLoading, setHistoryLoading] = useState(true);
   const [historyError, setHistoryError] = useState('');
+  const [historyFilters, setHistoryFilters] = useState(DEFAULT_ALERT_HISTORY_FILTERS);
   const [silences, setSilences] = useState<AlertSilence[]>([]);
   const [silencesLoading, setSilencesLoading] = useState(true);
   const [silencesError, setSilencesError] = useState('');
@@ -636,6 +640,10 @@ export const AlertsView: React.FC = () => {
       cancelled = true;
     };
   }, [historyLimit]);
+
+  // Client-side only: changing a filter never refetches, it just narrows the
+  // rows already loaded above.
+  const filteredHistory = filterAlertHistoryEntries(historyEntries, historyFilters);
 
   // Silences are independent of the snapshot: a failure lands inside the panel
   // and never blanks the alert list. A mutation bumps the version to refetch.
@@ -709,11 +717,15 @@ export const AlertsView: React.FC = () => {
       <AlertSilencesPanel silences={silences} loading={silencesLoading} error={silencesError} createError={silenceActionError} busy={silencesBusy}
         onCreate={input => runSilenceAction(createSilence(input))} onDelete={id => runSilenceAction(deleteSilence(id))} />
       <AlertHistoryPanel
-        entries={historyEntries}
+        entries={filteredHistory}
+        loadedCount={historyEntries.length}
         loading={historyLoading}
         error={historyError}
         limit={historyLimit}
         onLimitChange={setHistoryLimit}
+        filters={historyFilters}
+        onFiltersChange={setHistoryFilters}
+        onExport={format => downloadAlertHistory(filteredHistory, format)}
       />
     </div>
   );

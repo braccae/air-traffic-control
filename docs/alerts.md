@@ -402,17 +402,21 @@ panel (`src/components/AlertHistoryPanel.tsx`) fed by
 recorded time (UTC, raw RFC3339 string in the `title`), a `fired`/`resolved`
 badge, severity, hostname (datacenter muted), kind/source and message. A small
 selector requests 20, 50 or 100 entries; the daemon defaults to 50 and caps a
-response at 500. The panel only displays what is persisted in the
-`hosts-cache.sqlite` `alert_history` table: it never acknowledges, silences,
-deletes or exports anything. A history failure (for example the `503` when the
-store is unavailable) is shown inside the panel and never blanks or breaks the
-active alerts above it.
+response at 500. Transition and severity chips plus a free-text filter over
+host, datacenter, kind, source and message narrow the loaded rows client-side
+(without a refetch); a count line shows the filtered rows out of the loaded
+ones and a distinct state appears when nothing matches. The CSV/JSON export
+buttons download exactly the filtered rows and are disabled when nothing is
+shown; the panel never acknowledges, silences or deletes anything. A history
+failure (for example the `503` when the store is unavailable) is shown inside
+the panel and never blanks or breaks the active alerts above it.
 
 ## What it does not do
 
 This increment does not deliver email or Slack-native block formatting (the
 generic webhook above is the only delivery path), does not acknowledge alerts,
-and the history panel is display-only (no delete or export). It adds no rule
+and the history panel only filters and exports what it displays (no delete). It
+adds no rule
 whose data source is not already cached by the daemon. The Alerts view displays
 the snapshot and the persisted history and creates or deletes silences; it adds
 no other mutation.
@@ -421,8 +425,8 @@ no other mutation.
 
 - Email delivery, Slack block formatting and a datacenter settings page for
   delivery (the generic webhook exists).
-- Acknowledge state plus history filtering and export in the Alerts view (the
-  history is now displayed read-only).
+- Acknowledge state in the Alerts view (the history is displayed read-only,
+  with client-side filtering and export).
 - Per-host threshold configuration (the global persisted set now applies to
   the webhook notifier too; CPU temperature thresholds ride the same set).
 - Disk usage from a dedicated source: the `disks` section would need usage
