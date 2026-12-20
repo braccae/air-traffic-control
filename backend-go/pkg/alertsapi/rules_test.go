@@ -343,6 +343,216 @@ func TestEvaluateIgnoresUnknownFields(t *testing.T) {
 	}
 }
 
+// disksJSON builds the cached disks section as the disk/smart plugin writes
+// it: the disk list plus the additive SMART summary fields.
+func disksJSON(t *testing.T, smartHealth map[string]int, disks ...map[string]any) json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"disks":          disks,
+		"smartAvailable": true,
+		"smartHealth":    smartHealth,
+	})
+	if err != nil {
+		t.Fatalf("marshal disks section: %v", err)
+	}
+	return raw
+}
+
+// smartDisk is one top-level disk entry with a SMART verdict.
+func smartDisk(name, smartStatus string) map[string]any {
+	return map[string]any{"name": name, "type": "disk", "smartStatus": smartStatus}
+}
+
+func TestEvaluateSMARTHealth(t *testing.T) {
+	summary := map[string]int{"passed": 0, "failed": 0, "unknown": 0}
+	cases := []struct {
+		name       string
+		raw        json.RawMessage
+		wantAlerts []string
+		wantWarn   int
+		wantMsg    string
+	}{
+		{
+			name:       "failed disk",
+			raw:        disksJSON(t, summary, smartDisk("sda", "FAILED")),
+			wantAlerts: []string{"critical/smart_health/sda"},
+			wantMsg:    "SMART health FAILED on disk sda",
+		},
+		{
+			name: "passed disk is quiet",
+			raw:  disksJSON(t, summary, smartDisk("sda", "PASSED")),
+		},
+		{
+			name: "legacy passed text is quiet",
+			raw:  disksJSON(t, summary, smartDisk("sda", "PASSED (0 Errors)")),
+		},
+		{
+			name: "kernel sysfs marker is quiet",
+			raw:  disksJSON(t, summary, smartDisk("sda", "Kernel sysfs: Live")),
+		},
+		{
+			name:       "unknown and missing aggregate into one warning",
+			raw:        disksJSON(t, summary, smartDisk("sda", "UNKNOWN"), map[string]any{"name": "sdb", "type": "disk"}),
+			wantAlerts: []string{"warning/smart_health/smart"},
+			wantMsg:    "SMART health unknown for 2 disks",
+		},
+		{
+			name:       "single unknown uses the singular",
+			raw:        disksJSON(t, summary, smartDisk("sda", "UNKNOWN")),
+			wantAlerts: []string{"warning/smart_health/smart"},
+			wantMsg:    "SMART health unknown for 1 disk",
+		},
+		{
+			name:       "other non-empty status counts as unknown",
+			raw:        disksJSON(t, summary, smartDisk("sda", "NOT REPORTED")),
+			wantAlerts: []string{"warning/smart_health/smart"},
+		},
+		{
+			name: "non-disk entries are skipped",
+			raw: disksJSON(t, summary,
+				map[string]any{"name": "sda1", "type": "part", "smartStatus": "FAILED"},
+				map[string]any{"name": "sr0", "type": "rom", "smartStatus": "FAILED"},
+				map[string]any{"name": "loop0", "type": "loop", "smartStatus": "UNKNOWN"}),
+		},
+		{
+			name:       "two failing disks are sorted",
+			raw:        disksJSON(t, summary, smartDisk("sdb", "FAILED"), smartDisk("sda", "FAILED")),
+			wantAlerts: []string{"critical/smart_health/sda", "critical/smart_health/sdb"},
+		},
+		{
+			name:       "missing name falls back to the index",
+			raw:        disksJSON(t, summary, map[string]any{"type": "disk", "smartStatus": "FAILED"}),
+			wantAlerts: []string{"critical/smart_health/disk[0]"},
+		},
+		{
+			name:     "malformed entry is skipped with a warning",
+			raw:      json.RawMessage(`{"disks":[42,{"name":"sda","type":"disk","smartStatus":"PASSED"}]}`),
+			wantWarn: 1,
+		},
+		{
+			name:     "wrong-typed field skips the entry",
+			raw:      json.RawMessage(`{"disks":[{"name":42,"type":"disk","smartStatus":"FAILED"}]}`),
+			wantWarn: 1,
+		},
+		{
+			name:     "empty section",
+			raw:      json.RawMessage(``),
+			wantWarn: 1,
+		},
+		{
+			name: "null section is silent",
+			raw:  json.RawMessage(`null`),
+		},
+		{
+			name:     "malformed JSON",
+			raw:      json.RawMessage(`{not json`),
+			wantWarn: 1,
+		},
+		{
+			name:     "object without a disks list",
+			raw:      json.RawMessage(`{"smartAvailable":true}`),
+			wantWarn: 1,
+		},
+		{
+			name:     "disks field is not a list",
+			raw:      json.RawMessage(`{"disks":42}`),
+			wantWarn: 1,
+		},
+		{
+			name:     "not an object or list",
+			raw:      json.RawMessage(`42`),
+			wantWarn: 1,
+		},
+		{
+			name:       "bare array shape",
+			raw:        json.RawMessage(`[{"name":"sda","type":"disk","smartStatus":"FAILED"}]`),
+			wantAlerts: []string{"critical/smart_health/sda"},
+		},
+		{
+			name:       "data envelope shape",
+			raw:        json.RawMessage(`{"data":{"disks":[{"name":"sda","type":"disk","smartStatus":"FAILED"}]}}`),
+			wantAlerts: []string{"critical/smart_health/sda"},
+		},
+		{
+			name: "smartHealth summary is not trusted",
+			raw:  disksJSON(t, map[string]int{"passed": 1, "failed": 5, "unknown": 3}, smartDisk("sda", "PASSED")),
+		},
+		{
+			name:       "status is trimmed and case-folded",
+			raw:        disksJSON(t, summary, smartDisk("sda", "  failed ")),
+			wantAlerts: []string{"critical/smart_health/sda"},
+			wantMsg:    "SMART health FAILED on disk sda",
+		},
+		{
+			name:       "failed and unknown both surface",
+			raw:        disksJSON(t, summary, smartDisk("sda", "FAILED"), smartDisk("sdb", "UNKNOWN")),
+			wantAlerts: []string{"critical/smart_health/sda", "warning/smart_health/smart"},
+			wantMsg:    "SMART health unknown for 1 disk",
+		},
+		{
+			name: "non-disk unknown does not count",
+			raw: disksJSON(t, summary,
+				map[string]any{"name": "sda1", "type": "part", "smartStatus": "UNKNOWN"},
+				map[string]any{"name": "sr0", "type": "rom"},
+				smartDisk("sda", "PASSED")),
+		},
+		{
+			name:       "empty status counts as unknown",
+			raw:        disksJSON(t, summary, smartDisk("sda", "")),
+			wantAlerts: []string{"warning/smart_health/smart"},
+		},
+		{
+			name:     "every malformed entry warns",
+			raw:      json.RawMessage(`{"disks":[42,{"name":"sda","type":"disk","smartStatus":7}]}`),
+			wantWarn: 2,
+		},
+		{
+			name:     "array with malformed JSON",
+			raw:      json.RawMessage(`[42`),
+			wantWarn: 1,
+		},
+		{
+			name:     "envelope without a disks list",
+			raw:      json.RawMessage(`{"data":{"smartAvailable":true}}`),
+			wantWarn: 1,
+		},
+		{
+			name:       "non-object data field is ignored",
+			raw:        json.RawMessage(`{"data":42,"disks":[{"name":"sda","type":"disk","smartStatus":"FAILED"}]}`),
+			wantAlerts: []string{"critical/smart_health/sda"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			alerts, warnings := Evaluate(testHost("node-a", "alpha", ""), map[string]json.RawMessage{sectionDisks: tc.raw})
+			if got := strings.Join(alertKeys(alerts), " "); got != strings.Join(tc.wantAlerts, " ") {
+				t.Fatalf("alerts = %q, want %q", got, strings.Join(tc.wantAlerts, " "))
+			}
+			if len(warnings) != tc.wantWarn {
+				t.Fatalf("warnings = %v, want %d", warnings, tc.wantWarn)
+			}
+			if tc.wantMsg != "" {
+				messages := make([]string, 0, len(alerts))
+				for _, alert := range alerts {
+					messages = append(messages, alert.Message)
+				}
+				if joined := strings.Join(messages, " | "); !strings.Contains(joined, tc.wantMsg) {
+					t.Fatalf("messages = %q, want %q", joined, tc.wantMsg)
+				}
+			}
+		})
+	}
+}
+
+func TestEvaluateSMARTAbsentSection(t *testing.T) {
+	alerts, warnings := Evaluate(testHost("node-a", "alpha", ""), map[string]json.RawMessage{
+		sectionStorage: storageJSON(t, "", ""),
+	})
+	if len(alerts) != 0 || len(warnings) != 0 {
+		t.Fatalf("alerts = %v warnings = %v, want nothing without a disks section", alerts, warnings)
+	}
+}
+
 // mustQuote renders s as a JSON string literal.
 func mustQuote(t *testing.T, s string) string {
 	t.Helper()

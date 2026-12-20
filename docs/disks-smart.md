@@ -73,8 +73,26 @@ disk counts as `unknown`, because no SMART verdict exists.
 downgrade: a drive that cannot be queried is `UNKNOWN`, not `FAILED`, and a
 drive that answers `PASSED` is not silently overridden.
 
-## Follow-up
+## Alerting
 
-A SMART-failing alert rule (for example, alert when `smartHealth.failed > 0`)
-is a follow-up. The alerting engine can now consume this payload, but no SMART
-rule ships with this change.
+The alerting engine reads the cached `disks` section (`backend-go/pkg/alertsapi`,
+alert kind `smart_health`):
+
+- **Critical, one per failing drive:** a top-level disk whose `smartStatus`
+  starts with `FAILED` raises a `critical` alert sourced on the device name:
+  `SMART health FAILED on disk sda`.
+- **One aggregated warning for unknown health:** disks whose status is
+  `UNKNOWN`, any other unrecognised value, or missing entirely raise a single
+  `warning` per host sourced on `smart`: `SMART health unknown for 2 disks`
+  (`disk` when only one). A host without `smartctl` therefore cannot storm the
+  notifier.
+- **Quiet:** `PASSED`, the legacy `PASSED (0 Errors)` text and the
+  `Kernel sysfs: Live` marker used when `smartctl` is absent raise nothing.
+- **Only `type == "disk"` entries are judged.** Partitions, `rom` and `loop`
+  devices are skipped.
+
+The section is cached for 60 seconds (its TTL), and that TTL is the only
+freshness bound on these alerts: the rule evaluates whatever the cache holds
+and never probes the host. A host with no cached `disks` section raises no
+SMART alert. The additive `smartHealth` summary is not used by the rule; the
+per-disk statuses are the ground truth, and trusting both would double count.
