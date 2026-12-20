@@ -549,6 +549,73 @@ export function buildChartGeometry(
   };
 }
 
+export interface ForecastOverlay {
+  /** Dashed line from the last bucket point to the projected end. */
+  projectionPath: string;
+  projectedPoint: { x: number; y: number; value: number };
+  /** Only when the ETA falls inside (now, now + horizon]. */
+  etaPoint: { x: number; y: number } | null;
+  etaLabel: string;
+  /** Which plot edge the projection was clamped to, if any. */
+  clipped: 'above' | 'below' | null;
+  label: string;
+}
+
+/**
+ * Projects the least-squares fit onto the chart grid: a dashed line from the
+ * last bucket to the right edge at the projected value (clamped into the
+ * plot), plus an ETA marker when it falls inside the shown horizon. Pure:
+ * `now` is a parameter, never the clock, so SSR and tests are deterministic.
+ */
+export function buildForecastOverlay(
+  geometry: ChartGeometry,
+  forecast: ForecastSummary | null | undefined,
+  horizon: number,
+  now: number
+): ForecastOverlay | null {
+  if (!forecast || forecast.insufficientData) return null;
+  if (geometry.points.length === 0) return null;
+  if (!(horizon > 0)) return null;
+  if (!Number.isFinite(forecast.projected) || !Number.isFinite(forecast.slopePerHour)) return null;
+
+  const { plot, domain, points } = geometry;
+  const last = points[points.length - 1];
+  const plotHeight = Math.max(1, plot.bottom - plot.top);
+  const domainSpan = domain.max - domain.min;
+  // Same mapping as buildChartGeometry's yFor; a zero span (only possible on a
+  // hand-built geometry) lands mid-plot instead of dividing by zero.
+  const yFor = (value: number): number =>
+    plot.top + (1 - (domainSpan > 0 ? (value - domain.min) / domainSpan : 0.5)) * plotHeight;
+
+  const clipped: 'above' | 'below' | null =
+    forecast.projected > domain.max ? 'above' : forecast.projected < domain.min ? 'below' : null;
+  const projectedY = round2(Math.min(plot.bottom, Math.max(plot.top, yFor(forecast.projected))));
+  const projectedX = round2(plot.right);
+
+  const projectionPath = pathFrom([
+    { x: last.x, y: last.y },
+    { x: projectedX, y: projectedY },
+  ]);
+
+  let etaPoint: { x: number; y: number } | null = null;
+  let etaLabel = '';
+  const eta = forecast.eta;
+  if (eta !== null && Number.isFinite(eta) && eta > now && eta - now <= horizon) {
+    const fraction = Math.min(1, Math.max(0, (eta - now) / horizon));
+    etaPoint = { x: round2(last.x + (projectedX - last.x) * fraction), y: last.y };
+    etaLabel = formatEtaRelative(eta, now);
+  }
+
+  return {
+    projectionPath,
+    projectedPoint: { x: projectedX, y: projectedY, value: forecast.projected },
+    etaPoint,
+    etaLabel,
+    clipped,
+    label: `projected ${formatMetricValue(forecast.projected)}${clipped ? ' (clipped)' : ''}`,
+  };
+}
+
 export interface SeriesStats {
   min: number;
   avg: number;
@@ -604,15 +671,29 @@ const StatusLine: React.FC<{ loading?: boolean; error?: string; loadingText: str
   return null;
 };
 
-/** Inline SVG line chart of `avg` over `ts` with a light `min`/`max` band. */
-export const MetricsChart: React.FC<{ buckets: MetricBucket[]; metric?: string }> = ({
-  buckets,
-  metric = 'series',
-}) => {
+/**
+ * Inline SVG line chart of `avg` over `ts` with a light `min`/`max` band. When
+ * a forecast is given it also draws the least-squares projection (dashed) and
+ * an ETA marker; `now` stays a prop so the component is pure and SSR-safe.
+ */
+export const MetricsChart: React.FC<{
+  buckets: MetricBucket[];
+  metric?: string;
+  forecast?: ForecastSummary | null;
+  horizon?: number;
+  now?: number;
+}> = ({ buckets, metric = 'series', forecast = null, horizon = DEFAULT_FORECAST_HORIZON, now = 0 }) => {
   const geometry = buildChartGeometry(buckets);
   const { plot, domain, timeRange, points } = geometry;
   const mid = (domain.min + domain.max) / 2;
   const yTicks = [domain.max, mid, domain.min];
+  const overlay = buildForecastOverlay(geometry, forecast, horizon, now);
+  const overlayLabelX = overlay ? Math.min(overlay.projectedPoint.x + 4, geometry.width - 4) : 0;
+  const overlayLabelAnchor: 'start' | 'end' =
+    overlay && overlay.projectedPoint.x + 4 > geometry.width - 4 ? 'end' : 'start';
+  const etaLabelX = overlay?.etaPoint ? Math.min(overlay.etaPoint.x + 3, geometry.width - 4) : 0;
+  const etaLabelAnchor: 'start' | 'end' =
+    overlay?.etaPoint && overlay.etaPoint.x + 3 > geometry.width - 4 ? 'end' : 'start';
 
   return (
     <div data-testid="metrics-chart" className="flex flex-col gap-1">
@@ -646,6 +727,54 @@ export const MetricsChart: React.FC<{ buckets: MetricBucket[]; metric?: string }
         {geometry.linePath && <path d={geometry.linePath} fill="none" stroke="#8cd6cb" strokeWidth={2} />}
         {points.length === 1 && <circle cx={points[0].x} cy={points[0].y} r={3} fill="#8cd6cb" />}
 
+        {overlay && (
+          <g>
+            <path
+              data-testid="metrics-forecast-overlay"
+              d={overlay.projectionPath}
+              fill="none"
+              stroke="#f6c177"
+              strokeWidth={1.5}
+              strokeDasharray="5 4"
+            />
+            <circle cx={overlay.projectedPoint.x} cy={overlay.projectedPoint.y} r={2.5} fill="#f6c177" />
+            <text
+              x={overlayLabelX}
+              y={overlay.projectedPoint.y > plot.top + 10 ? overlay.projectedPoint.y - 5 : overlay.projectedPoint.y + 11}
+              textAnchor={overlayLabelAnchor}
+              fill="#f6c177"
+              fontSize={9}
+              fontFamily="monospace"
+            >
+              {overlay.label}
+            </text>
+            {overlay.etaPoint && (
+              <g data-testid="metrics-forecast-eta">
+                <line
+                  x1={overlay.etaPoint.x}
+                  x2={overlay.etaPoint.x}
+                  y1={plot.top}
+                  y2={plot.bottom}
+                  stroke="#f6c177"
+                  strokeWidth={1}
+                  strokeDasharray="3 3"
+                  strokeOpacity={0.7}
+                />
+                <text
+                  x={etaLabelX}
+                  y={plot.top + 9}
+                  textAnchor={etaLabelAnchor}
+                  fill="#f6c177"
+                  fontSize={9}
+                  fontFamily="monospace"
+                >
+                  {overlay.etaLabel}
+                </text>
+              </g>
+            )}
+          </g>
+        )}
+
         {timeRange ? (
           <>
             <text x={plot.left} y={plot.bottom + 16} textAnchor="start" fill="#8d909b" fontSize={9} fontFamily="monospace">
@@ -671,6 +800,13 @@ export const MetricsChart: React.FC<{ buckets: MetricBucket[]; metric?: string }
       <span className={mutedClass}>
         UTC · {points.length} bucket{points.length === 1 ? '' : 's'} · shaded band = min/max
       </span>
+      {overlay && (
+        <span className={mutedClass} data-testid="metrics-forecast-legend">
+          dashed = least-squares projection · horizon {formatHorizon(horizon)}
+          {overlay.etaPoint ? ` · ETA ${overlay.etaLabel}` : ''}
+          {overlay.clipped ? ' · projection clipped to the plot' : ''}
+        </span>
+      )}
     </div>
   );
 };
@@ -906,7 +1042,13 @@ export const MetricsOverview: React.FC<MetricsOverviewProps> = ({
                 : 'Select a host and a metric to plot its history.'}
             </div>
           ) : (
-            <MetricsChart buckets={series?.buckets ?? []} metric={selectedMetric} />
+            <MetricsChart
+              buckets={series?.buckets ?? []}
+              metric={selectedMetric}
+              forecast={forecast?.forecast ?? null}
+              horizon={forecast?.horizon ?? DEFAULT_FORECAST_HORIZON}
+              now={now}
+            />
           )}
 
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-[#26293c]/60">

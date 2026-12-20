@@ -4,9 +4,11 @@ import React from 'react';
 import { renderToString } from 'react-dom/server';
 import {
   DEFAULT_FORECAST_HORIZON,
+  MetricsChart,
   MetricsOverview,
   MetricsView,
   buildChartGeometry,
+  buildForecastOverlay,
   computeYDomain,
   filterCapacityPairs,
   findMetricsWindow,
@@ -31,6 +33,7 @@ import {
   parseSummaryEntries,
   summarizeSeries,
 } from './MetricsView.tsx';
+import type { ForecastSummary } from './MetricsView.tsx';
 
 /** React inserts `<!-- -->` between adjacent text nodes; strip it before matching prose. */
 const text = (html: string): string => html.replace(/<!--.*?-->/g, '');
@@ -131,6 +134,20 @@ const capacityWire = {
 
 const summary = parseSummaryEntries(summaryWire);
 const series = parseSeries(seriesWire);
+
+/** A usable fit with every field overridable, so each case names its input. */
+const forecastSummary = (overrides: Partial<ForecastSummary> = {}): ForecastSummary => ({
+  samples: 3,
+  from: 1_699_999_000,
+  to: 1_700_000_000,
+  current: 20,
+  slopePerHour: 2,
+  rSquared: 0.9,
+  projected: 25,
+  eta: null,
+  insufficientData: false,
+  ...overrides,
+});
 
 const baseOverview = {
   hosts: [{ id: 'host-1', name: 'pve-1' }],
@@ -352,6 +369,203 @@ test('chart geometry is deterministic for empty, single, flat and normal series'
   assert.deepEqual(computeYDomain([]), { min: 0, max: 1 });
   assert.deepEqual(computeYDomain([7]), { min: 6, max: 8 });
   assert.deepEqual(computeYDomain([1, 2]), { min: 0.95, max: 2.05 });
+});
+
+test('buildForecastOverlay returns null for unusable inputs', () => {
+  const history = buildChartGeometry(series.buckets);
+  const now = 1_700_000_120;
+
+  // No forecast was loaded.
+  assert.equal(buildForecastOverlay(history, null, 86_400, now), null);
+  assert.equal(buildForecastOverlay(history, undefined, 86_400, now), null);
+
+  // Nothing to anchor the projection to: an empty window.
+  assert.equal(buildForecastOverlay(buildChartGeometry([]), forecastSummary(), 86_400, now), null);
+
+  // The daemon flagged the fit as insufficient.
+  assert.equal(buildForecastOverlay(history, forecastSummary({ insufficientData: true }), 86_400, now), null);
+
+  // A zero (or negative) horizon has no length to project over.
+  assert.equal(buildForecastOverlay(history, forecastSummary(), 0, now), null);
+  assert.equal(buildForecastOverlay(history, forecastSummary(), -60, now), null);
+
+  // Non-finite projected/slope values are refused, never drawn as NaN.
+  for (const bad of [
+    forecastSummary({ projected: Number.NaN }),
+    forecastSummary({ projected: Number.POSITIVE_INFINITY }),
+    forecastSummary({ slopePerHour: Number.NaN }),
+    forecastSummary({ slopePerHour: Number.NEGATIVE_INFINITY }),
+  ]) {
+    assert.equal(buildForecastOverlay(history, bad, 86_400, now), null);
+  }
+});
+
+test('buildForecastOverlay anchors on the last bucket, including single and flat series', () => {
+  const now = 1_700_000_120;
+  const history = buildChartGeometry(series.buckets);
+  const overlay = buildForecastOverlay(history, forecastSummary({ projected: 30 }), 86_400, now);
+  assert.ok(overlay);
+  const last = history.points[history.points.length - 1];
+  assert.ok(overlay.projectionPath.startsWith(`M${last.x} ${last.y} L`));
+  assert.ok(overlay.projectionPath.endsWith(`${overlay.projectedPoint.x} ${overlay.projectedPoint.y}`));
+  assert.equal(overlay.projectedPoint.x, history.plot.right);
+  assert.ok(overlay.projectedPoint.y >= history.plot.top && overlay.projectedPoint.y <= history.plot.bottom);
+  assert.equal(overlay.clipped, null);
+  assert.equal(overlay.label, 'projected 30');
+  assert.equal(overlay.etaPoint, null);
+  assert.equal(overlay.etaLabel, '');
+
+  // A single bucket is both the start and the anchor of the projection.
+  const single = buildChartGeometry([{ ts: 100, avg: 5, min: 4, max: 6, count: 1 }]);
+  const singleOverlay = buildForecastOverlay(single, forecastSummary({ projected: 7 }), 86_400, now);
+  assert.ok(singleOverlay);
+  assert.ok(singleOverlay.projectionPath.startsWith(`M${single.points[0].x} ${single.points[0].y} L`));
+
+  // A flat series (all avgs equal) projects horizontally: no divide by zero.
+  const flat = buildChartGeometry([
+    { ts: 100, avg: 5, min: 5, max: 5, count: 1 },
+    { ts: 160, avg: 5, min: 5, max: 5, count: 1 },
+  ]);
+  const flatOverlay = buildForecastOverlay(flat, forecastSummary({ projected: 5, slopePerHour: 0 }), 86_400, now);
+  assert.ok(flatOverlay);
+  assert.equal(
+    flatOverlay.projectionPath,
+    `M${flat.points[1].x} ${flat.points[1].y} L${flat.plot.right} ${flat.points[1].y}`
+  );
+  assert.equal(flatOverlay.projectedPoint.y, flat.points[1].y);
+});
+
+test('buildForecastOverlay clamps the projection into the plot and says which edge', () => {
+  const now = 1_700_000_120;
+  const history = buildChartGeometry(series.buckets);
+
+  const above = buildForecastOverlay(history, forecastSummary({ projected: 1000 }), 86_400, now);
+  assert.ok(above);
+  assert.equal(above.clipped, 'above');
+  assert.equal(above.projectedPoint.y, history.plot.top);
+  assert.equal(above.label, 'projected 1000 (clipped)');
+
+  const below = buildForecastOverlay(history, forecastSummary({ projected: -1000 }), 86_400, now);
+  assert.ok(below);
+  assert.equal(below.clipped, 'below');
+  assert.equal(below.projectedPoint.y, history.plot.bottom);
+  assert.equal(below.label, 'projected -1000 (clipped)');
+});
+
+test('buildForecastOverlay draws the ETA marker only inside (now, now + horizon]', () => {
+  const now = 1_700_000_120;
+  const horizon = 86_400;
+  const history = buildChartGeometry(series.buckets);
+
+  const none = buildForecastOverlay(history, forecastSummary({ eta: null }), horizon, now);
+  assert.ok(none);
+  assert.equal(none.etaPoint, null);
+  assert.equal(none.etaLabel, '');
+
+  const past = buildForecastOverlay(history, forecastSummary({ eta: now - 60 }), horizon, now);
+  assert.ok(past);
+  assert.equal(past.etaPoint, null);
+
+  const exactlyNow = buildForecastOverlay(history, forecastSummary({ eta: now }), horizon, now);
+  assert.ok(exactlyNow);
+  assert.equal(exactlyNow.etaPoint, null);
+
+  const beyond = buildForecastOverlay(history, forecastSummary({ eta: now + horizon + 1 }), horizon, now);
+  assert.ok(beyond);
+  assert.equal(beyond.etaPoint, null);
+
+  // Exactly at the horizon is still inside, pinned to the right edge.
+  const edge = buildForecastOverlay(history, forecastSummary({ eta: now + horizon }), horizon, now);
+  assert.ok(edge);
+  assert.ok(edge.etaPoint);
+  assert.equal(edge.etaPoint.x, history.plot.right);
+
+  // Inside: interpolated between the last point and the right edge; a single
+  // bucket leaves horizontal room, so the marker lands strictly between them.
+  const single = buildChartGeometry([{ ts: 100, avg: 5, min: 4, max: 6, count: 1 }]);
+  const inside = buildForecastOverlay(single, forecastSummary({ eta: now + horizon / 2 }), horizon, now);
+  assert.ok(inside);
+  assert.ok(inside.etaPoint);
+  assert.ok(inside.etaPoint.x > single.points[0].x);
+  assert.ok(inside.etaPoint.x < single.plot.right);
+  assert.equal(inside.etaPoint.y, single.points[0].y);
+  assert.equal(inside.etaLabel, 'in 12h');
+});
+
+test('MetricsChart SSR: no overlay without a forecast, dashed overlay with one', () => {
+  const plain = text(renderToString(<MetricsChart buckets={series.buckets} metric="cpu.usage" />));
+  assert.ok(plain.includes('data-testid="metrics-chart"'));
+  assert.ok(!plain.includes('data-testid="metrics-forecast-overlay"'));
+  assert.ok(!plain.includes('data-testid="metrics-forecast-legend"'));
+
+  // An explicit null (or an insufficient fit) renders byte-identically to no forecast.
+  assert.equal(
+    renderToString(<MetricsChart buckets={series.buckets} metric="cpu.usage" forecast={null} />),
+    renderToString(<MetricsChart buckets={series.buckets} metric="cpu.usage" />)
+  );
+  assert.equal(
+    renderToString(<MetricsChart buckets={series.buckets} forecast={forecastSummary({ insufficientData: true })} />),
+    renderToString(<MetricsChart buckets={series.buckets} />)
+  );
+
+  const withForecast = text(
+    renderToString(
+      <MetricsChart
+        buckets={series.buckets}
+        metric="cpu.usage"
+        forecast={forecastSummary({ projected: 30 })}
+        horizon={86_400}
+        now={1_700_000_120}
+      />
+    )
+  );
+  assert.ok(withForecast.includes('data-testid="metrics-forecast-overlay"'));
+  assert.ok(withForecast.includes('stroke-dasharray="5 4"'));
+  assert.ok(withForecast.includes('projected 30'));
+  assert.ok(withForecast.includes('dashed = least-squares projection · horizon +24h'));
+});
+
+test('MetricsChart SSR: the ETA marker appears only when the ETA is inside the horizon', () => {
+  const now = 1_700_000_120;
+  const horizon = 86_400;
+
+  const outside = text(
+    renderToString(
+      <MetricsChart
+        buckets={series.buckets}
+        forecast={forecastSummary({ projected: 30, eta: now + horizon + 60 })}
+        horizon={horizon}
+        now={now}
+      />
+    )
+  );
+  assert.ok(outside.includes('data-testid="metrics-forecast-overlay"'));
+  assert.ok(!outside.includes('data-testid="metrics-forecast-eta"'));
+  assert.ok(!outside.includes('· ETA'));
+
+  const inside = text(
+    renderToString(
+      <MetricsChart
+        buckets={series.buckets}
+        forecast={forecastSummary({ projected: 30, eta: now + 3_600 })}
+        horizon={horizon}
+        now={now}
+      />
+    )
+  );
+  assert.ok(inside.includes('data-testid="metrics-forecast-eta"'));
+  assert.ok(inside.includes('· ETA in 1h'));
+});
+
+test('MetricsOverview passes the forecast and horizon into the chart overlay', () => {
+  const forecast = parseForecastResponse(forecastWire);
+  assert.ok(forecast);
+  const html = text(renderToString(<MetricsOverview {...baseOverview} forecast={forecast} />));
+  assert.ok(html.includes('data-testid="metrics-forecast-overlay"'));
+  assert.ok(html.includes('dashed = least-squares projection · horizon +24h'));
+  // baseOverview.series spans 10..45, so the projection at 5.4 is clamped below.
+  assert.ok(html.includes('projected 5.4 (clipped)'));
+  assert.ok(html.includes('projection clipped to the plot'));
 });
 
 test('windows map to from/to unix seconds and a sane step', () => {
