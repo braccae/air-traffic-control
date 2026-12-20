@@ -7,7 +7,9 @@ import (
 	"errors"
 	"io"
 	"math"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	_ "modernc.org/sqlite"
@@ -204,9 +206,14 @@ func (r *scriptedSettingsRows) Next(dest []driver.Value) error {
 	return io.EOF
 }
 
+// scriptedSettingsDriverSeq numbers each registration so reruns of the package
+// (-count>1) never panic with a duplicate driver name, while every scripted
+// driver instance stays isolated.
+var scriptedSettingsDriverSeq atomic.Uint64
+
 func openScriptedSettingsDB(t *testing.T, d *scriptedSettingsDriver) *sql.DB {
 	t.Helper()
-	name := "scripted-settings-" + strings.ReplaceAll(t.Name(), "/", "-")
+	name := "scripted-settings-" + strconv.FormatUint(scriptedSettingsDriverSeq.Add(1), 10)
 	sql.Register(name, d)
 	db, err := sql.Open(name, "")
 	if err != nil {
