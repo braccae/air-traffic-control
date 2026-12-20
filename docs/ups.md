@@ -51,7 +51,11 @@ anything.
 
 A host therefore appears in the overview only after its UPS plugin page has been read
 at least once; after that the background cache manager re-reads it when the cached
-section is older than five minutes, so it stays current without another page visit.
+section is older than the configured refresh interval (five minutes by default), so it
+stays current without another page visit. `ATC_SECTION_REFRESH_INTERVAL` tunes that
+interval or disables it with `0`, and `ATC_SECTION_REFRESH_DISABLE` can include `ups`
+to opt the section out of background refresh; an explicit plugin-page read still
+refreshes it. See [plugin-system.md §5.1](plugin-system.md#51-background-section-refresh).
 
 Response:
 

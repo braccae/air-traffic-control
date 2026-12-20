@@ -845,6 +845,55 @@ func readProcLoadAvg() (float64, error) {
 	return l1, err
 }
 
+// parseSectionRefreshEnv parses ATC_SECTION_REFRESH_INTERVAL and
+// ATC_SECTION_REFRESH_DISABLE. An empty interval keeps the 5m default, "0"
+// disables the background refresh, and any other value must be a Go duration of
+// at least plugin.MinSectionRefreshInterval. Disabled sections are
+// comma-separated section names normalized by the plugin package. The interval
+// is parsed first so a bad duration is reported even when the section list is
+// also invalid.
+func parseSectionRefreshEnv(intervalRaw, disableRaw string) (time.Duration, []string, error) {
+	interval := plugin.SectionRefreshInterval
+	if raw := strings.TrimSpace(intervalRaw); raw != "" {
+		parsed, err := time.ParseDuration(raw)
+		if err != nil {
+			return 0, nil, fmt.Errorf("ATC_SECTION_REFRESH_INTERVAL: parse %q: %w", raw, err)
+		}
+		interval = parsed
+	}
+	var disabled []string
+	if strings.TrimSpace(disableRaw) != "" {
+		// ValidateSectionRefresh splits comma-separated entries itself.
+		disabled = []string{disableRaw}
+	}
+	return plugin.ValidateSectionRefresh(interval, disabled)
+}
+
+// configureSectionRefresh applies the ATC_SECTION_REFRESH_* settings to the
+// plugin API and logs the effective configuration once. It mirrors the
+// ATC_METRICS_INTERVAL handling: a parse or validation error is logged and the
+// safe default is kept, never a startup failure.
+func configureSectionRefresh(api *plugin.API, intervalRaw, disableRaw string) {
+	interval, disabled, err := parseSectionRefreshEnv(intervalRaw, disableRaw)
+	if err != nil {
+		log.Printf("section refresh: invalid configuration: %v (using %s)", err, plugin.SectionRefreshInterval)
+		interval, disabled = plugin.SectionRefreshInterval, nil
+	}
+	if err := api.ConfigureSectionRefresh(interval, disabled); err != nil {
+		log.Printf("section refresh: %v (keeping the previous settings)", err)
+		return
+	}
+	if interval == 0 {
+		log.Printf("section refresh: background refresh disabled")
+		return
+	}
+	if len(disabled) > 0 {
+		log.Printf("section refresh: every %s; disabled sections: %s", interval, strings.Join(disabled, ", "))
+		return
+	}
+	log.Printf("section refresh: every %s", interval)
+}
+
 // startMetrics opens the metrics history store next to the host cache and
 // starts sampling the cached telemetry. It returns the store and a channel
 // closed when the sampler exits. On failure it logs and returns (nil, nil) so
@@ -1156,6 +1205,7 @@ func main() {
 	nodeResolver := pluginAPI.NodeResolver()
 	runnerResolver := pluginAPI.RunnerResolver()
 	if nodeResolver != nil && runnerResolver != nil {
+		configureSectionRefresh(pluginAPI, os.Getenv("ATC_SECTION_REFRESH_INTERVAL"), os.Getenv("ATC_SECTION_REFRESH_DISABLE"))
 		cacheMgr := cache.NewCacheManager(hostStore, nodeResolver, runnerResolver, pluginAPI.Cache())
 		cacheMgr.SetSectionReader(pluginAPI.CacheSectionRead)
 		cacheMgr.Start()

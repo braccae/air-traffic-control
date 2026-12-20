@@ -1051,3 +1051,49 @@ func TestRunCollectionUpdater_ReturnsOnContextCancel(t *testing.T) {
 		t.Fatalf("expected exactly one update pass before cancel, got %d", got)
 	}
 }
+
+func TestParseSectionRefreshEnv(t *testing.T) {
+	tests := []struct {
+		name         string
+		intervalRaw  string
+		disableRaw   string
+		wantInterval time.Duration
+		wantDisabled []string
+		wantErr      string
+	}{
+		{name: "empty uses the default", wantInterval: plugin.SectionRefreshInterval},
+		{name: "valid interval", intervalRaw: "10m", wantInterval: 10 * time.Minute},
+		{name: "zero disables", intervalRaw: "0", wantInterval: 0},
+		{name: "invalid duration", intervalRaw: "bogus", wantErr: "ATC_SECTION_REFRESH_INTERVAL"},
+		{name: "negative duration", intervalRaw: "-5s", wantErr: "30s"},
+		{name: "below the floor", intervalRaw: "5s", wantErr: "30s"},
+		{name: "sections", disableRaw: "ups,service", wantInterval: plugin.SectionRefreshInterval, wantDisabled: []string{"ups", "service"}},
+		{name: "section whitespace and empties", disableRaw: " ups , ", wantInterval: plugin.SectionRefreshInterval, wantDisabled: []string{"ups"}},
+		{name: "unknown section", disableRaw: "bogus", wantErr: "known sections are service, ups"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			interval, disabled, err := parseSectionRefreshEnv(tt.intervalRaw, tt.disableRaw)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("parseSectionRefreshEnv(%q, %q) error = %v, want one containing %q", tt.intervalRaw, tt.disableRaw, err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseSectionRefreshEnv(%q, %q): %v", tt.intervalRaw, tt.disableRaw, err)
+			}
+			if interval != tt.wantInterval {
+				t.Fatalf("interval = %v, want %v", interval, tt.wantInterval)
+			}
+			if len(disabled) != len(tt.wantDisabled) {
+				t.Fatalf("disabled = %v, want %v", disabled, tt.wantDisabled)
+			}
+			for i := range disabled {
+				if disabled[i] != tt.wantDisabled[i] {
+					t.Fatalf("disabled = %v, want %v", disabled, tt.wantDisabled)
+				}
+			}
+		})
+	}
+}
