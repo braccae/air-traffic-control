@@ -148,7 +148,14 @@ type Alert struct {
 	// Silenced is set when an active silence mutes this alert. It is omitted
 	// from the wire payload when false.
 	Silenced bool `json:"silenced,omitempty"`
+	// Acknowledged is set when an active acknowledgment mutes this alert. It
+	// is omitted from the wire payload when false.
+	Acknowledged bool `json:"acknowledged,omitempty"`
 }
+
+// Muted reports whether a silence or an acknowledgment mutes this alert: it
+// stays visible and counted, but the notifier does not deliver it.
+func (a Alert) Muted() bool { return a.Silenced || a.Acknowledged }
 
 // hostMeta is the host identity copied into every alert it produces.
 type hostMeta struct {

@@ -92,6 +92,7 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/api/alerts", a.handleAlerts)
 	mux.HandleFunc("/api/alerts/settings", a.handleAlertSettings)
 	mux.HandleFunc("/api/alerts/silences", a.handleSilences)
+	mux.HandleFunc("/api/alerts/acknowledgments", a.handleAcknowledgments)
 	mux.HandleFunc("/api/alerts/history", a.handleAlertHistory)
 }
 
@@ -180,15 +181,22 @@ func (a *API) snapshot(ctx context.Context, thresholdsFor func(hostID string) Th
 		result.Alerts = append(result.Alerts, alerts...)
 	}
 
-	// Silences are loaded once and mark the alerts they mute. A load error or
-	// malformed stored value degrades to no silences and never fails the
-	// snapshot, so a broken settings store cannot stop delivery.
+	// Silences and acknowledgments are loaded once and mark the alerts they
+	// mute. A load error or malformed stored value degrades to none and never
+	// fails the snapshot, so a broken settings store cannot stop delivery.
 	now := a.clock()
 	silences := a.activeSilences(now)
+	acknowledgments := a.activeAcknowledgments(now)
 	for i := range result.Alerts {
 		for _, silence := range silences {
 			if silence.Matches(result.Alerts[i], now) {
 				result.Alerts[i].Silenced = true
+				break
+			}
+		}
+		for _, acknowledgment := range acknowledgments {
+			if acknowledgment.Matches(result.Alerts[i], now) {
+				result.Alerts[i].Acknowledged = true
 				break
 			}
 		}

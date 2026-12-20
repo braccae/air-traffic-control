@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"air-traffic-control/backend/pkg/hostcache"
 )
@@ -592,5 +593,49 @@ func TestAlertsReachCachedMDRAIDSection(t *testing.T) {
 	}
 	if body.Totals != (Totals{Critical: 1, Warning: 1, Hosts: 1}) {
 		t.Fatalf("totals = %+v", body.Totals)
+	}
+}
+
+// TestSnapshotMarksBothSilencedAndAcknowledged pins that an alert matching a
+// silence and an acknowledgment carries both flags, while an alert matching
+// neither stays unmuted.
+func TestSnapshotMarksBothSilencedAndAcknowledged(t *testing.T) {
+	until := testNow.Add(time.Hour)
+	settings := &fakeSettings{values: map[string]any{
+		silenceSettingsKey:        []Silence{storedSilence(KindDiskUsage, "", until, "")},
+		acknowledgmentSettingsKey: []Acknowledgment{storedAcknowledgment(KindDiskUsage, "node-a", "/", until, "")},
+	}}
+	api, store := newSnapshotAPI(t, settings)
+	api.now = func() time.Time { return testNow }
+	seedUsageHost(t, store, "99G", "99G")
+
+	result, err := api.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if len(result.Alerts) != 2 {
+		t.Fatalf("alerts = %+v, want the disk and pool alerts", result.Alerts)
+	}
+	var disk *Alert
+	for i := range result.Alerts {
+		if result.Alerts[i].Kind == KindDiskUsage {
+			disk = &result.Alerts[i]
+			continue
+		}
+		if result.Alerts[i].Silenced || result.Alerts[i].Acknowledged || result.Alerts[i].Muted() {
+			t.Fatalf("%s alert = %+v, want no mute", result.Alerts[i].Kind, result.Alerts[i])
+		}
+	}
+	if disk == nil || !disk.Silenced || !disk.Acknowledged || !disk.Muted() {
+		t.Fatalf("disk alert = %+v, want both mute flags", disk)
+	}
+	encoded, err := json.Marshal(*disk)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	for _, field := range []string{`"silenced":true`, `"acknowledged":true`} {
+		if !strings.Contains(string(encoded), field) {
+			t.Fatalf("%s misses %s", encoded, field)
+		}
 	}
 }

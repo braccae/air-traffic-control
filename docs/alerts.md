@@ -265,6 +265,94 @@ above and refuses an invalid input before sending it; the daemon still
 validates every request and its error text is shown in the panel. A silence
 failure is shown inside the panel and never blanks the alert list.
 
+## Acknowledgments
+
+An **acknowledgment** mutes one alert instance - one rule on one host,
+optionally one source - until a deadline while keeping it visible and active:
+the operator tool for "I have seen this, stop notifying me until it clears".
+Unlike a silence it always names a host (a silence may mute every host), and
+like a silence it is strictly read-only with respect to hosts.
+
+An acknowledgment is one JSON object:
+
+```json
+{
+  "id": "9c1b7d403f2a",
+  "kind": "disk_usage",
+  "hostId": "host-1",
+  "source": "/data",
+  "until": "2026-01-02T07:04:05Z",
+  "created": "2026-01-02T03:04:05Z",
+  "reason": "operator is on it"
+}
+```
+
+- `kind` is one of the rule kinds (the same list as a silence), `hostId` is
+  required, and `source` is optional: empty matches every source of that kind
+  on the host, a set value must equal the alert's source exactly.
+- `until` is the deadline (RFC 3339, UTC on the wire), `created` when the
+  acknowledgment was made, and `reason` an optional free-text note.
+- An acknowledgment **matches** an alert when it is active, its `kind` equals
+  the alert's kind, its `hostId` equals the alert's host and its `source` is
+  empty or equals the alert's source. A matching alert is marked
+  `"acknowledged": true` in the `GET /api/alerts` payload (the field is omitted
+  when false) and is still listed and counted; an alert matching both a
+  silence and an acknowledgment carries both flags.
+
+### Endpoints
+
+| Request | Behavior |
+| ------- | -------- |
+| `GET /api/alerts/acknowledgments` | `{"success":true,"acknowledgments":[...],"count":n}`, expired acknowledgments pruned, ordered by `until` ascending then `id`. |
+| `POST /api/alerts/acknowledgments` | Creates one acknowledgment, `200` with `{"success":true,"acknowledgment":{...}}`. |
+| `DELETE /api/alerts/acknowledgments?id=<id>` | Removes one acknowledgment, `200` when it existed. |
+
+The POST body is
+`{"kind":"disk_usage","hostId":"host-1","source":"/data","durationMinutes":240,"until":"2026-01-02T07:04:05Z","reason":"..."}`:
+
+- `durationMinutes` and `until` are mutually exclusive (`400` when both are
+  set). Neither means the default four hours, and `durationMinutes` must be
+  between 1 and 10080 (seven days).
+- `kind` is required and must be a known rule kind; `hostId` is required and
+  must not be blank; `until` must be in the future and at most seven days away;
+  `reason` is capped at 200 characters. Any violation, or malformed JSON, is a
+  `400` naming the offending field. Unknown body fields are ignored.
+- Ids are deterministic: the first 12 hex characters of a sha256 over the
+  length-prefixed `kind`, `hostId`, `source`, `until` (RFC3339Nano, UTC) and
+  `reason`, so re-creating an identical acknowledgment returns the existing one
+  instead of adding a duplicate.
+- At most 100 active acknowledgments are stored (the cap is enforced after
+  expired ones are pruned); creating one more is a `400`.
+
+`DELETE` answers `404` for an unknown id and `400` for a missing one. Without a
+settings store, `GET` answers an empty list and `POST`/`DELETE` answer `503`.
+Every other method is a `405`.
+
+### Persistence and the webhook notifier
+
+Acknowledgments share the alerts settings page with the thresholds and
+silences, under the `acknowledgments` field, and use the same tolerant decode:
+a malformed stored value is logged once and read as an empty list, individual
+invalid entries are dropped, and a broken settings store never fails a
+snapshot.
+
+The notifier treats an acknowledged alert exactly like a silenced one: it
+counts as current (it is never reported resolved while muted), queues no
+transition, sends no reminder and records nothing in the history. A resolution
+is only announced when the consumer saw the active alert before the
+acknowledgment, and an acknowledgment that expires with an unchanged alert does
+not re-send it until it changes or a reminder fires.
+
+### Acknowledgments in the Alerts view
+
+The Alerts view renders an **Alert acknowledgments** panel next to the
+silences. It lists the active acknowledgments (kind, host, source or every
+source, deadline, reason) with a delete action, and lets an operator create one
+- kind, required host, optional source, a duration preset or an explicit
+`until`, an optional reason. The form mirrors the daemon validation above and
+the daemon's error text is shown in the panel; a failure never blanks the alert
+list.
+
 ## CPU temperature
 
 The `cpu_temperature` rule reads `cpuTempC` from the cached telemetry blob in
@@ -339,10 +427,10 @@ filtered by severity (all / critical / warning) or free text over hostname,
 kind, source and message. When the API returns `warnings[]` they are shown in a
 collapsible block.
 
-The view is read-only for the alert snapshot itself: it does not acknowledge
-alerts, does not configure delivery, and never probes a host. It is a thin
-renderer of the same daemon snapshot described above; the only mutations it
-offers are the silence create/delete calls.
+The view is read-only for the alert snapshot itself: it does not configure
+delivery and never probes a host. It is a thin renderer of the same daemon
+snapshot described above; the only mutations it offers are the silence and
+acknowledgment create/delete calls.
 
 ## Threshold overrides in the UI
 
@@ -492,19 +580,16 @@ the panel and never blanks or breaks the active alerts above it.
 ## What it does not do
 
 This increment does not deliver email or Slack-native block formatting (the
-generic webhook above is the only delivery path), does not acknowledge alerts,
-and the history panel only filters and exports what it displays (no delete). It
-adds no rule
-whose data source is not already cached by the daemon. The Alerts view displays
-the snapshot and the persisted history and creates or deletes silences; it adds
-no other mutation.
+generic webhook above is the only delivery path), and the history panel only
+filters and exports what it displays (no delete). It adds no rule whose data
+source is not already cached by the daemon. The Alerts view displays the
+snapshot and the persisted history and creates or deletes silences and
+acknowledgments; it adds no other mutation.
 
 ## Follow-ups
 
 - Email delivery, Slack block formatting and a datacenter settings page for
   delivery (the generic webhook exists).
-- Acknowledge state in the Alerts view (the history is displayed read-only,
-  with client-side filtering and export).
 - Disk usage from a dedicated source: the `disks` section would need usage
   columns (or a filesystem-usage section) before a rule can read it.
 - Rules over live host state (for example systemd unit state) once that state is
