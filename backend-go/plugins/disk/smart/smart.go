@@ -4,12 +4,69 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
+	"time"
 
 	"air-traffic-control/backend/pkg/plugin"
 	"air-traffic-control/backend/pkg/plugin/newapi"
 	"air-traffic-control/backend/pkg/plugin/settingsframework"
 )
+
+const (
+	// smartHealthQueryCap bounds how many devices get a per-device smartctl -H
+	// query in one collection pass; drives past the cap report UNKNOWN.
+	smartHealthQueryCap = 32
+	// smartHealthTimeout bounds a single per-device smartctl -H query.
+	smartHealthTimeout = 5 * time.Second
+
+	healthPassed  = "PASSED"
+	healthFailed  = "FAILED"
+	healthUnknown = "UNKNOWN"
+)
+
+// smartDeviceName allowlists a kernel block device name before it is used in a
+// command line. Only lowercase letters and digits are accepted, so an lsblk
+// name can never smuggle shell metacharacters or a path traversal into the
+// smartctl invocation.
+var smartDeviceName = regexp.MustCompile(`^[a-z0-9]+$`)
+
+// parseSMARTHealth maps smartctl -H human-readable output to PASSED, FAILED or
+// UNKNOWN. It understands the ATA overall-health line and the NVMe/SCSI health
+// status line, case-insensitively; anything else is UNKNOWN.
+func parseSMARTHealth(output string) string {
+	lower := strings.ToLower(output)
+	switch {
+	case strings.Contains(lower, "overall-health self-assessment test result:"):
+		if strings.Contains(lower, "overall-health self-assessment test result: passed") {
+			return healthPassed
+		}
+		if strings.Contains(lower, "overall-health self-assessment test result: failed") {
+			return healthFailed
+		}
+	case strings.Contains(lower, "smart health status:"):
+		if strings.Contains(lower, "smart health status: ok") {
+			return healthPassed
+		}
+		if strings.Contains(lower, "smart health status: failed") {
+			return healthFailed
+		}
+	}
+	return healthUnknown
+}
+
+// querySMARTHealth asks smartctl for one device's overall health. The caller
+// must have allowlisted name already; the command is a fixed argv joined into a
+// single string (no shell), and a timeout or error is that device's UNKNOWN.
+func querySMARTHealth(ctx context.Context, r plugin.Runner, name string) string {
+	qctx, cancel := context.WithTimeout(ctx, smartHealthTimeout)
+	defer cancel()
+	out, err := r.RunCommand(qctx, "smartctl -H /dev/"+name)
+	if err != nil {
+		return healthUnknown
+	}
+	return parseSMARTHealth(out)
+}
 
 const (
 	// PluginID is the canonical identifier for the disk/smart plugin.
@@ -239,6 +296,10 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 
 	hasSmart := !strings.Contains(smartRaw, "NO_SMART") && len(smartRaw) > 0
 
+	summary := map[string]int{"passed": 0, "failed": 0, "unknown": 0}
+	queried := 0
+	capReached := false
+
 	var disks []map[string]any
 	for _, dev := range parsedLsblk.BlockDevices {
 		sizeBytes := parseSizeBytes(dev.Size)
@@ -287,8 +348,27 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 		}
 
 		smartStatus := "Kernel sysfs: Live"
-		if hasSmart {
-			smartStatus = "PASSED (0 Errors)"
+		if dev.Type == "disk" {
+			if hasSmart {
+				switch {
+				case !smartDeviceName.MatchString(dev.Name):
+					smartStatus = healthUnknown
+				case queried >= smartHealthQueryCap:
+					smartStatus = healthUnknown
+					capReached = true
+				default:
+					queried++
+					smartStatus = querySMARTHealth(ctx, r, dev.Name)
+				}
+			}
+			switch smartStatus {
+			case healthPassed:
+				summary["passed"]++
+			case healthFailed:
+				summary["failed"]++
+			default:
+				summary["unknown"]++
+			}
 		}
 
 		diskEntry := map[string]any{
@@ -308,17 +388,21 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 		disks = append(disks, diskEntry)
 	}
 
-	warning := ""
+	warnings := make([]string, 0, 2)
 	if !hasSmart {
-		warning = "smartctl not installed on host — drive health monitored via kernel sysfs."
+		warnings = append(warnings, "smartctl not installed on host — drive health monitored via kernel sysfs.")
+	}
+	if capReached {
+		warnings = append(warnings, fmt.Sprintf("SMART health query capped at %d devices; remaining drives reported UNKNOWN.", smartHealthQueryCap))
 	}
 
 	res := map[string]any{
 		"disks":          disks,
 		"smartAvailable": hasSmart,
+		"smartHealth":    summary,
 	}
-	if warning != "" {
-		res["smartWarning"] = warning
+	if len(warnings) > 0 {
+		res["smartWarning"] = strings.Join(warnings, "\n")
 	}
 
 	return res, nil
