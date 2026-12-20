@@ -84,7 +84,10 @@ cap.
 - Values are never reconciled: when occurrences disagree, every row carries a
   `note` naming the conflicting occurrences and exactly one finding reports the
   ambiguity. No "effective" value is guessed (OpenSSH takes the first value,
-  but that is not reimplemented here).
+  but that is not reimplemented here). Documented aliases compare as the same
+  setting (`PermitRootLogin without-password` is `prohibit-password`), and
+  `Port` is repeatable: sshd listens on every occurrence, so ports are never
+  ambiguous and each non-default one is reported.
 - Rows are kept in file order (file, then line), capped at 256 with
   `truncated: true`. Findings and the summary still cover every row.
 
@@ -98,9 +101,10 @@ cap.
 - `randomize_va_space`: `2` ok, `1` partial, `0` disabled. `kptr_restrict` and
   `dmesg_restrict`: `0` exposes information, anything else is ok.
   `perf_event_paranoid`: `1` or lower is too open, `2` or higher is ok.
-- `/etc/shadow` is expected to be `640 root:shadow` or tighter. SSH host keys
-  are expected to be `600 root:root`. Other stat paths are checked for
-  world-writability and root ownership.
+- `/etc/shadow` is expected to be `640 root:shadow` or tighter. A
+  world-writable mode is critical, ahead of world-readable (also critical) and
+  group-writable (a warning). SSH host keys are expected to be `600 root:root`.
+  Other stat paths are checked for world-writability and root ownership.
 
 ## Limits and failure handling
 

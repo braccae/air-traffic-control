@@ -118,7 +118,8 @@ func parseSSH(out string, runErr error) ([]SSHDirective, []Finding, int, []strin
 
 // sshFindings evaluates every non-conditional directive. A keyword that occurs
 // with different values is reported once as ambiguous and its per-value checks
-// are skipped.
+// are skipped. Port is exempt: sshd listens on every Port line, so repeated
+// occurrences are a list and each one is checked.
 func sshFindings(rows []SSHDirective) []Finding {
 	findings := make([]Finding, 0)
 	byName := make(map[string][]int)
@@ -129,9 +130,12 @@ func sshFindings(rows []SSHDirective) []Finding {
 	}
 	conflicted := make(map[string]bool)
 	for name, indexes := range byName {
+		if name == "port" {
+			continue
+		}
 		values := make(map[string]bool)
 		for _, i := range indexes {
-			values[strings.ToLower(rows[i].Value)] = true
+			values[normalizedSSHValue(name, rows[i].Value)] = true
 		}
 		if len(values) < 2 {
 			continue
@@ -149,6 +153,16 @@ func sshFindings(rows []SSHDirective) []Finding {
 		findings = append(findings, valueFindings(row)...)
 	}
 	return findings
+}
+
+// normalizedSSHValue canonicalizes documented value aliases for conflict
+// detection only: rows and notes keep the verbatim value.
+func normalizedSSHValue(name, value string) string {
+	value = strings.ToLower(value)
+	if name == "permitrootlogin" && value == "without-password" {
+		return "prohibit-password"
+	}
+	return value
 }
 
 // conflictNote names the other occurrences a row disagrees with.
@@ -397,6 +411,8 @@ func assessFile(row SensitiveFile, mode uint32, findings []Finding) (string, []F
 		switch {
 		case row.Owner != "root":
 			assessment, title = severityCritical, "file: /etc/shadow is not owned by root"
+		case mode&0o002 != 0:
+			assessment, title = severityCritical, "file: /etc/shadow is world-writable"
 		case mode&0o004 != 0:
 			assessment, title = severityCritical, "file: /etc/shadow is world-readable"
 		case mode&0o020 != 0:
