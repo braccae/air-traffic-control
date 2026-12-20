@@ -1069,7 +1069,10 @@ func TestParseSectionRefreshEnv(t *testing.T) {
 		{name: "below the floor", intervalRaw: "5s", wantErr: "30s"},
 		{name: "sections", disableRaw: "ups,service", wantInterval: plugin.SectionRefreshInterval, wantDisabled: []string{"ups", "service"}},
 		{name: "section whitespace and empties", disableRaw: " ups , ", wantInterval: plugin.SectionRefreshInterval, wantDisabled: []string{"ups"}},
-		{name: "unknown section", disableRaw: "bogus", wantErr: "known sections are service, ups"},
+		// Do not pin the full known-section list here: it is derived from
+		// pluginSectionWriters and grows with every new section writer. The
+		// list itself is guarded in TestKnownSectionNamesTracksSectionWriters.
+		{name: "unknown section", disableRaw: "bogus", wantErr: `unknown section "bogus": known sections are `},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

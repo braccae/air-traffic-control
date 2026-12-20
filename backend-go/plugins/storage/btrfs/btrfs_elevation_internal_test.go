@@ -29,15 +29,35 @@ func TestBtrfsElevatedPrivilegeChain(t *testing.T) {
 	}
 }
 
-// TestReadCommandElevatesBothSections proves the batched read elevates the
-// filesystem scan and the subvolume listing, which are the two privileged
-// btrfs ioctls.
-func TestReadCommandElevatesBothSections(t *testing.T) {
-	cmd := readCommand()
-	if got := strings.Count(cmd, "sudo -n btrfs"); got != 2 {
-		t.Errorf("elevated invocations = %d, want 2 (filesystem show + subvolume list): %s", got, cmd)
+// TestSubvolumeListCommandElevates proves the subvolume listing goes through
+// the same privilege chain and quotes the mountpoint it was given.
+func TestSubvolumeListCommandElevates(t *testing.T) {
+	cmd := subvolumeListCommand("/mnt/atc-btrfs")
+	if got := strings.Count(cmd, "btrfs subvolume list '/mnt/atc-btrfs'"); got != 4 {
+		t.Errorf("elevated invocations = %d, want 4 in the privilege chain: %s", got, cmd)
 	}
-	if !strings.Contains(cmd, "'===SUBVOLUMES==='") {
-		t.Errorf("read command lost the subvolume separator: %s", cmd)
+}
+
+// TestParseBtrfsMounts covers findmnt lines, /proc/mounts octal escapes,
+// blank lines and duplicates.
+func TestParseBtrfsMounts(t *testing.T) {
+	got := parseBtrfsMounts("/\n  /mnt/atc-btrfs  \n/mnt/atc-btrfs\n/mnt/with\\040space\n\n")
+	want := []string{"/", "/mnt/atc-btrfs", "/mnt/with space"}
+	if len(got) != len(want) {
+		t.Fatalf("parseBtrfsMounts() = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("mount %d = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+// TestShellQuoteEscapesSingleQuotes pins the quoting of odd mountpoints.
+func TestShellQuoteEscapesSingleQuotes(t *testing.T) {
+	got := shellQuote("/mnt/atc's disk")
+	want := `'/mnt/atc'\''s disk'`
+	if got != want {
+		t.Errorf("shellQuote() = %q, want %q", got, want)
 	}
 }
