@@ -376,6 +376,7 @@ export type DatacenterSettingPageId =
   | 'kubernetes'
   | 'proxmox'
   | 'hardware'
+  | 'bmc'
   | 'os-updates'
   | 'alerts'
   | 'system/clock'
@@ -628,6 +629,14 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'memory',
         description: 'Read-only CPU, memory, GPU, disk and system identity aggregated from cached host sections',
         slug: 'hardware',
+      },
+      {
+        id: 'bmc',
+        category: 'system',
+        title: 'BMC & Out-of-Band',
+        icon: 'dns',
+        description: 'Read-only chassis power, controller identity, sensors and FRU aggregated from cached host sections',
+        slug: 'bmc',
       },
       {
         id: 'os-updates',
