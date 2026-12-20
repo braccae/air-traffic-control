@@ -89,6 +89,10 @@ test('AlertsView is SSR-safe: it renders the loading shell without touching wind
   // The threshold panel sits above the overview and defaults to no query.
   assert.ok(html.includes('data-testid="alert-thresholds-panel"'));
   assert.ok(html.includes('defaults - no query parameters'));
+  // The history panel sits below the overview and starts in its loading state.
+  assert.ok(html.includes('data-testid="alert-history-panel"'));
+  assert.ok(html.includes('data-testid="alert-history-loading"'));
+  assert.ok(html.indexOf('data-testid="alerts-view"') < html.indexOf('data-testid="alert-history-panel"'));
 });
 
 test('renders the populated payload with summary cards, severity badges and per-host groups', () => {

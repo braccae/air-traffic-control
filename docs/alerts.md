@@ -256,21 +256,34 @@ write error is logged (rate-limited) and never stops webhook delivery. When
 in **history-only mode**: transitions are recorded, nothing is POSTed and no
 undeliverable retries accumulate.
 
+### Alert history in the Alerts view
+
+Below the active alerts, the Alerts view renders a read-only **Alert history**
+panel (`src/components/AlertHistoryPanel.tsx`) fed by
+`GET /api/alerts/history?limit=N`. Entries are shown newest first with the
+recorded time (UTC, raw RFC3339 string in the `title`), a `fired`/`resolved`
+badge, severity, hostname (datacenter muted), kind/source and message. A small
+selector requests 20, 50 or 100 entries; the daemon defaults to 50 and caps a
+response at 500. The panel only displays what is persisted in the
+`hosts-cache.sqlite` `alert_history` table: it never acknowledges, silences,
+deletes or exports anything. A history failure (for example the `503` when the
+store is unavailable) is shown inside the panel and never blanks or breaks the
+active alerts above it.
+
 ## What it does not do
 
 This increment does not deliver email or Slack-native block formatting (the
-generic webhook above is the only delivery path), does not display the
-persisted history in the UI, and does not acknowledge or silence alerts. It
+generic webhook above is the only delivery path), does not acknowledge or
+silence alerts, and the history panel is display-only (no delete or export). It
 adds no rule whose data source is not a cached section. The Alerts view only
-displays the snapshot; it adds no mutation.
+displays the snapshot and the persisted history; it adds no mutation.
 
 ## Follow-ups
 
 - Email delivery, Slack block formatting and a datacenter settings page for
   delivery (the generic webhook exists).
-- Alert history display in the Alerts view and the Notification center, plus
-  acknowledge/silence state (the history is persisted and served, the view is
-  still read-only).
+- Acknowledge/silence state, plus history filtering and export in the Alerts
+  view (the history is now displayed read-only).
 - Per-host threshold configuration (the global persisted set now applies to
   the webhook notifier too).
 - Disk usage from a dedicated source: the `disks` section would need usage
