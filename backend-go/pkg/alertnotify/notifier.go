@@ -2,9 +2,9 @@
 //
 // It is read-only with respect to hosts: it only takes snapshots of the alert
 // state the daemon has already evaluated from its host cache and POSTs the
-// difference to one configured webhook. It never probes a host, opens SSH,
-// runs a command or writes to SQLite. The only side effect is the outbound
-// HTTP POST.
+// difference to one configured webhook. It never probes a host, opens SSH or
+// runs a command. The side effects are the outbound HTTP POST and, when a
+// Recorder is configured, appending the transitions to the alert history.
 package alertnotify
 
 import (
@@ -53,6 +53,12 @@ type Source interface {
 	Snapshot(ctx context.Context) (alertsapi.Result, error)
 }
 
+// Recorder persists alert transitions. *alertsapi.HistoryStore implements it;
+// tests use a fake.
+type Recorder interface {
+	Record(entries []alertsapi.HistoryEntry) error
+}
+
 // Payload is the JSON body POSTed to the webhook. Text makes it render in chat
 // webhooks (Slack incoming webhooks and friends); Active and Resolved carry
 // the same transitions in structured form and Totals is the current snapshot
@@ -80,13 +86,16 @@ type Outcome struct {
 
 // Notifier diffs consecutive alert snapshots and delivers the transitions to
 // one webhook URL. Zero-valued optional fields fall back to defaults. A
-// notifier without a webhook URL is disabled and does nothing.
+// notifier without a webhook URL still records history when History is set;
+// with neither it is disabled and does nothing.
 type Notifier struct {
 	// Source produces snapshots. Required.
 	Source Source
 	// WebhookURL receives one JSON POST per changed alert set. Empty disables
-	// delivery.
+	// delivery (history may still be recorded).
 	WebhookURL string
+	// History persists every real transition. Nil disables recording.
+	History Recorder
 	// Interval is the Run tick cadence (default 1m).
 	Interval time.Duration
 	// Cooldown is the minimum gap between reminders for an unchanged active
@@ -176,6 +185,11 @@ func (n *Notifier) Validate() error {
 	}
 	raw := strings.TrimSpace(n.WebhookURL)
 	if raw == "" {
+		if n.History != nil {
+			// History-only mode: nothing to deliver, but transitions are
+			// still persisted.
+			return nil
+		}
 		return errors.New("no webhook URL configured")
 	}
 	u, err := url.Parse(raw)
@@ -247,7 +261,7 @@ func (n *Notifier) runOnce(ctx context.Context) Outcome {
 		n.logError("alert notifier: snapshot: %v", err)
 		return Outcome{Pending: len(n.pending), Err: err}
 	}
-	n.diffLocked(result)
+	n.recordHistory(n.diffLocked(result))
 	n.lastTotals = result.Totals
 	return n.deliverLocked(ctx)
 }
@@ -255,8 +269,10 @@ func (n *Notifier) runOnce(ctx context.Context) Outcome {
 // diffLocked folds one snapshot into the known state and queues transitions:
 // new alerts, severity changes and disappearances. Unchanged alerts are never
 // re-queued unless Reminders is enabled and Cooldown has elapsed. Malformed
-// entries without any identity are skipped.
-func (n *Notifier) diffLocked(result alertsapi.Result) {
+// entries without any identity are skipped. It returns the history entries for
+// the transitions it queued, in a deterministic order; reminder re-queues are
+// not transitions.
+func (n *Notifier) diffLocked(result alertsapi.Result) []alertsapi.HistoryEntry {
 	if n.known == nil {
 		n.known = make(map[alertKey]alertsapi.Alert)
 	}
@@ -279,14 +295,17 @@ func (n *Notifier) diffLocked(result alertsapi.Result) {
 		}
 	}
 
+	entries := []alertsapi.HistoryEntry{}
 	now := n.now()
 	for key, alert := range current {
 		previous, seen := n.known[key]
 		switch {
 		case !seen:
 			n.pending[key] = pendingAlert{key: key, alert: alert}
+			entries = append(entries, n.historyEntry(alertsapi.TransitionFired, alert))
 		case previous.Severity != alert.Severity:
 			n.pending[key] = pendingAlert{key: key, alert: alert}
+			entries = append(entries, n.historyEntry(alertsapi.TransitionFired, alert))
 		default:
 			if pending, ok := n.pending[key]; ok && !pending.resolved {
 				// Keep the queued transition's data fresh.
@@ -308,23 +327,85 @@ func (n *Notifier) diffLocked(result alertsapi.Result) {
 		}
 		if pending, ok := n.pending[key]; ok && !pending.resolved {
 			// The active transition was never delivered: do not announce a
-			// resolution the consumer has not seen the start of.
+			// resolution the consumer has not seen the start of. History did
+			// record the start, so it records the end too.
 			if _, sentBefore := n.lastSent[key]; !sentBefore {
 				delete(n.pending, key)
+				entries = append(entries, n.historyEntry(alertsapi.TransitionResolved, previous))
 				continue
 			}
 		}
 		n.pending[key] = pendingAlert{key: key, alert: previous, resolved: true}
+		entries = append(entries, n.historyEntry(alertsapi.TransitionResolved, previous))
 	}
 
 	n.known = current
+
+	// Map iteration is unordered; the inserted ids should follow a stable
+	// order so the history timeline is reproducible.
+	sort.Slice(entries, func(i, j int) bool {
+		a, b := entries[i], entries[j]
+		if a.HostID != b.HostID {
+			return a.HostID < b.HostID
+		}
+		if a.Kind != b.Kind {
+			return a.Kind < b.Kind
+		}
+		if a.Source != b.Source {
+			return a.Source < b.Source
+		}
+		return a.Transition < b.Transition
+	})
+	return entries
+}
+
+// historyEntry builds the persisted shape of one transition.
+func (n *Notifier) historyEntry(transition string, alert alertsapi.Alert) alertsapi.HistoryEntry {
+	return alertsapi.HistoryEntry{
+		RecordedAt: n.now().UTC().Format(time.RFC3339),
+		Transition: transition,
+		HostID:     alert.HostID,
+		Hostname:   alert.Hostname,
+		Datacenter: alert.Datacenter,
+		Severity:   alert.Severity,
+		Kind:       alert.Kind,
+		Source:     alert.Source,
+		Message:    alert.Message,
+	}
+}
+
+// recordHistory persists one tick's transitions. A history error is logged
+// (rate-limited) and never stops delivery.
+func (n *Notifier) recordHistory(entries []alertsapi.HistoryEntry) {
+	if n.History == nil || len(entries) == 0 {
+		return
+	}
+	if err := n.History.Record(entries); err != nil {
+		n.logError("alert notifier: history: %v", err)
+	}
 }
 
 // deliverLocked POSTs at most one payload and clears the transitions it
-// carried only when the webhook accepted it.
+// carried only when the webhook accepted it. In history-only mode (no webhook
+// URL) the transitions were already recorded, so they are cleared instead of
+// accumulating undeliverable retries.
 func (n *Notifier) deliverLocked(ctx context.Context) Outcome {
 	out := Outcome{Pending: len(n.pending)}
 	if len(n.pending) == 0 {
+		return out
+	}
+
+	if strings.TrimSpace(n.WebhookURL) == "" {
+		now := n.now()
+		for key, item := range n.pending {
+			if item.resolved {
+				delete(n.lastSent, key)
+			} else {
+				n.lastSent[key] = now
+			}
+			delete(n.pending, key)
+		}
+		out.Pending = 0
 		return out
 	}
 

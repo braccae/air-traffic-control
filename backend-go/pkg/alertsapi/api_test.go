@@ -408,3 +408,133 @@ func TestAlertsRejectsInvalidThresholdsBeforeStore(t *testing.T) {
 		})
 	}
 }
+
+// fakeHistory is a controllable HistoryQuery for the history endpoint tests.
+type fakeHistory struct {
+	entries []HistoryEntry
+	err     error
+	calls   int
+	limit   int
+}
+
+func (f *fakeHistory) List(limit int) ([]HistoryEntry, error) {
+	f.calls++
+	f.limit = limit
+	return f.entries, f.err
+}
+
+type historyResponseBody struct {
+	Success bool           `json:"success"`
+	Entries []HistoryEntry `json:"entries"`
+	Error   string         `json:"error"`
+}
+
+func getHistory(t *testing.T, history HistoryQuery, method, target string) (*httptest.ResponseRecorder, historyResponseBody) {
+	t.Helper()
+	api, _ := newTestAPI(t)
+	api.history = history
+	mux := http.NewServeMux()
+	api.Register(mux)
+	req := httptest.NewRequest(method, target, nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+
+	var body historyResponseBody
+	_ = json.Unmarshal(rec.Body.Bytes(), &body)
+	return rec, body
+}
+
+func TestAlertHistoryEndpoint(t *testing.T) {
+	entry := HistoryEntry{ID: 2, Transition: TransitionFired, HostID: "h1", Severity: "critical"}
+
+	cases := []struct {
+		name       string
+		history    HistoryQuery
+		method     string
+		target     string
+		wantStatus int
+		wantCalls  int
+		wantLimit  int
+		wantBody   string
+	}{
+		{
+			name: "nil store is unavailable", target: "/api/alerts/history",
+			wantStatus: http.StatusServiceUnavailable, wantBody: "history store unavailable",
+		},
+		{
+			name: "default limit", history: &fakeHistory{entries: []HistoryEntry{entry}},
+			target: "/api/alerts/history", wantStatus: http.StatusOK,
+			wantCalls: 1, wantLimit: 50, wantBody: `"entries":[`,
+		},
+		{
+			name: "explicit limit", history: &fakeHistory{entries: []HistoryEntry{entry}},
+			target: "/api/alerts/history?limit=2", wantStatus: http.StatusOK,
+			wantCalls: 1, wantLimit: 2,
+		},
+		{
+			name: "limit is clamped", history: &fakeHistory{},
+			target: "/api/alerts/history?limit=1000", wantStatus: http.StatusOK,
+			wantCalls: 1, wantLimit: 500, wantBody: `"entries":[]`,
+		},
+		{
+			name: "non-integer limit", history: &fakeHistory{},
+			target: "/api/alerts/history?limit=abc", wantStatus: http.StatusBadRequest,
+			wantBody: "not an integer",
+		},
+		{
+			name: "zero limit", history: &fakeHistory{},
+			target: "/api/alerts/history?limit=0", wantStatus: http.StatusBadRequest,
+			wantBody: "at least 1",
+		},
+		{
+			name: "negative limit", history: &fakeHistory{},
+			target: "/api/alerts/history?limit=-3", wantStatus: http.StatusBadRequest,
+			wantBody: "at least 1",
+		},
+		{
+			name: "nil entries encode as a list", history: &fakeHistory{},
+			target: "/api/alerts/history", wantStatus: http.StatusOK,
+			wantCalls: 1, wantLimit: 50, wantBody: `"entries":[]`,
+		},
+		{
+			name: "store error", history: &fakeHistory{err: errors.New("history exploded")},
+			target: "/api/alerts/history", wantStatus: http.StatusInternalServerError,
+			wantCalls: 1, wantLimit: 50, wantBody: "history exploded",
+		},
+		{
+			name: "non-GET", history: &fakeHistory{},
+			method: http.MethodPost, target: "/api/alerts/history",
+			wantStatus: http.StatusMethodNotAllowed, wantBody: "Method not allowed",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			method := tc.method
+			if method == "" {
+				method = http.MethodGet
+			}
+			rec, body := getHistory(t, tc.history, method, tc.target)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("%s %s = %d, want %d: %s", method, tc.target, rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if tc.wantBody != "" && !strings.Contains(rec.Body.String(), tc.wantBody) {
+				t.Fatalf("body %q does not contain %q", rec.Body.String(), tc.wantBody)
+			}
+			if tc.wantStatus == http.StatusOK && !body.Success {
+				t.Fatalf("success = false: %s", rec.Body.String())
+			}
+			if tc.wantStatus != http.StatusOK && body.Error == "" {
+				t.Fatalf("error payload = %+v, want an error message", body)
+			}
+			if fake, ok := tc.history.(*fakeHistory); ok {
+				if fake.calls != tc.wantCalls {
+					t.Fatalf("store called %d times, want %d", fake.calls, tc.wantCalls)
+				}
+				if tc.wantCalls > 0 && fake.limit != tc.wantLimit {
+					t.Fatalf("store asked for limit %d, want %d", fake.limit, tc.wantLimit)
+				}
+			}
+		})
+	}
+}

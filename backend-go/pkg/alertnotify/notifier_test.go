@@ -1015,3 +1015,277 @@ func TestErrorLogsAreRateLimited(t *testing.T) {
 		t.Fatalf("logged %d delivery errors after the window, want 2: %q", got, logs.String())
 	}
 }
+
+// ---------------------------------------------------------------------------
+// history
+// ---------------------------------------------------------------------------
+
+// fakeRecorder captures the transitions the notifier persists.
+type fakeRecorder struct {
+	mu      sync.Mutex
+	entries []alertsapi.HistoryEntry
+	err     error
+	calls   int
+}
+
+func (f *fakeRecorder) Record(entries []alertsapi.HistoryEntry) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if f.err != nil {
+		return f.err
+	}
+	f.entries = append(f.entries, entries...)
+	return nil
+}
+
+func (f *fakeRecorder) recorded() []alertsapi.HistoryEntry {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]alertsapi.HistoryEntry(nil), f.entries...)
+}
+
+func (f *fakeRecorder) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+func TestHistoryRecordsFiredSeverityChangeAndResolution(t *testing.T) {
+	hook := newWebhook(t)
+	clk := newClock()
+	rec := &fakeRecorder{}
+	src := &fakeSource{result: resultOf(alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "91%"))}
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+	n.Now = clk.Now
+	n.History = rec
+
+	if out := n.RunOnce(context.Background()); out.Err != nil {
+		t.Fatalf("first tick: %v", out.Err)
+	}
+	got := rec.recorded()
+	if len(got) != 1 {
+		t.Fatalf("after the first tick = %+v, want one entry", got)
+	}
+	want := alertsapi.HistoryEntry{
+		ID:         0,
+		RecordedAt: "2026-01-02T03:04:05Z",
+		Transition: alertsapi.TransitionFired,
+		HostID:     "h1",
+		Hostname:   "pve-1",
+		Severity:   alertsapi.SeverityWarning,
+		Kind:       "disk_usage",
+		Source:     "/",
+		Message:    "91%",
+	}
+	if got[0] != want {
+		t.Fatalf("first entry = %+v, want %+v", got[0], want)
+	}
+
+	// Severity change: warning -> critical records one more fired entry with
+	// the current severity.
+	src.set(resultOf(alert("h1", "pve-1", alertsapi.SeverityCritical, "disk_usage", "/", "96%")), nil)
+	if out := n.RunOnce(context.Background()); out.Err != nil {
+		t.Fatalf("severity tick: %v", out.Err)
+	}
+	got = rec.recorded()
+	if len(got) != 2 || got[1].Transition != alertsapi.TransitionFired || got[1].Severity != alertsapi.SeverityCritical {
+		t.Fatalf("after the severity change = %+v, want a critical fired entry", got)
+	}
+
+	// Disappearance: resolved with the last known severity and message.
+	src.set(resultOf(), nil)
+	if out := n.RunOnce(context.Background()); out.Err != nil {
+		t.Fatalf("resolution tick: %v", out.Err)
+	}
+	got = rec.recorded()
+	if len(got) != 3 {
+		t.Fatalf("after the resolution = %+v, want three entries", got)
+	}
+	if last := got[2]; last.Transition != alertsapi.TransitionResolved ||
+		last.Severity != alertsapi.SeverityCritical || last.Message != "96%" {
+		t.Fatalf("resolved entry = %+v, want the last known severity and message", last)
+	}
+}
+
+func TestHistoryIgnoresReminders(t *testing.T) {
+	hook := newWebhook(t)
+	clk := newClock()
+	rec := &fakeRecorder{}
+	src := &fakeSource{result: resultOf(alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "full"))}
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+	n.Now = clk.Now
+	n.History = rec
+	n.Reminders = true
+	n.Cooldown = time.Minute
+
+	if out := n.RunOnce(context.Background()); out.Err != nil || out.Active != 1 {
+		t.Fatalf("first tick = %+v", out)
+	}
+	clk.advance(2 * time.Minute)
+	if out := n.RunOnce(context.Background()); out.Err != nil || out.Active != 1 {
+		t.Fatalf("reminder tick = %+v, want the reminder delivered", out)
+	}
+	if got := rec.recorded(); len(got) != 1 {
+		t.Fatalf("recorded %d entries after a reminder, want only the original fired entry", len(got))
+	}
+}
+
+func TestHistoryRecordsOnceAcrossDeliveryRetries(t *testing.T) {
+	hook := newWebhook(t)
+	hook.failNext(1)
+	rec := &fakeRecorder{}
+	src := &fakeSource{result: resultOf(alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "full"))}
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+	n.History = rec
+
+	if out := n.RunOnce(context.Background()); out.Err == nil {
+		t.Fatal("expected the failed delivery")
+	}
+	if out := n.RunOnce(context.Background()); out.Err != nil || !out.Delivered {
+		t.Fatalf("retry tick = %+v", out)
+	}
+	if got := rec.recorded(); len(got) != 1 {
+		t.Fatalf("recorded %d entries across the retry, want exactly one", len(got))
+	}
+}
+
+func TestHistoryOnlyModeRecordsAndClearsPending(t *testing.T) {
+	clk := newClock()
+	rec := &fakeRecorder{}
+	src := &fakeSource{result: resultOf(alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "full"))}
+	var logs bytes.Buffer
+	n := &Notifier{Source: src, History: rec, Logger: log.New(&logs, "", 0), Now: clk.Now}
+
+	if err := n.Validate(); err != nil {
+		t.Fatalf("Validate history-only = %v, want nil", err)
+	}
+	out := n.RunOnce(context.Background())
+	if out.Err != nil || out.Delivered || out.Pending != 0 {
+		t.Fatalf("history-only tick = %+v, want no delivery error and no pending", out)
+	}
+	if got := rec.recorded(); len(got) != 1 || got[0].Transition != alertsapi.TransitionFired {
+		t.Fatalf("history-only entries = %+v, want one fired entry", got)
+	}
+
+	// Unchanged: nothing new is recorded or left pending.
+	if out := n.RunOnce(context.Background()); out.Err != nil || out.Pending != 0 {
+		t.Fatalf("unchanged history-only tick = %+v", out)
+	}
+	if got := rec.recorded(); len(got) != 1 {
+		t.Fatalf("unchanged history-only tick recorded %d entries, want 1", len(got))
+	}
+
+	// Resolution is recorded and cleared too.
+	src.set(resultOf(), nil)
+	if out := n.RunOnce(context.Background()); out.Err != nil || out.Pending != 0 {
+		t.Fatalf("resolution history-only tick = %+v", out)
+	}
+	got := rec.recorded()
+	if len(got) != 2 || got[1].Transition != alertsapi.TransitionResolved {
+		t.Fatalf("history-only entries = %+v, want a resolved entry", got)
+	}
+}
+
+func TestValidateRequiresWebhookOrHistory(t *testing.T) {
+	rec := &fakeRecorder{}
+	cases := []struct {
+		name    string
+		url     string
+		history Recorder
+		wantErr bool
+	}{
+		{name: "neither", wantErr: true},
+		{name: "history only", history: rec},
+		{name: "webhook only", url: "http://example.com/hook"},
+		{name: "webhook and history", url: "http://example.com/hook", history: rec},
+		{name: "blank webhook with history", url: "   ", history: rec},
+		{name: "invalid webhook even with history", url: "ftp://example.com/hook", history: rec, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			n := &Notifier{Source: &fakeSource{}, WebhookURL: tc.url, History: tc.history}
+			err := n.Validate()
+			if tc.wantErr && err == nil {
+				t.Fatal("Validate = nil, want an error")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("Validate = %v, want nil", err)
+			}
+		})
+	}
+}
+
+func TestHistoryErrorDoesNotStopDelivery(t *testing.T) {
+	hook := newWebhook(t)
+	rec := &fakeRecorder{err: errors.New("history is down")}
+	src := &fakeSource{result: resultOf(alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "full"))}
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+	n.History = rec
+
+	out := n.RunOnce(context.Background())
+	if out.Err != nil || !out.Delivered {
+		t.Fatalf("tick = %+v, want delivery despite the history error", out)
+	}
+	if hook.count() != 1 {
+		t.Fatalf("webhook received %d requests, want 1", hook.count())
+	}
+	if rec.callCount() != 1 {
+		t.Fatalf("history recorded %d times, want 1", rec.callCount())
+	}
+	if !strings.Contains(logs.String(), "history: history is down") {
+		t.Fatalf("logs = %q, want the history error", logs.String())
+	}
+}
+
+func TestHistoryRecordsResolutionWhenFiredNeverDelivered(t *testing.T) {
+	hook := newWebhook(t)
+	hook.failNext(1)
+	rec := &fakeRecorder{}
+	src := &fakeSource{result: resultOf(alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "full"))}
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+	n.History = rec
+
+	if out := n.RunOnce(context.Background()); out.Err == nil || out.Pending != 1 {
+		t.Fatalf("failed tick = %+v", out)
+	}
+	src.set(resultOf(), nil)
+	out := n.RunOnce(context.Background())
+	if out.Err != nil || out.Pending != 0 {
+		t.Fatalf("tick after the disappearance = %+v, want no pending", out)
+	}
+	got := rec.recorded()
+	if len(got) != 2 || got[1].Transition != alertsapi.TransitionResolved {
+		t.Fatalf("entries = %+v, want the fired entry and its resolution", got)
+	}
+}
+
+func TestHistoryEntriesAreDeterministic(t *testing.T) {
+	hook := newWebhook(t)
+	rec := &fakeRecorder{}
+	src := &fakeSource{result: resultOf(
+		alert("h2", "pve-2", alertsapi.SeverityWarning, "disk_usage", "/data", "full"),
+		alert("h1", "pve-1", alertsapi.SeverityCritical, "pool_usage", "tank", "full"),
+	)}
+	var logs bytes.Buffer
+
+	// Map iteration is unordered, so repeat on a fresh notifier and require
+	// the recorded order to be stable.
+	for i := 0; i < 5; i++ {
+		rec.entries = nil
+		n := newNotifier(src, hook.url(), &logs)
+		n.History = rec
+		if out := n.RunOnce(context.Background()); out.Err != nil {
+			t.Fatalf("tick %d: %v", i, out.Err)
+		}
+		got := rec.recorded()
+		if len(got) != 2 || got[0].HostID != "h1" || got[1].HostID != "h2" {
+			t.Fatalf("tick %d entries = %+v, want h1 before h2", i, got)
+		}
+	}
+}
