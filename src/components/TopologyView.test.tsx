@@ -6,16 +6,19 @@ import {
   EMPTY_TOPOLOGY_DATA,
   EMPTY_TOPOLOGY_SUMMARY,
   TOPOLOGY_LAYOUT_LIMITS,
+  TOPOLOGY_REFRESH_INTERVAL_MS,
   TopologyMap,
   TopologyView,
   filterTopologyGroups,
   formatTopologyKind,
   formatTopologyReason,
+  formatTopologyUpdatedAt,
   groupTopologyNodes,
   layoutTopologyGraph,
   listTopologyDatacenters,
   listTopologyKinds,
   parseTopologyResponse,
+  shouldRefreshTopology,
   topologyKindTone,
   topologyLinkTone,
   topologyNodeRadius,
@@ -523,4 +526,92 @@ test('the empty state stays in place with no canvas or legend', () => {
   assert.ok(html.includes('data-testid="topology-empty"'));
   assert.ok(!html.includes('data-testid="topology-canvas"'));
   assert.ok(!html.includes('data-testid="topology-canvas-legend"'));
+});
+
+// ---------------------------------------------------------------------------
+// Live refresh
+// ---------------------------------------------------------------------------
+
+test('shouldRefreshTopology never polls while the tab is hidden', () => {
+  assert.equal(shouldRefreshTopology({ hidden: true, lastLoadedAt: null, now: 0 }), false);
+  assert.equal(
+    shouldRefreshTopology({ hidden: true, lastLoadedAt: 1_000, now: 1_000 + TOPOLOGY_REFRESH_INTERVAL_MS * 10 }),
+    false
+  );
+});
+
+test('shouldRefreshTopology loads first, then only after the interval', () => {
+  const visible = { hidden: false };
+  // No previous load: always refresh.
+  assert.equal(shouldRefreshTopology({ ...visible, lastLoadedAt: null, now: 12_345 }), true);
+  // One millisecond short of the interval: wait.
+  assert.equal(
+    shouldRefreshTopology({ ...visible, lastLoadedAt: 10_000, now: 10_000 + TOPOLOGY_REFRESH_INTERVAL_MS - 1 }),
+    false
+  );
+  // Exactly at the interval: refresh.
+  assert.equal(
+    shouldRefreshTopology({ ...visible, lastLoadedAt: 10_000, now: 10_000 + TOPOLOGY_REFRESH_INTERVAL_MS }),
+    true
+  );
+  // Clock jumped backwards: no refresh burst.
+  assert.equal(shouldRefreshTopology({ ...visible, lastLoadedAt: 10_000, now: 9_999 }), false);
+  // A custom interval is honoured.
+  assert.equal(shouldRefreshTopology({ ...visible, lastLoadedAt: 10_000, now: 14_999, intervalMs: 5_000 }), false);
+  assert.equal(shouldRefreshTopology({ ...visible, lastLoadedAt: 10_000, now: 15_000, intervalMs: 5_000 }), true);
+});
+
+test('formatTopologyUpdatedAt renders deterministic short ages', () => {
+  assert.equal(formatTopologyUpdatedAt(null, 1_000), 'Not updated yet');
+  assert.equal(formatTopologyUpdatedAt(1_000, 1_000), 'Updated just now');
+  assert.equal(formatTopologyUpdatedAt(1_000, 1_999), 'Updated just now');
+  assert.equal(formatTopologyUpdatedAt(1_000, 43_000), 'Updated 42s ago');
+  assert.equal(formatTopologyUpdatedAt(1_000, 1_000 + 3 * 60_000), 'Updated 3m ago');
+  assert.equal(formatTopologyUpdatedAt(1_000, 1_000 + 2 * 3_600_000), 'Updated 2h ago');
+  // A negative age (clock skew) clamps instead of printing a negative number.
+  assert.equal(formatTopologyUpdatedAt(10_000, 9_000), 'Updated just now');
+});
+
+test('renders the refresh status line and button when onRefresh is passed', () => {
+  const html = text(
+    renderToString(
+      <TopologyMap data={fullData} lastUpdatedAt={1_000_000} now={1_042_000} onRefresh={() => {}} />
+    )
+  );
+
+  assert.ok(html.includes('data-testid="topology-refresh-status"'));
+  assert.ok(html.includes('Updated 42s ago'));
+  assert.ok(html.includes('data-testid="topology-refresh"'));
+  assert.ok(html.includes('Refresh'));
+  // The graph itself is untouched by the refresh controls.
+  assert.ok(html.includes('data-testid="topology-canvas"'));
+});
+
+test('omits the refresh controls without a handler', () => {
+  const html = text(renderToString(<TopologyMap data={fullData} lastUpdatedAt={1_000_000} now={1_042_000} />));
+
+  assert.ok(!html.includes('data-testid="topology-refresh-status"'));
+  assert.ok(!html.includes('data-testid="topology-refresh"'));
+  assert.ok(!html.includes('Updated 42s ago'));
+  assert.ok(!html.includes('Not updated yet'));
+});
+
+test('a failed refresh keeps the last good graph and surfaces the error', () => {
+  const html = text(
+    renderToString(
+      <TopologyMap
+        data={fullData}
+        error="daemon unreachable"
+        lastUpdatedAt={1_000_000}
+        now={1_042_000}
+        onRefresh={() => {}}
+      />
+    )
+  );
+
+  assert.equal(count(html, 'topology-error'), 1);
+  assert.ok(html.includes('daemon unreachable'));
+  // The map is still there and usable instead of being replaced by the error.
+  assert.ok(html.includes('data-testid="topology-canvas"'));
+  assert.equal(count(html, 'topology-canvas-node'), fullData.nodes.length);
 });
