@@ -27,6 +27,7 @@ const KIND_LABELS: Record<string, string> = {
   ups_low_battery: 'UPS low battery', ups_overloaded: 'UPS overloaded', cpu_temperature: 'CPU temperature',
   service_failed: 'Service failed', certificate_expiry: 'Certificate expiry',
   zfs_pool_degraded: 'ZFS pool degraded', zfs_pool_failed: 'ZFS pool failed',
+  security_critical: 'Security critical', security_warning: 'Security warning',
 };
 
 /** Short human label for a rule kind; unknown kinds stay visible as-is. */
@@ -146,7 +147,7 @@ export const ALERT_ACKNOWLEDGMENTS_ENDPOINT = '/api/alerts/acknowledgments';
 export const ALERT_ACKNOWLEDGMENT_KINDS = [
   'disk_usage', 'pool_usage', 'ups_on_battery', 'ups_low_battery', 'ups_overloaded', 'cpu_temperature',
   'smart_health', 'service_failed', 'mdraid_degraded', 'mdraid_failed', 'certificate_expiry',
-  'zfs_pool_degraded', 'zfs_pool_failed',
+  'zfs_pool_degraded', 'zfs_pool_failed', 'security_critical', 'security_warning',
 ] as const;
 
 export const ALERT_ACKNOWLEDGMENT_DURATION_PRESETS = [60, 240, 1440, 10080] as const;

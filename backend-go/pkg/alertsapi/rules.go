@@ -36,6 +36,8 @@ const (
 	KindCertificateExpiry = "certificate_expiry"
 	KindZFSPoolDegraded   = "zfs_pool_degraded"
 	KindZFSPoolFailed     = "zfs_pool_failed"
+	KindSecurityCritical  = "security_critical"
+	KindSecurityWarning   = "security_warning"
 )
 
 // Default usage thresholds shared by the disk and pool rules: a resource at or
@@ -239,6 +241,11 @@ func EvaluateWithThresholds(host hostcache.NodeRecord, sections map[string]json.
 	}
 	if raw, ok := sections[sectionZFS]; ok {
 		a, w := evaluateZFS(meta, raw)
+		alerts = append(alerts, a...)
+		warnings = append(warnings, w...)
+	}
+	if raw, ok := sections[sectionSecurity]; ok {
+		a, w := evaluateSecurity(meta, raw)
 		alerts = append(alerts, a...)
 		warnings = append(warnings, w...)
 	}
@@ -1815,6 +1822,126 @@ func decodeIngressCertificates(raw json.RawMessage) ([]ingressCertificate, []str
 		certs = append(certs, cert)
 	}
 	return certs, warnings
+}
+
+// ---------------------------------------------------------------------------
+// security section
+// ---------------------------------------------------------------------------
+
+// maxSecurityTitles caps the finding titles named in one security message.
+const maxSecurityTitles = 3
+
+// securityFinding is the subset of one cached finding the rule needs.
+type securityFinding struct {
+	Severity string `json:"severity"`
+	Category string `json:"category"`
+	Title    string `json:"title"`
+}
+
+// securityPayload is the subset of the cached security section (the
+// system/security plugin's State) the rule reads. Unknown fields are ignored;
+// the counts stay authoritative over the rows because the summary covers every
+// finding before the plugin's list cap.
+type securityPayload struct {
+	Summary struct {
+		Findings int `json:"findings"`
+		Critical int `json:"critical"`
+		Warning  int `json:"warning"`
+		Info     int `json:"info"`
+		Checks   int `json:"checks"`
+	} `json:"summary"`
+	Findings  []securityFinding `json:"findings"`
+	Truncated bool              `json:"truncated"`
+}
+
+// evaluateSecurity judges one cached security section: at most one critical
+// alert when the summary counts critical findings and at most one warning when
+// it counts warning findings. Info findings never alert, and a payload that
+// cannot be decoded is one warning, never a fake alert.
+func evaluateSecurity(meta hostMeta, raw json.RawMessage) ([]Alert, []string) {
+	payload, err := decodeSecurityPayload(raw)
+	if err != nil {
+		return nil, []string{"security: cannot decode cached payload"}
+	}
+
+	alerts := []Alert{}
+	if payload.Summary.Critical > 0 {
+		alerts = append(alerts, meta.alert(SeverityCritical, KindSecurityCritical, "posture",
+			securityMessage(payload, SeverityCritical)))
+	}
+	if payload.Summary.Warning > 0 {
+		alerts = append(alerts, meta.alert(SeverityWarning, KindSecurityWarning, "posture",
+			securityMessage(payload, SeverityWarning)))
+	}
+	return alerts, nil
+}
+
+// decodeSecurityPayload decodes a cached security section. Anything that is
+// not a JSON object (including null, an array and an empty blob) is an error,
+// so the caller can turn it into the one documented warning.
+func decodeSecurityPayload(raw json.RawMessage) (securityPayload, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return securityPayload{}, fmt.Errorf("security section is not a JSON object")
+	}
+	var payload securityPayload
+	if err := json.Unmarshal(trimmed, &payload); err != nil {
+		return securityPayload{}, err
+	}
+	return payload, nil
+}
+
+// securityMessage renders one security alert: the summary count, the severity,
+// the distinct matching titles (at most three) and, when the summary counts
+// more findings than are shown, how many are left. The truncated marker is
+// appended only when the plugin capped its list.
+func securityMessage(payload securityPayload, severity string) string {
+	count := payload.Summary.Critical
+	if severity == SeverityWarning {
+		count = payload.Summary.Warning
+	}
+	noun := "findings"
+	if count == 1 {
+		noun = "finding"
+	}
+	message := fmt.Sprintf("%d %s security %s", count, severity, noun)
+
+	titles := securityTitles(payload.Findings, severity)
+	if len(titles) > 0 {
+		message += ": " + strings.Join(titles, "; ")
+		if more := count - len(titles); more > 0 {
+			message += fmt.Sprintf("; and %d more", more)
+		}
+	}
+	if payload.Truncated {
+		message += " (list truncated)"
+	}
+	return message
+}
+
+// securityTitles collects the distinct, non-empty titles of the findings whose
+// severity matches, in payload order, at most maxSecurityTitles.
+func securityTitles(findings []securityFinding, severity string) []string {
+	titles := []string{}
+	seen := make(map[string]struct{}, len(findings))
+	for _, finding := range findings {
+		if len(titles) == maxSecurityTitles {
+			break
+		}
+		if !strings.EqualFold(strings.TrimSpace(finding.Severity), severity) {
+			continue
+		}
+		title := strings.TrimSpace(finding.Title)
+		if title == "" {
+			continue
+		}
+		if _, ok := seen[title]; ok {
+			continue
+		}
+		seen[title] = struct{}{}
+		titles = append(titles, title)
+	}
+	return titles
 }
 
 // ---------------------------------------------------------------------------

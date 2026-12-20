@@ -52,3 +52,12 @@ func TestKnownSectionNamesTracksSectionWriters(t *testing.T) {
 		t.Fatalf("ValidateSectionRefresh(unknown section) error = %q, want %q", err, wantErr)
 	}
 }
+
+// TestSectionWritersIncludeSecurity pins system/security as a section writer.
+// The drift test above derives its list from the map, so removing the entry
+// would silently stop caching the security section without failing it.
+func TestSectionWritersIncludeSecurity(t *testing.T) {
+	if got := pluginSectionWriters["system/security"]; got != "security" {
+		t.Fatalf("pluginSectionWriters[system/security] = %q, want %q", got, "security")
+	}
+}
