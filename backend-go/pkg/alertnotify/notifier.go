@@ -1,10 +1,11 @@
-// Package alertnotify pushes alert transitions to a webhook.
+// Package alertnotify pushes alert transitions to a webhook and/or email.
 //
 // It is read-only with respect to hosts: it only takes snapshots of the alert
-// state the daemon has already evaluated from its host cache and POSTs the
-// difference to one configured webhook. It never probes a host, opens SSH or
-// runs a command. The side effects are the outbound HTTP POST and, when a
-// Recorder is configured, appending the transitions to the alert history.
+// state the daemon has already evaluated from its host cache and delivers the
+// difference to one configured webhook and/or SMTP mailbox. It never probes a
+// host, opens SSH or runs a command. The side effects are the outbound HTTP
+// POST or SMTP conversation and, when a Recorder is configured, appending the
+// transitions to the alert history.
 package alertnotify
 
 import (
@@ -72,7 +73,8 @@ type Payload struct {
 
 // Outcome describes one RunOnce tick.
 type Outcome struct {
-	// Delivered is true when the webhook accepted a payload.
+	// Delivered is true when the primary channel (webhook, or email when no
+	// webhook is configured) accepted the batch.
 	Delivered bool
 	// Active and Resolved count the transitions delivered in this tick.
 	Active   int
@@ -85,15 +87,19 @@ type Outcome struct {
 }
 
 // Notifier diffs consecutive alert snapshots and delivers the transitions to
-// one webhook URL. Zero-valued optional fields fall back to defaults. A
-// notifier without a webhook URL still records history when History is set;
-// with neither it is disabled and does nothing.
+// one webhook and/or mailer. Zero-valued optional fields fall back to defaults.
+// A notifier without a webhook URL still emails when Mail is set and still
+// records history when History is set; with none of them it is disabled and
+// does nothing.
 type Notifier struct {
 	// Source produces snapshots. Required.
 	Source Source
 	// WebhookURL receives one JSON POST per changed alert set. Empty disables
-	// delivery (history may still be recorded).
+	// webhook delivery (email or history may still deliver).
 	WebhookURL string
+	// Mail delivers the same transitions by email. Nil disables email. When
+	// WebhookURL is empty and Mail is set, email is the primary channel.
+	Mail Mailer
 	// History persists every real transition. Nil disables recording.
 	History Recorder
 	// Interval is the Run tick cadence (default 1m).
@@ -176,18 +182,19 @@ func (n *Notifier) logf(format string, args ...any) {
 	log.Printf(format, args...)
 }
 
-// Validate reports whether the notifier can deliver. It never echoes the
-// configured URL, only why it was rejected, so a token in the query string can
-// not leak into logs.
+// Validate reports whether the notifier can deliver. A webhook, a Mailer or a
+// History recorder is enough; with none of them it is disabled. It never
+// echoes the configured URL or a credential, only why it was rejected, so a
+// token in the query string can not leak into logs.
 func (n *Notifier) Validate() error {
 	if n == nil || n.Source == nil {
 		return errors.New("no alert source configured")
 	}
 	raw := strings.TrimSpace(n.WebhookURL)
 	if raw == "" {
-		if n.History != nil {
-			// History-only mode: nothing to deliver, but transitions are
-			// still persisted.
+		if n.Mail != nil || n.History != nil {
+			// Email or history-only mode: there is somewhere to put the
+			// transitions.
 			return nil
 		}
 		return errors.New("no webhook URL configured")
@@ -401,17 +408,27 @@ func (n *Notifier) recordHistory(entries []alertsapi.HistoryEntry) {
 	}
 }
 
-// deliverLocked POSTs at most one payload and clears the transitions it
-// carried only when the webhook accepted it. In history-only mode (no webhook
-// URL) the transitions were already recorded, so they are cleared instead of
-// accumulating undeliverable retries.
+// deliverLocked delivers at most one batch and clears the transitions it
+// carried only when the primary channel accepted them. The primary channel is
+// the webhook when one is configured, email otherwise:
+//   - webhook set: POST it. A webhook error keeps the batch pending for the
+//     next tick. After a webhook success, a configured Mailer also gets the
+//     same batch, best effort: a mail error is logged (rate-limited) but does
+//     not keep the batch pending, because the webhook already delivered it and
+//     a retry would duplicate it.
+//   - webhook empty and Mail set: email is the primary channel. The batch is
+//     cleared only when Send succeeds; a failure keeps it pending.
+//   - webhook empty and Mail nil: history-only mode. The transitions were
+//     already recorded, so they are cleared instead of accumulating
+//     undeliverable retries.
 func (n *Notifier) deliverLocked(ctx context.Context) Outcome {
 	out := Outcome{Pending: len(n.pending)}
 	if len(n.pending) == 0 {
 		return out
 	}
 
-	if strings.TrimSpace(n.WebhookURL) == "" {
+	webhook := strings.TrimSpace(n.WebhookURL) != ""
+	if !webhook && n.Mail == nil {
 		now := n.now()
 		for key, item := range n.pending {
 			if item.resolved {
@@ -426,13 +443,32 @@ func (n *Notifier) deliverLocked(ctx context.Context) Outcome {
 	}
 
 	batch := n.batchLocked()
-	payload := n.payloadLocked(batch)
-	if err := n.post(ctx, payload); err != nil {
-		n.logError("alert notifier: delivery: %v", err)
+	if webhook {
+		if err := n.post(ctx, n.payloadLocked(batch)); err != nil {
+			n.logError("alert notifier: delivery: %v", err)
+			out.Err = err
+			return out
+		}
+		if n.Mail != nil {
+			subject, body := renderBatchText(batch)
+			if err := n.Mail.Send(ctx, subject, body); err != nil {
+				n.logError("alert notifier: email delivery after webhook: %v", err)
+			}
+		}
+		return n.completeLocked(batch, out)
+	}
+
+	subject, body := renderBatchText(batch)
+	if err := n.Mail.Send(ctx, subject, body); err != nil {
+		n.logError("alert notifier: email delivery: %v", err)
 		out.Err = err
 		return out
 	}
+	return n.completeLocked(batch, out)
+}
 
+// completeLocked clears a delivered batch and folds its counts into out.
+func (n *Notifier) completeLocked(batch []pendingAlert, out Outcome) Outcome {
 	now := n.now()
 	for _, item := range batch {
 		delete(n.pending, item.key)
@@ -524,6 +560,66 @@ func severityLabel(severity string) string {
 		return "unknown"
 	}
 	return severity
+}
+
+// renderBatchText builds the email subject and body for one batch. It is
+// deterministic: the lines follow the batch order, the counts come from the
+// batch, and the body uses the same cap and truncateText as the webhook
+// payload text, so a mail is never unbounded.
+func renderBatchText(batch []pendingAlert) (subject, body string) {
+	active := make([]pendingAlert, 0, len(batch))
+	resolved := make([]pendingAlert, 0, len(batch))
+	for _, item := range batch {
+		if item.resolved {
+			resolved = append(resolved, item)
+			continue
+		}
+		active = append(active, item)
+	}
+
+	parts := make([]string, 0, 2)
+	if len(active) > 0 {
+		parts = append(parts, fmt.Sprintf("%d active", len(active)))
+	}
+	if len(resolved) > 0 {
+		parts = append(parts, fmt.Sprintf("%d resolved", len(resolved)))
+	}
+	subject = "[ATC] alerts"
+	if len(parts) > 0 {
+		subject = "[ATC] " + strings.Join(parts, ", ") + " alerts"
+	}
+
+	var b strings.Builder
+	writeBlock := func(label string, items []pendingAlert) {
+		if len(items) == 0 {
+			return
+		}
+		if b.Len() > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString(label)
+		b.WriteString(":\n")
+		for _, item := range items {
+			alert := item.alert
+			fmt.Fprintf(&b, "[%s] %s %s %s: %s\n",
+				severityLabel(alert.Severity), alertHost(alert), alert.Kind, alert.Source, alert.Message)
+		}
+	}
+	writeBlock("Active", active)
+	writeBlock("Resolved", resolved)
+	return subject, truncateText(b.String(), DefaultMaxTextRunes)
+}
+
+// alertHost is the host label used in the email body: the hostname when the
+// alert carries one, the id otherwise.
+func alertHost(alert alertsapi.Alert) string {
+	if hostname := strings.TrimSpace(alert.Hostname); hostname != "" {
+		return hostname
+	}
+	if hostID := strings.TrimSpace(alert.HostID); hostID != "" {
+		return hostID
+	}
+	return "unknown"
 }
 
 // truncateText cuts text to at most limit runes, ending with a marker so a
