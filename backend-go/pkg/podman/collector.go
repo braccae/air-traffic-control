@@ -53,7 +53,7 @@ func formatBytesShort(b uint64) string {
 	}
 }
 
-	// ParseStatsJSON parses podman stats json output (either CLI array or Libpod socket {"Stats":[...]})
+// ParseStatsJSON parses podman stats json output (either CLI array or Libpod socket {"Stats":[...]})
 // into a map keyed by container ID (full and 12-char short) and container Name.
 func ParseStatsJSON(out string) (map[string]ContainerStats, error) {
 	out = strings.TrimSpace(out)
