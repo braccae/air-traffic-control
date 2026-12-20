@@ -602,6 +602,9 @@ type API struct {
 	// store backs host_section_cache writes for plugin reads. Optional: nil
 	// (read-only mode) disables section caching.
 	store *hostcache.Store
+	// sectionRefresh tunes the background section refresh. It is startup-only
+	// state (see ConfigureSectionRefresh), never written from a handler.
+	sectionRefresh sectionRefreshSettings
 	// collections installs controller-side Galaxy collections the detected
 	// capabilities need. Optional: nil disables the auto-install behaviour.
 	collections *collections.Manager
@@ -1113,10 +1116,6 @@ var pluginSectionWriters = map[string]string{
 	"system/service": "service",
 }
 
-// SectionRefreshInterval is the minimum age of a cached section before the
-// background cache manager re-reads it.
-const SectionRefreshInterval = 5 * time.Minute
-
 // sectionReadTimeout bounds one background section read so a wedged host
 // command cannot stall the cache sweep.
 const sectionReadTimeout = 30 * time.Second
@@ -1137,12 +1136,20 @@ func (a *API) storeSection(pluginID, nodeID string, data any) error {
 }
 
 // CacheSectionRead refreshes the host_section_cache section fed by pluginID
-// when the cached copy is older than SectionRefreshInterval. It returns
-// whether a read was stored. A plugin that is not a section writer, or a
-// nil store, is a no-op.
+// when the cached copy is older than the configured refresh interval
+// (SectionRefreshInterval unless ConfigureSectionRefresh changed it). It
+// returns whether a read was stored. A plugin that is not a section writer, a
+// nil store, a zero interval (refresh disabled) or a disabled section is a
+// no-op. Disabling only affects this background path: an explicit plugin read
+// still caches through storeSection.
 func (a *API) CacheSectionRead(ctx context.Context, facts HostFacts, runner Runner, pluginID string) (bool, error) {
 	section, ok := pluginSectionWriters[pluginID]
 	if !ok || a == nil || a.store == nil {
+		return false, nil
+	}
+
+	interval := a.sectionRefresh.effectiveInterval()
+	if interval == 0 || a.sectionRefresh.sectionDisabled(section) {
 		return false, nil
 	}
 
@@ -1159,7 +1166,7 @@ func (a *API) CacheSectionRead(ctx context.Context, facts HostFacts, runner Runn
 	if err != nil {
 		return false, err
 	}
-	if found && time.Since(time.UnixMilli(entry.UpdatedAt)) < SectionRefreshInterval {
+	if found && time.Since(time.UnixMilli(entry.UpdatedAt)) < interval {
 		return false, nil
 	}
 

@@ -538,12 +538,34 @@ All plugin system routes are mounted on the Go daemon (`backend-go/main.go`):
 Two plugins feed cached host sections consumed by aggregation APIs and alert
 rules: `system/ups` writes the `ups` section and `system/service` writes the
 `service` section. `pluginSectionWriters` in `pkg/plugin/api.go` is the single
-source of truth for that mapping. The background cache manager refreshes a
-writer's payload after the plugin is detected on a host, even when the
-detection itself came from the probe cache: a section younger than five minutes
-(`plugin.SectionRefreshInterval`) is left alone, and each read is bounded to 30
-seconds derived from the manager context. A read failure is logged and never
-backs off the host; only probe failures do.
+source of truth for that mapping, including the section names accepted by the
+opt-out below. The background cache manager refreshes a writer's payload after
+the plugin is detected on a host, even when the detection itself came from the
+probe cache: a section younger than the configured interval is left alone, and
+each read is bounded to 30 seconds derived from the manager context. A read
+failure is logged and never backs off the host; only probe failures do.
+
+The interval and per-section opt-out are configured once at daemon startup
+(`plugin.API.ConfigureSectionRefresh`, called before the cache manager starts;
+they are not hot-reloaded) from the environment:
+
+| Variable | Meaning | Default |
+| --- | --- | --- |
+| `ATC_SECTION_REFRESH_INTERVAL` | Minimum age of a cached section before the background sweep re-reads it. A Go duration (`10m`, `1h`); `0` disables the background refresh entirely. | `5m` (`plugin.SectionRefreshInterval`) |
+| `ATC_SECTION_REFRESH_DISABLE` | Comma-separated section names whose background refresh is disabled (for example `ups,service`). Empty clears the opt-out. | none |
+
+The minimum non-zero interval is **30 seconds**
+(`plugin.MinSectionRefreshInterval`): the sweep itself is much faster, so a
+shorter interval would just re-read constantly. Negative values and values
+below the floor are rejected, and an unknown section name is rejected with the
+known names derived from `pluginSectionWriters` (there is no second hardcoded
+list). Entries are trimmed, empty entries are ignored and duplicates collapse.
+
+Invalid values are logged once at startup and the safe default is kept; the
+daemon never fails to start because of them. These settings only affect the
+background refresh: an explicit plugin-page read
+(`GET /api/nodes/:id/plugins/:kind/:name`) still refreshes and caches a
+successful payload for a disabled section, and `storeSection` is unchanged.
 
 ### 5.2 Unified Database Driver Pattern (`database/unified`)
 
