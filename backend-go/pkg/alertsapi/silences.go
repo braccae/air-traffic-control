@@ -34,10 +34,14 @@ const (
 	silenceSettingsKey = "silences"
 )
 
-// alertKinds lists the rule kinds a silence can name, in validation order.
+// alertKinds lists the rule kinds a silence or acknowledgment can name, in
+// validation order. It must carry every kind the rule engine can emit: a kind
+// missing here can never be muted. Keep it in step with the Kind* constants in
+// rules.go.
 var alertKinds = []string{
 	KindDiskUsage, KindPoolUsage, KindUPSOnBattery, KindUPSLowBattery,
-	KindUPSOverloaded, KindCPUTemperature, KindServiceFailed,
+	KindUPSOverloaded, KindCPUTemperature, KindSMARTHealth, KindServiceFailed,
+	KindMDRAIDDegraded, KindMDRAIDFailed,
 }
 
 func isAlertKind(kind string) bool {

@@ -19,7 +19,9 @@ const (
 	SeverityWarning  = "warning"
 )
 
-// Alert kinds. Each kind names the rule that fired.
+// Alert kinds. Each kind names the rule that fired. A new kind must also join
+// alertKinds in silences.go, the mute list: a kind the rules can emit but the
+// list misses can never be silenced or acknowledged.
 const (
 	KindDiskUsage      = "disk_usage"
 	KindPoolUsage      = "pool_usage"

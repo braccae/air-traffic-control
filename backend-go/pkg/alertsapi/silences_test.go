@@ -139,6 +139,71 @@ func TestSilenceValidate(t *testing.T) {
 	}
 }
 
+// everyRuleKind is every kind the rule engine can emit. A new Kind* constant
+// must join both this list and alertKinds: a kind missing from the mute list
+// can never be silenced or acknowledged.
+func everyRuleKind() []string {
+	return []string{
+		KindDiskUsage, KindPoolUsage, KindUPSOnBattery, KindUPSLowBattery,
+		KindUPSOverloaded, KindCPUTemperature, KindSMARTHealth,
+		KindServiceFailed, KindMDRAIDDegraded, KindMDRAIDFailed,
+	}
+}
+
+// TestMuteKindsCoverEveryRuleKind is the regression test for the incomplete
+// mute list: the SMART and mdraid kinds must be silenceable and
+// acknowledgeable like every other rule kind.
+func TestMuteKindsCoverEveryRuleKind(t *testing.T) {
+	for _, kind := range everyRuleKind() {
+		t.Run(kind, func(t *testing.T) {
+			if err := (Silence{Kind: kind, Until: testNow.Add(time.Hour)}).Validate(testNow); err != nil {
+				t.Fatalf("Silence.Validate(%q) = %v, want nil", kind, err)
+			}
+			if err := (Acknowledgment{Kind: kind, HostID: "node-1", Until: testNow.Add(time.Hour)}).Validate(testNow); err != nil {
+				t.Fatalf("Acknowledgment.Validate(%q) = %v, want nil", kind, err)
+			}
+		})
+	}
+}
+
+// TestMuteKindEndpointsAcceptEveryRuleKind pins the HTTP acceptance, not only
+// the validators: creating a silence and an acknowledgment succeeds for every
+// rule kind.
+func TestMuteKindEndpointsAcceptEveryRuleKind(t *testing.T) {
+	api := newSilenceAPI(t, &fakeSettings{})
+	for _, kind := range everyRuleKind() {
+		t.Run(kind, func(t *testing.T) {
+			rec, body := callSilences(t, api, http.MethodPost, "", fmt.Sprintf(`{"kind":%q,"durationMinutes":30}`, kind))
+			if rec.Code != http.StatusOK || !body.Success {
+				t.Fatalf("POST silence %q = %d %+v, want 200", kind, rec.Code, body)
+			}
+			rec, acknowledgment := callAcknowledgments(t, api, http.MethodPost, "", fmt.Sprintf(`{"kind":%q,"hostId":"node-1","durationMinutes":30}`, kind))
+			if rec.Code != http.StatusOK || !acknowledgment.Success {
+				t.Fatalf("POST acknowledgment %q = %d %+v, want 200", kind, rec.Code, acknowledgment)
+			}
+		})
+	}
+}
+
+// TestMuteKindErrorNamesEveryKind pins the 400 text: an unknown kind names the
+// whole mute list, the kinds added last included.
+func TestMuteKindErrorNamesEveryKind(t *testing.T) {
+	errs := []error{
+		(Silence{Kind: "nope", Until: testNow.Add(time.Hour)}).Validate(testNow),
+		(Acknowledgment{Kind: "nope", HostID: "node-1", Until: testNow.Add(time.Hour)}).Validate(testNow),
+	}
+	for _, err := range errs {
+		if err == nil || !strings.HasPrefix(err.Error(), "kind:") {
+			t.Fatalf("Validate = %v, want a kind error", err)
+		}
+		for _, kind := range everyRuleKind() {
+			if !strings.Contains(err.Error(), kind) {
+				t.Fatalf("error %q does not name %q", err, kind)
+			}
+		}
+	}
+}
+
 func TestSilenceJSONOmitsEmptyFields(t *testing.T) {
 	full := Silence{ID: "abc", Kind: KindDiskUsage, HostID: "node-1", Until: testNow, Created: testNow, Reason: "why"}
 	encoded, err := json.Marshal(full)

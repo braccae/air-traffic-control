@@ -162,7 +162,11 @@ Evaluation precedence is **query > host > global > default**: for each host the
 stored global set is overlaid by that host's partial overrides and then by the
 `GET /api/alerts` query parameters. Hosts without an entry use the global set
 exactly as before, and the webhook/email notifier (`Snapshot`) sees the same
-per-host values without going through the HTTP route.
+per-host values without going through the HTTP route. The query always wins: if
+a host's stored overrides conflict with it (the merged set would have a warning
+at or above its critical value, for example stored disk 99/100 with
+`?disk_crit=50`), that host resolves to the global+query set for the request and
+its stored overrides are dropped rather than evaluated as an inverted pair.
 
 Loading is tolerant: a malformed stored `host_thresholds` (wrong container
 type, non-numeric values, unknown keys, an invalid merged set, more than 200
@@ -193,9 +197,10 @@ A silence is one JSON object:
 }
 ```
 
-- `kind` is one of the rule kinds from the table above: `disk_usage`,
+- `kind` is one of the rule kinds the engine can emit: `disk_usage`,
   `pool_usage`, `ups_on_battery`, `ups_low_battery`, `ups_overloaded`,
-  `service_failed`, `cpu_temperature`.
+  `cpu_temperature`, `smart_health`, `service_failed`, `mdraid_degraded`,
+  `mdraid_failed`.
 - `hostId` is optional. Empty means every host; otherwise only alerts of that
   host are muted.
 - `until` is the deadline (RFC 3339, UTC on the wire), `created` when the

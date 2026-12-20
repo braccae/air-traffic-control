@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -415,7 +416,10 @@ func TestAlertsRejectsInvalidThresholdsBeforeStore(t *testing.T) {
 
 	for _, query := range []string{
 		"disk_warn=abc",
+		"disk_crit=abc",
 		"disk_crit=-1",
+		"disk_crit=0",
+		"disk_crit=200",
 		"pool_warn=101",
 		"disk_warn=95",
 		"pool_crit=NaN",
@@ -436,6 +440,98 @@ func TestAlertsRejectsInvalidThresholdsBeforeStore(t *testing.T) {
 			}
 			if body["success"] != false || body["error"] == "" {
 				t.Fatalf("error payload = %+v", body)
+			}
+		})
+	}
+}
+
+// TestRequestThresholdResolverNeverReturnsInvalidThresholds is the regression
+// test for a host override inverting a queried pair: every resolved set must
+// pass Validate, and a host whose stored overrides conflict with the query
+// resolves to the global+query set.
+func TestRequestThresholdResolverNeverReturnsInvalidThresholds(t *testing.T) {
+	settings := &fakeSettings{values: map[string]any{
+		// A low global disk warning and a wide global pool critical keep the
+		// queried values valid on their own, so the fallback is reachable.
+		"disk_warn": 40.0,
+		"pool_crit": 100.0,
+		hostThresholdsField: map[string]any{
+			"disk-conflict":  map[string]any{"disk_warn": 99.0, "disk_crit": 100.0},
+			"pool-conflict":  map[string]any{"pool_warn": 80.0, "pool_crit": 90.0},
+			"cpu-override":   map[string]any{"cpu_warn": 80.0, "cpu_crit": 95.0},
+			"stored-invalid": map[string]any{"disk_warn": 99.0},
+		},
+	}}
+	api := newSettingsAPI(t, settings)
+
+	cases := []struct {
+		name  string
+		query url.Values
+		host  string
+		want  Thresholds
+	}{
+		{
+			// Stored 99/100 would invert to 99/50.
+			name:  "conflicting disk override falls back",
+			query: url.Values{"disk_crit": {"50"}},
+			host:  "disk-conflict",
+			want:  Thresholds{DiskWarning: 40, DiskCritical: 50, PoolWarning: 90, PoolCritical: 100, CPUWarning: 85, CPUCritical: 95},
+		},
+		{
+			// Stored 80/90 would invert to 99/90.
+			name:  "conflicting pool override falls back",
+			query: url.Values{"pool_warn": {"99"}},
+			host:  "pool-conflict",
+			want:  Thresholds{DiskWarning: 40, DiskCritical: 95, PoolWarning: 99, PoolCritical: 100, CPUWarning: 85, CPUCritical: 95},
+		},
+		{
+			// A different pair keeps the host's override and takes only the
+			// queried disk value.
+			name:  "unrelated query keeps the host override",
+			query: url.Values{"disk_crit": {"70"}},
+			host:  "cpu-override",
+			want:  Thresholds{DiskWarning: 40, DiskCritical: 70, PoolWarning: 90, PoolCritical: 100, CPUWarning: 80, CPUCritical: 95},
+		},
+		{
+			name:  "no host override uses global plus query",
+			query: url.Values{"disk_crit": {"70"}},
+			host:  "other-host",
+			want:  Thresholds{DiskWarning: 40, DiskCritical: 70, PoolWarning: 90, PoolCritical: 100, CPUWarning: 85, CPUCritical: 95},
+		},
+		{
+			// The stored 99/95 pair is invalid on its own and is dropped on
+			// load, so the host behaves like one without an override.
+			name:  "stored invalid override resolves to base",
+			query: url.Values{"disk_crit": {"70"}},
+			host:  "stored-invalid",
+			want:  Thresholds{DiskWarning: 40, DiskCritical: 70, PoolWarning: 90, PoolCritical: 100, CPUWarning: 85, CPUCritical: 95},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resolve, err := api.requestThresholdResolver(tc.query)
+			if err != nil {
+				t.Fatalf("requestThresholdResolver(%v): %v", tc.query, err)
+			}
+			got := resolve(tc.host)
+			if err := got.Validate(); err != nil {
+				t.Fatalf("resolved %+v is invalid: %v", got, err)
+			}
+			if got != tc.want {
+				t.Fatalf("resolved = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+
+	// A malformed query is still rejected before any host is resolved.
+	for _, query := range []string{"disk_crit=abc", "disk_crit=0", "disk_crit=200"} {
+		t.Run("rejects "+query, func(t *testing.T) {
+			values, err := url.ParseQuery(query)
+			if err != nil {
+				t.Fatalf("parse %q: %v", query, err)
+			}
+			if _, err := api.requestThresholdResolver(values); err == nil {
+				t.Fatalf("requestThresholdResolver(%q) = nil error, want a rejection", query)
 			}
 		})
 	}
