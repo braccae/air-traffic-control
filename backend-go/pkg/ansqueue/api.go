@@ -7,9 +7,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+
+	"air-traffic-control/backend/pkg/auth"
 )
 
 // APIOptions configures the queue HTTP surface.
@@ -46,13 +50,15 @@ func NewAPI(opts APIOptions) (*API, error) {
 }
 
 // Register mounts every queue route. Wrong methods fall through to the daemon's
-// JSON 404 catch-all (Express has no route for them either).
+// JSON 404 catch-all (Express has no route for them either) except on
+// /api/queue/history, which answers 405 like the other history endpoints.
 func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/api/queue", a.handleQueue)
 	mux.HandleFunc("/api/queue/task", a.handleTask)
 	mux.HandleFunc("/api/queue/tasks", a.handleTask)
 	mux.HandleFunc("/api/queue/task/", a.handleTaskByID)
 	mux.HandleFunc("/api/queue/execute", a.handleExecute)
+	mux.HandleFunc("/api/queue/history", a.handleHistory)
 }
 
 // ---------------------------------------------------------------------------
@@ -267,6 +273,12 @@ func (a *API) handleExecute(w http.ResponseWriter, r *http.Request) {
 	opts := a.runOpts
 	opts.TaskID = body.TaskID
 	opts.InventoryPath = inventoryPath
+	// Attribute the execution to the authenticated caller; without a principal
+	// (auth not configured) both stay empty. context.WithoutCancel keeps values.
+	if principal, ok := auth.PrincipalFromContext(r.Context()); ok {
+		opts.Actor = principal.Username
+		opts.ActorRole = string(principal.Role)
+	}
 
 	// Detach from the request context: a client that hangs up must not kill a
 	// mutation already running on a host (Express keeps the promise alive). The
@@ -305,6 +317,49 @@ func (a *API) handleExecute(w http.ResponseWriter, r *http.Request) {
 		"remainingCount": outcome.RemainingCount,
 		"haltedOnError":  outcome.HaltedOnError,
 	})
+}
+
+// handleHistory serves the durable queue execution history, newest first.
+func (a *API) handleHistory(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "error": "Method not allowed"})
+		return
+	}
+	limit, err := requestHistoryLimit(r.URL.Query())
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+
+	// ListExecutions always returns a non-nil slice on success, so `entries`
+	// is an array in the response, never null.
+	entries, err := a.store.ListExecutions(limit)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "entries": entries})
+}
+
+// requestHistoryLimit parses the optional limit query parameter: absent means
+// the default page, values above the maximum are clamped, and a non-integer or
+// below-one value is rejected.
+func requestHistoryLimit(query url.Values) (int, error) {
+	raw := strings.TrimSpace(query.Get("limit"))
+	if raw == "" {
+		return defaultExecutionHistoryLimit, nil
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("limit: %q is not an integer", raw)
+	}
+	if value < 1 {
+		return 0, fmt.Errorf("limit: must be at least 1")
+	}
+	if value > maxExecutionHistoryLimit {
+		return maxExecutionHistoryLimit, nil
+	}
+	return value, nil
 }
 
 // ---------------------------------------------------------------------------

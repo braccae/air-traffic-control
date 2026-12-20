@@ -195,6 +195,28 @@ type ExecutionResult struct {
 	DurationMs int64  `json:"durationMs,omitempty"`
 }
 
+// ExecutionRecord is one durable entry of the queue execution history. The
+// runner writes it for every executed Ansible task (queue, ansibleapi and
+// nodeapi/scheduler callers alike), so it survives task removal and re-staging,
+// and GET /api/queue/history serves it read-only.
+type ExecutionRecord struct {
+	ID         int64  `json:"id"`
+	TaskID     string `json:"taskId"`
+	Title      string `json:"title"`
+	TargetNode string `json:"targetNode"`
+	TargetHost string `json:"targetHost"`
+	Category   string `json:"category"`
+	Actor      string `json:"actor"`
+	ActorRole  string `json:"actorRole,omitempty"`
+	Success    bool   `json:"success"`
+	Changed    bool   `json:"changed"`
+	Failed     bool   `json:"failed"`
+	Error      string `json:"error,omitempty"`
+	DurationMs int64  `json:"durationMs"`
+	StartedAt  int64  `json:"startedAt"`
+	FinishedAt int64  `json:"finishedAt"`
+}
+
 // ExecuteOutcome is the outcome of one ExecuteNextTask call. It marshals to the
 // same keys as the TS executeNextQueueTask return value.
 type ExecuteOutcome struct {
