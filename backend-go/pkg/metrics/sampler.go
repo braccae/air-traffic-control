@@ -19,6 +19,56 @@ const (
 	pruneEvery = time.Hour
 )
 
+// Accepted bounds for the ATC_METRICS_INTERVAL and ATC_METRICS_RETENTION
+// settings. They are exact: a value below the minimum or above the maximum is
+// rejected rather than clamped.
+const (
+	MinInterval  = 10 * time.Second
+	MaxInterval  = 24 * time.Hour
+	MinRetention = time.Hour
+	MaxRetention = 365 * 24 * time.Hour
+)
+
+// ParseInterval parses ATC_METRICS_INTERVAL. Empty means DefaultInterval.
+func ParseInterval(raw string) (time.Duration, error) {
+	return parseBoundedDuration("metrics interval", raw, DefaultInterval, MinInterval, MaxInterval)
+}
+
+// ParseRetention parses ATC_METRICS_RETENTION. Empty means DefaultRetention.
+func ParseRetention(raw string) (time.Duration, error) {
+	return parseBoundedDuration("metrics retention", raw, DefaultRetention, MinRetention, MaxRetention)
+}
+
+// parseBoundedDuration is the single implementation behind both settings
+// parsers, so their trimming, default, error wording and bounds can not drift.
+func parseBoundedDuration(name, raw string, def, low, high time.Duration) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return def, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s: parse %q: %w", name, raw, err)
+	}
+	if d < low || d > high {
+		return 0, fmt.Errorf("%s: %s is outside [%s, %s]", name, shortDuration(d), shortDuration(low), shortDuration(high))
+	}
+	return d, nil
+}
+
+// shortDuration renders d without Go's zero minute/second tail, so a bound
+// reads as "24h" instead of "24h0m0s".
+func shortDuration(d time.Duration) string {
+	s := d.String()
+	if d > 0 && d%time.Minute == 0 {
+		s = strings.TrimSuffix(s, "0s")
+	}
+	if d > 0 && d%time.Hour == 0 {
+		s = strings.TrimSuffix(s, "0m")
+	}
+	return s
+}
+
 // Sample is one host's metric values at one point in time.
 type Sample struct {
 	HostID  string
