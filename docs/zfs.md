@@ -21,9 +21,34 @@ pool name as the alert source:
   state word the rule does not know; the message names the pool and the raw
   state.
 
-A pool that is `ONLINE` with no data errors produces no alert. The vdev config
-tree is not parsed yet, so a single faulted disk inside an otherwise healthy
-pool is reported by the pool state ZFS gives it, not per vdev.
+A pool that is `ONLINE` with no data errors produces no alert.
+
+### Per-vdev health
+
+The same `zpoolStatus` text carries a `config:` tree that names every vdev and
+device with its own state and READ/WRITE/CKSUM counters. The rule builds that
+tree from the indentation of each row, so a disk nested under `mirror-0` or
+`logs` keeps its full path, and judges every leaf (a row with no children):
+
+- `zfs_pool_failed` (**critical**) - the leaf is `FAULTED`, `UNAVAIL`,
+  `REMOVED` or `SUSPENDED`, or any of its READ/WRITE/CKSUM counters is
+  non-zero, even while the pool itself is `ONLINE` and reports no data errors.
+- `zfs_pool_degraded` (**warning**) - the leaf is any other state except
+  `ONLINE` (for example `OFFLINE` or `DEGRADED`).
+
+`AVAIL` and `INUSE` spare rows, and group rows such as `logs`, `cache` or
+`spares` that carry no state, produce nothing. Counts may be plain integers or
+zpool's abbreviated form (`1.5K` is 1536); a count that does not parse is a
+warning and counts as 0, while the pool's `errors:` line stays the backstop for
+real data errors.
+
+Vdev alerts reuse the pool rule kinds but not their source: the source is the
+pool plus the vdev path (`tank/mirror-0/sdb`, `tank/logs/nvme0n1p1`), and the
+message names the vdev, the pool, its state and any non-zero counters and note.
+A pool alert and one vdev alert per unhealthy leaf can therefore fire together
+for the same pool - a `DEGRADED` pool with a `FAULTED` disk yields both `tank`
+and `tank/mirror-0/sdb` - and a silence or acknowledgment matches by kind and
+host, not by source, so it mutes every alert of that kind on the host.
 
 ## Hosts without root
 

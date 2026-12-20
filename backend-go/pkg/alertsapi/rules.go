@@ -1287,16 +1287,32 @@ func decodeMDRAIDArrays(raw json.RawMessage) ([]mdraidArray, []string) {
 // zfs section
 // ---------------------------------------------------------------------------
 
+// zfsVdev is one row of a pool's config tree: a device, a mirror/raidz group
+// or a section group (logs, cache, spares). Path is the row's ancestor names
+// below the pool root plus its own name, so it reads tank/mirror-0/sdb.
+type zfsVdev struct {
+	Name  string
+	State string
+	Note  string
+	Read  int64
+	Write int64
+	Cksum int64
+	Path  []string
+	Leaf  bool
+}
+
 // zfsPool is one pool stanza parsed from `zpool status`: the pool name, its
-// state word and the errors line that follows its config tree.
+// state word, the errors line that follows its config tree and the tree's
+// vdev rows in file order.
 type zfsPool struct {
 	Name   string
 	State  string
 	Errors string
+	Vdevs  []zfsVdev
 }
 
-// zfsCriticalStates are the state words that mean a pool cannot serve its data
-// safely. DEGRADED and OFFLINE still serve, so they only warn.
+// zfsCriticalStates are the state words that mean a pool or vdev cannot serve
+// its data safely. DEGRADED and OFFLINE still serve, so they only warn.
 var zfsCriticalStates = map[string]bool{
 	"FAULTED":   true,
 	"UNAVAIL":   true,
@@ -1304,11 +1320,11 @@ var zfsCriticalStates = map[string]bool{
 	"SUSPENDED": true,
 }
 
-// evaluateZFS judges one cached zfs section (the storage/zfs Read payload).
-// At most one alert is emitted per pool: critical when the pool is faulted or
-// reports data errors, warning when it is degraded, offline or in an unknown
-// state, nothing when it is online and clean. A payload that cannot be judged
-// (NO_ZPOOL, empty, malformed, wrong type) is a warning, never a fake alert.
+// evaluateZFS judges one cached zfs section (the storage/zfs Read payload):
+// one alert per unhealthy pool plus one per unhealthy leaf vdev, so an
+// otherwise online pool still reports a disk with checksum errors. A payload
+// that cannot be judged (NO_ZPOOL, empty, malformed, wrong type) is a warning,
+// never a fake alert.
 func evaluateZFS(meta hostMeta, raw json.RawMessage) ([]Alert, []string) {
 	status, warnings := decodeZFSStatus(raw)
 	if status == "" {
@@ -1325,6 +1341,9 @@ func evaluateZFS(meta hostMeta, raw json.RawMessage) ([]Alert, []string) {
 			continue
 		}
 		alerts = append(alerts, meta.alert(severity, kind, pool.Name, zfsPoolMessage(pool)))
+	}
+	for _, pool := range pools {
+		alerts = append(alerts, zfsVdevAlerts(meta, pool)...)
 	}
 	if warnings == nil {
 		warnings = []string{}
@@ -1359,6 +1378,65 @@ func zfsPoolMessage(pool zfsPool) string {
 	message := fmt.Sprintf("ZFS pool %s is %s", pool.Name, pool.State)
 	if pool.hasDataErrors() {
 		message += ": " + strings.TrimSpace(pool.Errors)
+	}
+	return message
+}
+
+// zfsVdevAlerts judges the leaf vdevs of one pool's config tree. The source is
+// the pool plus the vdev path, so it names the device to replace.
+func zfsVdevAlerts(meta hostMeta, pool zfsPool) []Alert {
+	alerts := []Alert{}
+	for _, vdev := range pool.Vdevs {
+		if !vdev.Leaf {
+			continue
+		}
+		severity, kind, ok := zfsVdevSeverity(vdev)
+		if !ok {
+			continue
+		}
+		source := pool.Name + "/" + strings.Join(vdev.Path, "/")
+		alerts = append(alerts, meta.alert(severity, kind, source, zfsVdevMessage(pool, vdev)))
+	}
+	return alerts
+}
+
+// zfsVdevSeverity maps one leaf vdev onto a severity and kind. A spare row
+// (AVAIL, INUSE) or a section group without a state is skipped, a faulted
+// state or any error counter is critical and any other non-ONLINE state warns.
+// The third result is false for a healthy ONLINE leaf with no error counters.
+func zfsVdevSeverity(vdev zfsVdev) (severity, kind string, alert bool) {
+	switch vdev.State {
+	case "", "AVAIL", "INUSE":
+		return "", "", false
+	}
+	if zfsCriticalStates[vdev.State] || vdev.Read > 0 || vdev.Write > 0 || vdev.Cksum > 0 {
+		return SeverityCritical, KindZFSPoolFailed, true
+	}
+	if vdev.State != "ONLINE" {
+		return SeverityWarning, KindZFSPoolDegraded, true
+	}
+	return "", "", false
+}
+
+// zfsVdevMessage renders one vdev alert: the vdev and pool names, the state,
+// any non-zero READ/WRITE/CKSUM counters and the note zpool printed after them.
+func zfsVdevMessage(pool zfsPool, vdev zfsVdev) string {
+	message := fmt.Sprintf("ZFS vdev %s in pool %s is %s", vdev.Name, pool.Name, vdev.State)
+	counters := []string{}
+	if vdev.Read > 0 {
+		counters = append(counters, fmt.Sprintf("read %d", vdev.Read))
+	}
+	if vdev.Write > 0 {
+		counters = append(counters, fmt.Sprintf("write %d", vdev.Write))
+	}
+	if vdev.Cksum > 0 {
+		counters = append(counters, fmt.Sprintf("cksum %d", vdev.Cksum))
+	}
+	if len(counters) > 0 {
+		message += " (" + strings.Join(counters, ", ") + ")"
+	}
+	if note := strings.TrimSpace(vdev.Note); note != "" {
+		message += ": " + note
 	}
 	return message
 }
@@ -1400,15 +1478,25 @@ func decodeZFSStatus(raw json.RawMessage) (string, []string) {
 	return status, nil
 }
 
-// parseZpoolStatus parses `zpool status` text line by line, not the vdev config
-// tree: a "pool:" line starts a pool, the following "state:" line is its state
-// and every "errors:" line belongs to the current pool. A pool without a state
-// is skipped with a warning.
+// parseZpoolStatus parses `zpool status` text line by line: a "pool:" line
+// starts a pool, the following "state:" line is its state, every "errors:" line
+// belongs to the current pool and the "config:" tree between them is parsed
+// into vdev rows. A pool without a state is skipped with a warning.
 func parseZpoolStatus(status string) ([]zfsPool, []string) {
 	pools := []zfsPool{}
 	warnings := []string{}
 
+	// vdevFrame is one open config row: its indent, its path and its row in
+	// current.Vdevs (-1 for the pool root, which is not a vdev).
+	type vdevFrame struct {
+		indent    int
+		path      []string
+		vdevIndex int
+	}
 	var current *zfsPool
+	stack := []vdevFrame{}
+	inConfig := false
+
 	flush := func() {
 		if current == nil {
 			return
@@ -1419,10 +1507,13 @@ func parseZpoolStatus(status string) ([]zfsPool, []string) {
 			pools = append(pools, *current)
 		}
 		current = nil
+		stack = stack[:0]
+		inConfig = false
 	}
 
 	for _, line := range strings.Split(status, "\n") {
 		trimmed := strings.TrimSpace(line)
+		fields := strings.Fields(trimmed)
 		switch {
 		case strings.HasPrefix(trimmed, "pool:"):
 			flush()
@@ -1431,7 +1522,7 @@ func parseZpoolStatus(status string) ([]zfsPool, []string) {
 				warnings = append(warnings, "zfs pool: missing name, skipped")
 				continue
 			}
-			current = &zfsPool{Name: name}
+			current = &zfsPool{Name: name, Vdevs: []zfsVdev{}}
 		case strings.HasPrefix(trimmed, "state:"):
 			if current == nil {
 				continue
@@ -1442,10 +1533,114 @@ func parseZpoolStatus(status string) ([]zfsPool, []string) {
 				continue
 			}
 			current.Errors = strings.TrimSpace(strings.TrimPrefix(trimmed, "errors:"))
+			inConfig = false
+		case trimmed == "config:":
+			if current == nil {
+				continue
+			}
+			inConfig = true
+			stack = stack[:0]
+		case inConfig && len(fields) > 0:
+			if fields[0] == "NAME" && len(fields) > 1 && fields[1] == "STATE" {
+				continue // the NAME STATE READ WRITE CKSUM header
+			}
+			indent := vdevIndent(line)
+			if len(stack) == 0 && fields[0] == current.Name {
+				// The pool root row is not a vdev, only the tree's root.
+				stack = append(stack, vdevFrame{indent: indent, vdevIndex: -1})
+				continue
+			}
+			vdev, rowWarnings, ok := parseZFSVdevRow(fields)
+			warnings = append(warnings, rowWarnings...)
+			if !ok {
+				warnings = append(warnings, fmt.Sprintf("zfs pool %s: malformed vdev row %q, skipped", current.Name, trimmed))
+				continue
+			}
+			for len(stack) > 0 && stack[len(stack)-1].indent >= indent {
+				stack = stack[:len(stack)-1]
+			}
+			vdev.Path = []string{vdev.Name}
+			if len(stack) > 0 {
+				parent := &stack[len(stack)-1]
+				if parent.vdevIndex >= 0 {
+					current.Vdevs[parent.vdevIndex].Leaf = false
+				}
+				vdev.Path = append(append([]string{}, parent.path...), vdev.Name)
+			}
+			vdev.Leaf = true
+			current.Vdevs = append(current.Vdevs, vdev)
+			stack = append(stack, vdevFrame{indent: indent, path: vdev.Path, vdevIndex: len(current.Vdevs) - 1})
 		}
 	}
 	flush()
 	return pools, warnings
+}
+
+// parseZFSVdevRow parses one config row: a single field is a group row (logs,
+// cache, spares) with no state, otherwise the second field is the state, the
+// next three are READ/WRITE/CKSUM and the rest is a free-form note. The third
+// result is false for a malformed row whose second field is numeric. A count
+// that does not parse is a warning and counts as 0.
+func parseZFSVdevRow(fields []string) (zfsVdev, []string, bool) {
+	vdev := zfsVdev{Name: fields[0]}
+	if len(fields) == 1 {
+		return vdev, nil, true
+	}
+	if _, err := strconv.ParseFloat(fields[1], 64); err == nil {
+		return zfsVdev{}, nil, false
+	}
+	vdev.State = strings.ToUpper(fields[1])
+	if len(fields) > 5 {
+		vdev.Note = strings.Join(fields[5:], " ")
+	}
+
+	warnings := []string{}
+	counts := []*int64{&vdev.Read, &vdev.Write, &vdev.Cksum}
+	for i, column := range []string{"read", "write", "cksum"} {
+		if 2+i >= len(fields) {
+			break
+		}
+		count, ok := parseZFSCount(fields[2+i])
+		if !ok {
+			warnings = append(warnings, fmt.Sprintf("zfs vdev %s: unparsable %s count %q, treated as 0", vdev.Name, column, fields[2+i]))
+			continue
+		}
+		*counts[i] = count
+	}
+	return vdev, warnings, true
+}
+
+// zfsCountSuffixes maps zpool's abbreviated count suffixes onto their
+// 1024-based multipliers.
+var zfsCountSuffixes = map[byte]int64{'K': 1 << 10, 'M': 1 << 20, 'G': 1 << 30, 'T': 1 << 40}
+
+// parseZFSCount parses a zpool counter: a decimal integer or an abbreviated
+// value with an optional fraction and a K/M/G/T suffix (case-insensitive,
+// 1024-based). The second result is false for a value zpool could not emit.
+func parseZFSCount(value string) (int64, bool) {
+	s := strings.TrimSpace(value)
+	multiplier := int64(1)
+	if n := len(s); n > 0 {
+		if suffix, ok := zfsCountSuffixes[strings.ToUpper(s[n-1:])[0]]; ok {
+			multiplier = suffix
+			s = s[:n-1]
+		}
+	}
+	number, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return 0, false
+	}
+	return int64(number * float64(multiplier)), true
+}
+
+// vdevIndent counts the leading whitespace characters of a config row: the
+// tree is built from their relative depth, never a fixed level per vdev type.
+func vdevIndent(line string) int {
+	indent := 0
+	for indent < len(line) && (line[indent] == ' ' || line[indent] == '\t') {
+		indent++
+	}
+	return indent
 }
 
 // ---------------------------------------------------------------------------
