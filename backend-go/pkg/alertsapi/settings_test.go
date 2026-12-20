@@ -64,10 +64,11 @@ func newSettingsAPI(t *testing.T, settings Settings) *API {
 }
 
 type settingsBody struct {
-	Success    bool               `json:"success"`
-	Thresholds map[string]float64 `json:"thresholds"`
-	Defaults   map[string]float64 `json:"defaults"`
-	Error      string             `json:"error"`
+	Success        bool                          `json:"success"`
+	Thresholds     map[string]float64            `json:"thresholds"`
+	Defaults       map[string]float64            `json:"defaults"`
+	HostThresholds map[string]map[string]float64 `json:"hostThresholds"`
+	Error          string                        `json:"error"`
 }
 
 func callSettings(t *testing.T, api *API, method, body string) (*httptest.ResponseRecorder, settingsBody) {
@@ -178,9 +179,10 @@ func TestAlertSettingsPutMergesPersistsAndReadsBack(t *testing.T) {
 	want := Thresholds{DiskWarning: 80, DiskCritical: 95, PoolWarning: 90, PoolCritical: 97, CPUWarning: 85, CPUCritical: 95}
 	assertSettings(t, body, want)
 
-	// Every value is persisted, not just the one in the body.
-	if settings.saves != 1 || len(settings.saved) != 6 {
-		t.Fatalf("saved = %+v after %d saves, want all six fields once", settings.saved, settings.saves)
+	// Every value is persisted, not just the one in the body, plus the (empty)
+	// per-host map.
+	if settings.saves != 1 || len(settings.saved) != 7 {
+		t.Fatalf("saved = %+v after %d saves, want all six global fields plus host_thresholds once", settings.saved, settings.saves)
 	}
 
 	_, got := callSettings(t, api, http.MethodGet, "")

@@ -96,17 +96,29 @@ func (a *API) Register(mux *http.ServeMux) {
 }
 
 // Snapshot evaluates every host's cached sections with the effective
-// thresholds: the persisted settings when a store is configured, the built-in
-// defaults otherwise. It is the path the webhook notifier uses, exported so
-// tests and future consumers can reuse it without going through the wire.
+// thresholds: the persisted global set overlaid by each host's stored partial
+// overrides when a store is configured, the built-in defaults otherwise. It is
+// the path the webhook notifier uses, exported so tests and future consumers
+// can reuse it without going through the wire.
 func (a *API) Snapshot(ctx context.Context) (Result, error) {
-	return a.SnapshotWithThresholds(ctx, a.evaluationThresholds())
+	global, hosts := a.evaluationOverrides()
+	return a.snapshot(ctx, func(hostID string) Thresholds {
+		return hosts.forHost(hostID, global)
+	})
 }
 
-// SnapshotWithThresholds is Snapshot with explicit thresholds for the disk,
-// pool and CPU temperature rules. Thresholds are validated by the HTTP
-// handler, not here, so callers passing them directly own that check.
+// SnapshotWithThresholds is Snapshot with one explicit threshold set for every
+// host, for the disk, pool and CPU temperature rules. Thresholds are validated
+// by the HTTP handler, not here, so callers passing them directly own that
+// check.
 func (a *API) SnapshotWithThresholds(ctx context.Context, thresholds Thresholds) (Result, error) {
+	return a.snapshot(ctx, func(string) Thresholds { return thresholds })
+}
+
+// snapshot is the shared evaluation loop. thresholdsFor resolves the set for
+// one host, so the stored per-host overrides, the request query and a single
+// explicit set all go through the same code.
+func (a *API) snapshot(ctx context.Context, thresholdsFor func(hostID string) Thresholds) (Result, error) {
 	result := Result{Alerts: []Alert{}, Warnings: []string{}}
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
@@ -152,7 +164,7 @@ func (a *API) SnapshotWithThresholds(ctx context.Context, thresholds Thresholds)
 			sections[sectionTelemetry] = entry.TelemetryJSON
 		}
 
-		alerts, warnings := EvaluateWithThresholds(host, sections, thresholds)
+		alerts, warnings := EvaluateWithThresholds(host, sections, thresholdsFor(host.ID))
 		hostname := hostDisplayName(host)
 		for _, warning := range warnings {
 			result.Warnings = append(result.Warnings, hostname+": "+warning)
@@ -203,9 +215,9 @@ func (a *API) handleAlerts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Resolve the stored thresholds and overlay the query overrides, then
-	// validate: a bad query never reaches a snapshot.
-	thresholds, err := a.requestThresholds(r.URL.Query())
+	// Resolve the stored per-host overrides and overlay the query overrides on
+	// top of them, then validate: a bad query never reaches a snapshot.
+	resolveThresholds, err := a.requestThresholdResolver(r.URL.Query())
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
 		return
@@ -214,7 +226,7 @@ func (a *API) handleAlerts(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), requestTimeout)
 	defer cancel()
 
-	result, err := a.SnapshotWithThresholds(ctx, thresholds)
+	result, err := a.snapshot(ctx, resolveThresholds)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 		return
@@ -297,33 +309,68 @@ var thresholdParams = []struct {
 	{"cpu_crit", func(t *Thresholds) *float64 { return &t.CPUCritical }},
 }
 
-// requestThresholds resolves the thresholds for one HTTP request: the stored
-// set (or the defaults without a store) with the query overrides applied on
-// top, then validated. A malformed stored set never fails the request; a bad
-// query still does.
+// requestThresholds resolves the thresholds for one HTTP request against the
+// global set: the stored set (or the defaults without a store) with the query
+// overrides applied on top, then validated. A malformed stored set never fails
+// the request; a bad query still does.
 func (a *API) requestThresholds(query url.Values) (Thresholds, error) {
 	return applyThresholdQuery(a.evaluationThresholds(), query)
+}
+
+// requestThresholdResolver resolves the effective thresholds for one HTTP
+// request per host: stored global, then that host's stored partial overrides,
+// then the query parameters (which win over everything). The query is
+// validated against the global set before any host is read, so a bad query is
+// still a 400.
+func (a *API) requestThresholdResolver(query url.Values) (func(hostID string) Thresholds, error) {
+	global, hosts := a.evaluationOverrides()
+	queryValues, err := parseThresholdQuery(query)
+	if err != nil {
+		return nil, err
+	}
+	base := global
+	applyThresholdValues(&base, queryValues)
+	if err := base.Validate(); err != nil {
+		return nil, err
+	}
+	return func(hostID string) Thresholds {
+		thresholds := hosts.forHost(hostID, global)
+		applyThresholdValues(&thresholds, queryValues)
+		return thresholds
+	}, nil
+}
+
+// parseThresholdQuery reads the optional query parameters without validating
+// them. A non-numeric value is an error naming the parameter.
+func parseThresholdQuery(query url.Values) (map[string]float64, error) {
+	values := map[string]float64{}
+	for _, override := range thresholdParams {
+		rawValues, ok := query[override.param]
+		if !ok {
+			continue
+		}
+		raw := ""
+		if len(rawValues) > 0 {
+			raw = strings.TrimSpace(rawValues[0])
+		}
+		value, err := strconv.ParseFloat(raw, 64)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %q is not a number", override.param, raw)
+		}
+		values[override.param] = value
+	}
+	return values, nil
 }
 
 // applyThresholdQuery overlays the optional query parameters onto base and
 // validates the result.
 func applyThresholdQuery(base Thresholds, query url.Values) (Thresholds, error) {
-	thresholds := base
-	for _, override := range thresholdParams {
-		values, ok := query[override.param]
-		if !ok {
-			continue
-		}
-		raw := ""
-		if len(values) > 0 {
-			raw = strings.TrimSpace(values[0])
-		}
-		value, err := strconv.ParseFloat(raw, 64)
-		if err != nil {
-			return Thresholds{}, fmt.Errorf("%s: %q is not a number", override.param, raw)
-		}
-		*override.field(&thresholds) = value
+	values, err := parseThresholdQuery(query)
+	if err != nil {
+		return Thresholds{}, err
 	}
+	thresholds := base
+	applyThresholdValues(&thresholds, values)
 	if err := thresholds.Validate(); err != nil {
 		return Thresholds{}, err
 	}
