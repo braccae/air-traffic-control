@@ -12,6 +12,12 @@ import {
   type AlertThresholds,
 } from '../utils/alertThresholds.ts';
 import { AlertThresholdsPanel } from './AlertThresholdsPanel.tsx';
+import { AlertHistoryPanel } from './AlertHistoryPanel.tsx';
+import {
+  DEFAULT_ALERT_HISTORY_LIMIT,
+  loadAlertHistory,
+  type AlertHistoryEntry,
+} from '../utils/alertHistory.ts';
 
 /**
  * Read-only active-alerts overview as returned by `GET /api/alerts`.
@@ -574,6 +580,10 @@ export const AlertsView: React.FC = () => {
   const [error, setError] = useState('');
   const [thresholds, setThresholds] = useState<AlertThresholds>(() => loadAlertThresholds());
   const [settingsError, setSettingsError] = useState('');
+  const [historyLimit, setHistoryLimit] = useState(DEFAULT_ALERT_HISTORY_LIMIT);
+  const [historyEntries, setHistoryEntries] = useState<AlertHistoryEntry[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(true);
+  const [historyError, setHistoryError] = useState('');
 
   const query = alertThresholdsQuery(thresholds);
 
@@ -596,6 +606,28 @@ export const AlertsView: React.FC = () => {
       cancelled = true;
     };
   }, [query]);
+
+  // Persisted history is independent of the active snapshot: its failure is
+  // shown inside the history panel and never blanks the alert list above.
+  useEffect(() => {
+    let cancelled = false;
+    setHistoryLoading(true);
+
+    loadAlertHistory(historyLimit).then(result => {
+      if (cancelled) return;
+      if (result.ok) {
+        setHistoryEntries(result.entries);
+        setHistoryError('');
+      } else {
+        setHistoryError(result.error);
+      }
+      setHistoryLoading(false);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [historyLimit]);
 
   // Adopt the daemon-persisted thresholds on mount; the browser cache is the
   // initial state and stays in place when the daemon is unreachable.
@@ -638,6 +670,13 @@ export const AlertsView: React.FC = () => {
         settingsError={settingsError}
       />
       <AlertsOverview data={data} loading={loading} error={error} />
+      <AlertHistoryPanel
+        entries={historyEntries}
+        loading={historyLoading}
+        error={historyError}
+        limit={historyLimit}
+        onLimitChange={setHistoryLimit}
+      />
     </div>
   );
 };
