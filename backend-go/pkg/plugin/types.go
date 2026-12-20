@@ -3,6 +3,7 @@ package plugin
 import (
 	"context"
 	"net"
+	"strings"
 )
 
 // Kind identifies the category of a plugin
@@ -105,6 +106,44 @@ type TaskSpec struct {
 	Name          string            `json:"name"`
 	Steps         []TaskStep        `json:"steps"`
 	SecretsMasked map[string]string `json:"secretsMasked,omitempty"`
+}
+
+// PackageNames returns the package list carried by a task request: the "names"
+// list when present, otherwise the single "name" value. Entries are trimmed,
+// blanks dropped and duplicates collapsed in first-seen order. Package plugins
+// use it so one declarative step can install or upgrade exactly the requested
+// set instead of only the first name.
+func PackageNames(opts map[string]any) []string {
+	var raw []string
+	switch v := opts["names"].(type) {
+	case []string:
+		raw = v
+	case []any:
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				raw = append(raw, s)
+			}
+		}
+	case string:
+		raw = []string{v}
+	}
+	if len(raw) == 0 {
+		if name, ok := opts["name"].(string); ok {
+			raw = []string{name}
+		}
+	}
+
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, name := range raw {
+		name = strings.TrimSpace(name)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out
 }
 
 // Runner provides command execution and network dial capabilities to probes and readers

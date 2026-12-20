@@ -419,6 +419,17 @@ func (a *API) HandleCreate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// A node needs an identity. An empty body is not a node: reject it instead
+	// of persisting a placeholder full of invented hardware facts.
+	name, _ := body.GetString("name")
+	if strings.TrimSpace(name) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"success": false,
+			"error":   "name is required",
+		})
+		return
+	}
+
 	newNode := NewObject()
 
 	// 1. id
@@ -429,32 +440,24 @@ func (a *API) HandleCreate(w http.ResponseWriter, r *http.Request) {
 	newNode.SetString("id", id)
 
 	// 2. name
-	name := "New Node"
-	if s, ok := body.GetString("name"); ok && s != "" {
-		name = s
-	}
 	newNode.SetString("name", name)
 
 	// 3. shortName — Express: (req.body.name || 'node').split(' ')[0]
-	nameForShort := "node"
-	if s, ok := body.GetString("name"); ok && s != "" {
-		nameForShort = s
-	}
-	shortName := strings.Split(nameForShort, " ")[0]
+	shortName := strings.Split(name, " ")[0]
 	if s, ok := body.GetString("shortName"); ok && s != "" {
 		shortName = s
 	}
 	newNode.SetString("shortName", shortName)
 
 	// 4. group
-	group := "tag:host"
+	group := ""
 	if s, ok := body.GetString("group"); ok && s != "" {
 		group = s
 	}
 	newNode.SetString("group", group)
 
 	// 5. datacenter
-	datacenter := "leo-banjo.ts.net"
+	datacenter := ""
 	if s, ok := body.GetString("datacenter"); ok && s != "" {
 		datacenter = s
 	}
@@ -468,21 +471,21 @@ func (a *API) HandleCreate(w http.ResponseWriter, r *http.Request) {
 	newNode.SetString("nodeType", nodeType)
 
 	// 7. badge
-	badge := "SSH"
+	badge := ""
 	if s, ok := body.GetString("badge"); ok && s != "" {
 		badge = s
 	}
 	newNode.SetString("badge", badge)
 
 	// 8. badgeColor
-	badgeColor := "text-[#8cd6cb]"
+	badgeColor := ""
 	if s, ok := body.GetString("badgeColor"); ok && s != "" {
 		badgeColor = s
 	}
 	newNode.SetString("badgeColor", badgeColor)
 
 	// 9. ip
-	ip := "192.168.8.200"
+	ip := ""
 	if s, ok := body.GetString("ip"); ok && s != "" {
 		ip = s
 	}
@@ -498,14 +501,14 @@ func (a *API) HandleCreate(w http.ResponseWriter, r *http.Request) {
 	newNode.SetJSON("port", port)
 
 	// 11. sshUser
-	sshUser := "core"
+	sshUser := ""
 	if s, ok := body.GetString("sshUser"); ok && s != "" {
 		sshUser = s
 	}
 	newNode.SetString("sshUser", sshUser)
 
 	// 12. authMethod
-	authMethod := "ssh-ed25519 (ssh-agent)"
+	authMethod := ""
 	if s, ok := body.GetString("authMethod"); ok && s != "" {
 		authMethod = s
 	}
@@ -520,11 +523,11 @@ func (a *API) HandleCreate(w http.ResponseWriter, r *http.Request) {
 		newNode.SetJSON("tags", []string{})
 	}
 
-	// 14. sshConnected
-	newNode.SetJSON("sshConnected", true)
+	// 14. sshConnected — nothing has connected yet at creation time.
+	newNode.SetJSON("sshConnected", false)
 
 	// 15. rttMs
-	newNode.SetString("rttMs", "2.0ms")
+	newNode.SetString("rttMs", "")
 
 	// 16. tailscaleIp — only a real CGNAT address counts as a tailnet address.
 	tailscaleIp := ""
@@ -543,21 +546,21 @@ func (a *API) HandleCreate(w http.ResponseWriter, r *http.Request) {
 	newNode.SetString("tailscaleHost", tailscaleHost)
 
 	// 18. osDescription
-	osDescription := "AlmaLinux 10.2 / Linux"
+	osDescription := ""
 	if s, ok := body.GetString("osDescription"); ok && s != "" {
 		osDescription = s
 	}
 	newNode.SetString("osDescription", osDescription)
 
-	// 19. status
-	status := "online"
+	// 19. status — a node that has never been contacted is unmonitored, not online.
+	status := "unmonitored"
 	if s, ok := body.GetString("status"); ok && s != "" {
 		status = s
 	}
 	newNode.SetString("status", status)
 
 	// 20. uptime
-	uptime := "1m"
+	uptime := ""
 	if s, ok := body.GetString("uptime"); ok && s != "" {
 		uptime = s
 	}
@@ -568,49 +571,53 @@ func (a *API) HandleCreate(w http.ResponseWriter, r *http.Request) {
 		if raw, ok := body.Get(flag); ok && string(raw) != "null" {
 			newNode.Set(flag, raw)
 		} else {
-			newNode.SetJSON(flag, true)
+			newNode.SetJSON(flag, false)
 		}
 	}
 
-	// 25. specs
+	// 25. specs — only what the caller really supplied. A probe fills the
+	// rest; nothing is invented here (zero-mock policy).
 	if rawSpecs, ok := body.Get("specs"); ok && string(rawSpecs) != "null" {
 		newNode.Set("specs", rawSpecs)
 	} else {
 		specsObj := NewObject()
-		cpu := "Multi-core x86_64"
+		cpu := ""
 		if s, ok := body.GetString("cpu"); ok && s != "" {
 			cpu = s
 		}
 		specsObj.SetString("cpu", cpu)
 
-		vcpus := 8
+		vcpus := 0
 		if raw, ok := body.Get("vcpus"); ok {
-			if n := parsePositiveInt(raw); n > 0 {
-				vcpus = n
-			}
+			vcpus = parsePositiveInt(raw)
 		}
 		specsObj.SetJSON("vcpus", vcpus)
 
-		ramGiB := 16
+		ramGiB := 0
 		if raw, ok := body.Get("ramGiB"); ok {
-			if n := parsePositiveInt(raw); n > 0 {
-				ramGiB = n
-			}
+			ramGiB = parsePositiveInt(raw)
 		}
 		specsObj.SetJSON("ramGiB", ramGiB)
 
-		specsObj.SetString("motherboard", "Standard Server Platform")
-		specsObj.SetString("bios", "UEFI 2.8")
-
-		ipmi := "DHCP"
-		if s, ok := body.GetString("ipmi"); ok && s != "" {
-			ipmi = s
+		motherboard := ""
+		if s, ok := body.GetString("motherboard"); ok && s != "" {
+			motherboard = s
 		}
-		specsObj.SetString("ipmi", ipmi)
+		specsObj.SetString("motherboard", motherboard)
 
-		specsObj.SetString("ecc", "Active")
-		specsObj.SetString("secureBoot", "Enabled")
-		specsObj.SetString("iommu", "Enabled")
+		bios := ""
+		if s, ok := body.GetString("bios"); ok && s != "" {
+			bios = s
+		}
+		specsObj.SetString("bios", bios)
+
+		for _, field := range []string{"ipmi", "ecc", "secureBoot", "iommu"} {
+			value := ""
+			if s, ok := body.GetString(field); ok && s != "" {
+				value = s
+			}
+			specsObj.SetString(field, value)
+		}
 
 		specsBytes, _ := specsObj.MarshalJSON()
 		newNode.Set("specs", specsBytes)

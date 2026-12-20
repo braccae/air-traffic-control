@@ -140,3 +140,31 @@ func TestNilInvalidatorIsSafe(t *testing.T) {
 		t.Fatalf("NoopInvalidator returned an error: %v", err)
 	}
 }
+
+// TestCacheInvalidatorPackageSections: a package mutation stales the package
+// check payload as well as the system facts it can change.
+func TestCacheInvalidatorPackageSections(t *testing.T) {
+	cache, err := hostcache.Open(filepath.Join(t.TempDir(), "cache.sqlite"))
+	if err != nil {
+		t.Fatalf("hostcache.Open: %v", err)
+	}
+	defer cache.Close()
+
+	for _, section := range []string{"packages", "system", "systemd", "disks"} {
+		if err := cache.UpsertHostSection("node-pkg", section, json.RawMessage(`{"ok":true}`)); err != nil {
+			t.Fatalf("seed %s: %v", section, err)
+		}
+	}
+
+	if err := NewCacheInvalidator(cache).InvalidateForTask(Task{TargetNodeID: "node-pkg", Category: "package"}); err != nil {
+		t.Fatalf("InvalidateForTask: %v", err)
+	}
+	for _, gone := range []string{"packages", "system", "systemd"} {
+		if _, ok, _ := cache.GetHostSection("node-pkg", gone); ok {
+			t.Errorf("section %q survived a package mutation", gone)
+		}
+	}
+	if _, ok, _ := cache.GetHostSection("node-pkg", "disks"); !ok {
+		t.Error("disks section must be untouched by a package mutation")
+	}
+}

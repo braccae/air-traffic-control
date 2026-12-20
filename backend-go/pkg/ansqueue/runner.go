@@ -339,7 +339,7 @@ func ExecuteTaskOneByOne(ctx context.Context, task Task, opts Options) (Executio
 
 	jsonOutput, parseErr := ParseAnsibleJSONStdout(res.Stdout)
 	if parseErr != nil {
-		msg := strings.TrimSpace(res.Stderr)
+		msg := cleanAnsibleError(res.Stderr)
 		if msg == "" {
 			msg = parseErr.Error()
 		}
@@ -529,7 +529,7 @@ func deriveOutcome(jsonOutput any, exitCode int, stderr string) (changed, failed
 	if exitCode != 0 {
 		failed = true
 		if errText == "" {
-			errText = strings.TrimSpace(stderr)
+			errText = cleanAnsibleError(stderr)
 			if errText == "" {
 				errText = formatExitError(exitCode)
 			}
@@ -537,6 +537,50 @@ func deriveOutcome(jsonOutput any, exitCode int, stderr string) (changed, failed
 	}
 
 	return changed, failed, strings.TrimSpace(errText)
+}
+
+// pythonWarningLine matches a Python warning header such as
+// "/path/_ssh_agent.py:17: CryptographyDeprecationWarning: DSA is deprecated".
+// Ansible's dependencies emit these on stderr before any real error.
+var pythonWarningLine = regexp.MustCompile(`^\s*\S+\.py:\d+:\s+[A-Za-z_]*Warning:`)
+
+// cleanAnsibleError reduces raw stderr to the message an operator needs: it
+// drops Python warning blocks (header plus the indented source echo) and, when
+// Ansible reported a hard [ERROR], the [WARNING] noise that preceded it.
+func cleanAnsibleError(stderr string) string {
+	if strings.TrimSpace(stderr) == "" {
+		return ""
+	}
+
+	lines := strings.Split(stderr, "\n")
+	kept := make([]string, 0, len(lines))
+	skipping := false
+	for _, line := range lines {
+		if pythonWarningLine.MatchString(line) {
+			skipping = true
+			continue
+		}
+		if skipping {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			// The warning's echoed source line is indented; anything else
+			// ends the warning block.
+			if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
+				continue
+			}
+			skipping = false
+		}
+		kept = append(kept, line)
+	}
+
+	for i, line := range kept {
+		if strings.HasPrefix(strings.TrimSpace(line), "[ERROR]") {
+			kept = kept[i:]
+			break
+		}
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
 }
 
 func numericField(m map[string]any, key string) float64 {
@@ -738,6 +782,7 @@ func (s *Store) ExecuteNextTask(ctx context.Context, opts Options) (Outcome, err
 					Changed: false,
 					Failed:  true,
 					Error:   msg,
+					Status:  StatusFailed,
 				}
 				s.finishRun(task.ID, StatusFailed, &msg)
 				bgTask.Progress = 100
@@ -767,6 +812,7 @@ func (s *Store) ExecuteNextTask(ctx context.Context, opts Options) (Outcome, err
 		}
 
 		if result.Success && !result.Failed {
+			result.Status = StatusCompleted
 			s.finishRun(task.ID, StatusCompleted, nil)
 			if opts.Invalidator != nil {
 				// Invalidation is a cache hint: a failure there must never fail the
@@ -805,6 +851,7 @@ func (s *Store) ExecuteNextTask(ctx context.Context, opts Options) (Outcome, err
 			msg = "Ansible task execution failed"
 		}
 		result.Error = msg
+		result.Status = StatusFailed
 		s.finishRun(task.ID, StatusFailed, &msg)
 		bgTask.Progress = 100
 		bgTask.Status = "FAILED"

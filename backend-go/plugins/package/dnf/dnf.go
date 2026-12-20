@@ -420,7 +420,8 @@ func (p *Plugin) CompileTask(ctx context.Context, h plugin.HostFacts, req newapi
 
 // Compile compiles a DNF action into declarative TaskSpec.
 func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any) (plugin.TaskSpec, error) {
-	name, _ := opts["name"].(string)
+	names := plugin.PackageNames(opts)
+	name := strings.Join(names, ", ")
 	if name == "" {
 		if action == "update" {
 			name = "*"
@@ -441,11 +442,17 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 		return plugin.TaskSpec{}, fmt.Errorf("unsupported package action: %s", action)
 	}
 
+	var nameParam any = name
+	if len(names) > 1 {
+		// One DNF transaction for the whole requested set.
+		nameParam = names
+	}
+
 	step := plugin.TaskStep{
 		Name:   fmt.Sprintf("DNF %s: %s", action, name),
 		Module: "ansible.builtin.dnf",
 		Params: map[string]any{
-			"name":  name,
+			"name":  nameParam,
 			"state": state,
 		},
 	}

@@ -481,8 +481,7 @@ func (p *Plugin) ValidateAction(h plugin.HostFacts, action string, opts map[stri
 
 // Compile compiles an rpm-ostree action into declarative TaskSpec.
 func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any) (plugin.TaskSpec, error) {
-	name, _ := opts["name"].(string)
-	name = strings.TrimSpace(name)
+	name := strings.Join(plugin.PackageNames(opts), " ")
 
 	var cmd string
 	switch action {

@@ -426,7 +426,8 @@ func (p *Plugin) CompileTask(ctx context.Context, h plugin.HostFacts, req newapi
 
 // Compile compiles an APK action into declarative TaskSpec.
 func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any) (plugin.TaskSpec, error) {
-	name, _ := opts["name"].(string)
+	names := plugin.PackageNames(opts)
+	name := strings.Join(names, ", ")
 	if name == "" {
 		if action == "update" {
 			name = "*"
@@ -453,6 +454,9 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 	if name == "*" {
 		params["update_cache"] = true
 		params["upgrade"] = true
+	} else if len(names) > 1 {
+		// One APK transaction for the whole requested set.
+		params["name"] = names
 	} else {
 		params["name"] = name
 	}
