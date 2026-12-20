@@ -2,6 +2,7 @@ package alertsapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"path/filepath"
@@ -71,6 +72,30 @@ func TestSnapshotUsesStoredThresholds(t *testing.T) {
 	}
 }
 
+// TestSnapshotUsesStoredCPUThresholds pins the notifier path to the persisted
+// CPU set too: a 65°C reading is quiet under the 85/95 defaults but a warning
+// under stored 60/70, and the message names the stored threshold.
+func TestSnapshotUsesStoredCPUThresholds(t *testing.T) {
+	api, store := newSnapshotAPI(t, &fakeSettings{values: map[string]any{"cpu_warn": 60.0, "cpu_crit": 70.0}})
+	seedHost(t, store, `{"id":"node-a","name":"alpha"}`)
+	seedTelemetry(t, store, "node-a", json.RawMessage(`{"cpuTempC": 65}`), 0)
+
+	result, err := api.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if len(result.Alerts) != 1 {
+		t.Fatalf("alerts = %+v, want exactly one", result.Alerts)
+	}
+	alert := result.Alerts[0]
+	if alert.Kind != KindCPUTemperature || alert.Severity != SeverityWarning {
+		t.Fatalf("alert = %+v, want a warning cpu_temperature", alert)
+	}
+	if !strings.Contains(alert.Message, "warning threshold (60°C)") {
+		t.Fatalf("message = %q, want it to name the stored 60°C warning threshold", alert.Message)
+	}
+}
+
 // TestSnapshotStoredThresholdsFallBackToDefaults covers the tolerant load: a
 // stored set that cannot be used never errors the notifier and evaluates with
 // the built-in defaults. The mount is 92G of 100G, a warning under 90/95.
@@ -83,6 +108,8 @@ func TestSnapshotStoredThresholdsFallBackToDefaults(t *testing.T) {
 		{"negative number", map[string]any{"disk_warn": -5.0, "disk_crit": 60.0}},
 		{"warning at critical", map[string]any{"disk_warn": 96.0, "disk_crit": 95.0}},
 		{"array instead of number", map[string]any{"disk_warn": []any{1.0}}},
+		{"cpu warning at critical", map[string]any{"cpu_warn": 96.0, "cpu_crit": 95.0}},
+		{"cpu out of range", map[string]any{"cpu_warn": 0.0}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

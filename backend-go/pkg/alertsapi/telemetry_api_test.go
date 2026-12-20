@@ -3,6 +3,10 @@ package alertsapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -57,6 +61,44 @@ func TestSnapshotCPUTemperatureFromFreshTelemetry(t *testing.T) {
 	}
 	if result.Totals != (Totals{Critical: 1, Warning: 0, Hosts: 1}) {
 		t.Fatalf("totals = %+v", result.Totals)
+	}
+}
+
+// TestAlertsCPUThresholdQueryOverrides pins the CPU temperature query
+// parameters through the HTTP handler: one fresh reading is judged by the
+// request's thresholds, and the same request returns the same alert list.
+func TestAlertsCPUThresholdQueryOverrides(t *testing.T) {
+	cases := []struct {
+		name  string
+		temp  int
+		query string
+		want  []string
+	}{
+		{name: "59 is below the override", temp: 59, query: "cpu_warn=60&cpu_crit=70"},
+		{name: "65 is a warning under the override", temp: 65, query: "cpu_warn=60&cpu_crit=70", want: []string{"warning/cpu_temperature/cpu"}},
+		{name: "71 is critical under the override", temp: 71, query: "cpu_warn=60&cpu_crit=70", want: []string{"critical/cpu_temperature/cpu"}},
+		{name: "65 is quiet under the defaults", temp: 65},
+		{name: "86 is a warning under the defaults", temp: 86, want: []string{"warning/cpu_temperature/cpu"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			api, store := newTestAPI(t)
+			seedHost(t, store, `{"id":"node-a","name":"alpha"}`)
+			seedTelemetry(t, store, "node-a", json.RawMessage(fmt.Sprintf(`{"cpuTempC": %d}`, tc.temp)), 0)
+
+			rec, body := getAlertsQuery(t, api, tc.query)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /api/alerts?%s = %d: %s", tc.query, rec.Code, rec.Body.String())
+			}
+			if got := strings.Join(alertKeys(body.Alerts), " "); got != strings.Join(tc.want, " ") {
+				t.Fatalf("GET /api/alerts?%s alerts = %q, want %q", tc.query, got, strings.Join(tc.want, " "))
+			}
+
+			_, again := getAlertsQuery(t, api, tc.query)
+			if !reflect.DeepEqual(body.Alerts, again.Alerts) {
+				t.Fatalf("alerts differ between identical requests: %+v vs %+v", body.Alerts, again.Alerts)
+			}
+		})
 	}
 }
 

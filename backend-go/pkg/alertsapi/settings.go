@@ -35,6 +35,8 @@ type alertSettingsUpdate struct {
 	DiskCrit *float64 `json:"disk_crit"`
 	PoolWarn *float64 `json:"pool_warn"`
 	PoolCrit *float64 `json:"pool_crit"`
+	CPUWarn  *float64 `json:"cpu_warn"`
+	CPUCrit  *float64 `json:"cpu_crit"`
 }
 
 // apply overlays the fields present in the body onto thresholds.
@@ -44,6 +46,8 @@ func (u alertSettingsUpdate) apply(thresholds *Thresholds) {
 		"disk_crit": u.DiskCrit,
 		"pool_warn": u.PoolWarn,
 		"pool_crit": u.PoolCrit,
+		"cpu_warn":  u.CPUWarn,
+		"cpu_crit":  u.CPUCrit,
 	}
 	for _, override := range thresholdParams {
 		if value := values[override.param]; value != nil {
@@ -52,8 +56,8 @@ func (u alertSettingsUpdate) apply(thresholds *Thresholds) {
 	}
 }
 
-// thresholdsMap renders thresholds as the stored and wire map, all four fields
-// in the fixed query-parameter order.
+// thresholdsMap renders thresholds as the stored and wire map, every field in
+// the fixed query-parameter order.
 func thresholdsMap(thresholds Thresholds) map[string]any {
 	out := make(map[string]any, len(thresholdParams))
 	for _, override := range thresholdParams {
@@ -191,7 +195,7 @@ func writeAlertSettings(w http.ResponseWriter, status int, thresholds Thresholds
 
 // handleAlertSettings serves the persisted threshold overrides: GET returns
 // them merged over the defaults, PUT merges a partial body, validates the
-// result and persists all four values.
+// result and persists the complete set.
 func (a *API) handleAlertSettings(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
