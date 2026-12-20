@@ -333,6 +333,64 @@ func TestSSHConflictAcrossFiles(t *testing.T) {
 	}
 }
 
+func TestSSHRepeatablePort(t *testing.T) {
+	state := readState(t, map[string]fakeResult{
+		wantSSH: {out: sshConfig(sshFile("/etc/ssh/sshd_config",
+			sshLine(1, "Port 22"),
+			sshLine(2, "Port 2222"),
+		))},
+	})
+	if len(state.SSH) != 2 {
+		t.Fatalf("rows = %+v, want both port occurrences kept", state.SSH)
+	}
+	for _, row := range state.SSH {
+		if row.Note != "" {
+			t.Errorf("row %+v must not carry a conflict note", row)
+		}
+	}
+	if findingWithTitle(state.Findings, "ambiguous") != nil {
+		t.Errorf("findings = %+v, a repeatable port must not be ambiguous", state.Findings)
+	}
+	if len(state.Findings) != 1 {
+		t.Fatalf("findings = %+v, want exactly one non-default port info", state.Findings)
+	}
+	finding := state.Findings[0]
+	if finding.Severity != severityInfo || finding.Title != "ssh: non-default port 2222" {
+		t.Errorf("finding = %+v, want the info finding for port 2222", finding)
+	}
+}
+
+func TestSSHPermitRootLoginAliases(t *testing.T) {
+	state := readState(t, map[string]fakeResult{
+		wantSSH: {out: sshConfig(sshFile("/etc/ssh/sshd_config",
+			sshLine(1, "PermitRootLogin prohibit-password"),
+			sshLine(2, "PermitRootLogin without-password"),
+		))},
+	})
+	if len(state.SSH) != 2 {
+		t.Fatalf("rows = %+v, want both occurrences kept", state.SSH)
+	}
+	if state.SSH[0].Value != "prohibit-password" || state.SSH[1].Value != "without-password" {
+		t.Errorf("rows = %+v, want the verbatim values", state.SSH)
+	}
+	for _, row := range state.SSH {
+		if row.Note != "" {
+			t.Errorf("row %+v must not carry a conflict note", row)
+		}
+	}
+	if findingWithTitle(state.Findings, "ambiguous") != nil {
+		t.Errorf("findings = %+v, aliases are the same setting", state.Findings)
+	}
+	if len(state.Findings) != 2 {
+		t.Fatalf("findings = %+v, want one info per row", state.Findings)
+	}
+	for _, finding := range state.Findings {
+		if finding.Severity != severityInfo || finding.Title != "ssh: root login restricted to key authentication" {
+			t.Errorf("finding = %+v, want the key-authentication info", finding)
+		}
+	}
+}
+
 func TestSSHMatchBlock(t *testing.T) {
 	state := readState(t, map[string]fakeResult{
 		wantSSH: {out: sshConfig(sshFile("/etc/ssh/sshd_config",
@@ -705,6 +763,8 @@ func TestFileAssessment(t *testing.T) {
 	}{
 		{name: "shadow expected", line: "640 root:shadow /etc/shadow", wantAssessment: assessmentOK},
 		{name: "shadow world readable", line: "644 root:root /etc/shadow", wantAssessment: severityCritical, wantSeverity: severityCritical, wantTitle: "world-readable"},
+		{name: "shadow world writable", line: "642 root:shadow /etc/shadow", wantAssessment: severityCritical, wantSeverity: severityCritical, wantTitle: "world-writable"},
+		{name: "shadow group and world writable", line: "662 root:shadow /etc/shadow", wantAssessment: severityCritical, wantSeverity: severityCritical, wantTitle: "world-writable"},
 		{name: "shadow not root", line: "600 user:user /etc/shadow", wantAssessment: severityCritical, wantSeverity: severityCritical, wantTitle: "not owned by root"},
 		{name: "shadow group writable", line: "660 root:shadow /etc/shadow", wantAssessment: severityWarning, wantSeverity: severityWarning, wantTitle: "group-writable"},
 		{name: "ed25519 expected", line: "600 root:root /etc/ssh/ssh_host_ed25519_key", wantAssessment: assessmentOK},
