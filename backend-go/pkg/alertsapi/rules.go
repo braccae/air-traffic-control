@@ -27,6 +27,7 @@ const (
 	KindUPSLowBattery  = "ups_low_battery"
 	KindUPSOverloaded  = "ups_overloaded"
 	KindCPUTemperature = "cpu_temperature"
+	KindSMARTHealth    = "smart_health"
 )
 
 // Default usage thresholds shared by the disk and pool rules: a resource at or
@@ -121,6 +122,7 @@ func (t Thresholds) Validate() error {
 const (
 	sectionStorage = "storage"
 	sectionUPS     = "ups"
+	sectionDisks   = "disks"
 )
 
 // sectionTelemetry is a pseudo-section key, not a host_section_cache row: the
@@ -194,6 +196,11 @@ func EvaluateWithThresholds(host hostcache.NodeRecord, sections map[string]json.
 	}
 	if raw, ok := sections[sectionUPS]; ok {
 		a, w := evaluateUPS(meta, raw)
+		alerts = append(alerts, a...)
+		warnings = append(warnings, w...)
+	}
+	if raw, ok := sections[sectionDisks]; ok {
+		a, w := evaluateDisks(meta, raw)
 		alerts = append(alerts, a...)
 		warnings = append(warnings, w...)
 	}
@@ -802,6 +809,146 @@ func decodeStatusWords(raw json.RawMessage) ([]string, string) {
 		}), ""
 	}
 	return nil, "status is not a string or a list of strings"
+}
+
+// ---------------------------------------------------------------------------
+// disks section
+// ---------------------------------------------------------------------------
+
+// diskEntry is the subset of one cached disk the SMART rule needs.
+type diskEntry struct {
+	name        string
+	deviceType  string
+	smartStatus string
+}
+
+// evaluateDisks judges the per-disk SMART verdicts in a cached disks section.
+// One critical alert is emitted per FAILED disk, and at most one aggregated
+// warning per host for disks whose health is unknown, so a host without
+// smartctl cannot storm the notifier. The smartHealth summary is deliberately
+// ignored: the per-disk statuses are the ground truth and trusting both would
+// double count.
+func evaluateDisks(meta hostMeta, raw json.RawMessage) ([]Alert, []string) {
+	entries, warnings := decodeDiskEntries(raw)
+
+	alerts := []Alert{}
+	unknown := 0
+	for i, entryRaw := range entries {
+		entry, warning := decodeDiskEntry(i, entryRaw)
+		if warning != "" {
+			warnings = append(warnings, warning)
+			continue
+		}
+		if entry.deviceType != "disk" {
+			// Partitions, rom and loop devices carry no drive health.
+			continue
+		}
+		name := strings.TrimSpace(entry.name)
+		source := name
+		if source == "" {
+			source = fmt.Sprintf("disk[%d]", i)
+		}
+		status := strings.ToUpper(strings.TrimSpace(entry.smartStatus))
+		switch {
+		case strings.HasPrefix(status, "PASSED"), status == "KERNEL SYSFS: LIVE":
+			// Healthy, including the legacy "PASSED (0 Errors)" text and the
+			// kernel-sysfs marker used when smartctl is absent.
+		case strings.HasPrefix(status, "FAILED"):
+			alerts = append(alerts, meta.alert(SeverityCritical, KindSMARTHealth, source,
+				fmt.Sprintf("SMART health FAILED on disk %s", source)))
+		default:
+			// UNKNOWN, any other non-empty value, an empty value or a missing
+			// smartStatus all mean no trustworthy verdict.
+			unknown++
+		}
+	}
+	if unknown > 0 {
+		noun := "disks"
+		if unknown == 1 {
+			noun = "disk"
+		}
+		alerts = append(alerts, meta.alert(SeverityWarning, KindSMARTHealth, "smart",
+			fmt.Sprintf("SMART health unknown for %d %s", unknown, noun)))
+	}
+	return alerts, warnings
+}
+
+// decodeDiskEntries tolerantly extracts the disk list from a cached disks
+// section. Accepted shapes, matching the disk/smart plugin and the legacy
+// read-only handler:
+//   - the payload {"disks":[...],"smartAvailable":true,"smartHealth":{...}}
+//   - an envelope {"data":{"disks":[...]}}
+//   - a bare array of disks
+//
+// Unknown fields are ignored. A malformed section is a warning, never an error.
+func decodeDiskEntries(raw json.RawMessage) ([]json.RawMessage, []string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, []string{"disks section is empty"}
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+
+	var entries []json.RawMessage
+	switch trimmed[0] {
+	case '[':
+		if err := json.Unmarshal(trimmed, &entries); err != nil {
+			return nil, []string{fmt.Sprintf("disks section: %v", err)}
+		}
+	case '{':
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &obj); err != nil {
+			return nil, []string{fmt.Sprintf("disks section: %v", err)}
+		}
+		// Unwrap a {"data":{...}} envelope one level only.
+		if inner, ok := obj["data"]; ok {
+			inner = bytes.TrimSpace(inner)
+			if len(inner) > 0 && inner[0] == '{' {
+				var innerObj map[string]json.RawMessage
+				if err := json.Unmarshal(inner, &innerObj); err == nil {
+					obj = innerObj
+				}
+			}
+		}
+		disksRaw, ok := obj["disks"]
+		if !ok {
+			return nil, []string{"disks section has no disks list"}
+		}
+		if err := json.Unmarshal(disksRaw, &entries); err != nil {
+			return nil, []string{"disks list is not a list"}
+		}
+	default:
+		return nil, []string{"disks section is not a JSON object or disk list"}
+	}
+	return entries, nil
+}
+
+// decodeDiskEntry reads one entry field by field. A non-object entry or a
+// wrong-typed field skips only that entry with a deterministic warning.
+func decodeDiskEntry(index int, raw json.RawMessage) (diskEntry, string) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return diskEntry{}, fmt.Sprintf("disks entry %d: %v", index, err)
+	}
+	entry := diskEntry{}
+	for _, field := range []struct {
+		key string
+		dst *string
+	}{
+		{"name", &entry.name},
+		{"type", &entry.deviceType},
+		{"smartStatus", &entry.smartStatus},
+	} {
+		value, ok := fields[field.key]
+		if !ok {
+			continue
+		}
+		if err := json.Unmarshal(value, field.dst); err != nil {
+			return diskEntry{}, fmt.Sprintf("disks entry %d: %s is not a string", index, field.key)
+		}
+	}
+	return entry, ""
 }
 
 // ---------------------------------------------------------------------------

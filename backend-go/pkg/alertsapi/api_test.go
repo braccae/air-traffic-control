@@ -173,6 +173,33 @@ func TestAlertsHostWithoutSectionIsSkipped(t *testing.T) {
 	}
 }
 
+func TestAlertsReachCachedDisksSection(t *testing.T) {
+	api, store := newTestAPI(t)
+
+	seedHost(t, store, `{"id":"node-a","name":"alpha","datacenter":"dc-1"}`)
+	seedSection(t, store, "node-a", sectionDisks, disksJSON(t,
+		map[string]int{"passed": 0, "failed": 1, "unknown": 0},
+		smartDisk("sda", "FAILED")))
+
+	rec, body := getAlerts(t, api)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/alerts = %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(body.Warnings) != 0 {
+		t.Fatalf("warnings = %v, want none", body.Warnings)
+	}
+	if len(body.Alerts) != 1 {
+		t.Fatalf("alerts = %+v, want one SMART alert", body.Alerts)
+	}
+	alert := body.Alerts[0]
+	if alert.Kind != KindSMARTHealth || alert.Severity != SeverityCritical || alert.Source != "sda" || alert.Hostname != "alpha" {
+		t.Fatalf("alert = %+v, want a critical smart_health alert for sda on alpha", alert)
+	}
+	if body.Totals != (Totals{Critical: 1, Warning: 0, Hosts: 1}) {
+		t.Fatalf("totals = %+v", body.Totals)
+	}
+}
+
 func TestAlertsMalformedSectionIsPerHostWarning(t *testing.T) {
 	api, store := newTestAPI(t)
 

@@ -31,7 +31,7 @@ import (
 const requestTimeout = 5 * time.Second
 
 // evaluatedSections are the cached sections read for every host, in order.
-var evaluatedSections = []string{sectionStorage, sectionUPS}
+var evaluatedSections = []string{sectionStorage, sectionUPS, sectionDisks}
 
 // Totals aggregates one snapshot. Critical and Warning count alerts; Hosts
 // counts the distinct hosts with at least one alert.
