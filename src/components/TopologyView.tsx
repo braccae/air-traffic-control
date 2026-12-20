@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { safeFetchJson } from '../utils/apiDefensive.ts';
 
 /**
@@ -798,9 +798,53 @@ export const TopologyCanvas: React.FC<{ layout: TopologyLayout }> = ({ layout })
 };
 
 /**
+ * How often the topology page re-fetches while it is visible. The endpoint is
+ * cache-only on the daemon, so a short cadence costs one cheap HTTP request.
+ */
+export const TOPOLOGY_REFRESH_INTERVAL_MS = 30_000;
+
+/**
+ * Whether the topology page should fetch again.
+ *
+ * Pure on purpose (no `Date.now()` inside): the caller passes the clock and
+ * the timestamp of the last successful load. A hidden tab never polls, the
+ * first load always runs, and a clock that jumps backwards never triggers a
+ * refresh burst.
+ */
+export function shouldRefreshTopology(input: {
+  hidden: boolean;
+  lastLoadedAt: number | null;
+  now: number;
+  intervalMs?: number;
+}): boolean {
+  const { hidden, lastLoadedAt, now, intervalMs = TOPOLOGY_REFRESH_INTERVAL_MS } = input;
+  if (hidden) return false;
+  if (lastLoadedAt === null) return true;
+  if (now < lastLoadedAt) return false;
+  return now - lastLoadedAt >= intervalMs;
+}
+
+/**
+ * Short, locale-independent age of the last successful topology load. A
+ * negative age (clock skew) clamps to "just now".
+ */
+export function formatTopologyUpdatedAt(lastUpdatedAt: number | null, now: number): string {
+  if (lastUpdatedAt === null) return 'Not updated yet';
+  const ageMs = now - lastUpdatedAt;
+  if (!Number.isFinite(ageMs) || ageMs < 1000) return 'Updated just now';
+  const seconds = Math.floor(ageMs / 1000);
+  if (seconds < 60) return `Updated ${seconds}s ago`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `Updated ${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  return `Updated ${hours}h ago`;
+}
+
+/**
  * Presentational topology map. Takes already-parsed data plus the
  * loading/error flags so it renders (and is asserted) without a DOM, fetch or
- * effects.
+ * effects. The optional `lastUpdatedAt`/`now`/`onRefresh` trio adds the live
+ * refresh status line and button; without `onRefresh` neither is rendered.
  */
 export const TopologyMap: React.FC<{
   data: TopologyData;
@@ -810,7 +854,22 @@ export const TopologyMap: React.FC<{
   initialFilters?: TopologyFilters;
   /** Optional starting view; production opens on the map. */
   initialView?: 'map' | 'list';
-}> = ({ data, loading = false, error = '', initialFilters, initialView = 'map' }) => {
+  /** Epoch ms of the last successful load, or null before the first one. */
+  lastUpdatedAt?: number | null;
+  /** Clock used for the age label; the view updates it on every refresh tick. */
+  now?: number;
+  /** When passed, a refresh status line and button are rendered. */
+  onRefresh?: () => void;
+}> = ({
+  data,
+  loading = false,
+  error = '',
+  initialFilters,
+  initialView = 'map',
+  lastUpdatedAt = null,
+  now = 0,
+  onRefresh,
+}) => {
   const [query, setQuery] = useState(initialFilters?.query || '');
   const [datacenter, setDatacenter] = useState(initialFilters?.datacenter || 'all');
   const [kind, setKind] = useState(initialFilters?.kind || 'all');
@@ -854,6 +913,19 @@ export const TopologyMap: React.FC<{
   const containers = data.summary.nodesByKind.container || 0;
   const networkLinks = data.summary.edgesByKind['network-link'] || 0;
 
+  // Shared alert markup: replaces the map only when there is no graph yet,
+  // otherwise it sits above the last good graph so a failed refresh stays usable.
+  const errorNotice = error ? (
+    <div
+      data-testid="topology-error"
+      role="alert"
+      className="p-4 text-xs font-mono text-[#ffb4ab] bg-[#311c1c] rounded border border-[#ffb4ab]/30 flex items-center gap-2"
+    >
+      <span className="material-symbols-outlined text-[16px]">error</span>
+      <span>{error}</span>
+    </div>
+  ) : null;
+
   return (
     <div className="flex flex-col gap-4 w-full" data-testid="topology-view">
       {/* Aggregate stats */}
@@ -868,6 +940,20 @@ export const TopologyMap: React.FC<{
           </div>
 
           <div className="flex items-center gap-2">
+            {onRefresh && (
+              <div className="flex items-center gap-2 text-[10px] font-mono text-[#8d909b]">
+                <span data-testid="topology-refresh-status">{formatTopologyUpdatedAt(lastUpdatedAt, now)}</span>
+                <button
+                  type="button"
+                  onClick={onRefresh}
+                  data-testid="topology-refresh"
+                  className="px-2 py-1 rounded border border-[#26293c] bg-[#171a2d] text-[#8cd6cb] hover:border-[#8cd6cb]/40 flex items-center gap-1 uppercase tracking-wider font-bold"
+                >
+                  <span className="material-symbols-outlined text-[14px]">refresh</span>
+                  Refresh
+                </button>
+              </div>
+            )}
             <div className="px-3 py-1.5 rounded-md bg-[#171a2d] border border-[#26293c] flex items-center gap-2 text-xs font-mono">
               <span className="text-[#8d909b]">NODES:</span>
               <span className="font-bold text-[#8cd6cb]">{data.summary.nodes}</span>
@@ -978,6 +1064,8 @@ export const TopologyMap: React.FC<{
           </div>
         </div>
 
+        {!loading && error && data.nodes.length > 0 && errorNotice}
+
         {loading ? (
           <div
             data-testid="topology-loading"
@@ -985,15 +1073,8 @@ export const TopologyMap: React.FC<{
           >
             Reading the topology graph from the daemon…
           </div>
-        ) : error ? (
-          <div
-            data-testid="topology-error"
-            role="alert"
-            className="p-4 text-xs font-mono text-[#ffb4ab] bg-[#311c1c] rounded border border-[#ffb4ab]/30 flex items-center gap-2"
-          >
-            <span className="material-symbols-outlined text-[16px]">error</span>
-            <span>{error}</span>
-          </div>
+        ) : error && data.nodes.length === 0 ? (
+          errorNotice
         ) : data.nodes.length === 0 ? (
           <div
             data-testid="topology-empty"
@@ -1135,21 +1216,33 @@ export const TopologyMap: React.FC<{
 };
 
 /**
- * Datacenter-level topology page. Fetches once from the read-only daemon route
- * and renders {@link TopologyMap}; all DOM access stays inside the effect so
- * the view is SSR-safe.
+ * Datacenter-level topology page. Loads the read-only daemon route on mount,
+ * then refreshes it every {@link TOPOLOGY_REFRESH_INTERVAL_MS} while the page is
+ * visible and once more when it becomes visible again. A generation counter
+ * makes stale responses unable to overwrite a newer graph, and a failed
+ * refresh keeps the last good graph on screen. All DOM/timer access stays
+ * inside the effect so the view is SSR-safe.
  */
 export const TopologyView: React.FC = () => {
   const [data, setData] = useState<TopologyData>(EMPTY_TOPOLOGY_DATA);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(null);
+  const [now, setNow] = useState(0);
 
-  useEffect(() => {
-    let cancelled = false;
+  // Only the newest request may commit its result; bumped per load and on unmount.
+  const generation = useRef(0);
+  // Last successful load, readable from the interval without re-creating it.
+  const lastLoadedAt = useRef<number | null>(null);
 
+  const load = useCallback(() => {
+    const current = ++generation.current;
     safeFetchJson<unknown>('/api/topology', { timeoutMs: 15000 }).then(res => {
-      if (cancelled) return;
+      if (current !== generation.current) return;
+      const stamp = Date.now();
+      setNow(stamp);
       if (!res.success) {
+        // Keep the last good graph; only the error banner changes.
         setError(res.error || 'Failed to load the topology graph from the daemon');
         setLoading(false);
         return;
@@ -1157,14 +1250,70 @@ export const TopologyView: React.FC = () => {
       setData(parseTopologyResponse(res.data));
       setError('');
       setLoading(false);
+      lastLoadedAt.current = stamp;
+      setLastUpdatedAt(stamp);
     });
-
-    return () => {
-      cancelled = true;
-    };
   }, []);
 
-  return <TopologyMap data={data} loading={loading} error={error} />;
+  useEffect(() => {
+    let timer: ReturnType<typeof setInterval> | undefined;
+
+    const stopTimer = () => {
+      if (timer !== undefined) {
+        clearInterval(timer);
+        timer = undefined;
+      }
+    };
+
+    const tick = () => {
+      const current = Date.now();
+      setNow(current);
+      if (
+        !shouldRefreshTopology({
+          hidden: document.hidden,
+          lastLoadedAt: lastLoadedAt.current,
+          now: current,
+        })
+      ) {
+        return;
+      }
+      load();
+    };
+
+    const startTimer = () => {
+      if (timer === undefined) timer = setInterval(tick, TOPOLOGY_REFRESH_INTERVAL_MS);
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        stopTimer();
+        return;
+      }
+      startTimer();
+      tick();
+    };
+
+    load();
+    if (!document.hidden) startTimer();
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      stopTimer();
+      generation.current += 1; // ignore a response that lands after unmount
+    };
+  }, [load]);
+
+  return (
+    <TopologyMap
+      data={data}
+      loading={loading}
+      error={error}
+      lastUpdatedAt={lastUpdatedAt}
+      now={now}
+      onRefresh={load}
+    />
+  );
 };
 
 export default TopologyView;

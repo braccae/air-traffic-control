@@ -153,9 +153,42 @@ truncation notice appears only when the caps were hit. The search, datacenter
 and node-kind filters apply to both views; the **List** view is the original
 grouped host cards, unchanged. Zoom is not implemented.
 
+## Live refresh
+
+The topology page keeps itself current while it is open:
+
+- It re-fetches `GET /api/topology` every `TOPOLOGY_REFRESH_INTERVAL_MS`
+  (30 seconds).
+- Polling pauses while the tab is hidden (`document.hidden`); when the tab
+  becomes visible again the page refreshes immediately if the interval has
+  elapsed, and never after a backwards clock jump.
+- Only the newest request may commit its result (a generation counter), so a
+  slow earlier response can never overwrite a newer graph.
+- A failed refresh keeps the last good graph on screen, still filterable and
+  usable, and shows the error above it. Only the very first load shows the
+  loading card.
+- The header shows a short age (`Updated 42s ago`) and a **Refresh** button
+  that loads immediately.
+
+The decision logic is pure and exported from `src/components/TopologyView.tsx`,
+so it is tested without fake timers or a DOM:
+
+```ts
+TOPOLOGY_REFRESH_INTERVAL_MS; // 30_000
+shouldRefreshTopology(input: {
+  hidden: boolean; lastLoadedAt: number | null; now: number; intervalMs?: number;
+}): boolean;
+formatTopologyUpdatedAt(lastUpdatedAt: number | null, now: number): string;
+```
+
+`shouldRefreshTopology` returns false for a hidden tab, true before the first
+load, true once `now - lastLoadedAt >= intervalMs`, and false when the clock
+jumped backwards (`now < lastLoadedAt`). `formatTopologyUpdatedAt` prints
+`Not updated yet`, `Updated just now`, `Updated 42s ago`, `Updated 3m ago` or
+`Updated 2h ago`, clamping a negative age to `just now`.
+
 ## Out of scope (follow-ups)
 
-- Live refresh (the page fetches once when opened).
 - Mutation or link management of any kind.
 - Interface-level nodes: interfaces enrich their host address/MAC today; they
   do not become graph nodes.
