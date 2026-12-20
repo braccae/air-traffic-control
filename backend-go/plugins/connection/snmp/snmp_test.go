@@ -2,7 +2,9 @@ package snmp
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"testing"
 
@@ -181,5 +183,133 @@ func TestReadConfigError(t *testing.T) {
 	_, err := New().Read(context.Background(), nil, snmpFacts(PluginID, nil))
 	if err == nil || !strings.Contains(err.Error(), snmpclient.OverrideCommunityVaultVar) {
 		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestRequirements(t *testing.T) {
+	req := New().Requirements()
+	if req.HostPackages != nil || req.ControllerCollections != nil {
+		t.Errorf("requirements = %+v, want the zero value: all SNMP code runs in the daemon", req)
+	}
+}
+
+func TestNewOpenSessionValidatesConfig(t *testing.T) {
+	p := New()
+	_, err := p.openSession(context.Background(), snmpclient.Config{})
+	if err == nil || !strings.Contains(err.Error(), "SNMP host is required") {
+		t.Errorf("empty config error = %v", err)
+	}
+	_, err = p.openSession(context.Background(), snmpclient.Config{Host: "127.0.0.1", Version: snmpclient.Version2c})
+	if err == nil || !strings.Contains(err.Error(), "SNMP v2c community is empty") {
+		t.Errorf("missing community error = %v", err)
+	}
+}
+
+func TestDial(t *testing.T) {
+	p := New()
+	ctx := context.Background()
+	listener, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	defer listener.Close()
+
+	conn, err := p.Dial(ctx, "udp", listener.LocalAddr().String())
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	if conn == nil {
+		t.Fatal("Dial returned a nil conn")
+	}
+	conn.Close()
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := p.Dial(canceled, "udp", "127.0.0.1:161"); err == nil {
+		t.Fatal("expected a canceled-context dial error")
+	}
+}
+
+func TestProbeGetError(t *testing.T) {
+	client := &fakeClient{getFn: func([]string) ([]snmpclient.PDU, error) {
+		return nil, fmt.Errorf("request timeout")
+	}}
+	det, err := testPlugin(client, nil).Probe(context.Background(), nil, snmpFacts(PluginID, map[string]string{
+		snmpclient.OverrideCommunityVaultVar: "switch_community",
+	}))
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	if det.Detected || det.Status != "UNREACHABLE" {
+		t.Errorf("detection = %+v", det)
+	}
+	for _, want := range []string{"192.168.1.2:161", "request timeout"} {
+		if !strings.Contains(det.Error, want) {
+			t.Errorf("error %q does not mention %q", det.Error, want)
+		}
+	}
+	if !client.closed {
+		t.Error("probe must close the session")
+	}
+}
+
+func TestProbeEmptyPDU(t *testing.T) {
+	client := &fakeClient{getFn: func([]string) ([]snmpclient.PDU, error) { return nil, nil }}
+	det, err := testPlugin(client, nil).Probe(context.Background(), nil, snmpFacts(PluginID, map[string]string{
+		snmpclient.OverrideCommunityVaultVar: "switch_community",
+	}))
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	if !det.Detected || det.Status != "ONLINE" {
+		t.Errorf("detection = %+v", det)
+	}
+	if det.Details != "192.168.1.2:161 v2c" {
+		t.Errorf("details = %q, want %q with no trailing space", det.Details, "192.168.1.2:161 v2c")
+	}
+}
+
+func TestReadOpenError(t *testing.T) {
+	openErr := errors.New("dial udp 192.168.1.2:161: network unreachable")
+	payload, err := testPlugin(nil, openErr).Read(context.Background(), nil, snmpFacts(PluginID, map[string]string{
+		snmpclient.OverrideCommunityVaultVar: "switch_community",
+	}))
+	if !errors.Is(err, openErr) {
+		t.Fatalf("Read error = %v, want %v", err, openErr)
+	}
+	if payload != nil {
+		t.Errorf("payload = %#v, want nil", payload)
+	}
+}
+
+func TestReadGetError(t *testing.T) {
+	client := &fakeClient{getFn: func([]string) ([]snmpclient.PDU, error) {
+		return nil, fmt.Errorf("no response")
+	}}
+	_, err := testPlugin(client, nil).Read(context.Background(), nil, snmpFacts(PluginID, map[string]string{
+		snmpclient.OverrideCommunityVaultVar: "switch_community",
+	}))
+	if err == nil || !strings.Contains(err.Error(), "SNMP read from 192.168.1.2:161: no response") {
+		t.Fatalf("error = %v", err)
+	}
+	if !client.closed {
+		t.Error("read must close the session")
+	}
+}
+
+func TestRunnerNilReceiverNamesEmptyHost(t *testing.T) {
+	var r *Runner
+	out, err := r.RunCommand(context.Background(), "  x  ")
+	if err == nil {
+		t.Fatal("expected an error: SNMP devices have no shell")
+	}
+	if out != "" {
+		t.Errorf("output = %q, want empty", out)
+	}
+	if !strings.Contains(err.Error(), `SNMP device "" has no shell`) {
+		t.Errorf("error = %q, want an empty host", err)
+	}
+	if !strings.Contains(err.Error(), `"x"`) {
+		t.Errorf("error = %q, want the trimmed command", err)
 	}
 }
