@@ -85,8 +85,9 @@ func TestReadDeviceQueryFailureWarns(t *testing.T) {
 
 func TestReadDeduplicatesDeviceNames(t *testing.T) {
 	r := newFakeRunner(map[string]fakeResult{
-		"upsc -l 2>/dev/null":  {out: "ups\nups\n"},
-		"upsc ups 2>/dev/null": {out: "ups.status: OL\n"},
+		"upsc -l 2>/dev/null":       {out: "ups\nups\n"},
+		"upsc ups 2>/dev/null":      {out: "ups.status: OL\n"},
+		"upscmd -l ups 2>/dev/null": {},
 	})
 
 	state := readState(t, r)
@@ -106,8 +107,9 @@ func TestReadDeduplicatesDeviceNames(t *testing.T) {
 
 func TestReadNonNumericRuntime(t *testing.T) {
 	r := newFakeRunner(map[string]fakeResult{
-		"upsc -l 2>/dev/null":  {out: "ups\n"},
-		"upsc ups 2>/dev/null": {out: "battery.runtime: fast\n"},
+		"upsc -l 2>/dev/null":       {out: "ups\n"},
+		"upsc ups 2>/dev/null":      {out: "battery.runtime: fast\n"},
+		"upscmd -l ups 2>/dev/null": {},
 	})
 
 	state := readState(t, r)

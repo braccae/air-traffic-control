@@ -193,6 +193,13 @@ func TestReadTwoDevices(t *testing.T) {
 			"not a pair",
 		}, "\n")},
 		"upsc zeta 2>/dev/null": {out: "ups.status: OB\nbattery.charge: 42\n"},
+		"upscmd -l alpha 2>/dev/null": {out: strings.Join([]string{
+			"Instant commands supported on UPS [alpha]:",
+			"",
+			"beeper.disable - Disable the UPS beeper",
+			"shutdown.return - Turn off the load and return when power is back",
+		}, "\n")},
+		"upscmd -l zeta 2>/dev/null": {out: "Instant commands supported on UPS [zeta]:\n\nload.off - Turn off the load immediately\n"},
 	})
 
 	state := readState(t, r)
@@ -226,13 +233,28 @@ func TestReadTwoDevices(t *testing.T) {
 		t.Errorf("voltage/temperature fields = %+v", alpha)
 	}
 
+	if len(alpha.Commands) != 2 || alpha.Commands[0].Name != "beeper.disable" ||
+		alpha.Commands[1].Name != "shutdown.return" ||
+		alpha.Commands[1].Description != "Turn off the load and return when power is back" {
+		t.Errorf("alpha commands = %+v", alpha.Commands)
+	}
+
 	zeta := state.Devices[1]
 	if !zeta.OnBattery || zeta.BatteryCharge != 42 {
 		t.Errorf("zeta = %+v", zeta)
 	}
+	if len(zeta.Commands) != 1 || zeta.Commands[0].Name != "load.off" {
+		t.Errorf("zeta commands = %+v", zeta.Commands)
+	}
 
 	calls := r.callList()
-	wantCalls := []string{"upsc -l 2>/dev/null", "upsc alpha 2>/dev/null", "upsc zeta 2>/dev/null"}
+	wantCalls := []string{
+		"upsc -l 2>/dev/null",
+		"upsc alpha 2>/dev/null",
+		"upscmd -l alpha 2>/dev/null",
+		"upsc zeta 2>/dev/null",
+		"upscmd -l zeta 2>/dev/null",
+	}
 	if strings.Join(calls, "|") != strings.Join(wantCalls, "|") {
 		t.Errorf("calls = %v, want %v", calls, wantCalls)
 	}
@@ -244,6 +266,7 @@ func TestReadStatusWordMapping(t *testing.T) {
 		"upsc ups 2>/dev/null": {
 			out: "ups.status: OL OB LB OVER CHRG\n",
 		},
+		"upscmd -l ups 2>/dev/null": {},
 	})
 
 	state := readState(t, r)
@@ -271,6 +294,7 @@ func TestReadMalformedNumeric(t *testing.T) {
 		"upsc ups 2>/dev/null": {
 			out: "battery.charge: not-a-number\nbattery.runtime: 600\nups.load: 12.5\n",
 		},
+		"upscmd -l ups 2>/dev/null": {},
 	})
 
 	state := readState(t, r)
@@ -294,8 +318,9 @@ func TestReadMalformedNumeric(t *testing.T) {
 
 func TestReadFallbackToDefaultDevice(t *testing.T) {
 	r := newFakeRunner(map[string]fakeResult{
-		"upsc -l 2>/dev/null":  {err: errors.New("upsd unavailable")},
-		"upsc ups 2>/dev/null": {out: "battery.charge: 50\n"},
+		"upsc -l 2>/dev/null":       {err: errors.New("upsd unavailable")},
+		"upsc ups 2>/dev/null":      {out: "battery.charge: 50\n"},
+		"upscmd -l ups 2>/dev/null": {},
 	})
 
 	state := readState(t, r)
@@ -312,8 +337,9 @@ func TestReadFallbackToDefaultDevice(t *testing.T) {
 
 func TestReadInvalidDeviceName(t *testing.T) {
 	r := newFakeRunner(map[string]fakeResult{
-		"upsc -l 2>/dev/null":   {out: "good\nbad;rm -rf /\n"},
-		"upsc good 2>/dev/null": {out: "ups.status: OL\n"},
+		"upsc -l 2>/dev/null":        {out: "good\nbad;rm -rf /\n"},
+		"upsc good 2>/dev/null":      {out: "ups.status: OL\n"},
+		"upscmd -l good 2>/dev/null": {},
 	})
 
 	state := readState(t, r)
@@ -345,8 +371,9 @@ func TestReadAllCommandsFail(t *testing.T) {
 
 func TestReadEmptyDeviceOutput(t *testing.T) {
 	r := newFakeRunner(map[string]fakeResult{
-		"upsc -l 2>/dev/null":  {out: "ups\n"},
-		"upsc ups 2>/dev/null": {out: ""},
+		"upsc -l 2>/dev/null":       {out: "ups\n"},
+		"upsc ups 2>/dev/null":      {out: ""},
+		"upscmd -l ups 2>/dev/null": {},
 	})
 
 	state := readState(t, r)
@@ -367,6 +394,7 @@ func TestReadCapsDeviceList(t *testing.T) {
 		name := fmt.Sprintf("dev%02d", i)
 		listed = append(listed, name)
 		results["upsc "+name+" 2>/dev/null"] = fakeResult{out: "ups.status: OL\n"}
+		results["upscmd -l "+name+" 2>/dev/null"] = fakeResult{}
 	}
 	results["upsc -l 2>/dev/null"] = fakeResult{out: strings.Join(listed, "\n") + "\n\n"}
 
