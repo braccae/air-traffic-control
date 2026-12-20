@@ -1423,3 +1423,228 @@ func TestDeliveredThenSilencedAlertResolves(t *testing.T) {
 		t.Fatalf("disappearance tick = %+v, want one resolution", out)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// email channel
+// ---------------------------------------------------------------------------
+
+// fakeMailer captures the mails the notifier sends and can fail them.
+type fakeMailer struct {
+	mu       sync.Mutex
+	calls    int
+	subjects []string
+	bodies   []string
+	err      error
+}
+
+func (f *fakeMailer) Send(_ context.Context, subject, body string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	f.subjects = append(f.subjects, subject)
+	f.bodies = append(f.bodies, body)
+	return f.err
+}
+
+func (f *fakeMailer) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+func (f *fakeMailer) setErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.err = err
+}
+
+func (f *fakeMailer) lastSubject() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.subjects[len(f.subjects)-1]
+}
+
+func (f *fakeMailer) lastBody() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.bodies[len(f.bodies)-1]
+}
+
+func TestValidateMailIsADeliveryChannel(t *testing.T) {
+	mailer := &fakeMailer{}
+	rec := &fakeRecorder{}
+	cases := []struct {
+		name    string
+		url     string
+		mail    Mailer
+		history Recorder
+		wantErr bool
+	}{
+		{name: "neither", wantErr: true},
+		{name: "mail only", mail: mailer},
+		{name: "mail and history", mail: mailer, history: rec},
+		{name: "history only", history: rec},
+		{name: "webhook only", url: "http://example.com/hook"},
+		{name: "webhook and mail", url: "http://example.com/hook", mail: mailer},
+		{name: "blank webhook with mail", url: "   ", mail: mailer},
+		{name: "invalid webhook even with mail", url: "ftp://example.com/hook", mail: mailer, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			n := &Notifier{Source: &fakeSource{}, WebhookURL: tc.url, Mail: tc.mail, History: tc.history}
+			err := n.Validate()
+			if tc.wantErr && err == nil {
+				t.Fatal("Validate = nil, want an error")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("Validate = %v, want nil", err)
+			}
+		})
+	}
+}
+
+func TestMailOnlyDeliversAndClearsPending(t *testing.T) {
+	mailer := &fakeMailer{}
+	src := &fakeSource{result: resultOf(alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "full"))}
+	var logs bytes.Buffer
+	n := &Notifier{Source: src, Mail: mailer, Interval: time.Hour, Logger: log.New(&logs, "", 0)}
+
+	out := n.RunOnce(context.Background())
+	if out.Err != nil || !out.Delivered || out.Active != 1 || out.Pending != 0 {
+		t.Fatalf("mail-only tick = %+v, want one active delivered", out)
+	}
+	if mailer.callCount() != 1 {
+		t.Fatalf("mailer called %d times, want 1", mailer.callCount())
+	}
+	if subject := mailer.lastSubject(); subject != "[ATC] 1 active alerts" {
+		t.Fatalf("subject = %q", subject)
+	}
+	if body := mailer.lastBody(); !strings.Contains(body, "Active:") || !strings.Contains(body, "pve-1") {
+		t.Fatalf("body = %q, want the active block", body)
+	}
+
+	// The unchanged snapshot must not mail again.
+	if out := n.RunOnce(context.Background()); out.Delivered || mailer.callCount() != 1 {
+		t.Fatalf("unchanged tick = %+v after %d mails", out, mailer.callCount())
+	}
+}
+
+func TestMailOnlyFailureKeepsPendingAndRetries(t *testing.T) {
+	mailer := &fakeMailer{err: errors.New("smtp is down")}
+	src := &fakeSource{result: resultOf(alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "full"))}
+	var logs bytes.Buffer
+	n := &Notifier{Source: src, Mail: mailer, Interval: time.Hour, Logger: log.New(&logs, "", 0)}
+
+	out := n.RunOnce(context.Background())
+	if out.Err == nil || out.Delivered || out.Pending != 1 {
+		t.Fatalf("failed mail tick = %+v, want a pending error", out)
+	}
+	if !strings.Contains(logs.String(), "email delivery") {
+		t.Fatalf("logs = %q, want the mail error", logs.String())
+	}
+
+	mailer.setErr(nil)
+	out = n.RunOnce(context.Background())
+	if out.Err != nil || !out.Delivered || out.Active != 1 || out.Pending != 0 {
+		t.Fatalf("retry tick = %+v, want the pending mail delivered", out)
+	}
+	if mailer.callCount() != 2 {
+		t.Fatalf("mailer called %d times, want 2", mailer.callCount())
+	}
+}
+
+func TestWebhookSuccessThenMailFailureDoesNotKeepPending(t *testing.T) {
+	hook := newWebhook(t)
+	mailer := &fakeMailer{err: errors.New("smtp is down")}
+	src := &fakeSource{result: resultOf(alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "full"))}
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+	n.Mail = mailer
+
+	out := n.RunOnce(context.Background())
+	if out.Err != nil || !out.Delivered || out.Active != 1 || out.Pending != 0 {
+		t.Fatalf("tick = %+v, want the webhook delivery and no pending", out)
+	}
+	if hook.count() != 1 || mailer.callCount() != 1 {
+		t.Fatalf("webhook=%d mail=%d, want one of each", hook.count(), mailer.callCount())
+	}
+	if !strings.Contains(logs.String(), "email delivery after webhook") {
+		t.Fatalf("logs = %q, want the best-effort mail error", logs.String())
+	}
+}
+
+func TestWebhookFailureSkipsMail(t *testing.T) {
+	hook := newWebhook(t)
+	hook.failNext(1)
+	mailer := &fakeMailer{}
+	src := &fakeSource{result: resultOf(alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "full"))}
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+	n.Mail = mailer
+
+	out := n.RunOnce(context.Background())
+	if out.Err == nil || out.Delivered || out.Pending != 1 {
+		t.Fatalf("tick = %+v, want a pending webhook error", out)
+	}
+	if mailer.callCount() != 0 {
+		t.Fatalf("mailer called %d times after a webhook failure, want 0", mailer.callCount())
+	}
+}
+
+func TestRenderBatchText(t *testing.T) {
+	batch := []pendingAlert{
+		{key: alertKey{hostID: "h1", kind: "disk_usage", source: "/"}, alert: alert("h1", "pve-1", alertsapi.SeverityCritical, "disk_usage", "/", "full")},
+		{key: alertKey{hostID: "h2", kind: "ups_on_battery", source: "ups0"}, alert: alert("h2", "pve-2", alertsapi.SeverityWarning, "ups_on_battery", "ups0", "on battery"), resolved: true},
+	}
+
+	subject, body := renderBatchText(batch)
+	if subject != "[ATC] 1 active, 1 resolved alerts" {
+		t.Fatalf("subject = %q", subject)
+	}
+	for _, want := range []string{
+		"Active:\n[critical] pve-1 disk_usage /: full\n",
+		"Resolved:\n[warning] pve-2 ups_on_battery ups0: on battery\n",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("body misses %q:\n%s", want, body)
+		}
+	}
+	if strings.Index(body, "Active:") > strings.Index(body, "Resolved:") {
+		t.Fatalf("body has Resolved before Active:\n%s", body)
+	}
+
+	// Deterministic across calls and map-free input order.
+	for i := 0; i < 5; i++ {
+		againSubject, againBody := renderBatchText(batch)
+		if againSubject != subject || againBody != body {
+			t.Fatalf("call %d = (%q, %q), want (%q, %q)", i, againSubject, againBody, subject, body)
+		}
+	}
+
+	// A zero part is omitted from the subject.
+	if subject, _ := renderBatchText(batch[:1]); subject != "[ATC] 1 active alerts" {
+		t.Fatalf("active-only subject = %q", subject)
+	}
+	if subject, _ := renderBatchText(batch[1:]); subject != "[ATC] 1 resolved alerts" {
+		t.Fatalf("resolved-only subject = %q", subject)
+	}
+
+	// The host label falls back to the id, then to "unknown".
+	if _, body := renderBatchText([]pendingAlert{{alert: alertsapi.Alert{HostID: "h9", Kind: "k", Source: "s"}}}); !strings.Contains(body, "h9 k s:") {
+		t.Fatalf("body = %q, want the host id fallback", body)
+	}
+	if _, body := renderBatchText([]pendingAlert{{alert: alertsapi.Alert{Kind: "k", Source: "s"}}}); !strings.Contains(body, "unknown k s:") {
+		t.Fatalf("body = %q, want the unknown host fallback", body)
+	}
+}
+
+func TestRenderBatchTextCap(t *testing.T) {
+	batch := []pendingAlert{{alert: alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", strings.Repeat("x", 5000))}}
+	_, body := renderBatchText(batch)
+	if got := len([]rune(body)); got > DefaultMaxTextRunes {
+		t.Fatalf("body has %d runes, want at most %d", got, DefaultMaxTextRunes)
+	}
+	if !strings.HasSuffix(body, "… (truncated)") {
+		t.Fatalf("body does not end with the truncation marker")
+	}
+}

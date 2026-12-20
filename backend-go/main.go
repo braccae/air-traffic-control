@@ -891,17 +891,22 @@ func startMetrics(ctx context.Context, hosts *hostcache.Store) (*metrics.Store, 
 	return store, done
 }
 
-// startAlertNotifier starts webhook delivery and history recording for
+// startAlertNotifier starts webhook/email delivery and history recording for
 // evaluated alerts beside the alerts API. It mirrors startMetrics: a missing or
-// invalid configuration disables delivery with one log line, and the loop exits
-// when ctx is cancelled. It only reads the host cache, POSTs alert transitions
-// and appends them to the history store when one is configured.
+// invalid configuration disables that channel with one log line, and the loop
+// exits when ctx is cancelled. It only reads the host cache, delivers alert
+// transitions and appends them to the history store when one is configured.
 func startAlertNotifier(ctx context.Context, store *hostcache.Store, settings alertsapi.Settings, history *alertsapi.HistoryStore) {
 	if store == nil {
 		return
 	}
 	webhookURL := strings.TrimSpace(os.Getenv("ATC_ALERT_WEBHOOK_URL"))
-	if webhookURL == "" {
+	mail, mailOn, err := alertnotify.MailConfigFromEnv(os.Getenv)
+	if err != nil {
+		log.Printf("alert email disabled: %v", err)
+		mailOn = false
+	}
+	if webhookURL == "" && !mailOn {
 		if history == nil {
 			log.Printf("alert delivery disabled: ATC_ALERT_WEBHOOK_URL is not set")
 			return
@@ -941,6 +946,9 @@ func startAlertNotifier(ctx context.Context, store *hostcache.Store, settings al
 		Cooldown:   duration("ATC_ALERT_WEBHOOK_COOLDOWN", 6*time.Hour, 0),
 		Timeout:    duration("ATC_ALERT_WEBHOOK_TIMEOUT", 10*time.Second, 0),
 	}
+	if mailOn {
+		notifier.Mail = mail
+	}
 	if history != nil {
 		notifier.History = history
 	}
@@ -949,11 +957,20 @@ func startAlertNotifier(ctx context.Context, store *hostcache.Store, settings al
 		return
 	}
 	go notifier.Run(ctx)
-	if webhookURL == "" {
+	switch {
+	case webhookURL == "" && mailOn:
+		if history != nil {
+			log.Printf("alert delivery: email delivery every %s; alert history still records", notifier.Interval)
+			return
+		}
+		log.Printf("alert delivery: email delivery every %s", notifier.Interval)
+	case webhookURL == "":
 		log.Printf("alert history: recording transitions every %s", notifier.Interval)
-		return
+	case mailOn:
+		log.Printf("alert delivery: webhook and email delivery every %s", notifier.Interval)
+	default:
+		log.Printf("alert delivery: webhook delivery every %s", notifier.Interval)
 	}
-	log.Printf("alert delivery: webhook delivery every %s", notifier.Interval)
 }
 
 // maxRequestBodyBytes caps every inbound HTTP request body at the server
