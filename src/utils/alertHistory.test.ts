@@ -3,13 +3,20 @@ import assert from 'node:assert/strict';
 import {
   ALERT_HISTORY_ENDPOINT,
   ALERT_HISTORY_LIMITS,
+  DEFAULT_ALERT_HISTORY_FILTERS,
   DEFAULT_ALERT_HISTORY_LIMIT,
+  alertHistoryExportFilename,
+  downloadAlertHistory,
+  filterAlertHistoryEntries,
+  formatAlertHistoryExport,
   formatAlertHistoryTime,
+  hasActiveAlertHistoryFilters,
   loadAlertHistory,
   normalizeAlertHistorySeverity,
   normalizeAlertHistoryTransition,
   parseAlertHistoryEntry,
   parseAlertHistoryResponse,
+  type AlertHistoryEntry,
 } from './alertHistory.ts';
 
 /** Minimal Response stand-in for safeFetchJson, which only reads ok/status/headers/text. */
@@ -142,4 +149,146 @@ test('loadAlertHistory surfaces HTTP, 503 and network failures honestly', async 
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+const historyEntry = (overrides: Partial<AlertHistoryEntry>): AlertHistoryEntry => ({
+  id: 0,
+  recordedAt: '',
+  transition: 'unknown',
+  severity: 'unknown',
+  hostname: '',
+  datacenter: '',
+  kind: '',
+  source: '',
+  message: '',
+  ...overrides,
+});
+
+const filterable: AlertHistoryEntry[] = [
+  historyEntry({ id: 3, recordedAt: '2026-01-02T03:04:05Z', transition: 'fired', severity: 'critical', hostname: 'pve-1', datacenter: 'dc-1', kind: 'pool_usage', source: 'tank', message: 'Pool tank is 96% full' }),
+  historyEntry({ id: 2, recordedAt: '2026-01-02T03:00:00Z', transition: 'resolved', severity: 'warning', hostname: 'pve-2', datacenter: 'dc-2', kind: 'disk_usage', source: '/srv', message: 'mount /srv recovered' }),
+  historyEntry({ id: 1, recordedAt: '2026-01-01T23:00:00Z', transition: 'unknown', severity: 'unknown', hostname: 'node-3', datacenter: '', kind: 'ups_low_battery', source: 'ups-0', message: 'UPS reports low battery' }),
+];
+
+const ids = (entries: AlertHistoryEntry[]): number[] => entries.map(entry => entry.id);
+
+test('filterAlertHistoryEntries keeps everything by default and matches transition/severity exactly', () => {
+  assert.deepEqual(ids(filterAlertHistoryEntries(filterable, DEFAULT_ALERT_HISTORY_FILTERS)), [3, 2, 1]);
+  assert.deepEqual(ids(filterAlertHistoryEntries(filterable, { ...DEFAULT_ALERT_HISTORY_FILTERS, transition: 'fired' })), [3]);
+  assert.deepEqual(ids(filterAlertHistoryEntries(filterable, { ...DEFAULT_ALERT_HISTORY_FILTERS, transition: 'resolved' })), [2]);
+  assert.deepEqual(ids(filterAlertHistoryEntries(filterable, { ...DEFAULT_ALERT_HISTORY_FILTERS, severity: 'unknown' })), [1]);
+  // The two chips combine with AND.
+  assert.deepEqual(ids(filterAlertHistoryEntries(filterable, { transition: 'fired', severity: 'critical', query: '' })), [3]);
+  assert.deepEqual(ids(filterAlertHistoryEntries(filterable, { transition: 'fired', severity: 'warning', query: '' })), []);
+});
+
+test('filterAlertHistoryEntries searches hostname, datacenter, kind, source and message case-insensitively', () => {
+  const cases: [string, number[]][] = [
+    ['PVE-1', [3]],
+    ['dc-2', [2]],
+    ['POOL_USAGE', [3]],
+    ['/SRV', [2]],
+    ['low battery', [1]],
+    ['  pve-2  ', [2]],
+  ];
+  for (const [query, expected] of cases) {
+    assert.deepEqual(ids(filterAlertHistoryEntries(filterable, { ...DEFAULT_ALERT_HISTORY_FILTERS, query })), expected, query);
+  }
+
+  // A blank or whitespace-only query matches everything; a miss returns [].
+  assert.deepEqual(ids(filterAlertHistoryEntries(filterable, { ...DEFAULT_ALERT_HISTORY_FILTERS, query: '   ' })), [3, 2, 1]);
+  assert.deepEqual(filterAlertHistoryEntries(filterable, { ...DEFAULT_ALERT_HISTORY_FILTERS, query: 'no-such-thing' }), []);
+
+  // id and timestamp are not searched: '3' hits node-3, not the entry with id 3.
+  assert.deepEqual(ids(filterAlertHistoryEntries(filterable, { ...DEFAULT_ALERT_HISTORY_FILTERS, query: '3' })), [1]);
+  assert.deepEqual(filterAlertHistoryEntries(filterable, { ...DEFAULT_ALERT_HISTORY_FILTERS, query: '2026' }), []);
+});
+
+test('filterAlertHistoryEntries preserves order and entry objects without mutating the input', () => {
+  const snapshot = filterable.map(entry => ({ ...entry }));
+  const result = filterAlertHistoryEntries(filterable, { ...DEFAULT_ALERT_HISTORY_FILTERS, query: 'pve' });
+
+  assert.deepEqual(filterable, snapshot);
+  assert.notEqual(result, filterable);
+  assert.equal(result[0], filterable[0]);
+  assert.deepEqual(ids(result), [3, 2]);
+});
+
+test('hasActiveAlertHistoryFilters is false only for the defaults', () => {
+  assert.equal(hasActiveAlertHistoryFilters(DEFAULT_ALERT_HISTORY_FILTERS), false);
+  assert.equal(hasActiveAlertHistoryFilters({ ...DEFAULT_ALERT_HISTORY_FILTERS, query: '   ' }), false);
+  assert.equal(hasActiveAlertHistoryFilters({ ...DEFAULT_ALERT_HISTORY_FILTERS, transition: 'fired' }), true);
+  assert.equal(hasActiveAlertHistoryFilters({ ...DEFAULT_ALERT_HISTORY_FILTERS, severity: 'warning' }), true);
+  assert.equal(hasActiveAlertHistoryFilters({ ...DEFAULT_ALERT_HISTORY_FILTERS, query: 'pve' }), true);
+});
+
+test('formatAlertHistoryExport writes the fixed CSV header and one plain row per entry', () => {
+  const header = 'id,recordedAt,transition,severity,hostname,datacenter,kind,source,message';
+  assert.equal(formatAlertHistoryExport([], 'csv'), header);
+
+  const csv = formatAlertHistoryExport([filterable[0], filterable[1]], 'csv');
+  assert.deepEqual(csv.split('\n'), [
+    header,
+    '3,2026-01-02T03:04:05Z,fired,critical,pve-1,dc-1,pool_usage,tank,Pool tank is 96% full',
+    '2,2026-01-02T03:00:00Z,resolved,warning,pve-2,dc-2,disk_usage,/srv,mount /srv recovered',
+  ]);
+
+  // RFC 4180 quoting: comma, quote, CR and LF force quotes and inner quotes double.
+  const quoted = formatAlertHistoryExport(
+    [
+      historyEntry({ id: 9, hostname: 'host,1', source: 'say "hi"', message: 'line1\r\nline2' }),
+      historyEntry({ id: 10, message: 'only\nlf' }),
+    ],
+    'csv',
+  );
+  assert.ok(quoted.startsWith(`${header}\n`));
+  assert.ok(quoted.includes('"host,1"'));
+  assert.ok(quoted.includes('"say ""hi"""'));
+  assert.ok(quoted.includes('"line1\r\nline2"'));
+  assert.ok(quoted.includes('"only\nlf"'));
+});
+
+test('formatAlertHistoryExport writes indented JSON in the fixed field order with a trailing newline', () => {
+  assert.equal(formatAlertHistoryExport([], 'json'), '[]\n');
+
+  const json = formatAlertHistoryExport([filterable[0]], 'json');
+  assert.ok(json.endsWith('\n'));
+  const parsed = JSON.parse(json) as Record<string, unknown>[];
+  assert.deepEqual(Object.keys(parsed[0]), [
+    'id', 'recordedAt', 'transition', 'severity', 'hostname', 'datacenter', 'kind', 'source', 'message',
+  ]);
+  assert.deepEqual(parsed[0], {
+    id: 3,
+    recordedAt: '2026-01-02T03:04:05Z',
+    transition: 'fired',
+    severity: 'critical',
+    hostname: 'pve-1',
+    datacenter: 'dc-1',
+    kind: 'pool_usage',
+    source: 'tank',
+    message: 'Pool tank is 96% full',
+  });
+  assert.equal(json, `${JSON.stringify(parsed, null, 2)}\n`);
+});
+
+test('alertHistoryExportFilename stamps the UTC time with zero padding and the format extension', () => {
+  assert.equal(
+    alertHistoryExportFilename('csv', new Date('2026-01-02T03:04:05Z')),
+    'alert-history-2026-01-02T03-04-05Z.csv',
+  );
+  assert.equal(
+    alertHistoryExportFilename('json', new Date('2026-01-02T03:04:05Z')),
+    'alert-history-2026-01-02T03-04-05Z.json',
+  );
+  // Single-digit month/day/hour/minute/second stay two digits wide.
+  assert.equal(
+    alertHistoryExportFilename('csv', new Date('2026-02-03T04:05:06Z')),
+    'alert-history-2026-02-03T04-05-06Z.csv',
+  );
+});
+
+test('downloadAlertHistory is a no-op without a document (SSR)', () => {
+  assert.equal(typeof document, 'undefined');
+  assert.equal(downloadAlertHistory(filterable, 'csv'), false);
+  assert.equal(downloadAlertHistory([], 'json', new Date('2026-01-02T03:04:05Z')), false);
 });
