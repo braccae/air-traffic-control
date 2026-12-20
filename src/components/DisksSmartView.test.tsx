@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { DisksSmartView } from './DisksSmartView.tsx';
+import { DisksSmartView, type DiskDeviceItem } from './DisksSmartView.tsx';
 import type { NodeItem } from '../types/index.ts';
 
 /** Decodes the handful of entities React emits so text assertions read naturally. */
@@ -74,10 +74,10 @@ test('renders the header, SMART badge and refresh action for a node', () => {
   const text = textOf(html);
 
   assert.ok(text.includes('Physical Disks & SMART Health'), 'Must render the header title');
-  assert.ok(text.includes('SMART: ALL PASSED'), 'Must render the SMART summary badge');
+  assert.ok(text.includes('SMART: NO DATA'), 'Must not claim SMART health before any disk is loaded');
   assert.ok(text.includes('Refresh SMART'), 'Must render the refresh action');
   assert.ok(html.includes('disc_full'), 'Must render the disk header icon');
-  assert.ok(html.includes('check_circle'), 'Must render the SMART badge icon');
+  assert.ok(html.includes('help'), 'Must render the neutral SMART badge icon');
   assert.strictEqual((html.match(/type="button"/g) || []).length, 1, 'The refresh action is the only button');
 });
 
@@ -151,6 +151,48 @@ test('the refresh action is enabled and not spinning while idle', () => {
 
   assert.strictEqual(html.includes('disabled=""'), false, 'Refresh must be enabled while loading is false');
   assert.strictEqual(html.includes('animate-spin'), false, 'Refresh icon must not spin while loading is false');
+});
+
+const disk = (overrides: Partial<DiskDeviceItem> = {}): DiskDeviceItem => ({
+  name: 'sda',
+  size: '1.0 TB',
+  type: 'disk',
+  fstype: 'ext4',
+  mountpoint: '/',
+  model: 'Test Drive',
+  rota: false,
+  tran: 'sata',
+  ...overrides,
+});
+
+test('a disk without smartStatus renders Unknown instead of PASSED', () => {
+  const html = renderToStaticMarkup(React.createElement(DisksSmartView, { node, initialDisks: [disk()] }));
+  const text = textOf(html);
+
+  assert.ok(text.includes('Unknown'), 'A missing smartStatus must render Unknown');
+  assert.strictEqual(text.includes('PASSED'), false, 'A missing smartStatus must never render PASSED');
+});
+
+test('FAILED smartStatus renders FAILED with the error color', () => {
+  const html = renderToStaticMarkup(React.createElement(DisksSmartView, { node, initialDisks: [disk({ smartStatus: 'FAILED' })] }));
+
+  assert.ok(textOf(html).includes('FAILED'), 'Must render the FAILED status');
+  assert.ok(html.includes('text-[#ff6b6b]'), 'FAILED must use the error color');
+});
+
+test('PASSED smartStatus keeps the success color', () => {
+  const html = renderToStaticMarkup(React.createElement(DisksSmartView, { node, initialDisks: [disk({ smartStatus: 'PASSED' })] }));
+
+  assert.ok(textOf(html).includes('PASSED'), 'Must render the PASSED status');
+  assert.ok(html.includes('text-[#8cd6cb]'), 'PASSED must keep the success color');
+});
+
+test('UNKNOWN smartStatus renders neutrally', () => {
+  const html = renderToStaticMarkup(React.createElement(DisksSmartView, { node, initialDisks: [disk({ smartStatus: 'UNKNOWN' })] }));
+  const text = textOf(html);
+
+  assert.ok(text.includes('UNKNOWN'), 'Must render the UNKNOWN status');
+  assert.strictEqual(html.includes('text-[#ff6b6b]'), false, 'UNKNOWN must not use the error color');
 });
 
 test('rendering is deterministic for identical props', () => {

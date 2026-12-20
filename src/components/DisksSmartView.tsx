@@ -26,6 +26,29 @@ export interface DiskDeviceItem {
 
 interface DisksSmartViewProps {
   node: NodeItem | null;
+  /** Optional preloaded rows for SSR and tests; the component still fetches on mount. */
+  initialDisks?: DiskDeviceItem[];
+}
+
+type SmartTone = 'passed' | 'failed' | 'neutral';
+
+const SMART_TONE_CLASS: Record<SmartTone, string> = {
+  passed: 'bg-[#8cd6cb]/10 text-[#8cd6cb] border-[#8cd6cb]/30',
+  failed: 'bg-[#ff6b6b]/10 text-[#ff6b6b] border-[#ff6b6b]/30',
+  neutral: 'bg-[#8d909b]/20 text-[#8d909b] border-[#8d909b]/30',
+};
+
+/** Never treats a missing status as healthy: only explicit PASSED is a pass. */
+function smartTone(status?: string): SmartTone {
+  const normalized = (status ?? '').trim().toUpperCase();
+  if (normalized.startsWith('FAILED')) return 'failed';
+  if (normalized.startsWith('PASSED')) return 'passed';
+  return 'neutral';
+}
+
+function smartLabel(status?: string): string {
+  const trimmed = (status ?? '').trim();
+  return trimmed === '' ? 'Unknown' : trimmed;
 }
 
 export const DisksSmartView: React.FC<DisksSmartViewProps> = props => {
@@ -41,8 +64,8 @@ export const DisksSmartView: React.FC<DisksSmartViewProps> = props => {
   return <DisksSmartViewContent {...props} node={props.node} />;
 };
 
-const DisksSmartViewContent: React.FC<DisksSmartViewProps & { node: NodeItem }> = ({ node }) => {
-  const [disks, setDisks] = useState<DiskDeviceItem[]>([]);
+const DisksSmartViewContent: React.FC<DisksSmartViewProps & { node: NodeItem }> = ({ node, initialDisks }) => {
+  const [disks, setDisks] = useState<DiskDeviceItem[]>(initialDisks ?? []);
   const [loading, setLoading] = useState(false);
   const [selectedDisk, setSelectedDisk] = useState<DiskDeviceItem | null>(null);
 
@@ -70,6 +93,23 @@ const DisksSmartViewContent: React.FC<DisksSmartViewProps & { node: NodeItem }> 
     return { label: 'SATA HDD', color: 'bg-[#ffd97d]/20 text-[#ffd97d] border-[#ffd97d]/30' };
   };
 
+  const healthCounts = disks.reduce<Record<SmartTone, number>>(
+    (counts, disk) => {
+      counts[smartTone(disk.smartStatus)] += 1;
+      return counts;
+    },
+    { passed: 0, failed: 0, neutral: 0 }
+  );
+
+  const healthBadge: { label: string; tone: SmartTone; icon: string } =
+    disks.length === 0
+      ? { label: 'SMART: NO DATA', tone: 'neutral', icon: 'help' }
+      : healthCounts.failed > 0
+        ? { label: `SMART: ${healthCounts.failed} FAILED`, tone: 'failed', icon: 'error' }
+        : healthCounts.neutral > 0
+          ? { label: `SMART: ${healthCounts.neutral} UNKNOWN`, tone: 'neutral', icon: 'help' }
+          : { label: 'SMART: ALL PASSED', tone: 'passed', icon: 'check_circle' };
+
   return (
     <div className="flex flex-col gap-3">
       {/* Header Bar */}
@@ -85,9 +125,9 @@ const DisksSmartViewContent: React.FC<DisksSmartViewProps & { node: NodeItem }> 
         </div>
 
         <div className="flex items-center gap-2 font-mono text-xs">
-          <span className="px-2 py-0.5 rounded bg-[#8cd6cb]/10 text-[#8cd6cb] font-bold border border-[#8cd6cb]/30 flex items-center gap-1">
-            <span className="material-symbols-outlined text-[13px]">check_circle</span>
-            SMART: ALL PASSED
+          <span className={`px-2 py-0.5 rounded font-bold border flex items-center gap-1 ${SMART_TONE_CLASS[healthBadge.tone]}`}>
+            <span className="material-symbols-outlined text-[13px]">{healthBadge.icon}</span>
+            {healthBadge.label}
           </span>
           <button
             type="button"
@@ -147,8 +187,8 @@ const DisksSmartViewContent: React.FC<DisksSmartViewProps & { node: NodeItem }> 
                         <td className="p-2.5 text-[#dfe1fa] font-bold">{disk.size}</td>
                         <td className="p-2.5 uppercase text-[#8d909b]">{disk.tran || 'internal'}</td>
                         <td className="p-2.5">
-                          <span className="px-1.5 py-0.5 rounded bg-[#8cd6cb]/10 text-[#8cd6cb] font-bold border border-[#8cd6cb]/30 text-[10px]">
-                            {disk.smartStatus || 'PASSED (0 Errors)'}
+                          <span className={`px-1.5 py-0.5 rounded font-bold border text-[10px] ${SMART_TONE_CLASS[smartTone(disk.smartStatus)]}`}>
+                            {smartLabel(disk.smartStatus)}
                           </span>
                         </td>
                         <td className="p-2.5 text-[#ffd97d]">

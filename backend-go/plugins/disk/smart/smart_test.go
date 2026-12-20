@@ -3,6 +3,7 @@ package smart_test
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,20 +13,44 @@ import (
 	_ "air-traffic-control/backend/plugins/all"
 )
 
+// mockRunner answers commands from responses (first substring match wins) and
+// records every command so tests can assert exactly which probes ran.
 type mockRunner struct {
+	mu        sync.Mutex
 	responses map[string]string
+	errs      map[string]error
+	calls     []string
 }
 
 func (m *mockRunner) RunCommand(ctx context.Context, cmd string) (string, error) {
+	m.mu.Lock()
+	m.calls = append(m.calls, cmd)
+	m.mu.Unlock()
 	if strings.Contains(cmd, "===SMART===") {
 		return m.responses["===SMART==="], nil
 	}
 	for pattern, resp := range m.responses {
 		if strings.Contains(cmd, pattern) {
-			return resp, nil
+			return resp, m.errs[pattern]
 		}
 	}
 	return "", nil
+}
+
+func (m *mockRunner) logged() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.calls...)
+}
+
+func (m *mockRunner) countCalls(substr string) int {
+	n := 0
+	for _, cmd := range m.logged() {
+		if strings.Contains(cmd, substr) {
+			n++
+		}
+	}
+	return n
 }
 
 func TestSMARTPlugin_ProbeAndRead(t *testing.T) {
@@ -36,9 +61,10 @@ func TestSMARTPlugin_ProbeAndRead(t *testing.T) {
 
 	runner := &mockRunner{
 		responses: map[string]string{
-			"command -v lsblk": "lsblk",
-			"smartctl --scan":  "/dev/nvme0n1 -d nvme # /dev/nvme0n1, NVM Express device",
-			"===SMART===":      "{\"blockdevices\": [{\"name\": \"nvme0n1\", \"size\": 1000204886016, \"type\": \"disk\", \"model\": \"Samsung SSD 980\", \"rota\": false, \"children\": [{\"name\": \"nvme0n1p1\", \"size\": 536870912, \"type\": \"part\", \"fstype\": \"vfat\", \"mountpoints\": [\"/boot/efi\"]}]}]}\n===SMART===\n/dev/nvme0n1 -d nvme # /dev/nvme0n1, NVM Express device",
+			"command -v lsblk":         "lsblk",
+			"smartctl --scan":          "/dev/nvme0n1 -d nvme # /dev/nvme0n1, NVM Express device",
+			"smartctl -H /dev/nvme0n1": "SMART overall-health self-assessment test result: PASSED",
+			"===SMART===":              "{\"blockdevices\": [{\"name\": \"nvme0n1\", \"size\": 1000204886016, \"type\": \"disk\", \"model\": \"Samsung SSD 980\", \"rota\": false, \"children\": [{\"name\": \"nvme0n1p1\", \"size\": 536870912, \"type\": \"part\", \"fstype\": \"vfat\", \"mountpoints\": [\"/boot/efi\"]}]}]}\n===SMART===\n/dev/nvme0n1 -d nvme # /dev/nvme0n1, NVM Express device",
 		},
 	}
 
@@ -61,7 +87,7 @@ func TestSMARTPlugin_ProbeAndRead(t *testing.T) {
 	if len(disks) != 1 {
 		t.Fatalf("expected 1 disk, got %d", len(disks))
 	}
-	if disks[0]["name"] != "nvme0n1" || disks[0]["smartStatus"] != "PASSED (0 Errors)" {
+	if disks[0]["name"] != "nvme0n1" || disks[0]["smartStatus"] != "PASSED" {
 		t.Errorf("unexpected disk data: %+v", disks[0])
 	}
 }
