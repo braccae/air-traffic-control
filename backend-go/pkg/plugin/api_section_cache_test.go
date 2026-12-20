@@ -13,6 +13,7 @@ import (
 	"air-traffic-control/backend/pkg/hostcache"
 	"air-traffic-control/backend/pkg/plugin"
 	"air-traffic-control/backend/pkg/upsapi"
+	"air-traffic-control/backend/plugins/system/service"
 	"air-traffic-control/backend/plugins/system/ups"
 )
 
@@ -32,6 +33,22 @@ func (upsCommandRunner) RunCommand(ctx context.Context, cmd string) (string, err
 			"battery.runtime: 3600",
 			"ups.load: 12",
 		}, "\n"), nil
+	}
+	return "", nil
+}
+
+// serviceCommandRunner answers the systemd listing commands system/service
+// issues: one failed system unit, no unit files and no reachable user manager.
+type serviceCommandRunner struct{}
+
+func (serviceCommandRunner) RunCommand(_ context.Context, cmd string) (string, error) {
+	switch {
+	case strings.Contains(cmd, "--user") && strings.Contains(cmd, "list-units"):
+		return "", errors.New("Failed to connect to bus")
+	case strings.Contains(cmd, "list-units"):
+		return `[{"unit":"nginx.service","load":"loaded","active":"failed","sub":"failed","description":"A high performance web server"}]`, nil
+	case strings.Contains(cmd, "list-unit-files"):
+		return `[]`, nil
 	}
 	return "", nil
 }
@@ -162,6 +179,60 @@ func TestAPI_PluginReadCachedUPSSectionReachesUpsAPI(t *testing.T) {
 	}
 	if host.Devices[0].BatteryCharge != 97 {
 		t.Fatalf("battery charge = %v, want 97", host.Devices[0].BatteryCharge)
+	}
+}
+
+func TestAPI_PluginReadCachesServiceSection(t *testing.T) {
+	store := newSectionCacheStore(t)
+	const hostID = "host-service-1"
+	seedSectionHost(t, store, hostID)
+
+	reg := plugin.NewRegistry()
+	mustRegisterPlugin(t, reg, service.New())
+	api := newSectionCacheAPI(t, reg, plugin.NewStoreNodeResolver(store), serviceCommandRunner{}, store)
+
+	if rec := getPluginRead(t, api, "/api/nodes/"+hostID+"/plugins/system/service"); rec.Code != http.StatusOK {
+		t.Fatalf("service read = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+
+	entry, ok, err := store.GetHostSection(hostID, "service")
+	if err != nil {
+		t.Fatalf("GetHostSection: %v", err)
+	}
+	if !ok {
+		t.Fatal("service section was not cached after a successful read")
+	}
+	var payload service.ServiceReadPayload
+	if err := json.Unmarshal(entry.DataJSON, &payload); err != nil {
+		t.Fatalf("decode cached service section: %v", err)
+	}
+	if payload.Manager != "systemd" {
+		t.Fatalf("cached manager = %q, want systemd: %s", payload.Manager, entry.DataJSON)
+	}
+	if len(payload.Services) != 1 {
+		t.Fatalf("cached services = %d, want 1: %s", len(payload.Services), entry.DataJSON)
+	}
+	unit := payload.Services[0]
+	if unit.Unit != "nginx.service" || unit.Active != "failed" || unit.Sub != "failed" || unit.Scope != "system" {
+		t.Fatalf("unexpected cached unit: %+v", unit)
+	}
+}
+
+func TestAPI_PluginReadServiceWithoutStoreDoesNotPanic(t *testing.T) {
+	reg := plugin.NewRegistry()
+	mustRegisterPlugin(t, reg, service.New())
+	api := newSectionCacheAPI(t, reg, newMemoryNodeResolver(), serviceCommandRunner{}, nil)
+
+	rec := getPluginRead(t, api, "/api/nodes/node-test-1/plugins/system/service")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("service read without a store = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var payload service.ServiceReadPayload
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode service read response: %v", err)
+	}
+	if len(payload.Services) != 1 || payload.Services[0].Unit != "nginx.service" {
+		t.Fatalf("unexpected service read response: %s", rec.Body.String())
 	}
 }
 

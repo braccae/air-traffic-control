@@ -112,6 +112,7 @@ func TestSilenceValidate(t *testing.T) {
 	}{
 		{"valid every host", Silence{Kind: KindDiskUsage, Until: testNow.Add(time.Hour)}, ""},
 		{"valid host", Silence{Kind: KindUPSOnBattery, HostID: "node-1", Until: testNow.Add(time.Hour)}, ""},
+		{"valid service kind", Silence{Kind: KindServiceFailed, Until: testNow.Add(time.Hour)}, ""},
 		{"max reason", Silence{Kind: KindDiskUsage, Until: testNow.Add(time.Hour), Reason: strings.Repeat("r", MaxSilenceReason)}, ""},
 		{"max duration", Silence{Kind: KindDiskUsage, Until: testNow.Add(SilenceMaxDuration)}, ""},
 		{"unknown kind", Silence{Kind: "nope", Until: testNow.Add(time.Hour)}, "kind"},

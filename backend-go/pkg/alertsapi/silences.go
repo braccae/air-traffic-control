@@ -37,7 +37,7 @@ const (
 // alertKinds lists the rule kinds a silence can name, in validation order.
 var alertKinds = []string{
 	KindDiskUsage, KindPoolUsage, KindUPSOnBattery, KindUPSLowBattery,
-	KindUPSOverloaded, KindCPUTemperature,
+	KindUPSOverloaded, KindCPUTemperature, KindServiceFailed,
 }
 
 func isAlertKind(kind string) bool {

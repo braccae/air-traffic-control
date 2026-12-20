@@ -1105,11 +1105,12 @@ func (a *API) handleNodeModules(w http.ResponseWriter, r *http.Request, nodeID s
 // host_section_cache to the section name. Only plugins whose payload shape
 // matches that section's documented readers are listed: the aggregation APIs
 // (upsapi, alertsapi) tolerate the direct plugin payload, and no other writer
-// owns "ups". Do not add a plugin whose RootKey collides with a section a
-// specialized handler already writes with a different shape (e.g. the
-// readonlyapi "interfaces" handler).
+// owns "ups" or "service". Do not add a plugin whose RootKey collides with a
+// section a specialized handler already writes with a different shape (e.g.
+// the readonlyapi "interfaces" handler).
 var pluginSectionWriters = map[string]string{
-	"system/ups": "ups",
+	"system/ups":     "ups",
+	"system/service": "service",
 }
 
 // handlePluginRead implements GET /api/nodes/:id/plugins/:kind/:name
