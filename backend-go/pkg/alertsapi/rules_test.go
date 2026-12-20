@@ -2,6 +2,7 @@ package alertsapi
 
 import (
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 
@@ -284,6 +285,34 @@ func TestEvaluatePartialPayloads(t *testing.T) {
 			sections:     map[string]json.RawMessage{sectionUPS: json.RawMessage(`{"devices":[{"name":"ups","status":42}]}`)},
 			wantWarnings: 1,
 		},
+		{
+			name:         "findmnt not JSON",
+			sections:     map[string]json.RawMessage{sectionStorage: storageJSON(t, "not json", "")},
+			wantWarnings: 1,
+		},
+		{
+			// Bare-array findmnt with a source fallback plus one entry per
+			// malformed capacity field: bad entry, missing identity, size,
+			// used, zero size, use% type and unreadable use%.
+			name: "findmnt mixed entries",
+			sections: map[string]json.RawMessage{sectionStorage: storageJSON(t,
+				`[42,{"size":"100G","used":"96G"},{"target":"/a","size":true,"used":"1G"},{"target":"/b","size":"1G","used":true},{"target":"/c","size":"0B","used":"1G"},{"target":"/d","use%":true},{"target":"/e","use%":"abc"},{"source":"/dev/sdf","size":"100G","used":"96G"}]`,
+				"")},
+			wantAlerts:   1,
+			wantWarnings: 6,
+		},
+		{
+			name:         "zpoolList wrong type",
+			sections:     map[string]json.RawMessage{sectionStorage: json.RawMessage(`{"zpoolList":42}`)},
+			wantWarnings: 1,
+		},
+		{
+			// Header and short lines are skipped; unreadable size, zero size
+			// and unreadable allocated each take their own branch.
+			name:         "zpool stray lines",
+			sections:     map[string]json.RawMessage{sectionStorage: storageJSON(t, "", "NAME\tSIZE\tALLOC\tFREE\ngarbage\ntank\tabc\t1G\t0B\ntank\t0B\t1G\t0B\ntank\t100G\tabc\t0B")},
+			wantWarnings: 2,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -390,5 +419,124 @@ func TestParseSizeBytes(t *testing.T) {
 		if ok != tc.ok || (ok && got != tc.want) {
 			t.Fatalf("parseSizeBytes(%q) = %v, %v; want %v, %v", tc.in, got, ok, tc.want, tc.ok)
 		}
+	}
+}
+
+// usageSections builds a storage section with one mount and one pool, each
+// sized 100G and used by the given amounts.
+func usageSections(t *testing.T, mountUsed, poolAllocated string) map[string]json.RawMessage {
+	t.Helper()
+	return map[string]json.RawMessage{
+		sectionStorage: storageJSON(t,
+			findmntText(t, map[string]any{"target": "/", "source": "/dev/sda1", "size": "100G", "used": mountUsed}),
+			zpoolLine("tank", "100G", poolAllocated)),
+	}
+}
+
+func TestEvaluateWithThresholdsBoundaries(t *testing.T) {
+	// Disk and pool pairs are independent: 50/60 for disks, 70/80 for pools.
+	thresholds := Thresholds{DiskWarning: 50, DiskCritical: 60, PoolWarning: 70, PoolCritical: 80}
+	cases := []struct {
+		name      string
+		mountUsed string
+		poolAlloc string
+		wantDisk  string
+		wantPool  string
+	}{
+		{name: "below both", mountUsed: "49.9G", poolAlloc: "69.9G"},
+		{name: "disk at warning", mountUsed: "50G", poolAlloc: "0G", wantDisk: SeverityWarning},
+		{name: "disk at critical", mountUsed: "60G", poolAlloc: "0G", wantDisk: SeverityCritical},
+		{name: "disk above critical", mountUsed: "99G", poolAlloc: "0G", wantDisk: SeverityCritical},
+		{name: "pool at warning", mountUsed: "0G", poolAlloc: "70G", wantPool: SeverityWarning},
+		{name: "pool at critical", mountUsed: "0G", poolAlloc: "80G", wantPool: SeverityCritical},
+		{name: "pool above critical", mountUsed: "0G", poolAlloc: "99G", wantPool: SeverityCritical},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			alerts, warnings := EvaluateWithThresholds(testHost("node-a", "alpha", ""), usageSections(t, tc.mountUsed, tc.poolAlloc), thresholds)
+			if len(warnings) != 0 {
+				t.Fatalf("warnings = %v, want none", warnings)
+			}
+			got := map[string]string{}
+			for _, alert := range alerts {
+				got[alert.Kind] = alert.Severity
+			}
+			if got[KindDiskUsage] != tc.wantDisk {
+				t.Fatalf("disk severity = %q, want %q (alerts %+v)", got[KindDiskUsage], tc.wantDisk, alerts)
+			}
+			if got[KindPoolUsage] != tc.wantPool {
+				t.Fatalf("pool severity = %q, want %q (alerts %+v)", got[KindPoolUsage], tc.wantPool, alerts)
+			}
+		})
+	}
+}
+
+func TestEvaluateDefaultsAreUnchanged(t *testing.T) {
+	if got, want := DefaultThresholds(), (Thresholds{DiskWarning: 90, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95}); got != want {
+		t.Fatalf("DefaultThresholds() = %+v, want %+v", got, want)
+	}
+	sections := usageSections(t, "90G", "96G")
+	defaults, defaultsWarnings := Evaluate(testHost("node-a", "alpha", ""), sections)
+	explicit, explicitWarnings := EvaluateWithThresholds(testHost("node-a", "alpha", ""), sections, DefaultThresholds())
+	if strings.Join(alertKeys(defaults), " ") != strings.Join(alertKeys(explicit), " ") {
+		t.Fatalf("Evaluate = %v, EvaluateWithThresholds(defaults) = %v", alertKeys(defaults), alertKeys(explicit))
+	}
+	if strings.Join(defaultsWarnings, " ") != strings.Join(explicitWarnings, " ") {
+		t.Fatalf("warnings differ: %v vs %v", defaultsWarnings, explicitWarnings)
+	}
+	if len(defaults) != 2 {
+		t.Fatalf("alerts = %+v, want a warning and a critical", defaults)
+	}
+}
+
+func TestEvaluateWithThresholdsLeavesUPSAlone(t *testing.T) {
+	sections := map[string]json.RawMessage{
+		sectionUPS: upsJSON(t, map[string]any{"name": "ups-1", "onBattery": true, "lowBattery": true}),
+	}
+	tight := Thresholds{DiskWarning: 1, DiskCritical: 2, PoolWarning: 1, PoolCritical: 2}
+	alerts, warnings := EvaluateWithThresholds(testHost("node-a", "alpha", ""), sections, tight)
+	if len(warnings) != 0 {
+		t.Fatalf("warnings = %v, want none", warnings)
+	}
+	got := strings.Join(alertKeys(alerts), " ")
+	for _, want := range []string{"warning/ups_on_battery/ups-1", "critical/ups_low_battery/ups-1"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("alerts = %s, missing %s", got, want)
+		}
+	}
+	if len(alerts) != 2 {
+		t.Fatalf("alerts = %d (%s), want 2", len(alerts), got)
+	}
+}
+
+func TestThresholdsValidate(t *testing.T) {
+	cases := []struct {
+		name       string
+		thresholds Thresholds
+		wantErr    string
+	}{
+		{name: "defaults", thresholds: DefaultThresholds()},
+		{name: "custom", thresholds: Thresholds{DiskWarning: 10, DiskCritical: 20, PoolWarning: 30, PoolCritical: 40}},
+		{name: "disk warning zero", thresholds: Thresholds{DiskWarning: 0, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95}, wantErr: "diskWarning"},
+		{name: "disk critical negative", thresholds: Thresholds{DiskWarning: 90, DiskCritical: -1, PoolWarning: 90, PoolCritical: 95}, wantErr: "diskCritical"},
+		{name: "pool warning above 100", thresholds: Thresholds{DiskWarning: 90, DiskCritical: 95, PoolWarning: 101, PoolCritical: 102}, wantErr: "poolWarning"},
+		{name: "pool critical NaN", thresholds: Thresholds{DiskWarning: 90, DiskCritical: 95, PoolWarning: 90, PoolCritical: math.NaN()}, wantErr: "poolCritical"},
+		{name: "disk warning Inf", thresholds: Thresholds{DiskWarning: math.Inf(1), DiskCritical: 95, PoolWarning: 90, PoolCritical: 95}, wantErr: "diskWarning"},
+		{name: "disk warning equals critical", thresholds: Thresholds{DiskWarning: 95, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95}, wantErr: "diskWarning must be < diskCritical"},
+		{name: "pool warning above critical", thresholds: Thresholds{DiskWarning: 90, DiskCritical: 95, PoolWarning: 96, PoolCritical: 95}, wantErr: "poolWarning must be < poolCritical"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.thresholds.Validate()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Validate() = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Validate() = %v, want an error naming %q", err, tc.wantErr)
+			}
+		})
 	}
 }

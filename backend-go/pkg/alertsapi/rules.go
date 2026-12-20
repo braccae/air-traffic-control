@@ -27,12 +27,59 @@ const (
 	KindUPSOverloaded = "ups_overloaded"
 )
 
-// Usage thresholds shared by the disk and pool rules: a resource at or above
-// the warning threshold is a warning, at or above the critical one critical.
+// Default usage thresholds shared by the disk and pool rules: a resource at or
+// above the warning threshold is a warning, at or above the critical one
+// critical. Thresholds carries the values actually used for one evaluation.
 const (
 	UsageWarningPercent  = 90.0
 	UsageCriticalPercent = 95.0
 )
+
+// Thresholds are the usage percentages that turn a disk or pool reading into
+// a warning or a critical alert.
+type Thresholds struct {
+	DiskWarning  float64
+	DiskCritical float64
+	PoolWarning  float64
+	PoolCritical float64
+}
+
+// DefaultThresholds returns the built-in thresholds: 90% warning and 95%
+// critical for both disks and pools.
+func DefaultThresholds() Thresholds {
+	return Thresholds{
+		DiskWarning:  UsageWarningPercent,
+		DiskCritical: UsageCriticalPercent,
+		PoolWarning:  UsageWarningPercent,
+		PoolCritical: UsageCriticalPercent,
+	}
+}
+
+// Validate rejects values that cannot produce a sensible alert: each must be a
+// finite number in (0, 100], and each warning must be strictly below its
+// critical threshold. The error names the offending field.
+func (t Thresholds) Validate() error {
+	for _, field := range []struct {
+		name  string
+		value float64
+	}{
+		{"diskWarning", t.DiskWarning},
+		{"diskCritical", t.DiskCritical},
+		{"poolWarning", t.PoolWarning},
+		{"poolCritical", t.PoolCritical},
+	} {
+		if math.IsNaN(field.value) || math.IsInf(field.value, 0) || field.value <= 0 || field.value > 100 {
+			return fmt.Errorf("%s must be a finite number in (0, 100]", field.name)
+		}
+	}
+	if t.DiskWarning >= t.DiskCritical {
+		return fmt.Errorf("diskWarning must be < diskCritical")
+	}
+	if t.PoolWarning >= t.PoolCritical {
+		return fmt.Errorf("poolWarning must be < poolCritical")
+	}
+	return nil
+}
 
 // Cached host_section_cache sections evaluated by the rules.
 const (
@@ -80,6 +127,12 @@ func (m hostMeta) alert(severity, kind, source, message string) Alert {
 // always non-nil and sorted (alerts by severity, then host, kind and source;
 // warnings lexicographically).
 func Evaluate(host hostcache.NodeRecord, sections map[string]json.RawMessage) ([]Alert, []string) {
+	return EvaluateWithThresholds(host, sections, DefaultThresholds())
+}
+
+// EvaluateWithThresholds is Evaluate with explicit usage thresholds for the
+// disk and pool rules. The UPS rules have no thresholds and are unaffected.
+func EvaluateWithThresholds(host hostcache.NodeRecord, sections map[string]json.RawMessage, thresholds Thresholds) ([]Alert, []string) {
 	meta := hostMeta{
 		hostID:     host.ID,
 		hostname:   hostDisplayName(host),
@@ -90,7 +143,7 @@ func Evaluate(host hostcache.NodeRecord, sections map[string]json.RawMessage) ([
 	warnings := []string{}
 
 	if raw, ok := sections[sectionStorage]; ok {
-		a, w := evaluateStorage(meta, raw)
+		a, w := evaluateStorage(meta, raw, thresholds)
 		alerts = append(alerts, a...)
 		warnings = append(warnings, w...)
 	}
@@ -155,11 +208,11 @@ func sortedUnique(values []string) []string {
 
 // usageSeverity maps a usage percentage onto a severity, or "" below the
 // warning threshold.
-func usageSeverity(percent float64) string {
+func usageSeverity(percent, warning, critical float64) string {
 	switch {
-	case percent >= UsageCriticalPercent:
+	case percent >= critical:
 		return SeverityCritical
-	case percent >= UsageWarningPercent:
+	case percent >= warning:
 		return SeverityWarning
 	default:
 		return ""
@@ -167,11 +220,16 @@ func usageSeverity(percent float64) string {
 }
 
 // thresholdFor returns the percentage that triggered severity.
-func thresholdFor(severity string) float64 {
+func thresholdFor(severity string, warning, critical float64) float64 {
 	if severity == SeverityCritical {
-		return UsageCriticalPercent
+		return critical
 	}
-	return UsageWarningPercent
+	return warning
+}
+
+// formatThreshold renders a threshold without trailing zeros ("90", "90.5").
+func formatThreshold(value float64) string {
+	return strconv.FormatFloat(value, 'f', -1, 64)
 }
 
 // clampPercent clamps a percentage to [0,100] and rounds it to two decimals so
@@ -281,7 +339,7 @@ type storagePayload struct {
 	ZpoolList json.RawMessage `json:"zpoolList"`
 }
 
-func evaluateStorage(meta hostMeta, raw json.RawMessage) ([]Alert, []string) {
+func evaluateStorage(meta hostMeta, raw json.RawMessage, thresholds Thresholds) ([]Alert, []string) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return nil, []string{"storage section is empty"}
@@ -298,11 +356,11 @@ func evaluateStorage(meta hostMeta, raw json.RawMessage) ([]Alert, []string) {
 	alerts := []Alert{}
 	warnings := []string{}
 
-	a, w := evaluateMountUsage(meta, payload.Findmnt)
+	a, w := evaluateMountUsage(meta, payload.Findmnt, thresholds.DiskWarning, thresholds.DiskCritical)
 	alerts = append(alerts, a...)
 	warnings = append(warnings, w...)
 
-	a, w = evaluatePoolUsage(meta, payload.ZpoolList)
+	a, w = evaluatePoolUsage(meta, payload.ZpoolList, thresholds.PoolWarning, thresholds.PoolCritical)
 	alerts = append(alerts, a...)
 	warnings = append(warnings, w...)
 
@@ -350,7 +408,7 @@ type findmntEntry struct {
 	UsePct json.RawMessage `json:"use%"`
 }
 
-func evaluateMountUsage(meta hostMeta, raw json.RawMessage) ([]Alert, []string) {
+func evaluateMountUsage(meta hostMeta, raw json.RawMessage, warnAt, critAt float64) ([]Alert, []string) {
 	text, present, warning := decodeStringField(raw)
 	if warning != "" {
 		return nil, []string{"storage findmnt: " + warning}
@@ -389,12 +447,12 @@ func evaluateMountUsage(meta hostMeta, raw json.RawMessage) ([]Alert, []string) 
 		if !ok {
 			continue
 		}
-		severity := usageSeverity(percent)
+		severity := usageSeverity(percent, warnAt, critAt)
 		if severity == "" {
 			continue
 		}
 		alerts = append(alerts, meta.alert(severity, KindDiskUsage, source,
-			fmt.Sprintf("mount %s is %.1f%% full (%s threshold %.0f%%)", source, percent, severity, thresholdFor(severity))))
+			fmt.Sprintf("mount %s is %.1f%% full (%s threshold %s%%)", source, percent, severity, formatThreshold(thresholdFor(severity, warnAt, critAt)))))
 	}
 	return alerts, warnings
 }
@@ -464,7 +522,7 @@ func parseSizeField(raw json.RawMessage) (float64, bool, string) {
 	return value, true, ""
 }
 
-func evaluatePoolUsage(meta hostMeta, raw json.RawMessage) ([]Alert, []string) {
+func evaluatePoolUsage(meta hostMeta, raw json.RawMessage, warnAt, critAt float64) ([]Alert, []string) {
 	text, present, warning := decodeStringField(raw)
 	if warning != "" {
 		return nil, []string{"storage zpoolList: " + warning}
@@ -508,12 +566,12 @@ func evaluatePoolUsage(meta hostMeta, raw json.RawMessage) ([]Alert, []string) {
 			continue
 		}
 		percent := percentOf(allocated, size)
-		severity := usageSeverity(percent)
+		severity := usageSeverity(percent, warnAt, critAt)
 		if severity == "" {
 			continue
 		}
 		alerts = append(alerts, meta.alert(severity, KindPoolUsage, name,
-			fmt.Sprintf("pool %s is %.1f%% full (%s threshold %.0f%%)", name, percent, severity, thresholdFor(severity))))
+			fmt.Sprintf("pool %s is %.1f%% full (%s threshold %s%%)", name, percent, severity, formatThreshold(thresholdFor(severity, warnAt, critAt)))))
 	}
 	return alerts, warnings
 }
