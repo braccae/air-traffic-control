@@ -136,6 +136,7 @@ test('renders the empty console drawer on the default active tab', () => {
   assert.ok(text.includes('Ansible Stdout'));
   assert.ok(text.includes('Cluster Syslog'));
   assert.ok(text.includes('Vault Audit'));
+  assert.ok(text.includes('Queue History'));
   assert.ok(text.includes('Autorefresh 3s'));
   assert.ok(html.includes('title="Expand log view"'));
   assert.ok(html.includes('title="Collapse log panel"'));
@@ -375,12 +376,23 @@ test('renders the vault audit tab', () => {
   assert.strictEqual(selectedTabCount(html), 1, 'Vault tab is the selected one');
 });
 
+test('renders the queue history tab with its read-only loading panel', () => {
+  const html = render({ activeDrawerTab: 'queue_history' });
+  const text = textOf(html);
+
+  assert.ok(text.includes('Execution history'));
+  assert.ok(text.includes('Read-only'));
+  assert.ok(html.includes('data-testid="queue-history-panel"'));
+  assert.ok(html.includes('data-testid="queue-history-loading"'));
+  assert.strictEqual(selectedTabCount(html), 1, 'Queue History tab is the selected one');
+});
+
 // ---------------------------------------------------------------------------
 // Every drawer tab selects exactly one header button
 // ---------------------------------------------------------------------------
 
 test('each drawer tab selection highlights only its own header button', () => {
-  const tabs = ['active', 'task_queue', 'ansible', 'syslog', 'vault'] as const;
+  const tabs = ['active', 'task_queue', 'ansible', 'syslog', 'vault', 'queue_history'] as const;
 
   for (const tab of tabs) {
     const html = render({ activeDrawerTab: tab });
