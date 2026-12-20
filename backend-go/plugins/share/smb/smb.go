@@ -386,9 +386,9 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   "Reload Samba configuration",
 					Module: "ansible.builtin.command",
+					Become: plugin.BoolPtr(true),
 					Params: map[string]any{
-						"cmd":    "smbcontrol all reload-config",
-						"become": true,
+						"cmd": "smbcontrol all reload-config",
 					},
 				},
 			},
@@ -408,18 +408,18 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   fmt.Sprintf("Remove Samba share config for %s", name),
 					Module: "ansible.builtin.file",
+					Become: plugin.BoolPtr(true),
 					Params: map[string]any{
-						"path":   fmt.Sprintf("/etc/samba/smb.conf.d/%s.conf", name),
-						"state":  "absent",
-						"become": true,
+						"path":  fmt.Sprintf("/etc/samba/smb.conf.d/%s.conf", name),
+						"state": "absent",
 					},
 				},
 				{
 					Name:   "Reload Samba configuration",
 					Module: "ansible.builtin.command",
+					Become: plugin.BoolPtr(true),
 					Params: map[string]any{
-						"cmd":    "smbcontrol all reload-config",
-						"become": true,
+						"cmd": "smbcontrol all reload-config",
 					},
 				},
 			},
@@ -471,7 +471,6 @@ func (p *Plugin) compileShare(opts map[string]any) (plugin.TaskSpec, error) {
 		"mode":        "0644",
 		"share_path":  path,
 		"valid_users": usersStr,
-		"become":      true,
 	}
 
 	if ro, ok := opts["read_only"].(bool); ok {
@@ -518,6 +517,7 @@ func (p *Plugin) compileShare(opts map[string]any) (plugin.TaskSpec, error) {
 	step := plugin.TaskStep{
 		Name:   fmt.Sprintf("Configure share %s at %s", name, path),
 		Module: "ansible.builtin.template",
+		Become: plugin.BoolPtr(true),
 		Params: templateParams,
 	}
 

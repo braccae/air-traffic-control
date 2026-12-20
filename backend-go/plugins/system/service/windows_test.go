@@ -225,8 +225,8 @@ func TestServicePlugin_WindowsCompile(t *testing.T) {
 					t.Fatalf("param %q = %v, want %v (all: %+v)", k, step.Params[k], v, step.Params)
 				}
 			}
-			if _, hasBecome := step.Params["become"]; hasBecome {
-				t.Fatalf("Windows tasks must not request POSIX become: %+v", step.Params)
+			if _, hasBecome := step.Params["become"]; hasBecome || step.Become != nil {
+				t.Fatalf("Windows tasks must not request POSIX become: %+v", step)
 			}
 		})
 	}

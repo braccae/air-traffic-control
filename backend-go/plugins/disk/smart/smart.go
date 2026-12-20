@@ -516,9 +516,9 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 			{
 				Name:   fmt.Sprintf("Initiate SMART short self-test on /dev/%s", cleanDisk),
 				Module: "ansible.builtin.command",
+				Become: plugin.BoolPtr(true),
 				Params: map[string]any{
-					"cmd":    fmt.Sprintf("smartctl -t short /dev/%s", cleanDisk),
-					"become": true,
+					"cmd": fmt.Sprintf("smartctl -t short /dev/%s", cleanDisk),
 				},
 			},
 		},

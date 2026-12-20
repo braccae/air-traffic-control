@@ -491,9 +491,9 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 			{
 				Name:   stepName,
 				Module: "ansible.builtin.command",
+				Become: plugin.BoolPtr(true),
 				Params: map[string]any{
-					"cmd":    cmd,
-					"become": true,
+					"cmd": cmd,
 				},
 			},
 		},

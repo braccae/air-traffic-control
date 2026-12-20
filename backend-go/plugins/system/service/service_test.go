@@ -260,8 +260,8 @@ func TestServicePlugin_Compile(t *testing.T) {
 		if params["scope"] != "user" {
 			t.Errorf("expected scope=user, got %v", params["scope"])
 		}
-		if _, ok := params["become"]; ok {
-			t.Errorf("user-scope unit actions must not request privilege escalation, got %v", params["become"])
+		if spec.Steps[0].Become != nil {
+			t.Errorf("user-scope unit actions must not request privilege escalation, got %v", *spec.Steps[0].Become)
 		}
 		if params["state"] != "restarted" {
 			t.Errorf("expected state=restarted, got %v", params["state"])
@@ -303,7 +303,7 @@ func TestServicePlugin_Compile(t *testing.T) {
 		if spec.Steps[0].Params["dest"] != "/etc/systemd/system/sshd.service.d/atc-limits.conf" {
 			t.Errorf("unexpected drop-in destination: %v", spec.Steps[0].Params["dest"])
 		}
-		if spec.Steps[0].Params["become"] != true {
+		if spec.Steps[0].Become == nil || !*spec.Steps[0].Become {
 			t.Errorf("system drop-in write must escalate")
 		}
 		if spec.Steps[1].Module != "ansible.builtin.systemd_service" || spec.Steps[1].Params["daemon_reload"] != true {

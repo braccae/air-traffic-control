@@ -30,7 +30,7 @@ func TestCompile_BackupDefaultsRepositoryAndOmitsEmptyTags(t *testing.T) {
 	if strings.Contains(cmd, "--tag") {
 		t.Errorf("cmd = %q, want no --tag for empty tags", cmd)
 	}
-	if task.Steps[0].Module != "ansible.builtin.command" || task.Steps[0].Params["become"] != true {
+	if task.Steps[0].Module != "ansible.builtin.command" || task.Steps[0].Become == nil || !*task.Steps[0].Become {
 		t.Errorf("unexpected step: %+v", task.Steps[0])
 	}
 }

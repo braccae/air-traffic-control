@@ -32,12 +32,12 @@ const (
 
 // Settings field names for connection/ssh.
 const (
-	FieldDefaultUser          = "defaultUser"
-	FieldDefaultPort          = "defaultPort"
-	FieldConnectTimeoutSecs   = "connectTimeoutSeconds"
-	FieldAgentForwarding      = "agentForwarding"
-	FieldHostKeyPolicy        = "hostKeyPolicy"
-	FieldPrivateKeyVaultVar   = "privateKeyVaultVar"
+	FieldDefaultUser        = "defaultUser"
+	FieldDefaultPort        = "defaultPort"
+	FieldConnectTimeoutSecs = "connectTimeoutSeconds"
+	FieldAgentForwarding    = "agentForwarding"
+	FieldHostKeyPolicy      = "hostKeyPolicy"
+	FieldPrivateKeyVaultVar = "privateKeyVaultVar"
 )
 
 var (
@@ -710,13 +710,13 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   fmt.Sprintf("Ensure authorized_keys entry for %s is %s", user, state),
 					Module: "ansible.builtin.lineinfile",
+					Become: plugin.BoolPtr(true),
 					Params: map[string]any{
 						"path":   fmt.Sprintf("~%s/.ssh/authorized_keys", user),
 						"line":   pubKey,
 						"state":  state,
 						"create": true,
 						"mode":   "0600",
-						"become": true,
 					},
 				},
 			},
@@ -737,10 +737,10 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   fmt.Sprintf("Restart OpenSSH daemon (%s)", service),
 					Module: "ansible.builtin.service",
+					Become: plugin.BoolPtr(true),
 					Params: map[string]any{
-						"name":   service,
-						"state":  "restarted",
-						"become": true,
+						"name":  service,
+						"state": "restarted",
 					},
 				},
 			},

@@ -283,12 +283,12 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 		Name: fmt.Sprintf("Run elevated command via sudo: %s", cmd),
 		Steps: []plugin.TaskStep{
 			{
-				Name:   fmt.Sprintf("Execute: %s", cmd),
-				Module: "ansible.builtin.command",
+				Name:         fmt.Sprintf("Execute: %s", cmd),
+				Module:       "ansible.builtin.command",
+				Become:       plugin.BoolPtr(true),
+				BecomeMethod: "sudo",
 				Params: map[string]any{
-					"cmd":           cmd,
-					"become":        true,
-					"become_method": "sudo",
+					"cmd": cmd,
 				},
 			},
 		},

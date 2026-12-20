@@ -198,8 +198,8 @@ func TestCompile(t *testing.T) {
 			if _, hasForce := step.Params["force"]; hasForce != tt.wantForce {
 				t.Fatalf("force = %v, want %v (params %+v)", hasForce, tt.wantForce, step.Params)
 			}
-			if _, hasBecome := step.Params["become"]; hasBecome {
-				t.Fatalf("Windows tasks must not request POSIX become: %+v", step.Params)
+			if _, hasBecome := step.Params["become"]; hasBecome || step.Become != nil {
+				t.Fatalf("Windows tasks must not request POSIX become: %+v", step)
 			}
 		})
 	}

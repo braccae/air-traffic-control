@@ -649,11 +649,24 @@ func CompileOnTheFlyPlaybook(task Task) string {
 		if step.IgnoreErrors {
 			lines = append(lines, "      ignore_errors: true")
 		}
-		if step.DelegateTo != "" {
+		delegated := step.DelegateTo != ""
+		if delegated {
 			lines = append(lines, "      delegate_to: "+jsonQuote(step.DelegateTo))
 			// become applies to the delegation target, not the task host; a
 			// controller-side API call must not try to escalate on localhost.
 			lines = append(lines, "      become: false")
+		}
+		stepBecome, stepBecomeUser, stepBecomeMethod := stepBecomeDirectives(step)
+		if !delegated {
+			if stepBecome != nil {
+				lines = append(lines, "      become: "+strconv.FormatBool(*stepBecome))
+			}
+			if stepBecomeUser != "" {
+				lines = append(lines, "      become_user: "+jsonQuote(stepBecomeUser))
+			}
+			if stepBecomeMethod != "" {
+				lines = append(lines, "      become_method: "+jsonQuote(qualifyBecomeMethod(stepBecomeMethod)))
+			}
 		}
 		if step.NoLog {
 			lines = append(lines, "      no_log: true")
@@ -676,11 +689,61 @@ func CompileOnTheFlyPlaybook(task Task) string {
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
+			if becomeParamKeys[k] {
+				// Hoisted to task level below/above; never a module argument.
+				continue
+			}
 			lines = append(lines, "        "+k+": "+FormatYAMLParamValue(step.Parameters[k], 10))
 		}
 	}
 
 	return strings.Join(lines, "\n") + "\n"
+}
+
+// becomeParamKeys are Ansible task keywords that older plugin compilers put
+// inside module parameters (`"become": true` next to a module's real options).
+// Ansible rejects them as unsupported module arguments, so the compiler hoists
+// them to task level and never forwards them to the module. Keeping the hoist
+// also makes task_json queued before the fix still runnable.
+var becomeParamKeys = map[string]bool{
+	"become":        true,
+	"become_user":   true,
+	"become_method": true,
+}
+
+// stepBecomeDirectives resolves a step's task-level become keywords. Explicit
+// Step fields win over legacy values still embedded in Parameters.
+func stepBecomeDirectives(step Step) (become *bool, becomeUser, becomeMethod string) {
+	become, becomeUser, becomeMethod = step.Become, step.BecomeUser, step.BecomeMethod
+	for key, value := range step.Parameters {
+		switch key {
+		case "become":
+			if become != nil {
+				continue
+			}
+			switch v := value.(type) {
+			case bool:
+				become = &v
+			case string:
+				if parsed, err := strconv.ParseBool(v); err == nil {
+					become = &parsed
+				}
+			}
+		case "become_user":
+			if becomeUser == "" {
+				if s, ok := value.(string); ok {
+					becomeUser = s
+				}
+			}
+		case "become_method":
+			if becomeMethod == "" {
+				if s, ok := value.(string); ok {
+					becomeMethod = s
+				}
+			}
+		}
+	}
+	return become, becomeUser, becomeMethod
 }
 
 // ---------------------------------------------------------------------------

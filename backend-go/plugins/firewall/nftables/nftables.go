@@ -903,9 +903,9 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   title,
 					Module: "ansible.builtin.command",
+					Become: plugin.BoolPtr(true),
 					Params: map[string]any{
-						"cmd":    nftCmd,
-						"become": true,
+						"cmd": nftCmd,
 					},
 				},
 			},
@@ -946,9 +946,9 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   title,
 					Module: "ansible.builtin.shell",
+					Become: plugin.BoolPtr(true),
 					Params: map[string]any{
-						"cmd":    strings.Join(cmds, "; "),
-						"become": true,
+						"cmd": strings.Join(cmds, "; "),
 					},
 				},
 			},
@@ -985,9 +985,9 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 					{
 						Name:   title,
 						Module: "ansible.builtin.shell",
+						Become: plugin.BoolPtr(true),
 						Params: map[string]any{
-							"cmd":    strings.Join([]string{nftDeleteByMatch(table, "prerouting", dnatRule), nftDeleteByMatch(table, "forward", acceptRule)}, "; "),
-							"become": true,
+							"cmd": strings.Join([]string{nftDeleteByMatch(table, "prerouting", dnatRule), nftDeleteByMatch(table, "forward", acceptRule)}, "; "),
 						},
 					},
 				},
@@ -1009,9 +1009,9 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   title,
 					Module: "ansible.builtin.shell",
+					Become: plugin.BoolPtr(true),
 					Params: map[string]any{
-						"cmd":    strings.Join(cmds, "; "),
-						"become": true,
+						"cmd": strings.Join(cmds, "; "),
 					},
 				},
 			},

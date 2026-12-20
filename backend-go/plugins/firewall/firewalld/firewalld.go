@@ -744,7 +744,6 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 			"permanent": true,
 			"state":     state,
 			"immediate": true,
-			"become":    true,
 		}
 		if zone, ok := opts["zone"].(string); ok && zone != "" {
 			params["zone"] = zone
@@ -756,6 +755,7 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   fmt.Sprintf("Allow port %s in firewall", portProto),
 					Module: "ansible.posix.firewalld",
+					Become: plugin.BoolPtr(true),
 					Params: params,
 				},
 			},
@@ -776,7 +776,6 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 			"permanent": true,
 			"state":     state,
 			"immediate": true,
-			"become":    true,
 		}
 		if zone, ok := opts["zone"].(string); ok && zone != "" {
 			params["zone"] = zone
@@ -788,6 +787,7 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   fmt.Sprintf("Allow service %s in firewall", svc),
 					Module: "ansible.posix.firewalld",
+					Become: plugin.BoolPtr(true),
 					Params: params,
 				},
 			},
@@ -859,13 +859,13 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 					{
 						Name:   fmt.Sprintf("Remove port forward %s/%s -> %s:%s", port, proto, target, toport),
 						Module: "ansible.posix.firewalld",
+						Become: plugin.BoolPtr(true),
 						Params: map[string]any{
 							"zone":         zone,
 							"port_forward": []map[string]any{forwardSpec},
 							"state":        "disabled",
 							"permanent":    true,
 							"immediate":    true,
-							"become":       true,
 						},
 					},
 				},
@@ -878,25 +878,25 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   fmt.Sprintf("Enable masquerade on zone %s", zone),
 					Module: "ansible.posix.firewalld",
+					Become: plugin.BoolPtr(true),
 					Params: map[string]any{
 						"zone":       zone,
 						"masquerade": "true",
 						"state":      "enabled",
 						"permanent":  true,
 						"immediate":  true,
-						"become":     true,
 					},
 				},
 				{
 					Name:   fmt.Sprintf("Forward %s/%s -> %s:%s in zone %s", port, proto, target, toport, zone),
 					Module: "ansible.posix.firewalld",
+					Become: plugin.BoolPtr(true),
 					Params: map[string]any{
 						"zone":         zone,
 						"port_forward": []map[string]any{forwardSpec},
 						"state":        "enabled",
 						"permanent":    true,
 						"immediate":    true,
-						"become":       true,
 					},
 				},
 			},
@@ -930,13 +930,13 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   title,
 					Module: "ansible.posix.firewalld",
+					Become: plugin.BoolPtr(true),
 					Params: map[string]any{
 						"zone":       zone,
 						"masquerade": "true",
 						"state":      state,
 						"permanent":  true,
 						"immediate":  true,
-						"become":     true,
 					},
 				},
 			},

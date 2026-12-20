@@ -33,14 +33,14 @@ const (
 
 // Settings field keys for the libvirt datacenter settings page.
 const (
-	FieldConnectURI           = "connectUri"
-	FieldDefaultBridge        = "defaultBridge"
-	FieldDefaultStoragePool   = "defaultStoragePool"
-	FieldDefaultVCPUs         = "defaultVcpus"
-	FieldDefaultRAMGiB        = "defaultRamGiB"
-	FieldDefaultDiskGiB       = "defaultDiskGb"
-	FieldShutdownBehavior     = "shutdownBehavior"
-	FieldAutostartNewVMs      = "autostartNewVms"
+	FieldConnectURI            = "connectUri"
+	FieldDefaultBridge         = "defaultBridge"
+	FieldDefaultStoragePool    = "defaultStoragePool"
+	FieldDefaultVCPUs          = "defaultVcpus"
+	FieldDefaultRAMGiB         = "defaultRamGiB"
+	FieldDefaultDiskGiB        = "defaultDiskGb"
+	FieldShutdownBehavior      = "shutdownBehavior"
+	FieldAutostartNewVMs       = "autostartNewVms"
 	FieldSpicePasswordVaultVar = "spicePasswordVaultVar"
 )
 
@@ -545,9 +545,9 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   fmt.Sprintf("Define and provision VM %s", name),
 					Module: "ansible.builtin.command",
+					Become: plugin.BoolPtr(true),
 					Params: map[string]any{
-						"cmd":    cmd,
-						"become": true,
+						"cmd": cmd,
 					},
 				},
 			},
@@ -575,10 +575,10 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 			{
 				Name:   fmt.Sprintf("%s VM %s", strings.Title(norm), name),
 				Module: "community.general.virt",
+				Become: plugin.BoolPtr(true),
 				Params: map[string]any{
-					"name":   name,
-					"state":  state,
-					"become": true,
+					"name":  name,
+					"state": state,
 				},
 			},
 		},

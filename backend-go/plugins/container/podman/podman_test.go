@@ -56,8 +56,8 @@ func TestPodmanPlugin_ProbeAndCompile(t *testing.T) {
 	if len(task.Steps) != 1 || task.Steps[0].Module != "containers.podman.podman_container" {
 		t.Errorf("unexpected task steps: %+v", task.Steps)
 	}
-	if task.Steps[0].Params["become_user"] != "apps" {
-		t.Errorf("expected become_user apps, got %v", task.Steps[0].Params["become_user"])
+	if task.Steps[0].BecomeUser != "apps" {
+		t.Errorf("expected become_user apps, got %v", task.Steps[0].BecomeUser)
 	}
 }
 
@@ -80,7 +80,7 @@ func TestPodmanPlugin_ReadBothRootfulAndRootlessContainers(t *testing.T) {
 			"--unix-socket /run/podman/podman.sock \"http://d/v4.0.0/libpod/pods/json\"": `[
 				{"Id": "f4e8950bc5d4", "Name": "systemd-proxy", "Status": "Running"}
 			]`,
-			"/etc/passwd": "root:x:0:0:root:/root:/bin/bash\napps:x:2200:2200:Apps:/home/apps:/bin/bash\n",
+			"/etc/passwd":                           "root:x:0:0:root:/root:/bin/bash\napps:x:2200:2200:Apps:/home/apps:/bin/bash\n",
 			"ls -1d /run/user/*/podman/podman.sock": "/run/user/2200/podman/podman.sock\n",
 			"--unix-socket /run/user/2200/podman/podman.sock \"http://d/v4.0.0/libpod/containers/json?all=true\"": `[
 				{"Id": "869408baab38", "Names": ["FeedCord"], "Image": "docker.io/qolors/feedcord:latest", "State": "running", "Status": "Up 3 days", "IsInfra": false}
@@ -211,7 +211,7 @@ func TestPodmanPlugin_V2InterfacesAndCapabilities(t *testing.T) {
 	if len(spec.Steps) != 1 || spec.Steps[0].Module != "containers.podman.podman_pod" {
 		t.Errorf("unexpected compiled task steps: %+v", spec.Steps)
 	}
-	if spec.Steps[0].Params["become_user"] != "apps" {
-		t.Errorf("expected become_user=apps in CompileTask step, got %+v", spec.Steps[0].Params)
+	if spec.Steps[0].BecomeUser != "apps" {
+		t.Errorf("expected become_user=apps in CompileTask step, got %+v", spec.Steps[0])
 	}
 }

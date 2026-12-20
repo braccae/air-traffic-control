@@ -28,8 +28,8 @@ func TestZFSPlugin_CompileScrubDefaultsState(t *testing.T) {
 	if step.Params["state"] != "scrubbing" {
 		t.Errorf("state = %v, want default scrubbing", step.Params["state"])
 	}
-	if step.Params["become"] != true {
-		t.Errorf("become = %v, want true", step.Params["become"])
+	if step.Become == nil || !*step.Become {
+		t.Errorf("become = %v, want true", step.Become)
 	}
 }
 

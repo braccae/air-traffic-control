@@ -110,7 +110,7 @@ func TestDockerPlugin_ProbeAndCompile(t *testing.T) {
 	if len(startTask.Steps) != 1 || startTask.Steps[0].Module != "community.docker.docker_container" {
 		t.Errorf("unexpected start steps: %+v", startTask.Steps)
 	}
-	if startTask.Steps[0].Params["become_user"] != "apps" || startTask.Steps[0].Params["become"] != true {
+	if startTask.Steps[0].BecomeUser != "apps" || startTask.Steps[0].Become == nil || !*startTask.Steps[0].Become {
 		t.Errorf("expected become apps: %+v", startTask.Steps[0].Params)
 	}
 
@@ -252,8 +252,8 @@ func TestDockerPlugin_V2NewAPIInterfaces(t *testing.T) {
 	if len(compiledTask.Steps) != 1 || compiledTask.Steps[0].Module != "community.docker.docker_container" {
 		t.Fatalf("unexpected CompileTask output: %+v", compiledTask)
 	}
-	if compiledTask.Steps[0].Params["become_user"] != "apps" {
-		t.Errorf("expected become_user=apps in CompileTask output, got %+v", compiledTask.Steps[0].Params)
+	if compiledTask.Steps[0].BecomeUser != "apps" {
+		t.Errorf("expected become_user=apps in CompileTask output, got %+v", compiledTask.Steps[0])
 	}
 
 	// Fallback action from Params["action"]

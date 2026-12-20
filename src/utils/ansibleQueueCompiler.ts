@@ -14,6 +14,7 @@ import type {
   AnsibleTaskStep,
 } from '../types/index.ts';
 import { resolveConnectionRoute } from './hardwareProbe.ts';
+import { splitStepBecome } from './ansibleStepKeywords.ts';
 
 /**
  * Resolves the preferred privilege elevation method for the node,
@@ -479,8 +480,22 @@ export function compileOnTheFlyPlaybook(task: QueuedAnsibleTask): string {
     if (failedWhen !== undefined) {
       lines.push(`      failed_when: ${failedWhen}`);
     }
+    const { fields: becomeFields, parameters } = splitStepBecome(step);
+    if (!step.delegateTo) {
+      if (becomeFields.become !== undefined) {
+        lines.push(`      become: ${becomeFields.become}`);
+      }
+      if (becomeFields.becomeUser) {
+        lines.push(`      become_user: ${JSON.stringify(becomeFields.becomeUser)}`);
+      }
+      if (becomeFields.becomeMethod) {
+        const stepMethod =
+          becomeFields.becomeMethod === 'run0' ? 'community.general.run0' : becomeFields.becomeMethod;
+        lines.push(`      become_method: ${JSON.stringify(stepMethod)}`);
+      }
+    }
     lines.push(`      ${step.module}:`);
-    for (const [key, val] of Object.entries(step.parameters)) {
+    for (const [key, val] of Object.entries(parameters)) {
       lines.push(`        ${key}: ${formatYamlParamValue(val, 10)}`);
     }
   }

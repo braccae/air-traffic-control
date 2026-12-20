@@ -99,8 +99,11 @@ func TestCompileActions(t *testing.T) {
 			if step.Params["state"] != tc.wantState {
 				t.Errorf("state = %v, want %q", step.Params["state"], tc.wantState)
 			}
-			if got := step.Params["become"]; (got == true) != tc.wantBecome {
+			if got := step.Become != nil && *step.Become; got != tc.wantBecome {
 				t.Errorf("become = %v, want %v", got, tc.wantBecome)
+			}
+			if _, ok := step.Params["become"]; ok {
+				t.Errorf("become must be a task keyword, not a module parameter: %+v", step.Params)
 			}
 		})
 	}

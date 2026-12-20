@@ -323,6 +323,48 @@ describe('compileDaemonPluginMutation', () => {
     assert.strictEqual(typeof task.createdAt, 'number');
   });
 
+  it('carries step become fields and hoists legacy become params', async (t) => {
+    stubFetch(t, () =>
+      jsonResponse({
+        steps: [
+          {
+            name: 'Modern step',
+            module: 'ansible.builtin.systemd_service',
+            params: { name: 'smbd', state: 'restarted' },
+            become: true,
+            becomeUser: 'apps',
+            becomeMethod: 'sudo',
+          },
+          {
+            name: 'Legacy step',
+            module: 'community.general.lvol',
+            params: { vg: 'atcvg', lv: 'atclv', become: true, become_user: 'root' },
+          },
+        ],
+      })
+    );
+
+    const task = await compileDaemonPluginMutation(makeNode(), 'storage', 'lvm', 'create_lv');
+
+    assert.deepStrictEqual(task.steps, [
+      {
+        name: 'Modern step',
+        module: 'ansible.builtin.systemd_service',
+        parameters: { name: 'smbd', state: 'restarted' },
+        become: true,
+        becomeUser: 'apps',
+        becomeMethod: 'sudo',
+      },
+      {
+        name: 'Legacy step',
+        module: 'community.general.lvol',
+        parameters: { vg: 'atcvg', lv: 'atclv' },
+        become: true,
+        becomeUser: 'root',
+      },
+    ]);
+  });
+
   it('applies defaults for an empty daemon response', async (t) => {
     stubFetch(t, () => jsonResponse({}));
     const node = makeNode({

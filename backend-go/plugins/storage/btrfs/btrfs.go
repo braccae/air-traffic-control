@@ -252,10 +252,10 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   fmt.Sprintf("Create Btrfs subvolume %s", path),
 					Module: "community.general.btrfs_subvolume",
+					Become: plugin.BoolPtr(true),
 					Params: map[string]any{
-						"name":   path,
-						"state":  "present",
-						"become": true,
+						"name":  path,
+						"state": "present",
 					},
 				},
 			},
@@ -273,10 +273,10 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   fmt.Sprintf("Delete Btrfs subvolume %s", path),
 					Module: "community.general.btrfs_subvolume",
+					Become: plugin.BoolPtr(true),
 					Params: map[string]any{
-						"name":   path,
-						"state":  "absent",
-						"become": true,
+						"name":  path,
+						"state": "absent",
 					},
 				},
 			},
