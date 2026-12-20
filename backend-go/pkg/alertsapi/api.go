@@ -2,14 +2,16 @@
 // exposes them over HTTP.
 //
 // It reads only state the daemon already has: the cached "storage" section
-// (written by the read-only storage handler and the storage plugins) and the
-// cached "ups" section (written by the system/ups plugin). It never probes a
-// host, opens SSH, runs a command or mutates anything. A host without cached
-// sections is skipped silently, a malformed section becomes a per-host
-// warning, and no alert is ever fabricated.
+// (written by the read-only storage handler and the storage plugins), the
+// cached "ups" section (written by the system/ups plugin) and the cached
+// telemetry blob (written on every telemetry read, evaluated only while it is
+// fresh). It never probes a host, opens SSH, runs a command or mutates
+// anything. A host without cached sections is skipped silently, a malformed
+// section becomes a per-host warning, and no alert is ever fabricated.
 package alertsapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -112,7 +114,7 @@ func (a *API) SnapshotWithThresholds(ctx context.Context, thresholds Thresholds)
 			return Result{}, err
 		}
 
-		sections := make(map[string]json.RawMessage, len(evaluatedSections))
+		sections := make(map[string]json.RawMessage, len(evaluatedSections)+1)
 		for _, section := range evaluatedSections {
 			if err := ctx.Err(); err != nil {
 				return Result{}, err
@@ -124,6 +126,21 @@ func (a *API) SnapshotWithThresholds(ctx context.Context, thresholds Thresholds)
 			if ok {
 				sections[section] = entry.DataJSON
 			}
+		}
+
+		// Telemetry is not a host_section_cache row: read the cached blob and
+		// only evaluate it while it is fresh, so a host that stopped reporting
+		// does not keep alerting from minutes-old data. Absent or stale rows
+		// are skipped silently.
+		if err := ctx.Err(); err != nil {
+			return Result{}, err
+		}
+		entry, ok, err := a.store.GetHostTelemetry(host.ID)
+		if err != nil {
+			return Result{}, fmt.Errorf("read telemetry for %s: %w", host.ID, err)
+		}
+		if ok && time.Now().UnixMilli()-entry.UpdatedAt <= int64(telemetryMaxAge/time.Millisecond) && len(bytes.TrimSpace(entry.TelemetryJSON)) > 0 {
+			sections[sectionTelemetry] = entry.TelemetryJSON
 		}
 
 		alerts, warnings := EvaluateWithThresholds(host, sections, thresholds)

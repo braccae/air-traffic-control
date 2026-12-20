@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"air-traffic-control/backend/pkg/hostcache"
 )
@@ -20,11 +21,12 @@ const (
 
 // Alert kinds. Each kind names the rule that fired.
 const (
-	KindDiskUsage     = "disk_usage"
-	KindPoolUsage     = "pool_usage"
-	KindUPSOnBattery  = "ups_on_battery"
-	KindUPSLowBattery = "ups_low_battery"
-	KindUPSOverloaded = "ups_overloaded"
+	KindDiskUsage      = "disk_usage"
+	KindPoolUsage      = "pool_usage"
+	KindUPSOnBattery   = "ups_on_battery"
+	KindUPSLowBattery  = "ups_low_battery"
+	KindUPSOverloaded  = "ups_overloaded"
+	KindCPUTemperature = "cpu_temperature"
 )
 
 // Default usage thresholds shared by the disk and pool rules: a resource at or
@@ -34,6 +36,19 @@ const (
 	UsageWarningPercent  = 90.0
 	UsageCriticalPercent = 95.0
 )
+
+// CPU temperature thresholds. They are fixed for this increment; the
+// telemetry rule takes no threshold parameter until they are configurable
+// through the alert settings store.
+const (
+	CPUTempWarningC  = 85.0
+	CPUTempCriticalC = 95.0
+)
+
+// telemetryMaxAge bounds how old a cached telemetry row may be before it is
+// ignored. The default Glances poll is 45s; five minutes tolerates missed
+// polls but never alerts from ancient data.
+const telemetryMaxAge = 5 * time.Minute
 
 // Thresholds are the usage percentages that turn a disk or pool reading into
 // a warning or a critical alert.
@@ -86,6 +101,11 @@ const (
 	sectionStorage = "storage"
 	sectionUPS     = "ups"
 )
+
+// sectionTelemetry is a pseudo-section key, not a host_section_cache row: the
+// API fills it from host_telemetry_cache (the opaque telemetry blob) so the
+// telemetry rule goes through the same sections map as the cached sections.
+const sectionTelemetry = "telemetry"
 
 // Alert is one rule violation for one host resource. Source names the mount
 // point, pool or UPS device the alert is about.
@@ -149,6 +169,11 @@ func EvaluateWithThresholds(host hostcache.NodeRecord, sections map[string]json.
 	}
 	if raw, ok := sections[sectionUPS]; ok {
 		a, w := evaluateUPS(meta, raw)
+		alerts = append(alerts, a...)
+		warnings = append(warnings, w...)
+	}
+	if raw, ok := sections[sectionTelemetry]; ok {
+		a, w := evaluateTelemetry(meta, raw)
 		alerts = append(alerts, a...)
 		warnings = append(warnings, w...)
 	}
@@ -752,4 +777,63 @@ func decodeStatusWords(raw json.RawMessage) ([]string, string) {
 		}), ""
 	}
 	return nil, "status is not a string or a list of strings"
+}
+
+// ---------------------------------------------------------------------------
+// telemetry pseudo-section
+// ---------------------------------------------------------------------------
+
+// telemetryPayload is the subset of the cached telemetry blob the rules read.
+// The field stays raw so a wrong type only costs that reading.
+type telemetryPayload struct {
+	CPUTempC json.RawMessage `json:"cpuTempC"`
+}
+
+// evaluateTelemetry evaluates the cached telemetry blob passed under
+// sectionTelemetry. The API has already dropped absent and stale rows, so the
+// rule only judges the values it is given: an unknown reading (zero, negative
+// or absent) never alerts.
+func evaluateTelemetry(meta hostMeta, raw json.RawMessage) ([]Alert, []string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, []string{"telemetry section is empty"}
+	}
+	if trimmed[0] != '{' {
+		return nil, []string{"telemetry section: not a JSON object"}
+	}
+	var payload telemetryPayload
+	if err := json.Unmarshal(trimmed, &payload); err != nil {
+		return nil, []string{fmt.Sprintf("telemetry section: %v", err)}
+	}
+
+	text, present, warning := decodeScalarText(payload.CPUTempC)
+	if warning != "" {
+		return nil, []string{"telemetry section: cpuTempC is not a number"}
+	}
+	if !present {
+		return nil, nil
+	}
+	temp, err := strconv.ParseFloat(strings.TrimSpace(text), 64)
+	if err != nil || math.IsNaN(temp) || math.IsInf(temp, 0) {
+		return nil, []string{"telemetry section: cpuTempC is not a number"}
+	}
+	if temp <= 0 {
+		// Zero or negative is the "no sensor reading" sentinel (Glances
+		// leaves cpuTempC at 0 when it found no temperature), never an alert.
+		return nil, nil
+	}
+
+	severity := ""
+	threshold := CPUTempWarningC
+	switch {
+	case temp >= CPUTempCriticalC:
+		severity, threshold = SeverityCritical, CPUTempCriticalC
+	case temp >= CPUTempWarningC:
+		severity = SeverityWarning
+	}
+	if severity == "" {
+		return nil, nil
+	}
+	return []Alert{meta.alert(severity, KindCPUTemperature, "cpu",
+		fmt.Sprintf("CPU temperature %.1f°C is at or above the %s threshold (%s°C)", temp, severity, formatThreshold(threshold)))}, nil
 }

@@ -9,14 +9,17 @@ described below.
 
 ## Where the data comes from
 
-Rules read only `host_section_cache` rows through `hostcache.GetAllHosts` and
-`hostcache.GetHostSection`:
+Rules read only state the daemon has already cached. Most read
+`host_section_cache` rows through `hostcache.GetAllHosts` and
+`hostcache.GetHostSection`; the CPU temperature rule reads the
+`host_telemetry_cache` row instead:
 
 | Rule kind      | Cached section | Fields used                                                                 |
 | -------------- | -------------- | --------------------------------------------------------------------------- |
 | `disk_usage`   | `storage`      | `findmnt` command output: per-mount `target`/`source`, `size`, `used`, `use%` |
 | `pool_usage`   | `storage`      | `zpoolList` command output: per-pool `SIZE` and `ALLOC` columns             |
 | `ups_on_battery`, `ups_low_battery`, `ups_overloaded` | `ups` | per-device `name`, `onBattery`, `lowBattery`, `overloaded`, `status` words |
+| `cpu_temperature` | `host_telemetry_cache` | the cached telemetry blob's `cpuTempC` (only while the row is fresh) |
 
 The `disks` section (written by `GET /api/nodes/:id/disks` and `disk/smart`)
 carries device identity and mount metadata only - no used/free capacity - so it
@@ -24,6 +27,9 @@ cannot back a usage rule today. Mount usage is read from the `storage` section's
 `findmnt` output instead, which the frontend already parses for capacity
 (`src/utils/zfsParser.ts`, `src/utils/datacenterSummary.ts`). The `ups` section
 is the one written by the `system/ups` plugin (see [ups.md](ups.md)).
+`cpu_temperature` is the only rule that does not read a `host_section_cache`
+row: it reads the telemetry blob written on every telemetry read, and only
+while that row is fresh (see [CPU temperature](#cpu-temperature)).
 
 A host with no cached section is skipped silently. Nothing is ever fabricated:
 if a section is absent, no alert is produced for it.
@@ -39,10 +45,13 @@ if a section is absent, no alert is produced for it.
 | `ups_on_battery`  | UPS is on battery (`onBattery` or `OB`)            | `warning`  |
 | `ups_low_battery` | UPS reports a low battery (`lowBattery` or `LB`)   | `critical` |
 | `ups_overloaded`  | UPS is overloaded (`overloaded` or `OVER`)        | `critical` |
+| `cpu_temperature` | CPU temperature >= 85°C                           | `warning`  |
+| `cpu_temperature` | CPU temperature >= 95°C                           | `critical` |
 
 Thresholds are inclusive: exactly 90% is a warning and exactly 95% is critical.
 Percentages are rounded to two decimals before comparison so a value at the
-threshold is not decided by floating point noise.
+threshold is not decided by floating point noise. CPU temperature thresholds are
+inclusive too: exactly 85°C is a warning and exactly 95°C is critical.
 
 The 90%/95% values above are the **defaults** for both the disk and pool rules.
 They can be overridden per request (see [Threshold overrides](#threshold-overrides));
@@ -93,6 +102,31 @@ delivered. Per-request query parameters still override it for
 set) evaluation uses the built-in defaults. The Alerts view applies the
 persisted set to its requests as well.
 
+
+## CPU temperature
+
+The `cpu_temperature` rule reads `cpuTempC` from the cached telemetry blob in
+`host_telemetry_cache` (written on every telemetry read; Glances fills it from
+its `temperature_core`/`temperature_sensor` values). It is evaluated read-only,
+like every other rule, and produces at most one alert per host with source
+`cpu`:
+
+| Condition            | Severity   | Message                                                                 |
+| -------------------- | ---------- | ----------------------------------------------------------------------- |
+| `cpuTempC >= 95`     | `critical` | `CPU temperature 96.0°C is at or above the critical threshold (95°C)`   |
+| `85 <= cpuTempC < 95`| `warning`  | `CPU temperature 85.0°C is at or above the warning threshold (85°C)`    |
+
+The thresholds are fixed constants for now (85°C warning, 95°C critical).
+`cpuTempC` accepts a JSON number or a numeric string; any other type is a
+per-host warning and never an alert. A reading of zero or below is treated as
+**unknown** and skipped: Glances leaves `cpuTempC` at `0` when it found no
+temperature sensor, and an absent field is skipped silently too. A missing,
+negative or zero reading therefore never alerts.
+
+Telemetry is only evaluated while it is fresh: a row older than **five
+minutes** is ignored silently. The default Glances poll is 45 seconds, so five
+minutes tolerates a few missed polls, but a host that stopped reporting cannot
+keep alerting from minutes-old data.
 
 ## Endpoint
 
@@ -275,8 +309,8 @@ active alerts above it.
 This increment does not deliver email or Slack-native block formatting (the
 generic webhook above is the only delivery path), does not acknowledge or
 silence alerts, and the history panel is display-only (no delete or export). It
-adds no rule whose data source is not a cached section. The Alerts view only
-displays the snapshot and the persisted history; it adds no mutation.
+adds no rule whose data source is not already cached by the daemon. The Alerts
+view only displays the snapshot and the persisted history; it adds no mutation.
 
 ## Follow-ups
 
@@ -285,7 +319,8 @@ displays the snapshot and the persisted history; it adds no mutation.
 - Acknowledge/silence state, plus history filtering and export in the Alerts
   view (the history is now displayed read-only).
 - Per-host threshold configuration (the global persisted set now applies to
-  the webhook notifier too).
+  the webhook notifier too), including CPU temperature thresholds through the
+  alert settings store (they are fixed 85°C/95°C constants today).
 - Disk usage from a dedicated source: the `disks` section would need usage
   columns (or a filesystem-usage section) before a rule can read it.
 - Rules over live host state (for example systemd unit state) once that state is
