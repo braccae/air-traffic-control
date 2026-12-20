@@ -165,11 +165,12 @@ inline error instead. **Reset to defaults** restores 90/95 and saves that too.
 
 The daemon can push alert **transitions** to one webhook in the background, so
 operators do not have to poll `GET /api/alerts`. Delivery is off unless
-`ATC_ALERT_WEBHOOK_URL` is set; the notifier lives in
+`ATC_ALERT_WEBHOOK_URL` is set; the transitions are still recorded in the alert
+history (below) when that store exists. The notifier lives in
 `backend-go/pkg/alertnotify` and reuses the same `Snapshot` evaluation as the
 HTTP route, with the persisted threshold settings (defaults when none are
-stored). It is read-only with respect to hosts: the only side effect is the
-outbound POST.
+stored). It is read-only with respect to hosts: the side effects are the
+outbound POST and the alert history write.
 
 | Environment variable          | Default | Meaning                                              |
 | ----------------------------- | ------- | ---------------------------------------------------- |
@@ -206,19 +207,70 @@ current totals:
   token embedded in it does not end up in the log. Transport errors are
   stripped of the request URL before they are logged.
 
+## Alert history
+
+Every alert transition the notifier sees is persisted in the shared
+`hosts-cache.sqlite` file, in its own `alert_history` table (the host cache
+schema and `global_settings` are untouched), and served read-only:
+
+`GET /api/alerts/history[?limit=N]` returns `200` with:
+
+```json
+{
+  "success": true,
+  "entries": [
+    {
+      "id": 42,
+      "recordedAt": "2026-01-02T03:04:05Z",
+      "transition": "fired",
+      "hostId": "host-1",
+      "hostname": "pve-1",
+      "datacenter": "dc-1",
+      "severity": "critical",
+      "kind": "pool_usage",
+      "source": "tank",
+      "message": "pool tank is 96.0% full (critical threshold 95%)"
+    }
+  ]
+}
+```
+
+- Entries are newest first (`id` descending). `entries` is always `[]`, never
+  `null`.
+- `transition` is `fired` (a new alert or a severity change, carrying the
+  current severity) or `resolved` (the alert disappeared, carrying the last
+  known severity and message). Reminder re-sends are not transitions and are
+  not recorded.
+- `recordedAt` is the notifier clock in UTC, RFC 3339.
+- `limit` defaults to 50, is clamped to 1..500, and a non-integer or a value
+  below 1 is a `400`. Without a history store the route answers `503`
+  `{"success": false, "error": "history store unavailable"}`; a store failure
+  is a `500`. Only `GET` is allowed (`405` otherwise).
+- At most 5000 transitions are kept: each write prunes the oldest rows beyond
+  that cap, so the file cannot grow without bound.
+
+The notifier records each transition once, before delivery, so a webhook that
+fails and is retried on a later tick does not duplicate the entry. A history
+write error is logged (rate-limited) and never stops webhook delivery. When
+`ATC_ALERT_WEBHOOK_URL` is empty but the history store exists, the daemon runs
+in **history-only mode**: transitions are recorded, nothing is POSTed and no
+undeliverable retries accumulate.
+
 ## What it does not do
 
 This increment does not deliver email or Slack-native block formatting (the
-generic webhook above is the only delivery path), does not persist history,
-does not acknowledge or silence alerts. It adds no
-rule whose data source is not a cached section. The Alerts view only displays the
-snapshot; it adds no mutation.
+generic webhook above is the only delivery path), does not display the
+persisted history in the UI, and does not acknowledge or silence alerts. It
+adds no rule whose data source is not a cached section. The Alerts view only
+displays the snapshot; it adds no mutation.
 
 ## Follow-ups
 
 - Email delivery, Slack block formatting and a datacenter settings page for
   delivery (the generic webhook exists).
-- Alert history and acknowledge/silence state (the Alerts view is read-only).
+- Alert history display in the Alerts view and the Notification center, plus
+  acknowledge/silence state (the history is persisted and served, the view is
+  still read-only).
 - Per-host threshold configuration (the global persisted set now applies to
   the webhook notifier too).
 - Disk usage from a dedicated source: the `disks` section would need usage

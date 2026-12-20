@@ -54,6 +54,9 @@ type Options struct {
 	// Settings optionally persists the global threshold overrides. Nil serves
 	// the defaults and rejects writes (unit tests, embedders without storage).
 	Settings Settings
+	// History optionally serves the persisted alert transitions. Nil disables
+	// the history route with a 503 and changes nothing else.
+	History HistoryQuery
 }
 
 // API serves the read-only alerts endpoint.
@@ -61,6 +64,7 @@ type API struct {
 	store       *hostcache.Store
 	settings    Settings
 	settingsLog settingsFallbackLog
+	history     HistoryQuery
 }
 
 // NewAPI builds the alerts API. A nil store is a configuration error so the
@@ -70,13 +74,14 @@ func NewAPI(opts Options) (*API, error) {
 	if opts.Store == nil {
 		return nil, fmt.Errorf("alertsapi: store is required")
 	}
-	return &API{store: opts.Store, settings: opts.Settings}, nil
+	return &API{store: opts.Store, settings: opts.Settings, history: opts.History}, nil
 }
 
 // Register mounts the alerts routes on mux.
 func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/api/alerts", a.handleAlerts)
 	mux.HandleFunc("/api/alerts/settings", a.handleAlertSettings)
+	mux.HandleFunc("/api/alerts/history", a.handleAlertHistory)
 }
 
 // Snapshot evaluates every host's cached sections with the effective
@@ -181,6 +186,61 @@ func (a *API) handleAlerts(w http.ResponseWriter, r *http.Request) {
 		Totals:   result.Totals,
 		Warnings: result.Warnings,
 	})
+}
+
+// alertHistoryResponse is the GET /api/alerts/history payload. Entries is
+// always [] on success, never null.
+type alertHistoryResponse struct {
+	Success bool           `json:"success"`
+	Entries []HistoryEntry `json:"entries"`
+}
+
+// handleAlertHistory serves the persisted alert transitions, newest first.
+func (a *API) handleAlertHistory(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "error": "Method not allowed"})
+		return
+	}
+	limit, err := requestHistoryLimit(r.URL.Query())
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+	if a.history == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "history store unavailable"})
+		return
+	}
+
+	entries, err := a.history.List(limit)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+	if entries == nil {
+		entries = []HistoryEntry{}
+	}
+	writeJSON(w, http.StatusOK, alertHistoryResponse{Success: true, Entries: entries})
+}
+
+// requestHistoryLimit parses the optional limit query parameter: absent means
+// defaultHistoryLimit, values above maxHistoryLimit are clamped, and a
+// non-integer or below-one value is rejected.
+func requestHistoryLimit(query url.Values) (int, error) {
+	raw := strings.TrimSpace(query.Get("limit"))
+	if raw == "" {
+		return defaultHistoryLimit, nil
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, fmt.Errorf("limit: %q is not an integer", raw)
+	}
+	if value < 1 {
+		return 0, fmt.Errorf("limit: must be at least 1")
+	}
+	if value > maxHistoryLimit {
+		return maxHistoryLimit, nil
+	}
+	return value, nil
 }
 
 // thresholdParams maps each accepted query parameter onto the threshold it

@@ -627,10 +627,21 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 			pxAPI.Register(mux)
 		}
 
+		// Alert history shares the cache database file but owns its own table.
+		// It is optional like metrics: a failure only disables the route and
+		// the notifier's history recording.
+		var historyQuery alertsapi.HistoryQuery
+		if history, err := alertsapi.OpenHistoryStore(resolvedDB); err != nil {
+			log.Printf("alert history disabled: %v", err)
+		} else {
+			historyQuery = history
+			services.alertHistory = history
+		}
+
 		// Mount the read-only alert evaluation engine. It evaluates only the
 		// cached storage/ups sections of every host: no host is probed, no
 		// command runs and nothing is mutated or delivered.
-		if alAPI, err := alertsapi.NewAPI(alertsapi.Options{Store: store, Settings: pluginAPI.SettingsStore()}); err != nil {
+		if alAPI, err := alertsapi.NewAPI(alertsapi.Options{Store: store, Settings: pluginAPI.SettingsStore(), History: historyQuery}); err != nil {
 			log.Printf("alerts API disabled: %v", err)
 		} else {
 			alAPI.Register(mux)
@@ -866,18 +877,22 @@ func startMetrics(ctx context.Context, hosts *hostcache.Store) (*metrics.Store, 
 	return store, done
 }
 
-// startAlertNotifier starts webhook delivery for evaluated alerts beside the
-// alerts API. It mirrors startMetrics: a missing or invalid configuration
-// disables delivery with one log line, and the loop exits when ctx is
-// cancelled. It only reads the host cache and POSTs alert transitions.
-func startAlertNotifier(ctx context.Context, store *hostcache.Store, settings alertsapi.Settings) {
+// startAlertNotifier starts webhook delivery and history recording for
+// evaluated alerts beside the alerts API. It mirrors startMetrics: a missing or
+// invalid configuration disables delivery with one log line, and the loop exits
+// when ctx is cancelled. It only reads the host cache, POSTs alert transitions
+// and appends them to the history store when one is configured.
+func startAlertNotifier(ctx context.Context, store *hostcache.Store, settings alertsapi.Settings, history *alertsapi.HistoryStore) {
 	if store == nil {
 		return
 	}
 	webhookURL := strings.TrimSpace(os.Getenv("ATC_ALERT_WEBHOOK_URL"))
 	if webhookURL == "" {
-		log.Printf("alert delivery disabled: ATC_ALERT_WEBHOOK_URL is not set")
-		return
+		if history == nil {
+			log.Printf("alert delivery disabled: ATC_ALERT_WEBHOOK_URL is not set")
+			return
+		}
+		log.Printf("alert delivery disabled: ATC_ALERT_WEBHOOK_URL is not set; alert history still records")
 	}
 
 	duration := func(name string, def, min time.Duration) time.Duration {
@@ -912,11 +927,18 @@ func startAlertNotifier(ctx context.Context, store *hostcache.Store, settings al
 		Cooldown:   duration("ATC_ALERT_WEBHOOK_COOLDOWN", 6*time.Hour, 0),
 		Timeout:    duration("ATC_ALERT_WEBHOOK_TIMEOUT", 10*time.Second, 0),
 	}
+	if history != nil {
+		notifier.History = history
+	}
 	if err := notifier.Validate(); err != nil {
 		log.Printf("alert delivery disabled: %v", err)
 		return
 	}
 	go notifier.Run(ctx)
+	if webhookURL == "" {
+		log.Printf("alert history: recording transitions every %s", notifier.Interval)
+		return
+	}
 	log.Printf("alert delivery: webhook delivery every %s", notifier.Interval)
 }
 
@@ -1016,9 +1038,10 @@ func main() {
 	services.metrics = metricsStore
 	services.metricsDone = metricsDone
 
-	// Alert webhook delivery runs next to the alerts API: it snapshots the
-	// same read-only evaluation and only POSTs transitions. No host is touched.
-	startAlertNotifier(shutdownCtx, hostStore, pluginAPI.SettingsStore())
+	// Alert webhook delivery and history recording run next to the alerts
+	// API: they snapshot the same read-only evaluation, only POST transitions
+	// and append them to the shared history store. No host is touched.
+	startAlertNotifier(shutdownCtx, hostStore, pluginAPI.SettingsStore(), services.alertHistory)
 
 	// Mount the read-only metrics history API outside newServerMux so the
 	// metrics store stays an optional companion of the host cache.
@@ -1171,6 +1194,8 @@ type daemonServices struct {
 	// nil when metrics history is disabled.
 	metricsDone <-chan struct{}
 	hostStore   closer
+	// alertHistory persists alert transitions. Nil when history is disabled.
+	alertHistory *alertsapi.HistoryStore
 }
 
 // cleanupStep is one bounded shutdown action.
@@ -1267,6 +1292,12 @@ func (d *daemonServices) closeStore(ctx context.Context) {
 		{"metrics store", func() error {
 			if d.metrics != nil {
 				return d.metrics.Close()
+			}
+			return nil
+		}},
+		{"alert history", func() error {
+			if d.alertHistory != nil {
+				return d.alertHistory.Close()
 			}
 			return nil
 		}},
