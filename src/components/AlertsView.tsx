@@ -1,9 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { safeFetchJson } from '../utils/apiDefensive.ts';
 import {
+  ALERT_SETTINGS_ENDPOINT,
   DEFAULT_ALERT_THRESHOLDS,
+  alertSettingsBody,
   alertThresholdsQuery,
   loadAlertThresholds,
+  parseAlertSettingsResponse,
   saveAlertThresholds,
   validateAlertThresholds,
   type AlertThresholds,
@@ -229,6 +232,63 @@ export async function loadAlerts(query = ''): Promise<AlertsLoadResult> {
     return { ok: false, error: res.error || 'Failed to load alerts from the daemon' };
   }
   return { ok: true, data: parseAlertsResponse(res.data) };
+}
+
+/** Outcome of one alert-settings request, split so the view can show an honest error. */
+export type AlertSettingsResult = { ok: true; thresholds: AlertThresholds } | { ok: false; error: string };
+
+/**
+ * One request against the persisted alert settings with a 15s abort deadline.
+ * Never throws: HTTP errors keep the daemon's error text, network failures
+ * their message, and a malformed payload is reported as such.
+ */
+async function requestAlertSettings(init: RequestInit = {}): Promise<AlertSettingsResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const res = await fetch(ALERT_SETTINGS_ENDPOINT, { ...init, signal: controller.signal });
+    const payload: unknown = await res.json().catch(() => null);
+    if (!res.ok) {
+      const error = asRecord(payload).error;
+      return { ok: false, error: typeof error === 'string' && error.trim() ? error.trim() : `HTTP ${res.status}` };
+    }
+    const thresholds = parseAlertSettingsResponse(payload);
+    return thresholds ? { ok: true, thresholds } : { ok: false, error: 'Invalid alert settings response' };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error && err.message ? err.message : 'Failed to reach the daemon' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Load the daemon-persisted thresholds (GET /api/alerts/settings). */
+export function loadAlertSettings(): Promise<AlertSettingsResult> {
+  return requestAlertSettings();
+}
+
+/** Persist the complete threshold set on the daemon (PUT /api/alerts/settings). */
+export function saveAlertSettings(thresholds: AlertThresholds): Promise<AlertSettingsResult> {
+  return requestAlertSettings({
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: alertSettingsBody(thresholds),
+  });
+}
+
+/**
+ * Local-first apply used by Apply and Reset: cache and adopt the attempted set
+ * immediately, then reconcile with the daemon. A rejected PUT keeps the local
+ * values and returns its error text; it never throws.
+ */
+export async function persistAlertThresholds(
+  next: AlertThresholds
+): Promise<{ thresholds: AlertThresholds; error: string }> {
+  if (validateAlertThresholds(next).length > 0) return { thresholds: next, error: '' };
+  saveAlertThresholds(next);
+  const result = await saveAlertSettings(next);
+  if (!result.ok) return { thresholds: next, error: result.error };
+  saveAlertThresholds(result.thresholds);
+  return { thresholds: result.thresholds, error: '' };
 }
 
 const SEVERITY_BADGE: Record<AlertDisplaySeverity, string> = {
@@ -504,15 +564,16 @@ export const AlertsOverview: React.FC<{
 /**
  * Datacenter-level Alerts page. Fetches once from the read-only daemon route
  * and renders {@link AlertsOverview}; the fetch stays inside the effect so the
- * view is SSR-safe. The threshold panel above the list lets the operator
- * persist disk/pool overrides (browser storage) and refetches with them as
- * query parameters.
+ * view is SSR-safe. The threshold panel above the list loads and persists
+ * disk/pool overrides on the daemon (localStorage is only the cache and
+ * offline fallback) and refetches with them as query parameters.
  */
 export const AlertsView: React.FC = () => {
   const [data, setData] = useState<AlertsData>(EMPTY_ALERTS_DATA);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [thresholds, setThresholds] = useState<AlertThresholds>(() => loadAlertThresholds());
+  const [settingsError, setSettingsError] = useState('');
 
   const query = alertThresholdsQuery(thresholds);
 
@@ -536,26 +597,45 @@ export const AlertsView: React.FC = () => {
     };
   }, [query]);
 
-  const applyThresholds = (next: AlertThresholds) => {
+  // Adopt the daemon-persisted thresholds on mount; the browser cache is the
+  // initial state and stays in place when the daemon is unreachable.
+  useEffect(() => {
+    let cancelled = false;
+    loadAlertSettings().then(result => {
+      if (cancelled) return;
+      if (result.ok) {
+        setThresholds(result.thresholds);
+        saveAlertThresholds(result.thresholds);
+        setSettingsError('');
+      } else {
+        setSettingsError(result.error);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const persistThresholds = (next: AlertThresholds) => {
     // The panel validates already; re-check so no invalid value can reach
     // storage or the request even if this handler is called directly.
     if (validateAlertThresholds(next).length > 0) return;
-    saveAlertThresholds(next);
+    // Apply locally first: a failed PUT must still show what was asked for.
     setThresholds(next);
-  };
-
-  const resetThresholds = () => {
-    setThresholds(DEFAULT_ALERT_THRESHOLDS);
-    saveAlertThresholds(DEFAULT_ALERT_THRESHOLDS);
+    void persistAlertThresholds(next).then(outcome => {
+      setThresholds(outcome.thresholds);
+      setSettingsError(outcome.error);
+    });
   };
 
   return (
     <div className="flex flex-col gap-4 w-full" data-testid="alerts-view-container">
       <AlertThresholdsPanel
         value={thresholds}
-        onApply={applyThresholds}
-        onReset={resetThresholds}
+        onApply={persistThresholds}
+        onReset={() => persistThresholds(DEFAULT_ALERT_THRESHOLDS)}
         effectiveQuery={query}
+        settingsError={settingsError}
       />
       <AlertsOverview data={data} loading={loading} error={error} />
     </div>

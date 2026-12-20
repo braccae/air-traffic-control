@@ -630,7 +630,7 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 		// Mount the read-only alert evaluation engine. It evaluates only the
 		// cached storage/ups sections of every host: no host is probed, no
 		// command runs and nothing is mutated or delivered.
-		if alAPI, err := alertsapi.NewAPI(alertsapi.Options{Store: store}); err != nil {
+		if alAPI, err := alertsapi.NewAPI(alertsapi.Options{Store: store, Settings: pluginAPI.SettingsStore()}); err != nil {
 			log.Printf("alerts API disabled: %v", err)
 		} else {
 			alAPI.Register(mux)

@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  ALERT_SETTINGS_ENDPOINT,
   ALERT_THRESHOLDS_STORAGE_KEY,
   DEFAULT_ALERT_THRESHOLDS,
+  alertSettingsBody,
   alertThresholdsQuery,
   isDefaultAlertThresholds,
   loadAlertThresholds,
+  parseAlertSettingsResponse,
   parseAlertThresholds,
   saveAlertThresholds,
   validateAlertThresholds,
@@ -140,4 +143,51 @@ test('storage failures degrade to defaults and never throw', () => {
   // SSR/no-browser path: no window in Node, no storage argument.
   assert.deepEqual(loadAlertThresholds(), DEFAULT_ALERT_THRESHOLDS);
   assert.doesNotThrow(() => saveAlertThresholds(custom));
+});
+
+test('alertSettingsBody sends all four fields under the query parameter names, in fixed order', () => {
+  assert.equal(ALERT_SETTINGS_ENDPOINT, '/api/alerts/settings');
+  assert.equal(
+    alertSettingsBody(custom),
+    '{"disk_warn":80,"disk_crit":90,"pool_warn":85,"pool_crit":92}'
+  );
+  assert.equal(
+    alertSettingsBody(DEFAULT_ALERT_THRESHOLDS),
+    '{"disk_warn":90,"disk_crit":95,"pool_warn":90,"pool_crit":95}'
+  );
+
+  // Object key order never leaks into the body.
+  const reordered: AlertThresholds = { poolCrit: 92, poolWarn: 85, diskCrit: 90, diskWarn: 80 };
+  assert.equal(alertSettingsBody(reordered), alertSettingsBody(custom));
+});
+
+test('parseAlertSettingsResponse accepts only a valid success envelope', () => {
+  const envelope = (thresholds: unknown, success: unknown = true) => ({ success, thresholds, defaults: DEFAULT_ALERT_THRESHOLDS });
+
+  assert.deepEqual(parseAlertSettingsResponse(envelope({ disk_warn: 80, disk_crit: 90, pool_warn: 85, pool_crit: 92 })), custom);
+  // Numeric strings are tolerated like the daemon's own tolerant read.
+  assert.deepEqual(
+    parseAlertSettingsResponse(envelope({ disk_warn: '80', disk_crit: '90.5', pool_warn: 85, pool_crit: 92 })),
+    { diskWarn: 80, diskCrit: 90.5, poolWarn: 85, poolCrit: 92 }
+  );
+  // Missing fields fall back to the defaults, and the defaults are valid.
+  assert.deepEqual(parseAlertSettingsResponse(envelope({})), DEFAULT_ALERT_THRESHOLDS);
+
+  for (const raw of [
+    null,
+    undefined,
+    42,
+    'nope',
+    [],
+    {},
+    { success: false, thresholds: custom },
+    { success: 'true', thresholds: custom },
+    { success: true },
+    { success: true, thresholds: [custom] },
+    { success: true, thresholds: 'nope' },
+    envelope({ disk_warn: 0 }),
+    envelope({ disk_warn: 96, disk_crit: 95 }),
+  ]) {
+    assert.equal(parseAlertSettingsResponse(raw), null, `raw: ${JSON.stringify(raw)}`);
+  }
 });
