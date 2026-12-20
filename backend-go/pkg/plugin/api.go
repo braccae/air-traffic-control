@@ -599,6 +599,9 @@ type API struct {
 	runnerResolver RunnerResolver
 	cache          *ProbeCache
 	settingsStore  *SettingsStore
+	// store backs host_section_cache writes for plugin reads. Optional: nil
+	// (read-only mode) disables section caching.
+	store *hostcache.Store
 	// collections installs controller-side Galaxy collections the detected
 	// capabilities need. Optional: nil disables the auto-install behaviour.
 	collections *collections.Manager
@@ -744,6 +747,7 @@ func NewAPI(opts APIOptions) *API {
 		runnerResolver: runnerRes,
 		cache:          cache,
 		settingsStore:  settingsStore,
+		store:          opts.Store,
 		collections:    pickCollections(opts.Collections),
 	}
 }
@@ -1097,6 +1101,17 @@ func (a *API) handleNodeModules(w http.ResponseWriter, r *http.Request, nodeID s
 	_ = json.NewEncoder(w).Encode(result)
 }
 
+// pluginSectionWriters maps a plugin ID whose Read payload is cached into
+// host_section_cache to the section name. Only plugins whose payload shape
+// matches that section's documented readers are listed: the aggregation APIs
+// (upsapi, alertsapi) tolerate the direct plugin payload, and no other writer
+// owns "ups". Do not add a plugin whose RootKey collides with a section a
+// specialized handler already writes with a different shape (e.g. the
+// readonlyapi "interfaces" handler).
+var pluginSectionWriters = map[string]string{
+	"system/ups": "ups",
+}
+
 // handlePluginRead implements GET /api/nodes/:id/plugins/:kind/:name
 func (a *API) handlePluginRead(w http.ResponseWriter, r *http.Request, nodeID string, kind Kind, name string) {
 	ctx := r.Context()
@@ -1124,6 +1139,16 @@ func (a *API) handlePluginRead(w http.ResponseWriter, r *http.Request, nodeID st
 	if err != nil {
 		http.Error(w, fmt.Sprintf("read failed for %s: %v", pluginID, err), http.StatusInternalServerError)
 		return
+	}
+
+	// Cache the payload for the aggregation APIs that read host sections. A
+	// cache failure must never turn a successful read into an error response.
+	if section, ok := pluginSectionWriters[pluginID]; ok && a.store != nil {
+		if raw, marshalErr := json.Marshal(data); marshalErr != nil {
+			log.Printf("plugin: cache %s read for %s: marshal: %v", pluginID, facts.NodeID, marshalErr)
+		} else if upsertErr := a.store.UpsertHostSection(facts.NodeID, section, raw); upsertErr != nil {
+			log.Printf("plugin: cache %s read for %s: %v", pluginID, facts.NodeID, upsertErr)
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")

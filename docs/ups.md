@@ -43,8 +43,14 @@ a host down. There is no Ansible playbook in this plugin.
 
 The daemon mounts a read-only aggregation route next to the other read-only APIs
 (IPAM, topology). It gathers input only from state it already has: the cached `ups`
-section of every host, written by this plugin. It never probes a host, opens SSH, runs
-a command or mutates anything.
+section of every host. That section is written by the daemon when a UPS read succeeds
+through the node plugin API (`GET /api/nodes/:id/plugins/system/ups`) - for example
+when an operator opens the UPS plugin page for a host. The aggregation and alerting
+APIs only read that cache. They never probe a host, open SSH, run a command or mutate
+anything.
+
+A host therefore appears in the overview only after its UPS plugin page has been read
+at least once; there is no background collector probing every host on a schedule.
 
 Response:
 
