@@ -42,6 +42,7 @@ import (
 	"air-traffic-control/backend/pkg/ingressapi"
 	"air-traffic-control/backend/pkg/ipamapi"
 	"air-traffic-control/backend/pkg/kubernetesapi"
+	"air-traffic-control/backend/pkg/mdraidapi"
 	"air-traffic-control/backend/pkg/metrics"
 	"air-traffic-control/backend/pkg/nodeapi"
 	"air-traffic-control/backend/pkg/plugin"
@@ -621,6 +622,15 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 			log.Printf("ups API disabled: %v", err)
 		} else {
 			uAPI.Register(mux)
+		}
+
+		// Mount the read-only software RAID overview. It reads only the cached
+		// "mdraid" sections written by the storage/mdraid plugin: no host is
+		// probed, no mdadm runs and nothing is mutated.
+		if mAPI, err := mdraidapi.NewAPI(mdraidapi.Options{Store: store}); err != nil {
+			log.Printf("mdraid API disabled: %v", err)
+		} else {
+			mAPI.Register(mux)
 		}
 
 		// Mount the read-only BMC / out-of-band overview. It aggregates only

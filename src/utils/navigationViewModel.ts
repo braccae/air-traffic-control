@@ -361,6 +361,7 @@ export type DatacenterSettingPageId =
   | 'playbook-editor'
   | 'datacenter-vars'
   | 'rclone-remotes'
+  | 'storage/mdraid'
   | 'ansible-collections'
   | 'ansible-stdout-callback'
   | 'ansible-become-method'
@@ -525,6 +526,14 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'cloud_queue',
         description: 'Guided rclone.conf remote setup, Ansible Vault secret storage, and device installation',
         slug: 'rclone-remotes',
+      },
+      {
+        id: 'storage/mdraid',
+        category: 'storage',
+        title: 'Software RAID',
+        icon: 'storage',
+        description: 'Read-only md array health, members and rebuild progress aggregated from cached host sections',
+        slug: 'mdraid',
       },
     ],
   },
