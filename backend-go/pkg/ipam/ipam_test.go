@@ -1,6 +1,7 @@
 package ipam
 
 import (
+	"fmt"
 	"reflect"
 	"testing"
 )
@@ -274,13 +275,175 @@ func TestBuildSortsDeterministically(t *testing.T) {
 
 func TestBuildEmptyInput(t *testing.T) {
 	result := Build(Input{})
-	if result.Addresses == nil || result.Conflicts == nil {
+	if result.Addresses == nil || result.Conflicts == nil || result.Subnets == nil {
 		t.Fatalf("empty result must use empty slices, got %+v", result)
 	}
 	if result.Summary.Total != 0 || result.Summary.ConflictCount != 0 || result.Summary.Skipped != 0 {
 		t.Fatalf("summary = %+v", result.Summary)
 	}
+	if result.Summary.SubnetCount != 0 || result.Summary.TruncatedSubnets != 0 {
+		t.Fatalf("summary = %+v", result.Summary)
+	}
 	if len(result.Summary.BySource) != 0 || len(result.Summary.SkippedByReason) != 0 {
 		t.Fatalf("summary = %+v", result.Summary)
+	}
+}
+
+func findSubnet(subnets []Subnet, cidr string) *Subnet {
+	for i := range subnets {
+		if subnets[i].CIDR == cidr {
+			return &subnets[i]
+		}
+	}
+	return nil
+}
+
+func TestBuildDerivesSubnetsFromInterfacePrefixes(t *testing.T) {
+	// Concrete inputs per branch:
+	//   mixed v4/v6        -> 10.0.0.5/24 and 2001:db8::1%eth0/64
+	//   duplicate prefix   -> 10.0.0.5/24 on node-a, 10.0.0.9/24 on node-b,
+	//                         and the same 10.0.0.5/24 repeated on node-a
+	//   prefix without mask-> 192.168.1.5 (no subnet is guessed)
+	//   zone id            -> 2001:db8::1%eth0/64 parses as 2001:db8::/64
+	//   link-local         -> 169.254.1.5/16 and fe80::1/64 are dropped
+	//   host-only          -> 10.9.9.9/32 is dropped
+	result := Build(Input{
+		Nodes: []NodeRecord{
+			{ID: "node-a", Name: "alpha", IP: "10.0.0.5"},
+		},
+		Interfaces: []InterfaceRecord{
+			{NodeID: "node-a", Name: "eth0", IP: "10.0.0.5/24"},
+			{NodeID: "node-b", Name: "eth1", IP: "10.0.0.9/24"},
+			{NodeID: "node-a", Name: "eth0", IP: "10.0.0.5/24"},
+			{NodeID: "node-a", Name: "eth2", IP: "192.168.1.5"},
+			{NodeID: "node-a", Name: "eth3", IP: "2001:db8::1%eth0/64"},
+			{NodeID: "node-a", Name: "eth4", IP: "169.254.1.5/16"},
+			{NodeID: "node-a", Name: "eth5", IP: "fe80::1/64"},
+			{NodeID: "node-a", Name: "eth6", IP: "10.9.9.9/32"},
+		},
+	})
+
+	if len(result.Subnets) != 2 {
+		t.Fatalf("subnets = %+v, want 10.0.0.0/24 and 2001:db8::/64", result.Subnets)
+	}
+	// IPv4 sorts before IPv6.
+	if result.Subnets[0].CIDR != "10.0.0.0/24" || result.Subnets[1].CIDR != "2001:db8::/64" {
+		t.Fatalf("subnet order = %+v", result.Subnets)
+	}
+
+	v4 := result.Subnets[0]
+	// host 10.0.0.5 + interface 10.0.0.5 + interface 10.0.0.9; the repeated
+	// interface claim is a duplicate address, not a second observation.
+	if v4.Family != "ipv4" || v4.PrefixLen != 24 || v4.ObservedUsed != 3 || v4.UsableHosts != 254 {
+		t.Fatalf("10.0.0.0/24 = %+v", v4)
+	}
+	if v4.UtilizationPct != 1.2 { // 100*3/254 = 1.18 -> 1.2
+		t.Fatalf("10.0.0.0/24 utilization = %v, want 1.2", v4.UtilizationPct)
+	}
+
+	v6 := result.Subnets[1]
+	if v6.Family != "ipv6" || v6.PrefixLen != 64 || v6.ObservedUsed != 1 || v6.UsableHosts != 0 || v6.UtilizationPct != 0 {
+		t.Fatalf("2001:db8::/64 = %+v", v6)
+	}
+
+	if result.Summary.SubnetCount != 2 || result.Summary.TruncatedSubnets != 0 {
+		t.Fatalf("summary = %+v", result.Summary)
+	}
+}
+
+func TestBuildSubnetUsableHostBounds(t *testing.T) {
+	// /31 -> 2 usable (RFC 3021); /30 -> 2 usable; 10.0.0.5/7 has 25 host
+	// bits (> 24) so usable stays 0; 2001:db8::1/64 is IPv6 so usable stays 0.
+	result := Build(Input{
+		Nodes: []NodeRecord{{ID: "node-a", Name: "alpha"}},
+		Interfaces: []InterfaceRecord{
+			{NodeID: "node-a", Name: "p2p", IP: "10.0.0.0/31"},
+			{NodeID: "node-a", Name: "small", IP: "10.0.1.0/30"},
+			{NodeID: "node-a", Name: "big", IP: "10.0.0.5/7"},
+			{NodeID: "node-a", Name: "v6", IP: "2001:db8::1/64"},
+		},
+	})
+
+	if p2p := findSubnet(result.Subnets, "10.0.0.0/31"); p2p == nil || p2p.UsableHosts != 2 || p2p.UtilizationPct != 50 {
+		t.Fatalf("10.0.0.0/31 = %+v", p2p)
+	}
+	if small := findSubnet(result.Subnets, "10.0.1.0/30"); small == nil || small.UsableHosts != 2 {
+		t.Fatalf("10.0.1.0/30 = %+v", small)
+	}
+	// 10.0.0.0, 10.0.1.0 and 10.0.0.5 all fall inside 10.0.0.0/7.
+	big := findSubnet(result.Subnets, "10.0.0.0/7")
+	if big == nil || big.UsableHosts != 0 || big.UtilizationPct != 0 || big.ObservedUsed != 3 {
+		t.Fatalf("10.0.0.0/7 = %+v", big)
+	}
+	if v6 := findSubnet(result.Subnets, "2001:db8::/64"); v6 == nil || v6.UsableHosts != 0 || v6.UtilizationPct != 0 {
+		t.Fatalf("2001:db8::/64 = %+v", v6)
+	}
+}
+
+func TestBuildSubnetUtilizationRoundsAndClamps(t *testing.T) {
+	// 10.0.0.0/24 has one observed address: 100/254 = 0.39 -> 0.4.
+	// 10.0.1.0/31 has three claims: 300/2 = 150 -> clamped to 100.
+	result := Build(Input{
+		Nodes: []NodeRecord{
+			{ID: "node-a", Name: "alpha"},
+			{ID: "node-b", Name: "beta", IP: "10.0.1.0"},
+			{ID: "node-c", Name: "gamma", IP: "10.0.1.1"},
+		},
+		Interfaces: []InterfaceRecord{
+			{NodeID: "node-a", Name: "eth0", IP: "10.0.0.5/24"},
+			{NodeID: "node-a", Name: "p2p", IP: "10.0.1.0/31"},
+		},
+	})
+
+	if sn := findSubnet(result.Subnets, "10.0.0.0/24"); sn == nil || sn.ObservedUsed != 1 || sn.UtilizationPct != 0.4 {
+		t.Fatalf("10.0.0.0/24 = %+v", sn)
+	}
+	if sn := findSubnet(result.Subnets, "10.0.1.0/31"); sn == nil || sn.ObservedUsed != 3 || sn.UtilizationPct != 100 {
+		t.Fatalf("10.0.1.0/31 = %+v", sn)
+	}
+}
+
+func TestBuildSubnetWithNoObservedAddresses(t *testing.T) {
+	// 127.0.0.1/2 derives 64.0.0.0/2, but the 127.0.0.1 claim itself is
+	// skipped as loopback, so the subnet has zero observed addresses.
+	result := Build(Input{
+		Nodes: []NodeRecord{{ID: "node-a", Name: "alpha"}},
+		Interfaces: []InterfaceRecord{
+			{NodeID: "node-a", Name: "lo", IP: "127.0.0.1/2"},
+		},
+	})
+
+	if got := skipCount(result.Summary, SkipLoopback); got != 1 {
+		t.Fatalf("loopback skips = %d, want 1", got)
+	}
+	sn := findSubnet(result.Subnets, "64.0.0.0/2")
+	if sn == nil || sn.ObservedUsed != 0 || sn.UsableHosts != 0 || sn.UtilizationPct != 0 {
+		t.Fatalf("64.0.0.0/2 = %+v", sn)
+	}
+}
+
+func TestBuildSubnetCapKeeps32AndCountsDropped(t *testing.T) {
+	interfaces := make([]InterfaceRecord, 0, 33)
+	for i := 0; i < 33; i++ {
+		interfaces = append(interfaces, InterfaceRecord{
+			NodeID: "node-a",
+			Name:   fmt.Sprintf("eth%d", i),
+			IP:     fmt.Sprintf("10.0.%d.1/24", i),
+		})
+	}
+	result := Build(Input{
+		Nodes:      []NodeRecord{{ID: "node-a", Name: "alpha"}},
+		Interfaces: interfaces,
+	})
+
+	if len(result.Subnets) != 32 {
+		t.Fatalf("subnets = %d, want the 32 cap", len(result.Subnets))
+	}
+	if result.Summary.SubnetCount != 32 || result.Summary.TruncatedSubnets != 1 {
+		t.Fatalf("summary = %+v", result.Summary)
+	}
+	// The kept list is the deterministic prefix of the sorted order.
+	if result.Subnets[0].CIDR != "10.0.0.0/24" || result.Subnets[31].CIDR != "10.0.31.0/24" {
+		t.Fatalf("first/last kept = %s / %s", result.Subnets[0].CIDR, result.Subnets[31].CIDR)
 	}
 }

@@ -14,6 +14,7 @@ type ipamResponse struct {
 	Success   bool            `json:"success"`
 	Addresses []ipam.Address  `json:"addresses"`
 	Conflicts []ipam.Conflict `json:"conflicts"`
+	Subnets   []ipam.Subnet   `json:"subnets"`
 	Summary   ipam.Summary    `json:"summary"`
 	Error     string          `json:"error"`
 }
@@ -122,6 +123,20 @@ func TestIPAMMapAggregatesCachedSourcesAndConflicts(t *testing.T) {
 	if len(body.Summary.SkippedByReason) != 1 || body.Summary.SkippedByReason[0].Reason != ipam.SkipEmptyIP {
 		t.Fatalf("skipped reasons = %+v", body.Summary.SkippedByReason)
 	}
+
+	// Both interface prefixes are served as subnets, deduplicated and counted.
+	if len(body.Subnets) != 2 {
+		t.Fatalf("subnets = %+v, want 10.0.0.0/24 and 10.0.1.0/24", body.Subnets)
+	}
+	if body.Subnets[0].CIDR != "10.0.0.0/24" || body.Subnets[1].CIDR != "10.0.1.0/24" {
+		t.Fatalf("subnets = %+v", body.Subnets)
+	}
+	if body.Subnets[0].ObservedUsed != 3 { // host+interface 10.0.0.5, host beta 10.0.0.5
+		t.Fatalf("10.0.0.0/24 = %+v", body.Subnets[0])
+	}
+	if body.Summary.SubnetCount != 2 || body.Summary.TruncatedSubnets != 0 {
+		t.Fatalf("summary = %+v", body.Summary)
+	}
 }
 
 func TestIPAMMapEmptyStore(t *testing.T) {
@@ -131,10 +146,13 @@ func TestIPAMMapEmptyStore(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /api/ipam = %d: %s", rec.Code, rec.Body.String())
 	}
-	if !body.Success || len(body.Addresses) != 0 || len(body.Conflicts) != 0 {
+	if !body.Success || len(body.Addresses) != 0 || len(body.Conflicts) != 0 || len(body.Subnets) != 0 {
 		t.Fatalf("unexpected empty-store payload: %+v", body)
 	}
 	if body.Summary.Total != 0 || body.Summary.ConflictCount != 0 || body.Summary.Skipped != 0 {
+		t.Fatalf("summary = %+v", body.Summary)
+	}
+	if body.Summary.SubnetCount != 0 || body.Summary.TruncatedSubnets != 0 {
 		t.Fatalf("summary = %+v", body.Summary)
 	}
 }
@@ -181,6 +199,11 @@ func TestIPAMMapToleratesMalformedBlobRows(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("legacy bare-array interface missing: %+v", body.Addresses)
+	}
+	// Only the legacy bare-array interface carries a prefix; the malformed
+	// blobs contribute no subnet.
+	if len(body.Subnets) != 1 || body.Subnets[0].CIDR != "10.9.9.0/24" {
+		t.Fatalf("subnets = %+v, want only 10.9.9.0/24", body.Subnets)
 	}
 }
 
