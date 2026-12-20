@@ -44,6 +44,31 @@ Thresholds are inclusive: exactly 90% is a warning and exactly 95% is critical.
 Percentages are rounded to two decimals before comparison so a value at the
 threshold is not decided by floating point noise.
 
+The 90%/95% values above are the **defaults** for both the disk and pool rules.
+They can be overridden per request (see [Threshold overrides](#threshold-overrides));
+the UPS rules have no thresholds. Each warning threshold must be strictly below
+its critical threshold, every value must be a finite number in `(0, 100]`, and
+an invalid set is rejected with `400`.
+
+## Threshold overrides
+
+`GET /api/alerts` accepts four optional query parameters, each overriding one
+default:
+
+| Parameter   | Overrides                     |
+| ----------- | ----------------------------- |
+| `disk_warn` | disk warning threshold        |
+| `disk_crit` | disk critical threshold       |
+| `pool_warn` | pool warning threshold        |
+| `pool_crit` | pool critical threshold       |
+
+An absent parameter keeps its default, so `?disk_warn=80` only changes the disk
+warning threshold and leaves the other three at 90/95. Values are parsed as
+numbers; a non-numeric value, `NaN`/`Inf`, a value outside `(0, 100]`, or a
+warning at or above its critical threshold returns `400` with the usual
+`{"success": false, "error": "..."}` envelope. The query is validated before the
+host cache is read. The background webhook notifier always uses the defaults.
+
 ## Endpoint
 
 `GET /api/alerts` returns `200` with:
@@ -142,16 +167,18 @@ current totals:
 
 This increment does not deliver email or Slack-native block formatting (the
 generic webhook above is the only delivery path), does not persist history,
-does not acknowledge or silence alerts, and has no settings page or configurable
-thresholds. It adds no rule whose data source is not a cached section. The
-Alerts view only displays the snapshot; it adds no mutation.
+does not acknowledge or silence alerts, and has no settings page for thresholds
+(they are query parameters on `GET /api/alerts` only). It adds no rule whose
+data source is not a cached section. The Alerts view only displays the
+snapshot; it adds no mutation.
 
 ## Follow-ups
 
 - Email delivery, Slack block formatting and a datacenter settings page for
   delivery (the generic webhook exists).
 - Alert history and acknowledge/silence state (the Alerts view is read-only).
-- Configurable thresholds instead of the fixed 90%/95%.
+- A settings page (or per-host configuration) for thresholds; today they are
+  per-request query parameters with fixed defaults.
 - Disk usage from a dedicated source: the `disks` section would need usage
   columns (or a filesystem-usage section) before a rule can read it.
 - Rules over live host state (for example systemd unit state) once that state is

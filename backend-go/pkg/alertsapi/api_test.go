@@ -38,9 +38,18 @@ func newTestAPI(t *testing.T) (*API, *hostcache.Store) {
 
 func getAlerts(t *testing.T, api *API) (*httptest.ResponseRecorder, alertsResponseBody) {
 	t.Helper()
+	return getAlertsQuery(t, api, "")
+}
+
+func getAlertsQuery(t *testing.T, api *API, query string) (*httptest.ResponseRecorder, alertsResponseBody) {
+	t.Helper()
 	mux := http.NewServeMux()
 	api.Register(mux)
-	req := httptest.NewRequest(http.MethodGet, "/api/alerts", nil)
+	target := "/api/alerts"
+	if query != "" {
+		target += "?" + query
+	}
+	req := httptest.NewRequest(http.MethodGet, target, nil)
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
 
@@ -303,5 +312,99 @@ func TestSnapshotHonorsCancelledContext(t *testing.T) {
 	}
 	if body["success"] != false || body["error"] == "" {
 		t.Fatalf("error payload = %+v", body)
+	}
+}
+
+// seedUsageHost seeds one host whose mount is at mountUsed% and whose pool is
+// at poolAllocated%, both out of 100G.
+func seedUsageHost(t *testing.T, store *hostcache.Store, mountUsed, poolAllocated string) {
+	t.Helper()
+	seedHost(t, store, `{"id":"node-a","name":"alpha"}`)
+	seedSection(t, store, "node-a", sectionStorage, storageJSON(t,
+		findmntText(t, map[string]any{"target": "/", "source": "/dev/sda1", "size": "100G", "used": mountUsed}),
+		zpoolLine("tank", "100G", poolAllocated)))
+}
+
+func TestAlertsThresholdQueryOverrides(t *testing.T) {
+	cases := []struct {
+		name  string
+		query string
+		want  []string
+	}{
+		{
+			name: "no parameters keeps defaults",
+			want: []string{"warning/disk_usage//", "warning/pool_usage/tank"},
+		},
+		{
+			name:  "disk_warn alone",
+			query: "disk_warn=93",
+			want:  []string{"warning/pool_usage/tank"},
+		},
+		{
+			name:  "disk_crit alone",
+			query: "disk_crit=91",
+			want:  []string{"critical/disk_usage//", "warning/pool_usage/tank"},
+		},
+		{
+			name:  "pool_warn alone",
+			query: "pool_warn=93",
+			want:  []string{"warning/disk_usage//"},
+		},
+		{
+			name:  "pool_crit alone",
+			query: "pool_crit=91",
+			want:  []string{"critical/pool_usage/tank", "warning/disk_usage//"},
+		},
+		{
+			name:  "all four together",
+			query: "disk_warn=93&disk_crit=94&pool_warn=50&pool_crit=60",
+			want:  []string{"critical/pool_usage/tank"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			api, store := newTestAPI(t)
+			seedUsageHost(t, store, "92G", "92G")
+
+			rec, body := getAlertsQuery(t, api, tc.query)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /api/alerts?%s = %d: %s", tc.query, rec.Code, rec.Body.String())
+			}
+			if got := strings.Join(alertKeys(body.Alerts), " "); got != strings.Join(tc.want, " ") {
+				t.Fatalf("GET /api/alerts?%s alerts = %q, want %q", tc.query, got, strings.Join(tc.want, " "))
+			}
+		})
+	}
+}
+
+func TestAlertsRejectsInvalidThresholdsBeforeStore(t *testing.T) {
+	api, store := newTestAPI(t)
+	// With the store closed, any query that reached it would be a 500. A 400
+	// therefore proves the handler validated before touching the store.
+	if err := store.SQLDB().Close(); err != nil {
+		t.Fatalf("close store db: %v", err)
+	}
+
+	for _, query := range []string{
+		"disk_warn=abc",
+		"disk_crit=-1",
+		"pool_warn=101",
+		"disk_warn=95",
+		"pool_crit=NaN",
+		"pool_warn=999999999999999999999999",
+	} {
+		t.Run(query, func(t *testing.T) {
+			rec, _ := getAlertsQuery(t, api, query)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("GET /api/alerts?%s = %d, want 400: %s", query, rec.Code, rec.Body.String())
+			}
+			var body map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("decode error body: %v", err)
+			}
+			if body["success"] != false || body["error"] == "" {
+				t.Fatalf("error payload = %+v", body)
+			}
+		})
 	}
 }

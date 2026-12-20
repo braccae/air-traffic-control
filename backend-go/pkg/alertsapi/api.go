@@ -14,7 +14,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"air-traffic-control/backend/pkg/hostcache"
@@ -69,10 +72,17 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/api/alerts", a.handleAlerts)
 }
 
-// Snapshot evaluates every host's cached sections. It is the same code path
-// the HTTP handler serves, exported so tests and future consumers can reuse it
-// without going through the wire.
+// Snapshot evaluates every host's cached sections with the default
+// thresholds. It is the same code path the HTTP handler serves, exported so
+// tests and future consumers can reuse it without going through the wire.
 func (a *API) Snapshot(ctx context.Context) (Result, error) {
+	return a.SnapshotWithThresholds(ctx, DefaultThresholds())
+}
+
+// SnapshotWithThresholds is Snapshot with explicit usage thresholds for the
+// disk and pool rules. Thresholds are validated by the HTTP handler, not here,
+// so callers passing them directly own that check.
+func (a *API) SnapshotWithThresholds(ctx context.Context, thresholds Thresholds) (Result, error) {
 	result := Result{Alerts: []Alert{}, Warnings: []string{}}
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
@@ -103,7 +113,7 @@ func (a *API) Snapshot(ctx context.Context) (Result, error) {
 			}
 		}
 
-		alerts, warnings := Evaluate(host, sections)
+		alerts, warnings := EvaluateWithThresholds(host, sections, thresholds)
 		hostname := hostDisplayName(host)
 		for _, warning := range warnings {
 			result.Warnings = append(result.Warnings, hostname+": "+warning)
@@ -140,10 +150,18 @@ func (a *API) handleAlerts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Parse and validate the threshold overrides before touching the store:
+	// a bad query never reaches a snapshot.
+	thresholds, err := thresholdsFromQuery(r.URL.Query())
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(r.Context(), requestTimeout)
 	defer cancel()
 
-	result, err := a.Snapshot(ctx)
+	result, err := a.SnapshotWithThresholds(ctx, thresholds)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 		return
@@ -155,6 +173,43 @@ func (a *API) handleAlerts(w http.ResponseWriter, r *http.Request) {
 		Totals:   result.Totals,
 		Warnings: result.Warnings,
 	})
+}
+
+// thresholdParams maps each accepted query parameter onto the threshold it
+// overrides.
+var thresholdParams = []struct {
+	param string
+	field func(*Thresholds) *float64
+}{
+	{"disk_warn", func(t *Thresholds) *float64 { return &t.DiskWarning }},
+	{"disk_crit", func(t *Thresholds) *float64 { return &t.DiskCritical }},
+	{"pool_warn", func(t *Thresholds) *float64 { return &t.PoolWarning }},
+	{"pool_crit", func(t *Thresholds) *float64 { return &t.PoolCritical }},
+}
+
+// thresholdsFromQuery starts from the defaults and applies the optional
+// override parameters, then validates the result.
+func thresholdsFromQuery(query url.Values) (Thresholds, error) {
+	thresholds := DefaultThresholds()
+	for _, override := range thresholdParams {
+		values, ok := query[override.param]
+		if !ok {
+			continue
+		}
+		raw := ""
+		if len(values) > 0 {
+			raw = strings.TrimSpace(values[0])
+		}
+		value, err := strconv.ParseFloat(raw, 64)
+		if err != nil {
+			return Thresholds{}, fmt.Errorf("%s: %q is not a number", override.param, raw)
+		}
+		*override.field(&thresholds) = value
+	}
+	if err := thresholds.Validate(); err != nil {
+		return Thresholds{}, err
+	}
+	return thresholds, nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
