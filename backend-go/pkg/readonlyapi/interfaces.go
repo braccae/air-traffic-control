@@ -4,11 +4,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
 // interfacesCmd is the exact command server.ts runs for GET /api/nodes/:id/interfaces.
-const interfacesCmd = "ip -j addr 2>/dev/null; echo \"===LINK===\"; ip -j -s link 2>/dev/null"
+// The trailing SYSFS section reports each link's negotiated speed and duplex from
+// /sys/class/net. It is a fixed script: the interface name only ever comes from
+// the filesystem as a path component, never interpolated into the command.
+const interfacesCmd = "ip -j addr 2>/dev/null; echo \"===LINK===\"; ip -j -s link 2>/dev/null; echo \"===SYSFS===\"; for d in /sys/class/net/*; do n=${d##*/}; printf '%s\\t%s\\t%s\\n' \"$n\" \"$(cat \"$d/speed\" 2>/dev/null)\" \"$(cat \"$d/duplex\" 2>/dev/null)\"; done"
 
 // ipAddr is one entry from `ip -j addr`.
 type ipAddr struct {
@@ -29,25 +33,78 @@ type ipLink struct {
 	Flags     []string `json:"flags"`
 	Stats64   *struct {
 		Rx struct {
-			Bytes int64 `json:"bytes"`
+			Bytes   int64 `json:"bytes"`
+			Errors  int64 `json:"errors"`
+			Dropped int64 `json:"dropped"`
 		} `json:"rx"`
 		Tx struct {
-			Bytes int64 `json:"bytes"`
+			Bytes   int64 `json:"bytes"`
+			Errors  int64 `json:"errors"`
+			Dropped int64 `json:"dropped"`
 		} `json:"tx"`
 	} `json:"stats64"`
 }
 
 // InterfaceItem mirrors the Express interface projection.
 type InterfaceItem struct {
-	Name   string `json:"name"`
-	Type   string `json:"type"`
-	IP     string `json:"ip"`
-	MAC    string `json:"mac"`
-	Speed  string `json:"speed"`
-	Rx     string `json:"rx"`
-	Tx     string `json:"tx"`
-	Status string `json:"status"`
-	MTU    int    `json:"mtu"`
+	Name      string `json:"name"`
+	Type      string `json:"type"`
+	IP        string `json:"ip"`
+	MAC       string `json:"mac"`
+	Speed     string `json:"speed"`
+	Rx        string `json:"rx"`
+	Tx        string `json:"tx"`
+	RxErrors  int64  `json:"rxErrors"`
+	TxErrors  int64  `json:"txErrors"`
+	RxDropped int64  `json:"rxDropped"`
+	TxDropped int64  `json:"txDropped"`
+	Status    string `json:"status"`
+	MTU       int    `json:"mtu"`
+}
+
+// ifaceSysfs is one interface's kernel-reported link speed and duplex.
+type ifaceSysfs struct {
+	speed  int
+	duplex string
+}
+
+// parseSysfsLink parses the `===SYSFS===` section: one
+// `<ifname>\t<speed Mbps>\t<duplex>` line per interface from /sys/class/net.
+// Malformed lines are skipped; a missing section yields an empty map.
+func parseSysfsLink(raw string) map[string]ifaceSysfs {
+	links := make(map[string]ifaceSysfs)
+	for _, line := range strings.Split(raw, "\n") {
+		fields := strings.Split(line, "\t")
+		if len(fields) < 3 {
+			continue
+		}
+		name := strings.TrimSpace(fields[0])
+		if name == "" {
+			continue
+		}
+		speed, err := strconv.Atoi(strings.TrimSpace(fields[1]))
+		if err != nil || speed <= 0 {
+			speed = 0
+		}
+		links[name] = ifaceSysfs{speed: speed, duplex: strings.TrimSpace(fields[2])}
+	}
+	return links
+}
+
+// formatIfaceSpeed renders the kernel's speed/duplex honestly: a non-positive
+// or unparsed speed is "unknown", and duplex is appended only when reported.
+func formatIfaceSpeed(speed int, duplex string) string {
+	if speed <= 0 {
+		return "unknown"
+	}
+	s := fmt.Sprintf("%d Mbps", speed)
+	switch duplex {
+	case "full":
+		s += " (Full Duplex)"
+	case "half":
+		s += " (Half Duplex)"
+	}
+	return s
 }
 
 // formatIfaceBytes ports the formatBytes helper in the Express interfaces handler.
@@ -102,12 +159,15 @@ func (a *API) handleInterfaces(w http.ResponseWriter, r *http.Request) {
 	}
 
 	addrRaw, linkRaw := splitMarker(out, "===LINK===")
+	linkRaw, sysfsRaw := splitMarker(linkRaw, "===SYSFS===")
 
 	var addrs []ipAddr
 	_ = json.Unmarshal([]byte(strings.TrimSpace(addrRaw)), &addrs)
 
 	var links []ipLink
 	_ = json.Unmarshal([]byte(strings.TrimSpace(linkRaw)), &links)
+
+	sysfsLinks := parseSysfsLink(sysfsRaw)
 
 	ifaces := make([]InterfaceItem, 0, len(links))
 	for _, link := range links {
@@ -139,31 +199,32 @@ func (a *API) handleInterfaces(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		var rxBytes, txBytes int64
+		var rxBytes, txBytes, rxErrors, txErrors, rxDropped, txDropped int64
 		if link.Stats64 != nil {
 			rxBytes = link.Stats64.Rx.Bytes
 			txBytes = link.Stats64.Tx.Bytes
+			rxErrors = link.Stats64.Rx.Errors
+			txErrors = link.Stats64.Tx.Errors
+			rxDropped = link.Stats64.Rx.Dropped
+			txDropped = link.Stats64.Tx.Dropped
 		}
 
 		ifaceType := "Physical Ethernet"
-		speed := "1000 Mbps (Full Duplex)"
 		switch {
 		case name == "lo":
 			ifaceType = "Loopback"
-			speed = "Virtual"
 		case strings.HasPrefix(name, "tailscale"):
 			ifaceType = "WireGuard Tunnel"
-			speed = "10 Gbps (Mesh)"
 		case strings.Contains(name, "."):
 			ifaceType = "802.1Q VLAN"
-			speed = "Sub-interface"
 		case strings.HasPrefix(name, "docker") || strings.HasPrefix(name, "br-") || strings.HasPrefix(name, "podman"):
 			ifaceType = "Container Bridge"
-			speed = "Virtual"
 		case strings.HasPrefix(name, "veth"):
 			ifaceType = "Container veth peer"
-			speed = "Virtual"
 		}
+
+		sysfs := sysfsLinks[name]
+		speed := formatIfaceSpeed(sysfs.speed, sysfs.duplex)
 
 		isUp := false
 		for _, f := range link.Flags {
@@ -194,15 +255,19 @@ func (a *API) handleInterfaces(w http.ResponseWriter, r *http.Request) {
 		}
 
 		ifaces = append(ifaces, InterfaceItem{
-			Name:   name,
-			Type:   ifaceType,
-			IP:     ipStr,
-			MAC:    mac,
-			Speed:  speed,
-			Rx:     formatIfaceBytes(rxBytes),
-			Tx:     formatIfaceBytes(txBytes),
-			Status: status,
-			MTU:    mtu,
+			Name:      name,
+			Type:      ifaceType,
+			IP:        ipStr,
+			MAC:       mac,
+			Speed:     speed,
+			Rx:        formatIfaceBytes(rxBytes),
+			Tx:        formatIfaceBytes(txBytes),
+			RxErrors:  rxErrors,
+			TxErrors:  txErrors,
+			RxDropped: rxDropped,
+			TxDropped: txDropped,
+			Status:    status,
+			MTU:       mtu,
 		})
 	}
 

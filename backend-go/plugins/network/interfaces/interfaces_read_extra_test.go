@@ -104,19 +104,20 @@ func TestInterfacesPlugin_ReadEmptyAndMalformedOutput(t *testing.T) {
 }
 
 func TestInterfacesPlugin_ReadInterfaceClassification(t *testing.T) {
+	// The fixture has no ===SYSFS=== section, so every link honestly reports an
+	// unknown speed; this test pins the type classification only.
 	cases := []struct {
-		name      string
-		wantType  string
-		wantSpeed string
+		name     string
+		wantType string
 	}{
-		{name: "lo", wantType: "Loopback", wantSpeed: "Virtual"},
-		{name: "tailscale0", wantType: "WireGuard Tunnel", wantSpeed: "10 Gbps (Mesh)"},
-		{name: "eth0.100", wantType: "802.1Q VLAN", wantSpeed: "Sub-interface"},
-		{name: "docker0", wantType: "Container Bridge", wantSpeed: "Virtual"},
-		{name: "br-abc123", wantType: "Container Bridge", wantSpeed: "Virtual"},
-		{name: "podman0", wantType: "Container Bridge", wantSpeed: "Virtual"},
-		{name: "veth42", wantType: "Container veth peer", wantSpeed: "Virtual"},
-		{name: "eth0", wantType: "Physical Ethernet", wantSpeed: "1000 Mbps (Full Duplex)"},
+		{name: "lo", wantType: "Loopback"},
+		{name: "tailscale0", wantType: "WireGuard Tunnel"},
+		{name: "eth0.100", wantType: "802.1Q VLAN"},
+		{name: "docker0", wantType: "Container Bridge"},
+		{name: "br-abc123", wantType: "Container Bridge"},
+		{name: "podman0", wantType: "Container Bridge"},
+		{name: "veth42", wantType: "Container veth peer"},
+		{name: "eth0", wantType: "Physical Ethernet"},
 	}
 
 	for _, tc := range cases {
@@ -129,8 +130,112 @@ func TestInterfacesPlugin_ReadInterfaceClassification(t *testing.T) {
 			if ifaces[0]["type"] != tc.wantType {
 				t.Errorf("type = %v, want %q", ifaces[0]["type"], tc.wantType)
 			}
-			if ifaces[0]["speed"] != tc.wantSpeed {
-				t.Errorf("speed = %v, want %q", ifaces[0]["speed"], tc.wantSpeed)
+			if ifaces[0]["speed"] != "unknown" {
+				t.Errorf("speed = %v, want unknown without a sysfs section", ifaces[0]["speed"])
+			}
+		})
+	}
+}
+
+// linkWithCounters renders one `ip -j -s link` entry with stats64 counters.
+func linkWithCounters(name string, rxErrors, txErrors, rxDropped, txDropped int) string {
+	return fmt.Sprintf(
+		`{"ifname":%q,"operstate":"UP","flags":["UP"],"mtu":1500,"stats64":{"rx":{"bytes":2048,"errors":%d,"dropped":%d},"tx":{"bytes":1024,"errors":%d,"dropped":%d}}}`,
+		name, rxErrors, rxDropped, txErrors, txDropped,
+	)
+}
+
+// readOutputWithSysfs appends the optional `===SYSFS===` section. An empty sysfs
+// string omits it, matching legacy fixtures and old hosts.
+func readOutputWithSysfs(links, sysfs string) string {
+	out := readOutput("[]", links)
+	if sysfs != "" {
+		out += "\n===SYSFS===\n" + sysfs
+	}
+	return out
+}
+
+func TestInterfacesPlugin_ReadLinkSpeedAndCounters(t *testing.T) {
+	cases := []struct {
+		name       string
+		out        string
+		wantSpeed  string
+		wantRXErr  int64
+		wantTXErr  int64
+		wantRXDrop int64
+		wantTXDrop int64
+		wantRX     string
+	}{
+		{
+			name:       "negotiated speed duplex and counters",
+			out:        readOutputWithSysfs("["+linkWithCounters("eth0", 3, 1, 0, 2)+"]", "eth0\t2500\tfull\n"),
+			wantSpeed:  "2500 Mbps (Full Duplex)",
+			wantRXErr:  3,
+			wantTXErr:  1,
+			wantTXDrop: 2,
+			wantRX:     "2 KiB",
+		},
+		{
+			name:      "kernel reports no speed",
+			out:       readOutputWithSysfs("["+linkWithCounters("eth1", 0, 0, 0, 0)+"]", "eth1\t-1\tunknown\n"),
+			wantSpeed: "unknown",
+			wantRX:    "2 KiB",
+		},
+		{
+			name:      "empty duplex keeps the speed",
+			out:       readOutputWithSysfs("["+linkWithCounters("eth2", 0, 0, 0, 0)+"]", "eth2\t100\t\n"),
+			wantSpeed: "100 Mbps",
+			wantRX:    "2 KiB",
+		},
+		{
+			name:      "empty speed and duplex",
+			out:       readOutputWithSysfs("["+linkWithCounters("eth3", 0, 0, 0, 0)+"]", "eth3\t\t\n"),
+			wantSpeed: "unknown",
+			wantRX:    "2 KiB",
+		},
+		{
+			name:      "half duplex",
+			out:       readOutputWithSysfs("["+linkWithCounters("eth4", 0, 0, 0, 0)+"]", "eth4\t1000\thalf\n"),
+			wantSpeed: "1000 Mbps (Half Duplex)",
+			wantRX:    "2 KiB",
+		},
+		{
+			name:       "missing sysfs section still reads counters",
+			out:        readOutputWithSysfs("["+linkWithCounters("eth0", 5, 0, 1, 7)+"]", ""),
+			wantSpeed:  "unknown",
+			wantRXErr:  5,
+			wantRXDrop: 1,
+			wantTXDrop: 7,
+			wantRX:     "2 KiB",
+		},
+		{
+			name:      "absent stats64 yields zero counters and bytes",
+			out:       readOutputWithSysfs(`[{"ifname":"eth0","operstate":"UP","flags":["UP"],"mtu":1500}]`, "eth0\t1000\tfull\n"),
+			wantSpeed: "1000 Mbps (Full Duplex)",
+			wantRX:    "0 B",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ifaces := readIfaces(t, tc.out)
+			if len(ifaces) != 1 {
+				t.Fatalf("expected 1 interface, got %d", len(ifaces))
+			}
+			iface := ifaces[0]
+			if iface["speed"] != tc.wantSpeed {
+				t.Errorf("speed = %v, want %q", iface["speed"], tc.wantSpeed)
+			}
+			for key, want := range map[string]int64{
+				"rxErrors": tc.wantRXErr, "txErrors": tc.wantTXErr,
+				"rxDropped": tc.wantRXDrop, "txDropped": tc.wantTXDrop,
+			} {
+				if iface[key] != want {
+					t.Errorf("%s = %v, want %d", key, iface[key], want)
+				}
+			}
+			if iface["rx"] != tc.wantRX {
+				t.Errorf("rx = %v, want %q", iface["rx"], tc.wantRX)
 			}
 		})
 	}

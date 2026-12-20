@@ -7,6 +7,25 @@ interface NetworkInterfacesViewProps {
   onRefresh?: () => void;
 }
 
+/**
+ * Formats the non-zero link error/drop counters as a compact line, rx before tx
+ * and err before drop. Returns '' when every counter is zero or absent.
+ */
+export function formatLinkCounters(c: {
+  rxErrors?: number;
+  txErrors?: number;
+  rxDropped?: number;
+  txDropped?: number;
+}): string {
+  const rxErr = c.rxErrors ?? 0;
+  const txErr = c.txErrors ?? 0;
+  const rxDrop = c.rxDropped ?? 0;
+  const txDrop = c.txDropped ?? 0;
+  const group = (label: string, rx: number, tx: number): string =>
+    rx || tx ? `${label}${rx ? ` ↓${rx}` : ''} ↑${tx}` : '';
+  return [group('err', rxErr, txErr), group('drop', rxDrop, txDrop)].filter(Boolean).join(' · ');
+}
+
 export const NetworkInterfacesView: React.FC<NetworkInterfacesViewProps> = props => {
   if (!props.node) {
     return (
@@ -29,6 +48,10 @@ const NetworkInterfacesViewContent: React.FC<NetworkInterfacesViewProps & { node
     speed: string;
     rx: string;
     tx: string;
+    rxErrors?: number;
+    txErrors?: number;
+    rxDropped?: number;
+    txDropped?: number;
     status: string;
     mtu: number;
   }>>([]);
@@ -132,6 +155,7 @@ const NetworkInterfacesViewContent: React.FC<NetworkInterfacesViewProps & { node
           <tbody className="divide-y divide-[#26293c]/60">
             {interfaces.map(iface => {
               const isUp = iface.status.includes('UP');
+              const linkCounters = formatLinkCounters(iface);
               return (
                 <tr key={iface.name} className="h-10 hover:bg-[#26293c]/40 transition-colors">
                   <td className="px-3 font-bold text-[#dfe1fa] flex items-center gap-2 pt-2.5">
@@ -148,7 +172,10 @@ const NetworkInterfacesViewContent: React.FC<NetworkInterfacesViewProps & { node
                   <td className="px-3 text-[#d9b9ff]">{iface.speed}</td>
                   <td className="px-3 text-[#c3c6d2]">{iface.mtu || 1500}</td>
                   <td className="px-3 text-[#c3c6d2]">
-                    ↓ {iface.rx} | ↑ {iface.tx}
+                    <div>
+                      ↓ {iface.rx} | ↑ {iface.tx}
+                    </div>
+                    {linkCounters && <div className="text-[10px] text-[#ffb4ab]">{linkCounters}</div>}
                   </td>
                   <td className="px-3">
                     <span
