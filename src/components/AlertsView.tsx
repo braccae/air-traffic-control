@@ -1,5 +1,14 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { safeFetchJson } from '../utils/apiDefensive.ts';
+import {
+  DEFAULT_ALERT_THRESHOLDS,
+  alertThresholdsQuery,
+  loadAlertThresholds,
+  saveAlertThresholds,
+  validateAlertThresholds,
+  type AlertThresholds,
+} from '../utils/alertThresholds.ts';
+import { AlertThresholdsPanel } from './AlertThresholdsPanel.tsx';
 
 /**
  * Read-only active-alerts overview as returned by `GET /api/alerts`.
@@ -211,9 +220,11 @@ export type AlertsLoadResult = { ok: true; data: AlertsData } | { ok: false; err
 /**
  * Fetch and decode the snapshot once. Exported so tests can exercise the
  * HTTP-failure, network-failure and success paths with a mocked `fetch`.
+ * `query` is the optional threshold query from {@link alertThresholdsQuery}.
  */
-export async function loadAlerts(): Promise<AlertsLoadResult> {
-  const res = await safeFetchJson<unknown>('/api/alerts', { timeoutMs: 15000 });
+export async function loadAlerts(query = ''): Promise<AlertsLoadResult> {
+  const url = '/api/alerts' + (query ? '?' + query : '');
+  const res = await safeFetchJson<unknown>(url, { timeoutMs: 15000 });
   if (!res.success) {
     return { ok: false, error: res.error || 'Failed to load alerts from the daemon' };
   }
@@ -493,17 +504,23 @@ export const AlertsOverview: React.FC<{
 /**
  * Datacenter-level Alerts page. Fetches once from the read-only daemon route
  * and renders {@link AlertsOverview}; the fetch stays inside the effect so the
- * view is SSR-safe.
+ * view is SSR-safe. The threshold panel above the list lets the operator
+ * persist disk/pool overrides (browser storage) and refetches with them as
+ * query parameters.
  */
 export const AlertsView: React.FC = () => {
   const [data, setData] = useState<AlertsData>(EMPTY_ALERTS_DATA);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [thresholds, setThresholds] = useState<AlertThresholds>(() => loadAlertThresholds());
+
+  const query = alertThresholdsQuery(thresholds);
 
   useEffect(() => {
     let cancelled = false;
+    setLoading(true);
 
-    loadAlerts().then(result => {
+    loadAlerts(query).then(result => {
       if (cancelled) return;
       if (!result.ok) {
         setError(result.error);
@@ -517,9 +534,32 @@ export const AlertsView: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [query]);
 
-  return <AlertsOverview data={data} loading={loading} error={error} />;
+  const applyThresholds = (next: AlertThresholds) => {
+    // The panel validates already; re-check so no invalid value can reach
+    // storage or the request even if this handler is called directly.
+    if (validateAlertThresholds(next).length > 0) return;
+    saveAlertThresholds(next);
+    setThresholds(next);
+  };
+
+  const resetThresholds = () => {
+    setThresholds(DEFAULT_ALERT_THRESHOLDS);
+    saveAlertThresholds(DEFAULT_ALERT_THRESHOLDS);
+  };
+
+  return (
+    <div className="flex flex-col gap-4 w-full" data-testid="alerts-view-container">
+      <AlertThresholdsPanel
+        value={thresholds}
+        onApply={applyThresholds}
+        onReset={resetThresholds}
+        effectiveQuery={query}
+      />
+      <AlertsOverview data={data} loading={loading} error={error} />
+    </div>
+  );
 };
 
 export default AlertsView;
