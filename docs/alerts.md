@@ -20,6 +20,7 @@ Rules read only state the daemon has already cached. Most read
 | `pool_usage`   | `storage`      | `zpoolList` command output: per-pool `SIZE` and `ALLOC` columns             |
 | `ups_on_battery`, `ups_low_battery`, `ups_overloaded` | `ups` | per-device `name`, `onBattery`, `lowBattery`, `overloaded`, `status` words |
 | `service_failed` | `service` | per-unit `unit`, `active`, `scope` |
+| `certificate_expiry` | `ingress` | per-certificate `path`, `subjectCn`, `notAfter` |
 | `cpu_temperature` | `host_telemetry_cache` | the cached telemetry blob's `cpuTempC` (only while the row is fresh) |
 
 The `disks` section (written by `GET /api/nodes/:id/disks` and `disk/smart`)
@@ -28,6 +29,8 @@ cannot back a usage rule today. Mount usage is read from the `storage` section's
 `findmnt` output instead, which the frontend already parses for capacity
 (`src/utils/zfsParser.ts`, `src/utils/datacenterSummary.ts`). The `ups` section
 is the one written by the `system/ups` plugin (see [ups.md](ups.md)). The
+`ingress` section is written by the `network/ingress` plugin's read (and
+refreshed by the background section sweep; see [ingress.md](ingress.md)). The
 `service` section is written by the `system/service` plugin's read, so it only
 exists for a host after an operator has opened the service plugin page for it
 (a background collector is a follow-up); its units are decoded tolerantly, the
@@ -51,6 +54,8 @@ if a section is absent, no alert is produced for it.
 | `ups_low_battery` | UPS reports a low battery (`lowBattery` or `LB`)   | `critical` |
 | `ups_overloaded`  | UPS is overloaded (`overloaded` or `OVER`)        | `critical` |
 | `service_failed`  | a service unit's active state is `failed`          | `critical` |
+| `certificate_expiry` | certificate expires in at most 21 days           | `warning`  |
+| `certificate_expiry` | certificate expires in at most 7 days, or is expired | `critical` |
 | `cpu_temperature` | CPU temperature >= 85°C (default)                  | `warning`  |
 | `cpu_temperature` | CPU temperature >= 95°C (default)                  | `critical` |
 
@@ -200,7 +205,7 @@ A silence is one JSON object:
 - `kind` is one of the rule kinds the engine can emit: `disk_usage`,
   `pool_usage`, `ups_on_battery`, `ups_low_battery`, `ups_overloaded`,
   `cpu_temperature`, `smart_health`, `service_failed`, `mdraid_degraded`,
-  `mdraid_failed`.
+  `mdraid_failed`, `certificate_expiry`.
 - `hostId` is optional. Empty means every host; otherwise only alerts of that
   host are muted.
 - `until` is the deadline (RFC 3339, UTC on the wire), `created` when the
@@ -364,6 +369,23 @@ and an unmuted row with a known kind and host has an **Acknowledge** button.
 That button creates a four-hour acknowledgment for the row and reloads the
 snapshot and the panel; the full duration/source/reason form stays in the panel
 below, and a failed request shows the daemon's error above the list.
+
+## Certificate expiry
+
+The `certificate_expiry` rule reads the cached `ingress` section (the
+`network/ingress` Snapshot) and emits at most one alert per certificate
+identity: `subjectCn` when it is set, else the certificate path. A certificate
+at most **21 days** from `notAfter` is a `warning`, at most **7 days** or
+already expired is a `critical`, and anything further out produces nothing.
+Days are whole days (`int(notAfter.Sub(now).Hours()/24)`), and the message
+appends the path in parentheses when it differs from the identity.
+
+Renewal history repeats the same identity (Let's Encrypt keeps old copies under
+`archive/`), so only the newest `notAfter` per identity is evaluated: an
+archived copy can never keep or escalate a stale alert. An entry without a
+`notAfter` is skipped with a warning, and a malformed payload becomes a per-host
+warning, never an alert. Like every rule it is read-only: it reports an
+expiring certificate, it does not renew one.
 
 ## CPU temperature
 

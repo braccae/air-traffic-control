@@ -285,7 +285,7 @@ const wireAcknowledgment = {
 
 test('acknowledgment constants mirror the daemon route, kinds, presets, default and cap', () => {
   assert.equal(ALERT_ACKNOWLEDGMENTS_ENDPOINT, '/api/alerts/acknowledgments');
-  // Same 10 kinds and order as alertKinds in backend-go/pkg/alertsapi/silences.go.
+  // Same 11 kinds and order as alertKinds in backend-go/pkg/alertsapi/silences.go.
   assert.deepEqual([...ALERT_ACKNOWLEDGMENT_KINDS], [
     'disk_usage',
     'pool_usage',
@@ -297,12 +297,14 @@ test('acknowledgment constants mirror the daemon route, kinds, presets, default 
     'service_failed',
     'mdraid_degraded',
     'mdraid_failed',
+    'certificate_expiry',
   ]);
   assert.deepEqual([...ALERT_ACKNOWLEDGMENT_DURATION_PRESETS], [60, 240, 1440, 10080]);
   assert.equal(ALERT_ACKNOWLEDGMENT_DEFAULT_MINUTES, 240);
   assert.equal(MAX_ALERT_ACKNOWLEDGMENTS, 100);
   assert.equal(MAX_ALERT_ACKNOWLEDGMENT_REASON, 200);
   assert.equal(silenceKindLabel('service_failed'), 'Service failed');
+  assert.equal(silenceKindLabel('certificate_expiry'), 'Certificate expiry');
 });
 
 test('parseAcknowledgment drops non-objects and entries without id or kind, and trims the rest', () => {

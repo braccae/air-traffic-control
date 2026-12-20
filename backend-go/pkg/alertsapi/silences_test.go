@@ -146,7 +146,7 @@ func everyRuleKind() []string {
 	return []string{
 		KindDiskUsage, KindPoolUsage, KindUPSOnBattery, KindUPSLowBattery,
 		KindUPSOverloaded, KindCPUTemperature, KindSMARTHealth,
-		KindServiceFailed, KindMDRAIDDegraded, KindMDRAIDFailed,
+		KindServiceFailed, KindMDRAIDDegraded, KindMDRAIDFailed, KindCertificateExpiry,
 	}
 }
 

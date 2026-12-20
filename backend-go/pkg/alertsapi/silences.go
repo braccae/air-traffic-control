@@ -41,7 +41,7 @@ const (
 var alertKinds = []string{
 	KindDiskUsage, KindPoolUsage, KindUPSOnBattery, KindUPSLowBattery,
 	KindUPSOverloaded, KindCPUTemperature, KindSMARTHealth, KindServiceFailed,
-	KindMDRAIDDegraded, KindMDRAIDFailed,
+	KindMDRAIDDegraded, KindMDRAIDFailed, KindCertificateExpiry,
 }
 
 func isAlertKind(kind string) bool {

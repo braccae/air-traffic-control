@@ -15,8 +15,10 @@ import (
 	"testing"
 
 	"air-traffic-control/backend/pkg/hostcache"
+	atcingress "air-traffic-control/backend/pkg/ingress"
 	"air-traffic-control/backend/pkg/plugin"
 	_ "air-traffic-control/backend/plugins/all"
+	"air-traffic-control/backend/plugins/network/ingress"
 	"air-traffic-control/backend/plugins/storage/mdraid"
 )
 
@@ -682,6 +684,63 @@ func TestAPI_PluginReadCachesMDRAIDSection(t *testing.T) {
 	}
 	if len(state.Arrays) != 1 || state.Arrays[0].Name != "md0" || state.Arrays[0].Degraded {
 		t.Fatalf("unexpected cached mdraid state: %+v", state)
+	}
+}
+
+// ingressCommandRunner answers the network/ingress collector's fixed
+// discovery and read commands with empty output: every missing file is
+// tolerated, so the read yields an empty Snapshot plus its no-files warning.
+func ingressCommandRunner() *fakeRunner {
+	return &fakeRunner{cmdHandler: func(string) (string, error) { return "", nil }}
+}
+
+// TestAPI_PluginReadCachesIngressSection pins network/ingress as a section
+// writer: a successful read is cached under the canonical host ID as the
+// "ingress" section ingressapi and the certificate expiry rule read.
+func TestAPI_PluginReadCachesIngressSection(t *testing.T) {
+	store := newSectionCacheStore(t)
+	const hostID = "host-ingress-1"
+	seedSectionHost(t, store, hostID)
+
+	reg := plugin.NewRegistry()
+	mustRegisterPlugin(t, reg, ingress.New())
+	api := newSectionCacheAPI(t, reg, plugin.NewStoreNodeResolver(store), ingressCommandRunner(), store)
+
+	if rec := getPluginRead(t, api, "/api/nodes/"+hostID+"/plugins/network/ingress"); rec.Code != http.StatusOK {
+		t.Fatalf("ingress read = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+
+	entry, ok, err := store.GetHostSection(hostID, "ingress")
+	if err != nil {
+		t.Fatalf("GetHostSection: %v", err)
+	}
+	if !ok {
+		t.Fatal("ingress section was not cached after a successful read")
+	}
+	var snapshot atcingress.Snapshot
+	if err := json.Unmarshal(entry.DataJSON, &snapshot); err != nil {
+		t.Fatalf("decode cached ingress section: %v", err)
+	}
+	if len(snapshot.Certificates) != 0 || len(snapshot.Routes) != 0 {
+		t.Fatalf("unexpected cached ingress snapshot: %+v", snapshot)
+	}
+	if len(snapshot.Warnings) == 0 {
+		t.Fatal("cached ingress snapshot lost the collector's no-files warning")
+	}
+}
+
+func TestAPI_PluginReadIngressWithoutStoreDoesNotPanic(t *testing.T) {
+	reg := plugin.NewRegistry()
+	mustRegisterPlugin(t, reg, ingress.New())
+	api := newSectionCacheAPI(t, reg, newMemoryNodeResolver(), ingressCommandRunner(), nil)
+
+	rec := getPluginRead(t, api, "/api/nodes/node-test-1/plugins/network/ingress")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ingress read without a store = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var snapshot atcingress.Snapshot
+	if err := json.Unmarshal(rec.Body.Bytes(), &snapshot); err != nil {
+		t.Fatalf("decode ingress read response: %v", err)
 	}
 }
 
