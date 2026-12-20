@@ -33,11 +33,32 @@ runner executes a command string. If `upsc -l` reports nothing but plain `upsc` 
 the default device name `ups` is used. Command failures become warnings; only context
 cancellation or deadline expiry is returned as an error.
 
+## Per-host NUT server settings
+
+By default `upsc` talks to the local `upsd`. When the UPS is attached to another
+machine, set the NUT server for the host in the node edit modal (**Edit Node &
+Connection Settings → Connection & Authentication Options → UPS / NUT server**).
+The values are stored as `pluginOverrides` keys on the node:
+
+- `nut_host` - hostname or IP of the remote `upsd`; empty (the default) means the
+  local server.
+- `nut_port` - its TCP port, default `3493`.
+
+Every `upsc` call in a UPS collection uses them (`upsc -h <host> -p <port> ...`),
+including `upsc -l` and the plain `upsc` fallback. The host must match
+`^[A-Za-z0-9._:-]+$` (hostnames, IPv4 and bare IPv6; no zone IDs or shell
+metacharacters) and the port must be an integer in `1..65535`. A configured value
+that fails validation is ignored with a warning in the collection result, and
+collection continues against the local default. These are not credentials: `upsc`
+authenticates nothing, and a protected `upsd` that requires a username/password is
+not supported yet.
+
 ## Read-only by design
 
 There is no `Actor`, no actions, no context menu, no settings page in the plugin
-itself and no mutation path. It never stops a service, switches a UPS outlet, or shuts
-a host down. There is no Ansible playbook in this plugin.
+itself and no mutation path. It honors the per-host `nut_host` / `nut_port`
+overrides above, but never stops a service, switches a UPS outlet, or shuts a host
+down. There is no Ansible playbook in this plugin.
 
 ## Cross-host aggregation API (`GET /api/ups`)
 
@@ -100,7 +121,7 @@ reported; a host that has never cached UPS state simply does not appear.
 
 ## Planned follow-ups
 
-- Per-host NUT server settings (host/port/credentials for a remote `upsd`).
+- NUT server authentication (username/password for a protected remote `upsd`).
 - Graceful shutdown wiring on low battery. That is destructive, so it needs an
   explicit approval gate and a separate increment.
 - Any UPS action or context-menu command (outlet switching, self-test, …).

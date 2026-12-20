@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { EditNodeModal } from './EditNodeModal.tsx';
+import { EditNodeModal, buildNutOverrides } from './EditNodeModal.tsx';
 import type { NodeItem } from '../../types/index.ts';
 
 /** Decodes the handful of entities React emits so text assertions read naturally. */
@@ -97,7 +97,8 @@ test('renders initial state, not the node prop values, under SSR', () => {
   // controlled field keeps the value from its useState initializer.
   assert.strictEqual(html.includes('value="atc-node"'), false, 'Name input must not be synced from the node');
   assert.match(html, /required=""[^>]*value=""/, 'The required name input starts empty');
-  assert.strictEqual((html.match(/value=""/g) || []).length, 7, 'Empty inputs and selects keep their initial values');
+  assert.strictEqual((html.match(/value=""/g) || []).length, 8, 'Empty inputs and selects keep their initial values, including the NUT host');
+  assert.ok(html.includes('value="3493"'), 'NUT server port defaults to 3493');
   assert.ok(html.includes('value="tag:host"'), 'Group defaults to tag:host');
   assert.ok(html.includes('value="core"'), 'SSH user defaults to core');
   assert.ok(html.includes('value="22"'), 'SSH port defaults to 22');
@@ -146,6 +147,27 @@ test('renders the linux/k3s connection section and no other nodeType section', (
   ]) {
     assert.strictEqual(text.includes(label), false, `${label} belongs to an unreachable nodeType section`);
   }
+});
+
+test('renders the UPS / NUT server section with its defaults', () => {
+  const html = render();
+  const text = textOf(html);
+
+  assert.ok(text.includes('UPS / NUT server'), 'NUT section title renders');
+  assert.ok(text.includes('NUT SERVER HOST'), 'NUT host label renders');
+  assert.ok(text.includes('NUT SERVER PORT'), 'NUT port label renders');
+  assert.ok(html.includes('placeholder="192.168.1.10"'), 'NUT host input renders its placeholder');
+  assert.ok(html.includes('placeholder="3493"'), 'NUT port input renders its placeholder');
+  assert.ok(html.includes('value="3493"'), 'NUT port input starts on the NUT default');
+  assert.ok(text.includes('leave the host empty to use the local upsd'), 'Hint explains the local default');
+});
+
+test('buildNutOverrides maps the NUT fields onto pluginOverrides', () => {
+  assert.deepStrictEqual(buildNutOverrides('nut.local', 3493), { nut_host: 'nut.local', nut_port: '3493' });
+  assert.deepStrictEqual(buildNutOverrides('nut.local', 0), { nut_host: 'nut.local', nut_port: '3493' }, 'Port falls back to 3493');
+  assert.deepStrictEqual(buildNutOverrides('', 3493), { nut_host: undefined, nut_port: undefined }, 'Blank host clears both keys');
+  assert.deepStrictEqual(buildNutOverrides('   ', 3493), { nut_host: undefined, nut_port: undefined }, 'Whitespace-only host is blank');
+  assert.deepStrictEqual(buildNutOverrides(' 10.0.0.5 ', 1234), { nut_host: '10.0.0.5', nut_port: '1234' }, 'Host is trimmed');
 });
 
 test('a node prop nodeType cannot change the rendered section under SSR', () => {
