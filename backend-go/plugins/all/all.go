@@ -35,6 +35,7 @@ import (
 	// Storage plugins
 	_ "air-traffic-control/backend/plugins/storage/btrfs"
 	_ "air-traffic-control/backend/plugins/storage/lvm"
+	_ "air-traffic-control/backend/plugins/storage/mdraid"
 	_ "air-traffic-control/backend/plugins/storage/zfs"
 
 	// Share plugins
