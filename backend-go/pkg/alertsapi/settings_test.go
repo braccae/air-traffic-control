@@ -83,6 +83,8 @@ func thresholdsOf(body settingsBody) Thresholds {
 		DiskCritical: body.Thresholds["disk_crit"],
 		PoolWarning:  body.Thresholds["pool_warn"],
 		PoolCritical: body.Thresholds["pool_crit"],
+		CPUWarning:   body.Thresholds["cpu_warn"],
+		CPUCritical:  body.Thresholds["cpu_crit"],
 	}
 }
 
@@ -92,7 +94,8 @@ func assertSettings(t *testing.T, body settingsBody, want Thresholds) {
 		t.Fatalf("thresholds = %+v, want %+v (payload %+v)", got, want, body)
 	}
 	if body.Defaults["disk_warn"] != UsageWarningPercent || body.Defaults["disk_crit"] != UsageCriticalPercent ||
-		body.Defaults["pool_warn"] != UsageWarningPercent || body.Defaults["pool_crit"] != UsageCriticalPercent {
+		body.Defaults["pool_warn"] != UsageWarningPercent || body.Defaults["pool_crit"] != UsageCriticalPercent ||
+		body.Defaults["cpu_warn"] != CPUTempWarningC || body.Defaults["cpu_crit"] != CPUTempCriticalC {
 		t.Fatalf("defaults = %+v, want the built-in set", body.Defaults)
 	}
 }
@@ -111,6 +114,11 @@ func TestAlertSettingsWithoutStore(t *testing.T) {
 		t.Fatalf("PUT with nil settings = %d %+v, want 503", rec.Code, body)
 	}
 
+	rec, body = callSettings(t, api, http.MethodPut, `{"cpu_warn":80}`)
+	if rec.Code != http.StatusServiceUnavailable || body.Error != "settings store unavailable" {
+		t.Fatalf("PUT cpu_warn with nil settings = %d %+v, want 503", rec.Code, body)
+	}
+
 	// Every other method is rejected before the store is consulted.
 	rec, body = callSettings(t, api, http.MethodPost, "")
 	if rec.Code != http.StatusMethodNotAllowed || body.Error != "Method not allowed" {
@@ -125,17 +133,22 @@ func TestAlertSettingsGetMergesAndFallsBack(t *testing.T) {
 		want   Thresholds
 	}{
 		{"stored set", map[string]any{"disk_warn": 80.0, "disk_crit": 90.0, "pool_warn": 85.0, "pool_crit": 92.0},
-			Thresholds{DiskWarning: 80, DiskCritical: 90, PoolWarning: 85, PoolCritical: 92}},
-		{"json.Number", map[string]any{"disk_warn": json.Number("81.5")}, Thresholds{DiskWarning: 81.5, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95}},
-		{"int", map[string]any{"disk_warn": int(82)}, Thresholds{DiskWarning: 82, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95}},
-		{"int64", map[string]any{"disk_warn": int64(83)}, Thresholds{DiskWarning: 83, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95}},
-		{"numeric string", map[string]any{"disk_warn": " 84.5 "}, Thresholds{DiskWarning: 84.5, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95}},
+			Thresholds{DiskWarning: 80, DiskCritical: 90, PoolWarning: 85, PoolCritical: 92, CPUWarning: 85, CPUCritical: 95}},
+		{"stored cpu set", map[string]any{"cpu_warn": 70.0, "cpu_crit": 80.0},
+			Thresholds{DiskWarning: 90, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95, CPUWarning: 70, CPUCritical: 80}},
+		{"json.Number", map[string]any{"disk_warn": json.Number("81.5")}, Thresholds{DiskWarning: 81.5, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95, CPUWarning: 85, CPUCritical: 95}},
+		{"int", map[string]any{"disk_warn": int(82)}, Thresholds{DiskWarning: 82, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95, CPUWarning: 85, CPUCritical: 95}},
+		{"int64", map[string]any{"disk_warn": int64(83)}, Thresholds{DiskWarning: 83, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95, CPUWarning: 85, CPUCritical: 95}},
+		{"numeric string", map[string]any{"disk_warn": " 84.5 "}, Thresholds{DiskWarning: 84.5, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95, CPUWarning: 85, CPUCritical: 95}},
 		{"unparseable field", map[string]any{"disk_warn": "oops"}, DefaultThresholds()},
+		{"unparseable cpu field", map[string]any{"cpu_warn": "abc"}, DefaultThresholds()},
 		{"wrong type", map[string]any{"pool_crit": true}, DefaultThresholds()},
 		{"out of range", map[string]any{"disk_warn": 0.0}, DefaultThresholds()},
+		{"cpu out of range", map[string]any{"cpu_warn": 0.0}, DefaultThresholds()},
 		{"ordering", map[string]any{"disk_warn": 96.0, "disk_crit": 95.0}, DefaultThresholds()},
+		{"cpu ordering", map[string]any{"cpu_warn": 90.0, "cpu_crit": 80.0}, DefaultThresholds()},
 		{"partial valid set", map[string]any{"disk_warn": 80.0, "pool_crit": "bad"},
-			Thresholds{DiskWarning: 80, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95}},
+			Thresholds{DiskWarning: 80, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95, CPUWarning: 85, CPUCritical: 95}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -156,16 +169,66 @@ func TestAlertSettingsPutMergesPersistsAndReadsBack(t *testing.T) {
 	if rec.Code != http.StatusOK || !body.Success {
 		t.Fatalf("PUT = %d %+v", rec.Code, body)
 	}
-	want := Thresholds{DiskWarning: 80, DiskCritical: 95, PoolWarning: 90, PoolCritical: 97}
+	want := Thresholds{DiskWarning: 80, DiskCritical: 95, PoolWarning: 90, PoolCritical: 97, CPUWarning: 85, CPUCritical: 95}
 	assertSettings(t, body, want)
 
-	// All four values are persisted, not just the one in the body.
-	if settings.saves != 1 || len(settings.saved) != 4 {
-		t.Fatalf("saved = %+v after %d saves, want all four fields once", settings.saved, settings.saves)
+	// Every value is persisted, not just the one in the body.
+	if settings.saves != 1 || len(settings.saved) != 6 {
+		t.Fatalf("saved = %+v after %d saves, want all six fields once", settings.saved, settings.saves)
 	}
 
 	_, got := callSettings(t, api, http.MethodGet, "")
 	assertSettings(t, got, want)
+}
+
+// TestAlertSettingsCPUThresholdsRoundTrip covers the CPU fields end to end: a
+// PUT persists them next to the untouched disk/pool defaults, GET reads them
+// back, and a later partial PUT that would break the ordering is rejected.
+func TestAlertSettingsCPUThresholdsRoundTrip(t *testing.T) {
+	settings := &fakeSettings{}
+	api := newSettingsAPI(t, settings)
+
+	want := Thresholds{DiskWarning: 90, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95, CPUWarning: 70, CPUCritical: 80}
+	rec, body := callSettings(t, api, http.MethodPut, `{"cpu_warn":70,"cpu_crit":80}`)
+	if rec.Code != http.StatusOK || !body.Success {
+		t.Fatalf("PUT cpu thresholds = %d %+v", rec.Code, body)
+	}
+	assertSettings(t, body, want)
+
+	rec, got := callSettings(t, api, http.MethodGet, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET = %d: %s", rec.Code, rec.Body.String())
+	}
+	assertSettings(t, got, want)
+
+	// cpu_warn=90 merged over the stored cpu_crit=80 is invalid: it is
+	// rejected and nothing new is saved.
+	rec, body = callSettings(t, api, http.MethodPut, `{"cpu_warn":90}`)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(body.Error, "cpuWarning must be < cpuCritical") {
+		t.Fatalf("PUT cpu_warn over stored cpu_crit = %d %+v, want 400 naming the ordering", rec.Code, body)
+	}
+	if settings.saves != 1 {
+		t.Fatalf("saves = %d, want only the first PUT", settings.saves)
+	}
+}
+
+// TestEvaluationThresholdsLogsOneCPUFallback pins the tolerant stored-value
+// path: a stored cpu_warn that is not a number keeps the 85°C default and logs
+// its reason exactly once, even across repeated evaluations.
+func TestEvaluationThresholdsLogsOneCPUFallback(t *testing.T) {
+	api := newSettingsAPI(t, &fakeSettings{values: map[string]any{"cpu_warn": "abc"}})
+
+	for i := 0; i < 2; i++ {
+		if got := api.evaluationThresholds(); got != DefaultThresholds() {
+			t.Fatalf("evaluationThresholds call %d = %+v, want the defaults", i+1, got)
+		}
+	}
+	if len(api.settingsLog.seen) != 1 {
+		t.Fatalf("logged reasons = %v, want exactly one", api.settingsLog.seen)
+	}
+	if _, ok := api.settingsLog.seen["stored cpu_warn is not a number, using the default"]; !ok {
+		t.Fatalf("logged reasons = %v, want the cpu_warn fallback", api.settingsLog.seen)
+	}
 }
 
 func TestAlertSettingsPutRejectsInvalidBodiesWithoutSaving(t *testing.T) {
@@ -176,6 +239,10 @@ func TestAlertSettingsPutRejectsInvalidBodiesWithoutSaving(t *testing.T) {
 		`{"disk_warn":0}`,
 		`{"disk_warn":96,"disk_crit":95}`,
 		`{"pool_warn":95,"pool_crit":95}`,
+		`{"cpu_warn":"hot"}`,
+		`{"cpu_warn":0}`,
+		`{"cpu_crit":151}`,
+		`{"cpu_warn":95,"cpu_crit":95}`,
 	} {
 		t.Run(requestBody, func(t *testing.T) {
 			settings := &fakeSettings{}

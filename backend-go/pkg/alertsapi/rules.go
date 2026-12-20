@@ -37,9 +37,9 @@ const (
 	UsageCriticalPercent = 95.0
 )
 
-// CPU temperature thresholds. They are fixed for this increment; the
-// telemetry rule takes no threshold parameter until they are configurable
-// through the alert settings store.
+// Default CPU temperature thresholds: a reading at or above the warning
+// threshold is a warning, at or above the critical one critical. Thresholds
+// carries the values actually used for one evaluation, defaulted from these.
 const (
 	CPUTempWarningC  = 85.0
 	CPUTempCriticalC = 95.0
@@ -50,29 +50,36 @@ const (
 // polls but never alerts from ancient data.
 const telemetryMaxAge = 5 * time.Minute
 
-// Thresholds are the usage percentages that turn a disk or pool reading into
-// a warning or a critical alert.
+// Thresholds are the values that turn a reading into a warning or a critical
+// alert: usage percentages for disks and pools, degrees Celsius for CPU
+// temperature.
 type Thresholds struct {
 	DiskWarning  float64
 	DiskCritical float64
 	PoolWarning  float64
 	PoolCritical float64
+	CPUWarning   float64
+	CPUCritical  float64
 }
 
 // DefaultThresholds returns the built-in thresholds: 90% warning and 95%
-// critical for both disks and pools.
+// critical for both disks and pools, 85°C warning and 95°C critical for the
+// CPU temperature.
 func DefaultThresholds() Thresholds {
 	return Thresholds{
 		DiskWarning:  UsageWarningPercent,
 		DiskCritical: UsageCriticalPercent,
 		PoolWarning:  UsageWarningPercent,
 		PoolCritical: UsageCriticalPercent,
+		CPUWarning:   CPUTempWarningC,
+		CPUCritical:  CPUTempCriticalC,
 	}
 }
 
-// Validate rejects values that cannot produce a sensible alert: each must be a
-// finite number in (0, 100], and each warning must be strictly below its
-// critical threshold. The error names the offending field.
+// Validate rejects values that cannot produce a sensible alert: disk and pool
+// percentages must be finite numbers in (0, 100], CPU temperatures finite
+// numbers in (0, 150], and each warning must be strictly below its critical
+// threshold. The error names the offending field.
 func (t Thresholds) Validate() error {
 	for _, field := range []struct {
 		name  string
@@ -87,11 +94,25 @@ func (t Thresholds) Validate() error {
 			return fmt.Errorf("%s must be a finite number in (0, 100]", field.name)
 		}
 	}
+	for _, field := range []struct {
+		name  string
+		value float64
+	}{
+		{"cpuWarning", t.CPUWarning},
+		{"cpuCritical", t.CPUCritical},
+	} {
+		if math.IsNaN(field.value) || math.IsInf(field.value, 0) || field.value <= 0 || field.value > 150 {
+			return fmt.Errorf("%s must be a finite number in (0, 150]", field.name)
+		}
+	}
 	if t.DiskWarning >= t.DiskCritical {
 		return fmt.Errorf("diskWarning must be < diskCritical")
 	}
 	if t.PoolWarning >= t.PoolCritical {
 		return fmt.Errorf("poolWarning must be < poolCritical")
+	}
+	if t.CPUWarning >= t.CPUCritical {
+		return fmt.Errorf("cpuWarning must be < cpuCritical")
 	}
 	return nil
 }
@@ -150,8 +171,9 @@ func Evaluate(host hostcache.NodeRecord, sections map[string]json.RawMessage) ([
 	return EvaluateWithThresholds(host, sections, DefaultThresholds())
 }
 
-// EvaluateWithThresholds is Evaluate with explicit usage thresholds for the
-// disk and pool rules. The UPS rules have no thresholds and are unaffected.
+// EvaluateWithThresholds is Evaluate with explicit thresholds for the disk,
+// pool and CPU temperature rules. The UPS rules have no thresholds and are
+// unaffected.
 func EvaluateWithThresholds(host hostcache.NodeRecord, sections map[string]json.RawMessage, thresholds Thresholds) ([]Alert, []string) {
 	meta := hostMeta{
 		hostID:     host.ID,
@@ -173,7 +195,7 @@ func EvaluateWithThresholds(host hostcache.NodeRecord, sections map[string]json.
 		warnings = append(warnings, w...)
 	}
 	if raw, ok := sections[sectionTelemetry]; ok {
-		a, w := evaluateTelemetry(meta, raw)
+		a, w := evaluateTelemetry(meta, raw, thresholds)
 		alerts = append(alerts, a...)
 		warnings = append(warnings, w...)
 	}
@@ -790,10 +812,10 @@ type telemetryPayload struct {
 }
 
 // evaluateTelemetry evaluates the cached telemetry blob passed under
-// sectionTelemetry. The API has already dropped absent and stale rows, so the
-// rule only judges the values it is given: an unknown reading (zero, negative
-// or absent) never alerts.
-func evaluateTelemetry(meta hostMeta, raw json.RawMessage) ([]Alert, []string) {
+// sectionTelemetry with the effective CPU temperature thresholds. The API has
+// already dropped absent and stale rows, so the rule only judges the values it
+// is given: an unknown reading (zero, negative or absent) never alerts.
+func evaluateTelemetry(meta hostMeta, raw json.RawMessage, thresholds Thresholds) ([]Alert, []string) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return nil, []string{"telemetry section is empty"}
@@ -824,11 +846,11 @@ func evaluateTelemetry(meta hostMeta, raw json.RawMessage) ([]Alert, []string) {
 	}
 
 	severity := ""
-	threshold := CPUTempWarningC
+	threshold := thresholds.CPUWarning
 	switch {
-	case temp >= CPUTempCriticalC:
-		severity, threshold = SeverityCritical, CPUTempCriticalC
-	case temp >= CPUTempWarningC:
+	case temp >= thresholds.CPUCritical:
+		severity, threshold = SeverityCritical, thresholds.CPUCritical
+	case temp >= thresholds.CPUWarning:
 		severity = SeverityWarning
 	}
 	if severity == "" {

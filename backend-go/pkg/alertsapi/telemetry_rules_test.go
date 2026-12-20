@@ -63,6 +63,55 @@ func TestEvaluateTelemetryCPUTemperature(t *testing.T) {
 	}
 }
 
+// TestEvaluateTelemetryCPUThresholds drives the CPU rule with explicit
+// thresholds: the severity boundaries and the threshold named in the message
+// both follow the effective set, not the defaults.
+func TestEvaluateTelemetryCPUThresholds(t *testing.T) {
+	thresholds := Thresholds{DiskWarning: 90, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95, CPUWarning: 60, CPUCritical: 70}
+	cases := []struct {
+		name         string
+		raw          json.RawMessage
+		wantSeverity string
+		wantWarnings int
+		wantMessage  string
+	}{
+		{name: "below warning", raw: json.RawMessage(`{"cpuTempC": 59}`)},
+		{name: "at warning", raw: json.RawMessage(`{"cpuTempC": 60}`), wantSeverity: SeverityWarning,
+			wantMessage: "CPU temperature 60.0°C is at or above the warning threshold (60°C)"},
+		{name: "between thresholds", raw: json.RawMessage(`{"cpuTempC": 65}`), wantSeverity: SeverityWarning,
+			wantMessage: "CPU temperature 65.0°C is at or above the warning threshold (60°C)"},
+		{name: "at critical", raw: json.RawMessage(`{"cpuTempC": 70}`), wantSeverity: SeverityCritical,
+			wantMessage: "CPU temperature 70.0°C is at or above the critical threshold (70°C)"},
+		{name: "above critical", raw: json.RawMessage(`{"cpuTempC": 71}`), wantSeverity: SeverityCritical},
+		{name: "zero stays unknown", raw: json.RawMessage(`{"cpuTempC": 0}`)},
+		{name: "non-numeric stays a warning", raw: json.RawMessage(`{"cpuTempC": "hot"}`), wantWarnings: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			alerts, warnings := EvaluateWithThresholds(testHost("node-a", "alpha", "dc-1"),
+				map[string]json.RawMessage{sectionTelemetry: tc.raw}, thresholds)
+			if len(warnings) != tc.wantWarnings {
+				t.Fatalf("warnings = %v, want %d", warnings, tc.wantWarnings)
+			}
+			if tc.wantSeverity == "" {
+				if len(alerts) != 0 {
+					t.Fatalf("alerts = %+v, want none", alerts)
+				}
+				return
+			}
+			if len(alerts) != 1 {
+				t.Fatalf("alerts = %+v, want exactly one", alerts)
+			}
+			if alerts[0].Severity != tc.wantSeverity || alerts[0].Kind != KindCPUTemperature {
+				t.Fatalf("alert = %+v, want %s cpu_temperature", alerts[0], tc.wantSeverity)
+			}
+			if tc.wantMessage != "" && alerts[0].Message != tc.wantMessage {
+				t.Fatalf("message = %q, want %q", alerts[0].Message, tc.wantMessage)
+			}
+		})
+	}
+}
+
 func TestEvaluateTelemetryWarningText(t *testing.T) {
 	cases := []struct {
 		name string
@@ -87,15 +136,24 @@ func TestEvaluateTelemetryWarningText(t *testing.T) {
 func TestEvaluateTelemetryDeterministic(t *testing.T) {
 	host := testHost("node-a", "alpha", "dc-1")
 	sections := map[string]json.RawMessage{sectionTelemetry: json.RawMessage(`{"cpuTempC": 96, "nodeId": "node-a", "futureField": {"nested": 1}}`)}
+	explicit := Thresholds{DiskWarning: 90, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95, CPUWarning: 60, CPUCritical: 70}
 
-	firstAlerts, firstWarnings := Evaluate(host, sections)
-	secondAlerts, secondWarnings := Evaluate(host, sections)
-
-	if !reflect.DeepEqual(firstAlerts, secondAlerts) {
-		t.Fatalf("alerts differ between runs: %+v vs %+v", firstAlerts, secondAlerts)
+	evaluations := map[string]func() ([]Alert, []string){
+		"defaults":            func() ([]Alert, []string) { return Evaluate(host, sections) },
+		"explicit thresholds": func() ([]Alert, []string) { return EvaluateWithThresholds(host, sections, explicit) },
 	}
-	if !reflect.DeepEqual(firstWarnings, secondWarnings) {
-		t.Fatalf("warnings differ between runs: %v vs %v", firstWarnings, secondWarnings)
+	for name, evaluate := range evaluations {
+		t.Run(name, func(t *testing.T) {
+			firstAlerts, firstWarnings := evaluate()
+			secondAlerts, secondWarnings := evaluate()
+
+			if !reflect.DeepEqual(firstAlerts, secondAlerts) {
+				t.Fatalf("alerts differ between runs: %+v vs %+v", firstAlerts, secondAlerts)
+			}
+			if !reflect.DeepEqual(firstWarnings, secondWarnings) {
+				t.Fatalf("warnings differ between runs: %v vs %v", firstWarnings, secondWarnings)
+			}
+		})
 	}
 }
 

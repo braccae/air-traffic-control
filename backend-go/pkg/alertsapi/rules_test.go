@@ -434,8 +434,9 @@ func usageSections(t *testing.T, mountUsed, poolAllocated string) map[string]jso
 }
 
 func TestEvaluateWithThresholdsBoundaries(t *testing.T) {
-	// Disk and pool pairs are independent: 50/60 for disks, 70/80 for pools.
-	thresholds := Thresholds{DiskWarning: 50, DiskCritical: 60, PoolWarning: 70, PoolCritical: 80}
+	// Disk and pool pairs are independent: 50/60 for disks, 70/80 for pools;
+	// the CPU thresholds are set but no telemetry section is evaluated here.
+	thresholds := Thresholds{DiskWarning: 50, DiskCritical: 60, PoolWarning: 70, PoolCritical: 80, CPUWarning: 60, CPUCritical: 70}
 	cases := []struct {
 		name      string
 		mountUsed string
@@ -472,7 +473,7 @@ func TestEvaluateWithThresholdsBoundaries(t *testing.T) {
 }
 
 func TestEvaluateDefaultsAreUnchanged(t *testing.T) {
-	if got, want := DefaultThresholds(), (Thresholds{DiskWarning: 90, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95}); got != want {
+	if got, want := DefaultThresholds(), (Thresholds{DiskWarning: 90, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95, CPUWarning: 85, CPUCritical: 95}); got != want {
 		t.Fatalf("DefaultThresholds() = %+v, want %+v", got, want)
 	}
 	sections := usageSections(t, "90G", "96G")
@@ -493,7 +494,7 @@ func TestEvaluateWithThresholdsLeavesUPSAlone(t *testing.T) {
 	sections := map[string]json.RawMessage{
 		sectionUPS: upsJSON(t, map[string]any{"name": "ups-1", "onBattery": true, "lowBattery": true}),
 	}
-	tight := Thresholds{DiskWarning: 1, DiskCritical: 2, PoolWarning: 1, PoolCritical: 2}
+	tight := Thresholds{DiskWarning: 1, DiskCritical: 2, PoolWarning: 1, PoolCritical: 2, CPUWarning: 1, CPUCritical: 2}
 	alerts, warnings := EvaluateWithThresholds(testHost("node-a", "alpha", ""), sections, tight)
 	if len(warnings) != 0 {
 		t.Fatalf("warnings = %v, want none", warnings)
@@ -516,14 +517,22 @@ func TestThresholdsValidate(t *testing.T) {
 		wantErr    string
 	}{
 		{name: "defaults", thresholds: DefaultThresholds()},
-		{name: "custom", thresholds: Thresholds{DiskWarning: 10, DiskCritical: 20, PoolWarning: 30, PoolCritical: 40}},
-		{name: "disk warning zero", thresholds: Thresholds{DiskWarning: 0, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95}, wantErr: "diskWarning"},
-		{name: "disk critical negative", thresholds: Thresholds{DiskWarning: 90, DiskCritical: -1, PoolWarning: 90, PoolCritical: 95}, wantErr: "diskCritical"},
-		{name: "pool warning above 100", thresholds: Thresholds{DiskWarning: 90, DiskCritical: 95, PoolWarning: 101, PoolCritical: 102}, wantErr: "poolWarning"},
-		{name: "pool critical NaN", thresholds: Thresholds{DiskWarning: 90, DiskCritical: 95, PoolWarning: 90, PoolCritical: math.NaN()}, wantErr: "poolCritical"},
-		{name: "disk warning Inf", thresholds: Thresholds{DiskWarning: math.Inf(1), DiskCritical: 95, PoolWarning: 90, PoolCritical: 95}, wantErr: "diskWarning"},
-		{name: "disk warning equals critical", thresholds: Thresholds{DiskWarning: 95, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95}, wantErr: "diskWarning must be < diskCritical"},
-		{name: "pool warning above critical", thresholds: Thresholds{DiskWarning: 90, DiskCritical: 95, PoolWarning: 96, PoolCritical: 95}, wantErr: "poolWarning must be < poolCritical"},
+		{name: "custom", thresholds: Thresholds{DiskWarning: 10, DiskCritical: 20, PoolWarning: 30, PoolCritical: 40, CPUWarning: 50, CPUCritical: 60}},
+		{name: "cpu bounds are inclusive", thresholds: Thresholds{DiskWarning: 90, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95, CPUWarning: 100, CPUCritical: 150}},
+		{name: "disk warning zero", thresholds: Thresholds{DiskWarning: 0, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95, CPUWarning: 85, CPUCritical: 95}, wantErr: "diskWarning"},
+		{name: "disk critical negative", thresholds: Thresholds{DiskWarning: 90, DiskCritical: -1, PoolWarning: 90, PoolCritical: 95, CPUWarning: 85, CPUCritical: 95}, wantErr: "diskCritical"},
+		{name: "pool warning above 100", thresholds: Thresholds{DiskWarning: 90, DiskCritical: 95, PoolWarning: 101, PoolCritical: 102, CPUWarning: 85, CPUCritical: 95}, wantErr: "poolWarning"},
+		{name: "pool critical NaN", thresholds: Thresholds{DiskWarning: 90, DiskCritical: 95, PoolWarning: 90, PoolCritical: math.NaN(), CPUWarning: 85, CPUCritical: 95}, wantErr: "poolCritical"},
+		{name: "disk warning Inf", thresholds: Thresholds{DiskWarning: math.Inf(1), DiskCritical: 95, PoolWarning: 90, PoolCritical: 95, CPUWarning: 85, CPUCritical: 95}, wantErr: "diskWarning"},
+		{name: "disk warning equals critical", thresholds: Thresholds{DiskWarning: 95, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95, CPUWarning: 85, CPUCritical: 95}, wantErr: "diskWarning must be < diskCritical"},
+		{name: "pool warning above critical", thresholds: Thresholds{DiskWarning: 90, DiskCritical: 95, PoolWarning: 96, PoolCritical: 95, CPUWarning: 85, CPUCritical: 95}, wantErr: "poolWarning must be < poolCritical"},
+		{name: "cpu warning zero", thresholds: Thresholds{DiskWarning: 90, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95, CPUWarning: 0, CPUCritical: 95}, wantErr: "cpuWarning"},
+		{name: "cpu critical negative", thresholds: Thresholds{DiskWarning: 90, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95, CPUWarning: 85, CPUCritical: -1}, wantErr: "cpuCritical"},
+		{name: "cpu critical above 150", thresholds: Thresholds{DiskWarning: 90, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95, CPUWarning: 85, CPUCritical: 151}, wantErr: "cpuCritical"},
+		{name: "cpu warning NaN", thresholds: Thresholds{DiskWarning: 90, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95, CPUWarning: math.NaN(), CPUCritical: 95}, wantErr: "cpuWarning"},
+		{name: "cpu critical Inf", thresholds: Thresholds{DiskWarning: 90, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95, CPUWarning: 85, CPUCritical: math.Inf(1)}, wantErr: "cpuCritical"},
+		{name: "cpu warning equals critical", thresholds: Thresholds{DiskWarning: 90, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95, CPUWarning: 95, CPUCritical: 95}, wantErr: "cpuWarning must be < cpuCritical"},
+		{name: "cpu warning above critical", thresholds: Thresholds{DiskWarning: 90, DiskCritical: 95, PoolWarning: 90, PoolCritical: 95, CPUWarning: 96, CPUCritical: 95}, wantErr: "cpuWarning must be < cpuCritical"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

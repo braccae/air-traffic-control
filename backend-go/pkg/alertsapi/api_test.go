@@ -392,6 +392,10 @@ func TestAlertsRejectsInvalidThresholdsBeforeStore(t *testing.T) {
 		"disk_warn=95",
 		"pool_crit=NaN",
 		"pool_warn=999999999999999999999999",
+		"cpu_warn=0",
+		"cpu_crit=151",
+		"cpu_warn=hot",
+		"cpu_warn=95&cpu_crit=95",
 	} {
 		t.Run(query, func(t *testing.T) {
 			rec, _ := getAlertsQuery(t, api, query)

@@ -94,9 +94,9 @@ func (a *API) Snapshot(ctx context.Context) (Result, error) {
 	return a.SnapshotWithThresholds(ctx, a.evaluationThresholds())
 }
 
-// SnapshotWithThresholds is Snapshot with explicit usage thresholds for the
-// disk and pool rules. Thresholds are validated by the HTTP handler, not here,
-// so callers passing them directly own that check.
+// SnapshotWithThresholds is Snapshot with explicit thresholds for the disk,
+// pool and CPU temperature rules. Thresholds are validated by the HTTP
+// handler, not here, so callers passing them directly own that check.
 func (a *API) SnapshotWithThresholds(ctx context.Context, thresholds Thresholds) (Result, error) {
 	result := Result{Alerts: []Alert{}, Warnings: []string{}}
 	if err := ctx.Err(); err != nil {
@@ -270,6 +270,8 @@ var thresholdParams = []struct {
 	{"disk_crit", func(t *Thresholds) *float64 { return &t.DiskCritical }},
 	{"pool_warn", func(t *Thresholds) *float64 { return &t.PoolWarning }},
 	{"pool_crit", func(t *Thresholds) *float64 { return &t.PoolCritical }},
+	{"cpu_warn", func(t *Thresholds) *float64 { return &t.CPUWarning }},
+	{"cpu_crit", func(t *Thresholds) *float64 { return &t.CPUCritical }},
 }
 
 // requestThresholds resolves the thresholds for one HTTP request: the stored

@@ -45,23 +45,24 @@ if a section is absent, no alert is produced for it.
 | `ups_on_battery`  | UPS is on battery (`onBattery` or `OB`)            | `warning`  |
 | `ups_low_battery` | UPS reports a low battery (`lowBattery` or `LB`)   | `critical` |
 | `ups_overloaded`  | UPS is overloaded (`overloaded` or `OVER`)        | `critical` |
-| `cpu_temperature` | CPU temperature >= 85°C                           | `warning`  |
-| `cpu_temperature` | CPU temperature >= 95°C                           | `critical` |
+| `cpu_temperature` | CPU temperature >= 85°C (default)                  | `warning`  |
+| `cpu_temperature` | CPU temperature >= 95°C (default)                  | `critical` |
 
 Thresholds are inclusive: exactly 90% is a warning and exactly 95% is critical.
 Percentages are rounded to two decimals before comparison so a value at the
 threshold is not decided by floating point noise. CPU temperature thresholds are
 inclusive too: exactly 85°C is a warning and exactly 95°C is critical.
 
-The 90%/95% values above are the **defaults** for both the disk and pool rules.
-They can be overridden per request (see [Threshold overrides](#threshold-overrides));
-the UPS rules have no thresholds. Each warning threshold must be strictly below
-its critical threshold, every value must be a finite number in `(0, 100]`, and
-an invalid set is rejected with `400`.
+The 90%/95% and 85°C/95°C values above are the **defaults** for the disk, pool
+and CPU temperature rules. They can be overridden per request (see
+[Threshold overrides](#threshold-overrides)); the UPS rules have no thresholds.
+Each warning threshold must be strictly below its critical threshold, disk and
+pool values must be finite numbers in `(0, 100]`, CPU temperatures finite
+numbers in `(0, 150]`, and an invalid set is rejected with `400`.
 
 ## Threshold overrides
 
-`GET /api/alerts` accepts four optional query parameters, each overriding one
+`GET /api/alerts` accepts six optional query parameters, each overriding one
 default:
 
 | Parameter   | Overrides                     |
@@ -70,27 +71,31 @@ default:
 | `disk_crit` | disk critical threshold       |
 | `pool_warn` | pool warning threshold        |
 | `pool_crit` | pool critical threshold       |
+| `cpu_warn`  | CPU temperature warning threshold |
+| `cpu_crit`  | CPU temperature critical threshold |
 
 An absent parameter keeps its default, so `?disk_warn=80` only changes the disk
-warning threshold and leaves the other three at 90/95. Values are parsed as
-numbers; a non-numeric value, `NaN`/`Inf`, a value outside `(0, 100]`, or a
-warning at or above its critical threshold returns `400` with the usual
-`{"success": false, "error": "..."}` envelope. The query is validated before the
-host cache is read. The background webhook notifier is not affected by query
-parameters; it uses the persisted thresholds below.
+warning threshold and leaves the others at 90/95 (85/95 for the CPU
+temperature). Values are parsed as numbers; a non-numeric value, `NaN`/`Inf`, a
+value outside the rule's range (`(0, 100]` for disk and pool, `(0, 150]` for CPU
+temperature), or a warning at or above its critical threshold returns `400` with
+the usual `{"success": false, "error": "..."}` envelope. The query is validated
+before the host cache is read. The background webhook notifier is not affected
+by query parameters; it uses the persisted thresholds below.
 
 ## Persisted threshold settings
 
 `GET /api/alerts/settings` returns the global threshold set and `PUT` updates
 it. Both answer
-`{"success": true, "thresholds": {"disk_warn": 90, "disk_crit": 95, "pool_warn": 90, "pool_crit": 95}, "defaults": {...}}`.
+`{"success": true, "thresholds": {"disk_warn": 90, "disk_crit": 95, "pool_warn": 90, "pool_crit": 95, "cpu_warn": 85, "cpu_crit": 95}, "defaults": {...}}`.
 
-The four values live in the daemon's SQLite settings store (`global_settings`,
-page `alerts`) through `SettingsStore`, so they survive restarts and are shared
-by every browser. `GET` merges them over the defaults; a missing, malformed or
+The values live in the daemon's SQLite settings store (`global_settings`, page
+`alerts`) through `SettingsStore`, so they survive restarts and are shared by
+every browser. `GET` merges them over the defaults; a missing, malformed or
 invalid stored set falls back to the defaults (only a store error is a `500`).
-`PUT` takes a partial body, merges it over the stored values, validates the
-result with the query-parameter rules and saves all four; an invalid or
+`PUT` takes a partial body (`disk_warn`, `disk_crit`, `pool_warn`, `pool_crit`,
+`cpu_warn`, `cpu_crit`), merges it over the stored values, validates the result
+with the query-parameter rules and saves the complete set; an invalid or
 malformed body is a `400` and persists nothing. Without a settings store, `GET`
 serves the defaults and `PUT` returns `503`.
 
@@ -116,7 +121,10 @@ like every other rule, and produces at most one alert per host with source
 | `cpuTempC >= 95`     | `critical` | `CPU temperature 96.0°C is at or above the critical threshold (95°C)`   |
 | `85 <= cpuTempC < 95`| `warning`  | `CPU temperature 85.0°C is at or above the warning threshold (85°C)`    |
 
-The thresholds are fixed constants for now (85°C warning, 95°C critical).
+The 95°C/85°C values above are the defaults. Like the disk and pool thresholds,
+they are configurable through the alert settings store (`cpu_warn`/`cpu_crit`
+via `PUT /api/alerts/settings`) and per request (`GET /api/alerts?cpu_warn=...&cpu_crit=...`);
+the message always names the threshold that fired.
 `cpuTempC` accepts a JSON number or a numeric string; any other type is a
 per-host warning and never an alert. A reading of zero or below is treated as
 **unknown** and skipped: Glances leaves `cpuTempC` at `0` when it found no
@@ -182,7 +190,8 @@ same daemon snapshot described above.
 
 Above the alert list, the Alerts view renders a collapsed **Threshold overrides**
 panel (`src/components/AlertThresholdsPanel.tsx`) with four inputs: disk warning,
-disk critical, pool warning and pool critical. It enforces the same rules as the
+disk critical, pool warning and pool critical. The CPU temperature thresholds are
+served by the API today; the panel follows in its own increment. It enforces the same rules as the
 API - every value greater than 0 and at most 100, each warning strictly below its
 critical value - and shows violations inline instead of sending the request.
 
@@ -319,8 +328,7 @@ view only displays the snapshot and the persisted history; it adds no mutation.
 - Acknowledge/silence state, plus history filtering and export in the Alerts
   view (the history is now displayed read-only).
 - Per-host threshold configuration (the global persisted set now applies to
-  the webhook notifier too), including CPU temperature thresholds through the
-  alert settings store (they are fixed 85°C/95°C constants today).
+  the webhook notifier too; CPU temperature thresholds ride the same set).
 - Disk usage from a dedicated source: the `disks` section would need usage
   columns (or a filesystem-usage section) before a rule can read it.
 - Rules over live host state (for example systemd unit state) once that state is
