@@ -839,9 +839,22 @@ func startMetrics(ctx context.Context, hosts *hostcache.Store) (*metrics.Store, 
 		return nil, nil
 	}
 
+	interval, err := metrics.ParseInterval(os.Getenv("ATC_METRICS_INTERVAL"))
+	if err != nil {
+		log.Printf("metrics history: invalid ATC_METRICS_INTERVAL: %v (using %s)", err, metrics.DefaultInterval)
+		interval = metrics.DefaultInterval
+	}
+	retention, err := metrics.ParseRetention(os.Getenv("ATC_METRICS_RETENTION"))
+	if err != nil {
+		log.Printf("metrics history: invalid ATC_METRICS_RETENTION: %v (using %s)", err, metrics.DefaultRetention)
+		retention = metrics.DefaultRetention
+	}
+
 	sampler := &metrics.Sampler{
-		Store:  store,
-		Source: metrics.TelemetrySource{Store: hosts},
+		Store:     store,
+		Source:    metrics.TelemetrySource{Store: hosts},
+		Interval:  interval,
+		Retention: retention,
 	}
 	done := make(chan struct{})
 	go func() {
@@ -849,7 +862,7 @@ func startMetrics(ctx context.Context, hosts *hostcache.Store) (*metrics.Store, 
 		sampler.Run(ctx)
 	}()
 	log.Printf("metrics history: sampling every %s into %s (retention %s)",
-		metrics.DefaultInterval, path, metrics.DefaultRetention)
+		interval, path, retention)
 	return store, done
 }
 

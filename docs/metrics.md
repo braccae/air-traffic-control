@@ -2,7 +2,8 @@
 
 ATC keeps a small time-series history of the numeric measurements it already
 caches per host, serves it read-only over HTTP and shows it in the read-only
-Metrics History view. There is no settings page and no mutation path.
+Metrics History view. There is no settings page and no mutation path; two
+environment variables tune the sampler (see [Settings](#settings)).
 
 The package lives in `backend-go/pkg/metrics`.
 
@@ -65,8 +66,8 @@ CREATE INDEX IF NOT EXISTS idx_metric_samples_ts ON metric_samples (ts);
 ```
 
 - `ts` is Unix **seconds** (UTC), matching every API parameter and response
-  field. The sampling cadence is a minute, so sub-second precision would only
-  add noise; two writes in the same second upsert the same row.
+  field. The sampling cadence is a minute by default, so sub-second precision
+  would only add noise; two writes in the same second upsert the same row.
 - One row is one measurement of one metric on one host at one time.
 - The schema is created idempotently on every open, so restarting keeps the
   existing history.
@@ -75,13 +76,31 @@ CREATE INDEX IF NOT EXISTS idx_metric_samples_ts ON metric_samples (ts);
 
 The daemon starts the sampler with the host cache:
 
-- one sample immediately, then every **60 seconds**;
+- one sample immediately, then every `ATC_METRICS_INTERVAL` (default
+  **60 seconds**);
 - every host sample is written in a single transaction, duplicates upsert;
-- **7 days** of history are kept; pruning runs once at startup and then
-  hourly;
+- `ATC_METRICS_RETENTION` of history is kept (default **7 days**); pruning runs
+  once at startup and then hourly;
 - a source or store error is logged and the loop continues - a broken host or
   a busy database can never crash the daemon. The loop stops with the daemon's
   shutdown context.
+
+## Settings
+
+Both settings are read once at startup by `startMetrics` in
+`backend-go/main.go`; there is no settings page or API to change them while
+the daemon runs.
+
+| Variable | Meaning | Default | Allowed range |
+| --- | --- | --- | --- |
+| `ATC_METRICS_INTERVAL` | How often the telemetry cache is sampled | `60s` | `10s` - `24h` |
+| `ATC_METRICS_RETENTION` | How long samples are kept before pruning | `168h` (7 days) | `1h` - `8760h` (365 days) |
+
+Values are Go duration strings (`30s`, `5m`, `24h`). Surrounding whitespace is
+ignored; an unset or empty value means the default. An invalid value - not a
+duration, or outside the range - logs one line such as
+`metrics history: invalid ATC_METRICS_RETENTION: ... (using 168h0m0s)` and
+falls back to the default. A bad setting never disables metrics history.
 
 ## HTTP API
 
@@ -176,8 +195,11 @@ written: no settings, no retention controls and no mutation calls.
 
 ## What this does not do
 
-- No settings: the interval, retention and database path are constants.
-- No downsampling or rollup policy - raw minute samples are kept for the whole
+- No settings page or mutation path: the interval and retention come from
+  `ATC_METRICS_INTERVAL` and `ATC_METRICS_RETENTION` at startup (see
+  [Settings](#settings)); the database path is still a constant
+  (`metrics.sqlite` next to `hosts-cache.sqlite`).
+- No downsampling or rollup policy - raw samples are kept for the whole
   retention window.
 - No delivery, alerting or storage-forecast integration.
 - No host probing of any kind; it only reads what is already cached.

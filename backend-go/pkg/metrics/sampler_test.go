@@ -292,3 +292,104 @@ func TestRunWithoutDependenciesDoesNotPanic(t *testing.T) {
 	var nilSampler *Sampler
 	nilSampler.Run(context.Background())
 }
+
+func TestParseInterval(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		want    time.Duration
+		wantErr string
+	}{
+		{name: "empty is the default", raw: "", want: DefaultInterval},
+		{name: "whitespace is the default", raw: "  ", want: DefaultInterval},
+		{name: "not a duration", raw: "abc", wantErr: `metrics interval: parse "abc"`},
+		{name: "below the minimum", raw: "5s", wantErr: "metrics interval: 5s is outside [10s, 24h]"},
+		{name: "above the maximum", raw: "9000h", wantErr: "metrics interval: 9000h is outside [10s, 24h]"},
+		{name: "valid", raw: "30m", want: 30 * time.Minute},
+		{name: "valid with surrounding space", raw: " 30m ", want: 30 * time.Minute},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ParseInterval(tt.raw)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("ParseInterval(%q) error = %v, want one containing %q", tt.raw, err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseInterval(%q): %v", tt.raw, err)
+			}
+			if got != tt.want {
+				t.Fatalf("ParseInterval(%q) = %v, want %v", tt.raw, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseRetention(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		want    time.Duration
+		wantErr string
+	}{
+		{name: "empty is the default", raw: "", want: DefaultRetention},
+		{name: "whitespace is the default", raw: "  ", want: DefaultRetention},
+		{name: "not a duration", raw: "abc", wantErr: `metrics retention: parse "abc"`},
+		{name: "below the minimum", raw: "30m", wantErr: "metrics retention: 30m is outside [1h, 8760h]"},
+		{name: "above the maximum", raw: "9000h", wantErr: "metrics retention: 9000h is outside [1h, 8760h]"},
+		{name: "valid", raw: "30h", want: 30 * time.Hour},
+		{name: "valid with surrounding space", raw: " 30h ", want: 30 * time.Hour},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ParseRetention(tt.raw)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("ParseRetention(%q) error = %v, want one containing %q", tt.raw, err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseRetention(%q): %v", tt.raw, err)
+			}
+			if got != tt.want {
+				t.Fatalf("ParseRetention(%q) = %v, want %v", tt.raw, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRunKeepsSamplesWithinCustomRetention(t *testing.T) {
+	store := openTestStore(t)
+	now := time.Now()
+	// 90 minutes old is inside the 2h retention, so the start prune must keep
+	// it. 3 hours old is outside it, so the same prune must drop it - that half
+	// fails if the custom retention is ignored in favour of the 7d default.
+	mustRecord(t, store, "node-a", now.Add(-90*time.Minute), map[string]float64{"kept.metric": 1})
+	mustRecord(t, store, "node-a", now.Add(-3*time.Hour), map[string]float64{"dropped.metric": 2})
+
+	sampler := &Sampler{
+		Store:     store,
+		Source:    &fakeSource{},
+		Interval:  time.Hour, // only the start prune matters in this test
+		Retention: 2 * time.Hour,
+		Now:       func() time.Time { return now },
+		Logf:      func(string, ...any) {},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sampler.Run(ctx)
+	}()
+
+	waitFor(t, 2*time.Second, func() bool {
+		entries, err := store.Summary(context.Background(), "node-a")
+		return err == nil && len(entries) == 1 && entries[0].Metric == "kept.metric"
+	}, "the 90 minute sample to survive the start prune")
+	cancel()
+	<-done
+}
