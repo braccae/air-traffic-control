@@ -114,6 +114,50 @@ delivered. Per-request query parameters still override it for
 set) evaluation uses the built-in defaults. The Alerts view applies the
 persisted set to its requests as well.
 
+### Per-host threshold overrides
+
+One host can override any subset of the same six parameters. The overrides live
+on the same `alerts` settings page, in the `host_thresholds` field, as an object
+mapping the canonical host ID (the `hostId` the snapshot already puts on each
+alert) onto a partial threshold object:
+
+```json
+{"host_thresholds": {"host-1": {"disk_warn": 80, "cpu_crit": 90}}}
+```
+
+The HTTP payload uses `hostThresholds` for the same map. Only keys that differ
+from the global set are stored. `GET /api/alerts/settings` always includes it -
+`{}` when no host has an override, never `null`. `PUT /api/alerts/settings`
+accepts it optionally: an absent field keeps the stored map, a present one
+replaces the whole map (`{}` clears every override), while the global fields
+keep their partial-merge semantics.
+
+A request is validated before anything is persisted; a violation is a `400`
+with the usual `{"success": false, "error": "..."}` envelope and stores nothing:
+
+- host IDs are trimmed and must be non-empty after trimming, at most 128
+  characters, and unique after trimming;
+- at most 200 hosts;
+- only the six parameter names above, each a finite number in that field's
+  global range (`(0, 100]` for disk and pool, `(0, 150]` for CPU temperature);
+- every host's merged set (the global set after this request's global update,
+  then the host partial) must pass the same warning-before-critical validation,
+  and the error names the host and field.
+
+Evaluation precedence is **query > host > global > default**: for each host the
+stored global set is overlaid by that host's partial overrides and then by the
+`GET /api/alerts` query parameters. Hosts without an entry use the global set
+exactly as before, and the webhook/email notifier (`Snapshot`) sees the same
+per-host values without going through the HTTP route.
+
+Loading is tolerant: a malformed stored `host_thresholds` (wrong container
+type, non-numeric values, unknown keys, an invalid merged set, more than 200
+hosts) never fails a snapshot or a `GET`. Only the bad entries are dropped -
+good hosts and good keys survive - and each distinct reason is logged once.
+Numeric values stored as `float64`, `json.Number` or numeric strings decode
+like the global values; anything else is an issue. A host entry whose merged set
+is invalid is dropped, so that host falls back to the global set.
+
 ## Silences
 
 A **silence** mutes one rule for one host, or for every host, until a deadline:
@@ -434,8 +478,8 @@ no other mutation.
   delivery (the generic webhook exists).
 - Acknowledge state in the Alerts view (the history is displayed read-only,
   with client-side filtering and export).
-- Per-host threshold configuration (the global persisted set now applies to
-  the webhook notifier too; CPU temperature thresholds ride the same set).
+- Per-host threshold configuration in the Alerts view (the API, persistence and
+  evaluation exist; the UI belongs to a follow-up).
 - Disk usage from a dedicated source: the `disks` section would need usage
   columns (or a filesystem-usage section) before a rule can read it.
 - Rules over live host state (for example systemd unit state) once that state is
