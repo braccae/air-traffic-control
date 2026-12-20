@@ -79,14 +79,15 @@ type Workload struct {
 
 // Host is one inventory host that has a cached Kubernetes section.
 type Host struct {
-	HostID        string     `json:"hostId"`
-	Hostname      string     `json:"hostname"`
-	Datacenter    string     `json:"datacenter,omitempty"`
-	ServerVersion string     `json:"serverVersion,omitempty"`
-	Context       string     `json:"context,omitempty"`
-	Nodes         []Node     `json:"nodes"`
-	Workloads     []Workload `json:"workloads"`
-	Warnings      []string   `json:"warnings,omitempty"`
+	HostID        string       `json:"hostId"`
+	Hostname      string       `json:"hostname"`
+	Datacenter    string       `json:"datacenter,omitempty"`
+	ServerVersion string       `json:"serverVersion,omitempty"`
+	Context       string       `json:"context,omitempty"`
+	Nodes         []Node       `json:"nodes"`
+	Workloads     []Workload   `json:"workloads"`
+	Upgrade       UpgradeState `json:"upgrade"`
+	Warnings      []string     `json:"warnings,omitempty"`
 }
 
 // Totals aggregates the whole inventory.
@@ -94,7 +95,9 @@ type Host struct {
 //   - Hosts counts the hosts listed in the response (those with a cached
 //     section, even when it is malformed) and HostsWithCluster the subset that
 //     yielded usable cluster data.
-//   - Nodes/NodesReady count node entries.
+//   - Nodes/NodesReady count node entries, NodesOutdated the nodes whose
+//     kubelet version is behind, ahead of or unparseable against their host's
+//     target version.
 //   - Workloads counts workload entries, WorkloadsReady those whose ready
 //     replicas cover the desired ones and WorkloadsUnavailable the summed
 //     missing available replicas.
@@ -103,6 +106,7 @@ type Totals struct {
 	HostsWithCluster     int `json:"hostsWithCluster"`
 	Nodes                int `json:"nodes"`
 	NodesReady           int `json:"nodesReady"`
+	NodesOutdated        int `json:"nodesOutdated"`
 	Workloads            int `json:"workloads"`
 	WorkloadsReady       int `json:"workloadsReady"`
 	WorkloadsUnavailable int `json:"workloadsUnavailable"`
@@ -163,6 +167,7 @@ func (a *API) Snapshot(ctx context.Context) (Result, error) {
 		host.Context = state.Context
 		host.Nodes = state.Nodes
 		host.Workloads = state.Workloads
+		host.Upgrade = buildUpgradeState(host.ServerVersion, host.Nodes)
 		host.Warnings = warnings
 		result.Hosts = append(result.Hosts, host)
 	}
@@ -250,6 +255,7 @@ func totalsFor(hosts []Host) Totals {
 				t.NodesReady++
 			}
 		}
+		t.NodesOutdated += h.Upgrade.NodesBehind + h.Upgrade.NodesAhead + h.Upgrade.NodesUnknown
 		t.Workloads += len(h.Workloads)
 		for _, w := range h.Workloads {
 			if w.Ready >= w.Desired {

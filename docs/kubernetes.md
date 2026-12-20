@@ -158,6 +158,7 @@ Response shape:
       "workloads": [
         { "kind": "Deployment", "namespace": "apps", "name": "web", "desired": 3, "ready": 2, "available": 2 }
       ],
+      "upgrade": { "targetVersion": "v1.29.4+k3s1", "nodesTotal": 1, "nodesCurrent": 1, "nodesBehind": 0, "nodesAhead": 0, "nodesUnknown": 0, "outdated": false, "plan": [] },
       "warnings": ["workloads: invalid character 'o' in literal null"]
     }
   ],
@@ -166,6 +167,7 @@ Response shape:
     "hostsWithCluster": 1,
     "nodes": 1,
     "nodesReady": 1,
+    "nodesOutdated": 0,
     "workloads": 1,
     "workloadsReady": 0,
     "workloadsUnavailable": 1
@@ -196,6 +198,33 @@ Parsing and aggregation rules:
   byte-identical responses.
 - **Errors.** A store failure returns `500` with a JSON
   `{success:false, error}` body; a non-`GET` request returns `405`.
+
+### Upgrade state
+
+Each host carries an `upgrade` object computed purely from the cached
+`serverVersion` and every node's `kubeletVersion` - no new probe, no `kubectl`,
+no SSH, no mutation:
+
+- **Tolerant version parsing.** A leading `v` is optional, `major.minor` counts
+  as `major.minor.0`, and the `+k3s1` build flavor and `-rc1` prerelease
+  suffixes are split off before the numeric comparison. The flavor never
+  affects ordering and a release sorts after its prereleases; an empty or
+  non-numeric version is reported as unknown, never guessed and never a panic.
+- **Target and per-node counters.** The target is the highest version observed
+  in the cluster (server and nodes), rendered normalized as
+  `vX.Y.Z[-pre][+flavor]`; with nothing parseable it is empty and the whole
+  state stays zero with `outdated: false`. `nodesCurrent` equals the target,
+  `nodesBehind` is lower, `nodesAhead` is higher, `nodesUnknown` could not be
+  parsed and `outdated` is true when any of the last three is non-zero.
+- **Plan.** One step per node that differs from the target or has an
+  unparseable version (`from` is the normalized version, or the raw text when
+  unknown; `to` is the target), with `ready` copied from the node. Steps are
+  ordered control plane first (sorted by node name), then workers, then
+  unknown roles, with a dense 1-based `order` - the documented K3s upgrade
+  order encoding "one node at a time". It is advisory only: no drain, cordon,
+  reboot or upgrade command, and nothing here touches a cluster.
+- **Totals.** `totals.nodesOutdated` sums the behind, ahead and unknown nodes
+  across all hosts.
 
 ---
 
@@ -228,6 +257,8 @@ action.
 
 ## 7. Planned follow-ups
 
+- Frontend display of the per-host upgrade state and ordered plan in the
+  Kubernetes view (this increment is backend-only).
 - Multi-cluster / kubeconfig selection (per-node overrides).
 - K3s upgrade plan based on `system-upgrade-controller` `Plan` resources.
 - Mutations (cordon, drain, scale) only behind an approval gate with the
