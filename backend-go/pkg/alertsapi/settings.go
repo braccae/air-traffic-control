@@ -3,9 +3,11 @@ package alertsapi
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // Settings persists global setting values. *plugin.SettingsStore satisfies it;
@@ -60,44 +62,109 @@ func thresholdsMap(thresholds Thresholds) map[string]any {
 	return out
 }
 
-// thresholdValue tolerantly decodes one stored value: a JSON number (float64
-// or json.Number), an int/int64 or a numeric string. Anything else, including a
-// parse error, uses fallback.
-func thresholdValue(raw any, fallback float64) float64 {
+// decodeThresholdValue tolerantly decodes one stored value: a JSON number
+// (float64 or json.Number), an int/int64 or a numeric string. It reports false
+// for anything else, including a parse error.
+func decodeThresholdValue(raw any) (float64, bool) {
 	switch value := raw.(type) {
 	case float64:
-		return value
+		return value, true
 	case json.Number:
 		if parsed, err := value.Float64(); err == nil {
-			return parsed
+			return parsed, true
 		}
 	case int:
-		return float64(value)
+		return float64(value), true
 	case int64:
-		return float64(value)
+		return float64(value), true
 	case string:
 		if parsed, err := strconv.ParseFloat(strings.TrimSpace(value), 64); err == nil {
-			return parsed
+			return parsed, true
 		}
 	}
-	return fallback
+	return 0, false
 }
 
-// storedThresholds merges stored values over the defaults and validates the
-// result. A malformed field falls back to its default; an invalid merged set
-// falls back to all defaults rather than failing a read.
-func storedThresholds(values map[string]any) Thresholds {
+// resolveStoredThresholds merges stored values over the defaults, validates
+// the result and reports every reason a stored value could not be used as is.
+// A malformed field falls back to its default; an invalid merged set falls
+// back to all defaults rather than failing a read.
+func resolveStoredThresholds(values map[string]any) (Thresholds, []string) {
 	thresholds := DefaultThresholds()
+	issues := []string{}
 	for _, override := range thresholdParams {
-		if raw, ok := values[override.param]; ok {
-			field := override.field(&thresholds)
-			*field = thresholdValue(raw, *field)
+		raw, ok := values[override.param]
+		if !ok {
+			continue
 		}
+		value, ok := decodeThresholdValue(raw)
+		if !ok {
+			issues = append(issues, fmt.Sprintf("stored %s is not a number, using the default", override.param))
+			continue
+		}
+		*override.field(&thresholds) = value
 	}
 	if err := thresholds.Validate(); err != nil {
+		return DefaultThresholds(), append(issues, fmt.Sprintf("stored thresholds are invalid (%v), using the defaults", err))
+	}
+	return thresholds, issues
+}
+
+// storedThresholds is resolveStoredThresholds without the reported issues.
+func storedThresholds(values map[string]any) Thresholds {
+	thresholds, _ := resolveStoredThresholds(values)
+	return thresholds
+}
+
+// settingsFallbackLog remembers the fallback reasons already logged, so a
+// persistently broken stored set logs once per distinct reason instead of on
+// every snapshot.
+type settingsFallbackLog struct {
+	mu   sync.Mutex
+	seen map[string]struct{}
+}
+
+// first records reason and reports whether it had not been seen before.
+func (l *settingsFallbackLog) first(reason string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, ok := l.seen[reason]; ok {
+		return false
+	}
+	if l.seen == nil {
+		l.seen = make(map[string]struct{})
+	}
+	l.seen[reason] = struct{}{}
+	return true
+}
+
+// evaluationThresholds returns the thresholds the snapshot path evaluates
+// with: the persisted set when a settings store is configured, the built-in
+// defaults otherwise. It never fails the caller: a store error or a
+// malformed/invalid stored set degrades to the defaults and is logged at most
+// once per distinct reason, so a broken store cannot spam the log or stop the
+// webhook notifier.
+func (a *API) evaluationThresholds() Thresholds {
+	if a.settings == nil {
 		return DefaultThresholds()
 	}
+	values, err := a.settings.Load(alertSettingsPage)
+	if err != nil {
+		a.logSettingsFallback("load failed: " + err.Error())
+		return DefaultThresholds()
+	}
+	thresholds, issues := resolveStoredThresholds(values)
+	for _, issue := range issues {
+		a.logSettingsFallback(issue)
+	}
 	return thresholds
+}
+
+// logSettingsFallback logs one fallback reason once per API instance.
+func (a *API) logSettingsFallback(reason string) {
+	if a.settingsLog.first(reason) {
+		log.Printf("alert thresholds: %s", reason)
+	}
 }
 
 // loadThresholds reads and merges the persisted thresholds. Only a store error

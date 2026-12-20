@@ -67,7 +67,8 @@ warning threshold and leaves the other three at 90/95. Values are parsed as
 numbers; a non-numeric value, `NaN`/`Inf`, a value outside `(0, 100]`, or a
 warning at or above its critical threshold returns `400` with the usual
 `{"success": false, "error": "..."}` envelope. The query is validated before the
-host cache is read. The background webhook notifier always uses the defaults.
+host cache is read. The background webhook notifier is not affected by query
+parameters; it uses the persisted thresholds below.
 
 ## Persisted threshold settings
 
@@ -82,8 +83,15 @@ invalid stored set falls back to the defaults (only a store error is a `500`).
 `PUT` takes a partial body, merges it over the stored values, validates the
 result with the query-parameter rules and saves all four; an invalid or
 malformed body is a `400` and persists nothing. Without a settings store, `GET`
-serves the defaults and `PUT` returns `503`. The background notifier keeps using
-the defaults; the Alerts view applies the persisted set to its requests.
+serves the defaults and `PUT` returns `503`.
+
+The persisted set is the default for every evaluation, not just the HTTP view:
+the background webhook notifier and anything else calling `Snapshot` read it
+too, so a threshold saved from the Alerts view changes what is actually
+delivered. Per-request query parameters still override it for
+`GET /api/alerts`, and with nothing stored (or a malformed or invalid stored
+set) evaluation uses the built-in defaults. The Alerts view applies the
+persisted set to its requests as well.
 
 
 ## Endpoint
@@ -159,7 +167,8 @@ The daemon can push alert **transitions** to one webhook in the background, so
 operators do not have to poll `GET /api/alerts`. Delivery is off unless
 `ATC_ALERT_WEBHOOK_URL` is set; the notifier lives in
 `backend-go/pkg/alertnotify` and reuses the same `Snapshot` evaluation as the
-HTTP route. It is read-only with respect to hosts: the only side effect is the
+HTTP route, with the persisted threshold settings (defaults when none are
+stored). It is read-only with respect to hosts: the only side effect is the
 outbound POST.
 
 | Environment variable          | Default | Meaning                                              |
@@ -210,8 +219,8 @@ snapshot; it adds no mutation.
 - Email delivery, Slack block formatting and a datacenter settings page for
   delivery (the generic webhook exists).
 - Alert history and acknowledge/silence state (the Alerts view is read-only).
-- Apply the persisted thresholds to the background webhook notifier (it still
-  uses the defaults) and add per-host threshold configuration.
+- Per-host threshold configuration (the global persisted set now applies to
+  the webhook notifier too).
 - Disk usage from a dedicated source: the `disks` section would need usage
   columns (or a filesystem-usage section) before a rule can read it.
 - Rules over live host state (for example systemd unit state) once that state is

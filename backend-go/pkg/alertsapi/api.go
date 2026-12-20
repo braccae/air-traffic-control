@@ -58,8 +58,9 @@ type Options struct {
 
 // API serves the read-only alerts endpoint.
 type API struct {
-	store    *hostcache.Store
-	settings Settings
+	store       *hostcache.Store
+	settings    Settings
+	settingsLog settingsFallbackLog
 }
 
 // NewAPI builds the alerts API. A nil store is a configuration error so the
@@ -78,11 +79,12 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/api/alerts/settings", a.handleAlertSettings)
 }
 
-// Snapshot evaluates every host's cached sections with the default
-// thresholds. It is the same code path the HTTP handler serves, exported so
+// Snapshot evaluates every host's cached sections with the effective
+// thresholds: the persisted settings when a store is configured, the built-in
+// defaults otherwise. It is the path the webhook notifier uses, exported so
 // tests and future consumers can reuse it without going through the wire.
 func (a *API) Snapshot(ctx context.Context) (Result, error) {
-	return a.SnapshotWithThresholds(ctx, DefaultThresholds())
+	return a.SnapshotWithThresholds(ctx, a.evaluationThresholds())
 }
 
 // SnapshotWithThresholds is Snapshot with explicit usage thresholds for the
@@ -156,9 +158,9 @@ func (a *API) handleAlerts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Parse and validate the threshold overrides before touching the store:
-	// a bad query never reaches a snapshot.
-	thresholds, err := thresholdsFromQuery(r.URL.Query())
+	// Resolve the stored thresholds and overlay the query overrides, then
+	// validate: a bad query never reaches a snapshot.
+	thresholds, err := a.requestThresholds(r.URL.Query())
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
 		return
@@ -193,10 +195,18 @@ var thresholdParams = []struct {
 	{"pool_crit", func(t *Thresholds) *float64 { return &t.PoolCritical }},
 }
 
-// thresholdsFromQuery starts from the defaults and applies the optional
-// override parameters, then validates the result.
-func thresholdsFromQuery(query url.Values) (Thresholds, error) {
-	thresholds := DefaultThresholds()
+// requestThresholds resolves the thresholds for one HTTP request: the stored
+// set (or the defaults without a store) with the query overrides applied on
+// top, then validated. A malformed stored set never fails the request; a bad
+// query still does.
+func (a *API) requestThresholds(query url.Values) (Thresholds, error) {
+	return applyThresholdQuery(a.evaluationThresholds(), query)
+}
+
+// applyThresholdQuery overlays the optional query parameters onto base and
+// validates the result.
+func applyThresholdQuery(base Thresholds, query url.Values) (Thresholds, error) {
+	thresholds := base
 	for _, override := range thresholdParams {
 		values, ok := query[override.param]
 		if !ok {
