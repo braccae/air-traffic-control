@@ -285,6 +285,34 @@ func TestEvaluatePartialPayloads(t *testing.T) {
 			sections:     map[string]json.RawMessage{sectionUPS: json.RawMessage(`{"devices":[{"name":"ups","status":42}]}`)},
 			wantWarnings: 1,
 		},
+		{
+			name:         "findmnt not JSON",
+			sections:     map[string]json.RawMessage{sectionStorage: storageJSON(t, "not json", "")},
+			wantWarnings: 1,
+		},
+		{
+			// Bare-array findmnt with a source fallback plus one entry per
+			// malformed capacity field: bad entry, missing identity, size,
+			// used, zero size, use% type and unreadable use%.
+			name: "findmnt mixed entries",
+			sections: map[string]json.RawMessage{sectionStorage: storageJSON(t,
+				`[42,{"size":"100G","used":"96G"},{"target":"/a","size":true,"used":"1G"},{"target":"/b","size":"1G","used":true},{"target":"/c","size":"0B","used":"1G"},{"target":"/d","use%":true},{"target":"/e","use%":"abc"},{"source":"/dev/sdf","size":"100G","used":"96G"}]`,
+				"")},
+			wantAlerts:   1,
+			wantWarnings: 6,
+		},
+		{
+			name:         "zpoolList wrong type",
+			sections:     map[string]json.RawMessage{sectionStorage: json.RawMessage(`{"zpoolList":42}`)},
+			wantWarnings: 1,
+		},
+		{
+			// Header and short lines are skipped; unreadable size, zero size
+			// and unreadable allocated each take their own branch.
+			name:         "zpool stray lines",
+			sections:     map[string]json.RawMessage{sectionStorage: storageJSON(t, "", "NAME\tSIZE\tALLOC\tFREE\ngarbage\ntank\tabc\t1G\t0B\ntank\t0B\t1G\t0B\ntank\t100G\tabc\t0B")},
+			wantWarnings: 2,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
