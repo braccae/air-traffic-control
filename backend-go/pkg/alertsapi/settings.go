@@ -230,6 +230,9 @@ func (a *API) putAlertSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Merge over what is stored, so a partial body keeps the other values.
+	// The lock serializes this read-modify-write with the silence writes.
+	a.settingsMu.Lock()
+	defer a.settingsMu.Unlock()
 	thresholds, err := a.loadThresholds()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})

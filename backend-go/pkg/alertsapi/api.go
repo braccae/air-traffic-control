@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"air-traffic-control/backend/pkg/hostcache"
@@ -67,6 +68,12 @@ type API struct {
 	settings    Settings
 	settingsLog settingsFallbackLog
 	history     HistoryQuery
+	// settingsMu serializes every settings read-modify-write (threshold PUT
+	// and the silence writes) so concurrent requests cannot clobber each
+	// other's page fields.
+	settingsMu sync.Mutex
+	// now is the clock, injectable for tests. Nil uses time.Now.
+	now func() time.Time
 }
 
 // NewAPI builds the alerts API. A nil store is a configuration error so the
@@ -83,6 +90,7 @@ func NewAPI(opts Options) (*API, error) {
 func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/api/alerts", a.handleAlerts)
 	mux.HandleFunc("/api/alerts/settings", a.handleAlertSettings)
+	mux.HandleFunc("/api/alerts/silences", a.handleSilences)
 	mux.HandleFunc("/api/alerts/history", a.handleAlertHistory)
 }
 
@@ -157,6 +165,20 @@ func (a *API) SnapshotWithThresholds(ctx context.Context, thresholds Thresholds)
 			}
 		}
 		result.Alerts = append(result.Alerts, alerts...)
+	}
+
+	// Silences are loaded once and mark the alerts they mute. A load error or
+	// malformed stored value degrades to no silences and never fails the
+	// snapshot, so a broken settings store cannot stop delivery.
+	now := a.clock()
+	silences := a.activeSilences(now)
+	for i := range result.Alerts {
+		for _, silence := range silences {
+			if silence.Matches(result.Alerts[i], now) {
+				result.Alerts[i].Silenced = true
+				break
+			}
+		}
 	}
 
 	sortAlerts(result.Alerts)
