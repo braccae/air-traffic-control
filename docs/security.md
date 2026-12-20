@@ -131,3 +131,18 @@ The plugin is compatible with every OS family except `windows` and
 - No mutation: no config edits, policy changes, sysctl writes or `chmod`.
 - No secret values: it never reads `/etc/shadow`, private key material or
   password hashes; SSH values are configuration text only.
+
+## Cross-host overview API
+
+`GET /api/security` aggregates the cached `security` section of every host into
+one read-only overview: one row per host with a cached section (`host`,
+`summary`, `findings`, `mac`, `truncated`, `collectedAt`, optional `warnings`),
+plus fleet `totals` and a top-level `warnings` list. It only reads state already
+in the host cache: it never probes a host, opens SSH or runs a command, and it
+never writes to the cache. A host without a cached section is skipped, a
+malformed cached entry becomes a per-host warning instead of failing the
+overview, and rows are sorted by host display name. The `totals` severity counts
+sum each row's `summary` (authoritative, since it covers findings dropped by the
+plugin's list caps); `hosts` counts every returned row and `withFindings` counts
+rows with a critical or warning count above zero. Only `GET` is served; any
+other method returns `405`.
