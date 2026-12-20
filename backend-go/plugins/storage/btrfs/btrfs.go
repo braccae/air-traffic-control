@@ -80,6 +80,18 @@ func (p *Plugin) CollectionSchema() newapi.CollectionSchema {
 	}
 }
 
+// btrfsElevated wraps one btrfs subcommand in the privilege chain from
+// AGENTS.md §3 (run0 -> sudo -n -> doas -n -> direct). Device scans and
+// subvolume ioctls need CAP_SYS_ADMIN, so an unprivileged read misses mounted
+// filesystems entirely. The final direct attempt keeps stderr so a permission
+// failure is reported instead of looking like an empty result.
+func btrfsElevated(subcommand string) string {
+	return fmt.Sprintf(
+		"run0 --background=no btrfs %[1]s 2>/dev/null || sudo -n btrfs %[1]s 2>/dev/null || doas -n btrfs %[1]s 2>/dev/null || btrfs %[1]s 2>&1",
+		subcommand,
+	)
+}
+
 func (p *Plugin) Probe(ctx context.Context, r plugin.Runner, h plugin.HostFacts) (plugin.Detection, error) {
 	if r == nil {
 		return plugin.Detection{Detected: false, Status: "OFFLINE", Error: "runner is nil"}, nil
@@ -94,7 +106,7 @@ func (p *Plugin) Probe(ctx context.Context, r plugin.Runner, h plugin.HostFacts)
 		}, nil
 	}
 
-	fsOut, err := r.RunCommand(ctx, "btrfs filesystem show 2>/dev/null || true")
+	fsOut, err := r.RunCommand(ctx, btrfsElevated("filesystem show"))
 	if err == nil && (strings.Contains(fsOut, "Label:") || strings.Contains(fsOut, "uuid:")) {
 		return plugin.Detection{
 			Detected: true,
@@ -110,13 +122,18 @@ func (p *Plugin) Probe(ctx context.Context, r plugin.Runner, h plugin.HostFacts)
 	}, nil
 }
 
+// readCommand batches the filesystem scan and the subvolume listing behind a
+// fixed separator so one round trip returns both sections.
+func readCommand() string {
+	return btrfsElevated("filesystem show") + "; echo '===SUBVOLUMES==='; " + btrfsElevated("subvolume list /")
+}
+
 func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) (any, error) {
 	if r == nil {
 		return nil, fmt.Errorf("runner is nil")
 	}
 
-	cmd := "btrfs filesystem show 2>/dev/null || true; echo '===SUBVOLUMES==='; btrfs subvolume list / 2>/dev/null || true"
-	out, err := r.RunCommand(ctx, cmd)
+	out, err := r.RunCommand(ctx, readCommand())
 	if err != nil {
 		return nil, err
 	}

@@ -55,15 +55,26 @@ func (a *API) handleNodeTailscale(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	targetHost := strings.ToLower(node.ShortName)
-	targetTsHost := strings.ToLower(node.TailscaleHost)
+	targetHost := strings.ToLower(strings.TrimSpace(node.ShortName))
+	targetTsHost := strings.ToLower(strings.TrimSpace(node.TailscaleHost))
+
+	// matchesTarget compares a peer identity against the requested node. Every
+	// comparison is guarded on a non-empty target: HasPrefix(x, "") is always
+	// true and would attach the first (map order: random) peer to a host that
+	// has no Tailscale identity at all.
+	matchesTarget := func(hostName, dnsName string) bool {
+		if targetHost != "" && (hostName == targetHost || strings.HasPrefix(dnsName, targetHost)) {
+			return true
+		}
+		return targetTsHost != "" && strings.HasPrefix(dnsName, targetTsHost)
+	}
 
 	var matched map[string]any
 
 	if self, ok := data["Self"].(map[string]any); ok {
 		hostName := strings.ToLower(jsonString(self["HostName"]))
 		dnsName := strings.ToLower(jsonString(self["DNSName"]))
-		if hostName == targetHost || strings.HasPrefix(dnsName, targetHost) {
+		if matchesTarget(hostName, dnsName) {
 			matched = cloneMap(self)
 			matched["isSelf"] = true
 			matched["isDirect"] = true
@@ -79,7 +90,7 @@ func (a *API) handleNodeTailscale(w http.ResponseWriter, r *http.Request) {
 				}
 				hostName := strings.ToLower(jsonString(p["HostName"]))
 				dnsName := strings.ToLower(jsonString(p["DNSName"]))
-				if hostName == targetHost || strings.HasPrefix(dnsName, targetHost) || strings.HasPrefix(dnsName, targetTsHost) {
+				if matchesTarget(hostName, dnsName) {
 					relay := jsonString(p["Relay"])
 					matched = cloneMap(p)
 					matched["isSelf"] = false
