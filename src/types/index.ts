@@ -268,6 +268,12 @@ export interface AnsibleTaskStep {
   noLog?: boolean;
   /** Report a failure without halting the queue. */
   ignoreErrors?: boolean;
+  /** Ansible variable the step result is stored in, so a later step can read it. */
+  register?: string;
+  /** Override change detection: a bool or an Ansible expression. */
+  changedWhen?: boolean | string;
+  /** Override failure detection: a bool or an Ansible expression. */
+  failedWhen?: boolean | string;
 }
 
 /** rclone mount strategies. The chosen strategy is what actually gets installed. */

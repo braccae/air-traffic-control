@@ -315,6 +315,83 @@ describe('ansibleQueueCompiler', () => {
   });
 });
 
+describe('compileOnTheFlyPlaybook step metadata', () => {
+  it('renders register, changed_when and failed_when in fixed order before the module', () => {
+    const yaml = compileOnTheFlyPlaybook(
+      makeTask({
+        steps: [
+          {
+            name: 'Verify',
+            module: 'ansible.builtin.command',
+            parameters: { argv: ['true'] },
+            noLog: true,
+            register: 'atc_verify',
+            changedWhen: false,
+            failedWhen: false,
+          },
+        ],
+      })
+    );
+    const positions = [
+      '      no_log: true\n',
+      '      register: "atc_verify"\n',
+      '      changed_when: false\n',
+      '      failed_when: false\n',
+      '      ansible.builtin.command:\n',
+    ].map(needle => yaml.indexOf(needle));
+    assert.ok(positions.every((position, index) => position >= 0 && (index === 0 || position > positions[index - 1])), yaml);
+  });
+
+  it('quotes expression strings and leaves bools bare', () => {
+    const yaml = compileOnTheFlyPlaybook(
+      makeTask({
+        steps: [
+          {
+            name: 'Conditions',
+            module: 'ansible.builtin.command',
+            parameters: { cmd: 'true' },
+            changedWhen: 'rc == 100',
+            failedWhen: true,
+          },
+        ],
+      })
+    );
+    assert.ok(yaml.includes('      changed_when: "rc == 100"\n'));
+    assert.ok(yaml.includes('      failed_when: true\n'));
+  });
+
+  it('omits unset metadata and escapes a hostile register into one scalar', () => {
+    const plain = compileOnTheFlyPlaybook(
+      makeTask({
+        steps: [
+          {
+            name: 'Plain',
+            module: 'ansible.builtin.debug',
+            parameters: { msg: 'hi' },
+            register: '',
+            changedWhen: null as any,
+            failedWhen: undefined,
+          },
+        ],
+      })
+    );
+    assert.ok(!plain.includes('register:'));
+    assert.ok(!plain.includes('changed_when:'));
+    assert.ok(!plain.includes('failed_when:'));
+
+    const hostile = 'atc\nverify: "x"';
+    const yaml = compileOnTheFlyPlaybook(
+      makeTask({
+        steps: [
+          { name: 'Hostile', module: 'ansible.builtin.command', parameters: { cmd: 'true' }, register: hostile },
+        ],
+      })
+    );
+    assert.ok(yaml.includes(`      register: ${JSON.stringify(hostile)}\n`));
+    assert.equal(yaml.split('\n').filter(line => line.startsWith('      register:')).length, 1);
+  });
+});
+
 describe('resolveBecomeMethod', () => {
   it('passes explicit sudo and doas through', () => {
     assert.equal(resolveBecomeMethod(makeNode({ privilegeMethod: 'sudo' })), 'sudo');

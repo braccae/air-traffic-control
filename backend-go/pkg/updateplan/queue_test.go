@@ -275,6 +275,49 @@ func TestBuildQueueTasksRebootOnlyWhenPlanned(t *testing.T) {
 	}
 }
 
+// TestBuildQueueTasksVerifyStepMetadata: queued verify commands carry the
+// same register/changed_when/failed_when the playbook uses, so the follow-up
+// assert can read atc_verify.
+func TestBuildQueueTasksVerifyStepMetadata(t *testing.T) {
+	plan := testPlan(updatableHost("h1", "alpha", "apt"))
+	result, err := BuildQueueTasks(plan, approve("alpha"), DefaultQueueOptions())
+	if err != nil {
+		t.Fatalf("BuildQueueTasks: %v", err)
+	}
+	if len(result.Tasks) != 1 {
+		t.Fatalf("tasks = %d, want 1", len(result.Tasks))
+	}
+
+	registered := 0
+	assertSeen := false
+	for _, step := range result.Tasks[0].Steps {
+		switch step.Module {
+		case "ansible.builtin.command":
+			registered++
+			if step.Register != verifyRegister {
+				t.Errorf("Register = %q, want %q", step.Register, verifyRegister)
+			}
+			if step.ChangedWhen != false {
+				t.Errorf("ChangedWhen = %v, want false", step.ChangedWhen)
+			}
+			if step.FailedWhen != false {
+				t.Errorf("FailedWhen = %v, want false", step.FailedWhen)
+			}
+		case "ansible.builtin.assert":
+			that, _ := step.Parameters["that"].([]string)
+			if len(that) == 1 && strings.Contains(that[0], "atc_verify.stdout_lines") {
+				assertSeen = true
+			}
+		}
+	}
+	if registered != 1 {
+		t.Fatalf("registered command steps = %d, want exactly the verify command", registered)
+	}
+	if !assertSeen {
+		t.Errorf("apt assert no longer references atc_verify.stdout_lines: %+v", result.Tasks[0].Steps)
+	}
+}
+
 func TestBuildQueueTasksDeterministic(t *testing.T) {
 	plan := testPlan(
 		updatableHost("h2", "bravo", "bootc"),

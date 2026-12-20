@@ -254,6 +254,48 @@ func TestBuildPlaybookCurrentHostVerifiesOnly(t *testing.T) {
 	}
 }
 
+// TestBuildPlaybookVerifyCommandMetadata pins the register/changed_when/
+// failed_when contract on every manager with a verify command: exactly one
+// command registers atc_verify with both conditions forced to false.
+func TestBuildPlaybookVerifyCommandMetadata(t *testing.T) {
+	managers := []string{"apt", "dnf", "yum", "apk", "bootc", "rpm-ostree", "rpm_ostree", "ostree"}
+	for _, manager := range managers {
+		t.Run(manager, func(t *testing.T) {
+			tasks := firstTasks(t, HostUpdateState{
+				HostID: "h1", Hostname: "echo", Manager: manager, HasData: true,
+				Updates: []Update{{Name: "pkg"}},
+			})
+			registered := 0
+			for _, task := range tasks {
+				fields, ok := task.(map[string]any)
+				if !ok {
+					t.Fatalf("task = %v, want a mapping", task)
+				}
+				register, hasRegister := fields["register"]
+				if !hasRegister {
+					continue
+				}
+				registered++
+				if register != verifyRegister {
+					t.Errorf("register = %v, want %q", register, verifyRegister)
+				}
+				if fields["changed_when"] != false {
+					t.Errorf("changed_when = %v, want false", fields["changed_when"])
+				}
+				if fields["failed_when"] != false {
+					t.Errorf("failed_when = %v, want false", fields["failed_when"])
+				}
+				if _, isCommand := fields["ansible.builtin.command"]; !isCommand {
+					t.Errorf("registered task is not a command: %v", fields)
+				}
+			}
+			if registered != 1 {
+				t.Fatalf("registered tasks = %d, want exactly the one verify command", registered)
+			}
+		})
+	}
+}
+
 func TestBuildPlaybookUnsafeHostname(t *testing.T) {
 	for _, hostname := range []string{"web[1]", "*.example.com", "tag:worker", "web 01", "-leading"} {
 		t.Run(hostname, func(t *testing.T) {
