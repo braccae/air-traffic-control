@@ -27,6 +27,7 @@ import (
 	"air-traffic-control/backend/pkg/ansqueue"
 	"air-traffic-control/backend/pkg/assistant"
 	"air-traffic-control/backend/pkg/auth"
+	"air-traffic-control/backend/pkg/bmcapi"
 	"air-traffic-control/backend/pkg/cache"
 	"air-traffic-control/backend/pkg/clusterapi"
 	"air-traffic-control/backend/pkg/collections"
@@ -619,6 +620,15 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 			log.Printf("ups API disabled: %v", err)
 		} else {
 			uAPI.Register(mux)
+		}
+
+		// Mount the read-only BMC / out-of-band overview. It aggregates only
+		// the cached "bmc" sections written by the system/bmc plugin: no host
+		// is probed, no ipmitool runs and nothing is mutated.
+		if bAPI, err := bmcapi.NewAPI(bmcapi.Options{Store: store}); err != nil {
+			log.Printf("bmc API disabled: %v", err)
+		} else {
+			bAPI.Register(mux)
 		}
 
 		// Mount the read-only cross-host Proxmox VE cluster overview. It
