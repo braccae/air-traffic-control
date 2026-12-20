@@ -14,12 +14,14 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"air-traffic-control/backend/cmd/proxy"
 	agenttransport "air-traffic-control/backend/pkg/agent"
+	"air-traffic-control/backend/pkg/alertnotify"
 	"air-traffic-control/backend/pkg/alertsapi"
 	"air-traffic-control/backend/pkg/ansibleapi"
 	"air-traffic-control/backend/pkg/ansqueue"
@@ -851,6 +853,57 @@ func startMetrics(ctx context.Context, hosts *hostcache.Store) (*metrics.Store, 
 	return store, done
 }
 
+// startAlertNotifier starts webhook delivery for evaluated alerts beside the
+// alerts API. It mirrors startMetrics: a missing or invalid configuration
+// disables delivery with one log line, and the loop exits when ctx is
+// cancelled. It only reads the host cache and POSTs alert transitions.
+func startAlertNotifier(ctx context.Context, store *hostcache.Store) {
+	if store == nil {
+		return
+	}
+	webhookURL := strings.TrimSpace(os.Getenv("ATC_ALERT_WEBHOOK_URL"))
+	if webhookURL == "" {
+		log.Printf("alert delivery disabled: ATC_ALERT_WEBHOOK_URL is not set")
+		return
+	}
+
+	duration := func(name string, def, min time.Duration) time.Duration {
+		raw := strings.TrimSpace(os.Getenv(name))
+		if raw == "" {
+			return def
+		}
+		value, err := time.ParseDuration(raw)
+		if err != nil {
+			log.Printf("alert delivery: %s=%q is not a duration, using %s", name, raw, def)
+			return def
+		}
+		if value < min {
+			log.Printf("alert delivery: %s=%s is below the minimum %s, using %s", name, value, min, def)
+			return def
+		}
+		return value
+	}
+
+	alertAPI, err := alertsapi.NewAPI(alertsapi.Options{Store: store})
+	if err != nil {
+		log.Printf("alert delivery disabled: %v", err)
+		return
+	}
+	notifier := &alertnotify.Notifier{
+		Source:     alertAPI,
+		WebhookURL: webhookURL,
+		Interval:   duration("ATC_ALERT_WEBHOOK_INTERVAL", time.Minute, 10*time.Second),
+		Cooldown:   duration("ATC_ALERT_WEBHOOK_COOLDOWN", 6*time.Hour, 0),
+		Timeout:    duration("ATC_ALERT_WEBHOOK_TIMEOUT", 10*time.Second, 0),
+	}
+	if err := notifier.Validate(); err != nil {
+		log.Printf("alert delivery disabled: %v", err)
+		return
+	}
+	go notifier.Run(ctx)
+	log.Printf("alert delivery: webhook delivery every %s", notifier.Interval)
+}
+
 // maxRequestBodyBytes caps every inbound HTTP request body at the server
 // boundary. All ATC request bodies are small JSON; there are no uploads, so a
 // single server-wide limit is safe.
@@ -946,6 +999,10 @@ func main() {
 	services.hostStore = hostStore
 	services.metrics = metricsStore
 	services.metricsDone = metricsDone
+
+	// Alert webhook delivery runs next to the alerts API: it snapshots the
+	// same read-only evaluation and only POSTs transitions. No host is touched.
+	startAlertNotifier(shutdownCtx, hostStore)
 
 	// Mount the read-only metrics history API outside newServerMux so the
 	// metrics store stays an optional companion of the host cache.

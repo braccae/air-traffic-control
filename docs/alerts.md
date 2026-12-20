@@ -1,10 +1,11 @@
 # Alerting Engine (`GET /api/alerts`)
 
 The alerting engine evaluates the host state Air Traffic Control has **already
-cached** and reports conditions that deserve an operator's attention. This first
-increment is strictly read-only: it evaluates rules, returns them over HTTP, and
-does nothing else. It never probes a host, opens SSH, runs a command, mutates
-host state or delivers a notification.
+cached** and reports conditions that deserve an operator's attention. Evaluation
+is strictly read-only: it never probes a host, opens SSH, runs a command or
+mutates host state. Alerts are served over HTTP and, when a webhook is
+configured, changed alert sets are also pushed out by the background notifier
+described below.
 
 ## Where the data comes from
 
@@ -93,17 +94,61 @@ The view is strictly read-only: it does not acknowledge or silence alerts, does
 not configure delivery, and never probes a host. It is a thin renderer of the
 same daemon snapshot described above.
 
+## Webhook delivery
+
+The daemon can push alert **transitions** to one webhook in the background, so
+operators do not have to poll `GET /api/alerts`. Delivery is off unless
+`ATC_ALERT_WEBHOOK_URL` is set; the notifier lives in
+`backend-go/pkg/alertnotify` and reuses the same `Snapshot` evaluation as the
+HTTP route. It is read-only with respect to hosts: the only side effect is the
+outbound POST.
+
+| Environment variable          | Default | Meaning                                              |
+| ----------------------------- | ------- | ---------------------------------------------------- |
+| `ATC_ALERT_WEBHOOK_URL`        | (empty) | Webhook target; empty disables delivery. Must be http(s). |
+| `ATC_ALERT_WEBHOOK_INTERVAL`   | `1m`    | Snapshot cadence; values below `10s` fall back to `1m`. |
+| `ATC_ALERT_WEBHOOK_COOLDOWN`   | `6h`    | Minimum gap between reminders, if reminders are enabled. |
+| `ATC_ALERT_WEBHOOK_TIMEOUT`    | `10s`   | Timeout for one POST.                                 |
+
+The first snapshot runs immediately, then one per interval. Alert identity is
+`hostId + kind + source`: a new alert is delivered as active, a disappeared one
+as resolved, and a severity change for the same identity is a new active
+transition. Unchanged active alerts are **never re-sent** by default (the
+`Reminders` option, off in the daemon, could re-send them at most once per
+cooldown).
+
+The POST body is JSON with a Slack-friendly `text` plus structured lists and the
+current totals:
+
+```json
+{
+  "text": "ATC alerts: 1 active, 0 resolved (critical 1, warning 0, hosts 1)\nACTIVE [critical] pve-1 pool_usage tank: pool tank is 96.0% full",
+  "active": [ { "hostId": "host-1", "hostname": "pve-1", "...": "..." } ],
+  "resolved": [],
+  "totals": { "critical": 1, "warning": 0, "hosts": 1 }
+}
+```
+
+- At most 20 alert entries go into one payload and `text` is truncated to 2000
+  characters; the rest stays pending for the next tick.
+- A failed snapshot, a non-2xx response or a network error is logged
+  (rate-limited) and retried on the next tick. The pending transition is kept
+  until a delivery succeeds, and only one delivery is in flight at a time.
+- The URL is validated at startup and its query string is never logged, so a
+  token embedded in it does not end up in the log.
+
 ## What it does not do
 
-This increment does not deliver alerts anywhere (Slack, email, webhook), does
-not persist history, does not acknowledge or silence alerts, and has no
-settings or configurable thresholds. It adds no rule whose data source is not a
-cached section. The Alerts view only displays the snapshot; it adds no
-mutation.
+This increment does not deliver email or Slack-native block formatting (the
+generic webhook above is the only delivery path), does not persist history,
+does not acknowledge or silence alerts, and has no settings page or configurable
+thresholds. It adds no rule whose data source is not a cached section. The
+Alerts view only displays the snapshot; it adds no mutation.
 
 ## Follow-ups
 
-- Alert delivery (Slack/email/webhook) and a datacenter settings page for it.
+- Email delivery, Slack block formatting and a datacenter settings page for
+  delivery (the generic webhook exists).
 - Alert history and acknowledge/silence state (the Alerts view is read-only).
 - Configurable thresholds instead of the fixed 90%/95%.
 - Disk usage from a dedicated source: the `disks` section would need usage
