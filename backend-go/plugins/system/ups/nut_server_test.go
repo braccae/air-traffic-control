@@ -23,7 +23,7 @@ func readStateWithOverrides(t *testing.T, r *fakeRunner, overrides map[string]st
 	return state
 }
 
-func TestNutServerArgs(t *testing.T) {
+func TestNutServerTarget(t *testing.T) {
 	tests := []struct {
 		name      string
 		overrides map[string]string
@@ -32,24 +32,25 @@ func TestNutServerArgs(t *testing.T) {
 	}{
 		{name: "nil overrides", want: ""},
 		{name: "blank values", overrides: map[string]string{"nut_host": "  ", "nut_port": ""}, want: ""},
-		{name: "host and port", overrides: map[string]string{"nut_host": "nut.local", "nut_port": "3493"}, want: "-h nut.local -p 3493 "},
-		{name: "host only", overrides: map[string]string{"nut_host": "192.168.1.10"}, want: "-h 192.168.1.10 "},
-		{name: "port only", overrides: map[string]string{"nut_port": " 3493 "}, want: "-p 3493 "},
-		{name: "ipv6 loopback", overrides: map[string]string{"nut_host": "::1"}, want: "-h ::1 "},
-		{name: "hostname with dots and hyphens", overrides: map[string]string{"nut_host": "nut-server.example-home.lan"}, want: "-h nut-server.example-home.lan "},
+		{name: "host and port", overrides: map[string]string{"nut_host": "nut.local", "nut_port": "3493"}, want: "nut.local:3493"},
+		{name: "host only", overrides: map[string]string{"nut_host": "192.168.1.10"}, want: "192.168.1.10"},
+		{name: "port only targets localhost", overrides: map[string]string{"nut_port": " 3493 "}, want: "localhost:3493"},
+		{name: "ipv6 loopback without port", overrides: map[string]string{"nut_host": "::1"}, want: "::1"},
+		{name: "ipv6 loopback with port drops port", overrides: map[string]string{"nut_host": "::1", "nut_port": "3493"}, want: "::1", wantWarn: []string{`port "3493" for IPv6 host "::1"`}},
+		{name: "hostname with dots and hyphens", overrides: map[string]string{"nut_host": "nut-server.example-home.lan"}, want: "nut-server.example-home.lan"},
 		{name: "host with shell metacharacters", overrides: map[string]string{"nut_host": "foo;rm -rf /"}, want: "", wantWarn: []string{"foo;rm -rf /"}},
 		{name: "host with space", overrides: map[string]string{"nut_host": "a b"}, want: "", wantWarn: []string{"a b"}},
 		{name: "port zero", overrides: map[string]string{"nut_port": "0"}, want: "", wantWarn: []string{"0"}},
 		{name: "port too high", overrides: map[string]string{"nut_port": "65536"}, want: "", wantWarn: []string{"65536"}},
 		{name: "port not a number", overrides: map[string]string{"nut_port": "not-a-port"}, want: "", wantWarn: []string{"not-a-port"}},
-		{name: "valid host invalid port", overrides: map[string]string{"nut_host": "nut.local", "nut_port": "70000"}, want: "-h nut.local ", wantWarn: []string{"70000"}},
+		{name: "valid host invalid port keeps host", overrides: map[string]string{"nut_host": "nut.local", "nut_port": "70000"}, want: "nut.local", wantWarn: []string{"70000"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var warnings []string
-			got := nutServerArgs(plugin.HostFacts{Overrides: tt.overrides}, &warnings)
+			got := nutServerTarget(plugin.HostFacts{Overrides: tt.overrides}, &warnings)
 			if got != tt.want {
-				t.Errorf("nutServerArgs(%v) = %q, want %q", tt.overrides, got, tt.want)
+				t.Errorf("nutServerTarget(%v) = %q, want %q", tt.overrides, got, tt.want)
 			}
 			if len(warnings) != len(tt.wantWarn) {
 				t.Fatalf("warnings = %v, want %d", warnings, len(tt.wantWarn))
@@ -63,11 +64,10 @@ func TestNutServerArgs(t *testing.T) {
 	}
 }
 
-func TestReadNutServerPrefixOnEveryCommand(t *testing.T) {
+func TestReadNutServerTargetOnEveryCommand(t *testing.T) {
 	r := newFakeRunner(map[string]fakeResult{
-		"upsc -h nut.local -p 3493 -l 2>/dev/null":  {err: errors.New("list failed")},
-		"upsc -h nut.local -p 3493 2>/dev/null":     {out: "battery.charge: 80\n"},
-		"upsc -h nut.local -p 3493 ups 2>/dev/null": {out: "battery.charge: 80\n"},
+		"upsc -l nut.local:3493 2>/dev/null":  {err: errors.New("list failed")},
+		"upsc ups@nut.local:3493 2>/dev/null": {out: "battery.charge: 80\n"},
 	})
 
 	state := readStateWithOverrides(t, r, map[string]string{"nut_host": "nut.local", "nut_port": "3493"})
@@ -79,8 +79,11 @@ func TestReadNutServerPrefixOnEveryCommand(t *testing.T) {
 		t.Fatalf("calls = %v, want list, plain fallback and device query", calls)
 	}
 	for _, call := range calls {
-		if !strings.HasPrefix(call, "upsc -h nut.local -p 3493 ") {
-			t.Errorf("call %q does not carry the NUT server prefix", call)
+		if strings.Contains(call, " -h ") || strings.Contains(call, " -p ") {
+			t.Errorf("call %q uses an upsc option flag; the server is positional", call)
+		}
+		if !strings.Contains(call, "nut.local:3493") {
+			t.Errorf("call %q does not carry the NUT server target", call)
 		}
 	}
 }
@@ -88,33 +91,31 @@ func TestReadNutServerPrefixOnEveryCommand(t *testing.T) {
 func TestReadNutServerPartialOverrides(t *testing.T) {
 	t.Run("host only", func(t *testing.T) {
 		r := newFakeRunner(map[string]fakeResult{
-			"upsc -h nut.local -l 2>/dev/null":  {out: "ups\n"},
-			"upsc -h nut.local ups 2>/dev/null": {out: "ups.status: OL\n"},
+			"upsc -l nut.local 2>/dev/null":  {out: "ups\n"},
+			"upsc ups@nut.local 2>/dev/null": {out: "ups.status: OL\n"},
 		})
 		state := readStateWithOverrides(t, r, map[string]string{"nut_host": "nut.local"})
 		if len(state.Devices) != 1 {
 			t.Fatalf("devices = %+v, want one", state.Devices)
 		}
-		for _, call := range r.callList() {
-			if !strings.HasPrefix(call, "upsc -h nut.local ") || strings.Contains(call, "-p") {
-				t.Errorf("call = %q, want only the -h prefix", call)
-			}
+		want := []string{"upsc -l nut.local 2>/dev/null", "upsc ups@nut.local 2>/dev/null"}
+		if got := r.callList(); strings.Join(got, "|") != strings.Join(want, "|") {
+			t.Errorf("calls = %v, want %v", got, want)
 		}
 	})
 
 	t.Run("port only", func(t *testing.T) {
 		r := newFakeRunner(map[string]fakeResult{
-			"upsc -p 3493 -l 2>/dev/null":  {out: "ups\n"},
-			"upsc -p 3493 ups 2>/dev/null": {out: "ups.status: OL\n"},
+			"upsc -l localhost:3493 2>/dev/null":  {out: "ups\n"},
+			"upsc ups@localhost:3493 2>/dev/null": {out: "ups.status: OL\n"},
 		})
 		state := readStateWithOverrides(t, r, map[string]string{"nut_port": "3493"})
 		if len(state.Devices) != 1 {
 			t.Fatalf("devices = %+v, want one", state.Devices)
 		}
-		for _, call := range r.callList() {
-			if !strings.HasPrefix(call, "upsc -p 3493 ") || strings.Contains(call, "-h") {
-				t.Errorf("call = %q, want only the -p prefix", call)
-			}
+		want := []string{"upsc -l localhost:3493 2>/dev/null", "upsc ups@localhost:3493 2>/dev/null"}
+		if got := r.callList(); strings.Join(got, "|") != strings.Join(want, "|") {
+			t.Errorf("calls = %v, want %v", got, want)
 		}
 	})
 }
@@ -124,13 +125,12 @@ func TestReadNutServerInvalidOverridesFallBackToLocal(t *testing.T) {
 		name      string
 		overrides map[string]string
 		bad       string
-		flag      string
 	}{
-		{name: "host metacharacters", overrides: map[string]string{"nut_host": "foo;rm -rf /"}, bad: "foo;rm -rf /", flag: "-h"},
-		{name: "host with space", overrides: map[string]string{"nut_host": "a b"}, bad: "a b", flag: "-h"},
-		{name: "port zero", overrides: map[string]string{"nut_port": "0"}, bad: "0", flag: "-p"},
-		{name: "port too high", overrides: map[string]string{"nut_port": "65536"}, bad: "65536", flag: "-p"},
-		{name: "port not a number", overrides: map[string]string{"nut_port": "not-a-port"}, bad: "not-a-port", flag: "-p"},
+		{name: "host metacharacters", overrides: map[string]string{"nut_host": "foo;rm -rf /"}, bad: "foo;rm -rf /"},
+		{name: "host with space", overrides: map[string]string{"nut_host": "a b"}, bad: "a b"},
+		{name: "port zero", overrides: map[string]string{"nut_port": "0"}, bad: "0"},
+		{name: "port too high", overrides: map[string]string{"nut_port": "65536"}, bad: "65536"},
+		{name: "port not a number", overrides: map[string]string{"nut_port": "not-a-port"}, bad: "not-a-port"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -146,7 +146,7 @@ func TestReadNutServerInvalidOverridesFallBackToLocal(t *testing.T) {
 				t.Errorf("warnings = %v, want the rejected value %q recorded", state.Warnings, tt.bad)
 			}
 			for _, call := range r.callList() {
-				if strings.Contains(call, tt.flag) || strings.Contains(call, tt.bad) {
+				if strings.Contains(call, tt.bad) || strings.Contains(call, " -h ") || strings.Contains(call, " -p ") {
 					t.Errorf("call = %q, want the rejected override left out", call)
 				}
 			}
@@ -175,6 +175,73 @@ func TestReadNoNutServerOverridesKeepsCommands(t *testing.T) {
 			want := []string{"upsc -l 2>/dev/null", "upsc ups 2>/dev/null"}
 			if got := r.callList(); strings.Join(got, "|") != strings.Join(want, "|") {
 				t.Errorf("calls = %v, want the unchanged local commands %v", got, want)
+			}
+		})
+	}
+}
+
+// TestUpscCommandsNeverUseOptionFlags is the regression guard for the -h/-p
+// bug: real upsc treats -h as help, so no recorded command may pass either as
+// an option flag.
+func TestUpscCommandsNeverUseOptionFlags(t *testing.T) {
+	tests := []struct {
+		name      string
+		overrides map[string]string
+		results   map[string]fakeResult
+	}{
+		{
+			name:      "host and port",
+			overrides: map[string]string{"nut_host": "nut.local", "nut_port": "3493"},
+			results: map[string]fakeResult{
+				"upsc -l nut.local:3493 2>/dev/null":  {out: "ups\n"},
+				"upsc ups@nut.local:3493 2>/dev/null": {out: "ups.status: OL\n"},
+			},
+		},
+		{
+			name:      "host only",
+			overrides: map[string]string{"nut_host": "nut.local"},
+			results: map[string]fakeResult{
+				"upsc -l nut.local 2>/dev/null":  {out: "ups\n"},
+				"upsc ups@nut.local 2>/dev/null": {out: "ups.status: OL\n"},
+			},
+		},
+		{
+			name:      "port only",
+			overrides: map[string]string{"nut_port": "3493"},
+			results: map[string]fakeResult{
+				"upsc -l localhost:3493 2>/dev/null":  {out: "ups\n"},
+				"upsc ups@localhost:3493 2>/dev/null": {out: "ups.status: OL\n"},
+			},
+		},
+		{
+			name:      "ipv6 host with port",
+			overrides: map[string]string{"nut_host": "::1", "nut_port": "3493"},
+			results: map[string]fakeResult{
+				"upsc -l ::1 2>/dev/null":  {out: "ups\n"},
+				"upsc ups@::1 2>/dev/null": {out: "ups.status: OL\n"},
+			},
+		},
+		{
+			name:      "invalid overrides",
+			overrides: map[string]string{"nut_host": "a b", "nut_port": "0"},
+			results: map[string]fakeResult{
+				"upsc -l 2>/dev/null":  {out: "ups\n"},
+				"upsc ups 2>/dev/null": {out: "ups.status: OL\n"},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := newFakeRunner(tt.results)
+			readStateWithOverrides(t, r, tt.overrides)
+			calls := r.callList()
+			if len(calls) == 0 {
+				t.Fatal("no commands recorded")
+			}
+			for _, call := range calls {
+				if strings.Contains(call, " -h ") || strings.Contains(call, " -p ") {
+					t.Errorf("recorded command %q passes -h or -p to upsc, where -h means help", call)
+				}
 			}
 		})
 	}

@@ -295,7 +295,6 @@ func TestReadMalformedNumeric(t *testing.T) {
 func TestReadFallbackToDefaultDevice(t *testing.T) {
 	r := newFakeRunner(map[string]fakeResult{
 		"upsc -l 2>/dev/null":  {err: errors.New("upsd unavailable")},
-		"upsc 2>/dev/null":     {out: "battery.charge: 50\n"},
 		"upsc ups 2>/dev/null": {out: "battery.charge: 50\n"},
 	})
 
@@ -331,8 +330,8 @@ func TestReadInvalidDeviceName(t *testing.T) {
 
 func TestReadAllCommandsFail(t *testing.T) {
 	r := newFakeRunner(map[string]fakeResult{
-		"upsc -l 2>/dev/null": {err: errors.New("no upsd")},
-		"upsc 2>/dev/null":    {err: errors.New("no upsd")},
+		"upsc -l 2>/dev/null":  {err: errors.New("no upsd")},
+		"upsc ups 2>/dev/null": {err: errors.New("no upsd")},
 	})
 
 	state := readState(t, r)

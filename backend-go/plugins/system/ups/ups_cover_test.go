@@ -30,8 +30,8 @@ func TestReadCancelledAfterListDevices(t *testing.T) {
 	defer cancel()
 	r := &cancellingRunner{
 		fakeRunner: newFakeRunner(map[string]fakeResult{
-			"upsc -l 2>/dev/null": {out: "ups\n"},
-			"upsc 2>/dev/null":    {out: "ups\n"},
+			"upsc -l 2>/dev/null":  {out: "ups\n"},
+			"upsc ups 2>/dev/null": {out: "ups\n"},
 		}),
 		cancelOn: "upsc -l 2>/dev/null",
 		cancel:   cancel,
