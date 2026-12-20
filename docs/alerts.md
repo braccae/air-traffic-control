@@ -119,6 +119,21 @@ The view is strictly read-only: it does not acknowledge or silence alerts, does
 not configure delivery, and never probes a host. It is a thin renderer of the
 same daemon snapshot described above.
 
+## Threshold overrides in the UI
+
+Above the alert list, the Alerts view renders a collapsed **Threshold overrides**
+panel (`src/components/AlertThresholdsPanel.tsx`) with four inputs: disk warning,
+disk critical, pool warning and pool critical. It enforces the same rules as the
+API - every value greater than 0 and at most 100, each warning strictly below its
+critical value - and shows violations inline instead of sending the request.
+
+The defaults are 90% warning / 95% critical for both disk and pool. Applied
+values persist in the browser (`localStorage`, key `atc-alert-thresholds`) and are
+sent as query parameters only when they differ from the defaults, in the fixed
+order `disk_warn`, `disk_crit`, `pool_warn`, `pool_crit` (defaults request exactly
+`/api/alerts`; malformed stored values fall back). **Reset to defaults** clears
+the overrides.
+
 ## Webhook delivery
 
 The daemon can push alert **transitions** to one webhook in the background, so
@@ -167,9 +182,9 @@ current totals:
 
 This increment does not deliver email or Slack-native block formatting (the
 generic webhook above is the only delivery path), does not persist history,
-does not acknowledge or silence alerts, and has no settings page for thresholds
-(they are query parameters on `GET /api/alerts` only). It adds no rule whose
-data source is not a cached section. The Alerts view only displays the
+does not acknowledge or silence alerts, and has no server-side threshold
+settings: the Alerts view panel keeps overrides in the browser only. It adds no
+rule whose data source is not a cached section. The Alerts view only displays the
 snapshot; it adds no mutation.
 
 ## Follow-ups
@@ -177,8 +192,9 @@ snapshot; it adds no mutation.
 - Email delivery, Slack block formatting and a datacenter settings page for
   delivery (the generic webhook exists).
 - Alert history and acknowledge/silence state (the Alerts view is read-only).
-- A settings page (or per-host configuration) for thresholds; today they are
-  per-request query parameters with fixed defaults.
+- A settings page (or per-host configuration) for thresholds on the daemon;
+  today they are per-request query parameters and the UI panel stores overrides
+  in the browser only.
 - Disk usage from a dedicated source: the `disks` section would need usage
   columns (or a filesystem-usage section) before a rule can read it.
 - Rules over live host state (for example systemd unit state) once that state is

@@ -14,6 +14,7 @@ import {
   parseAlertsResponse,
   type AlertEntry,
 } from './AlertsView.tsx';
+import { alertThresholdsQuery } from '../utils/alertThresholds.ts';
 
 /** React inserts `<!-- -->` between adjacent text nodes; strip it before matching prose. */
 const text = (html: string): string => html.replace(/<!--.*?-->/g, '');
@@ -82,6 +83,9 @@ test('AlertsView is SSR-safe: it renders the loading shell without touching wind
   assert.ok(html.includes('data-testid="alerts-view"'));
   assert.ok(html.includes('data-testid="alerts-loading"'));
   assert.ok(!html.includes('data-testid="alerts-host-card"'));
+  // The threshold panel sits above the overview and defaults to no query.
+  assert.ok(html.includes('data-testid="alert-thresholds-panel"'));
+  assert.ok(html.includes('defaults - no query parameters'));
 });
 
 test('renders the populated payload with summary cards, severity badges and per-host groups', () => {
@@ -255,6 +259,22 @@ test('loadAlerts fetches /api/alerts and decodes a real payload', async () => {
       assert.equal(result.data.alerts.length, 3);
       assert.deepEqual(result.data.totals, { critical: 2, warning: 1, hosts: 2 });
     }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('loadAlerts sends only non-default thresholds as the fixed-order query', async () => {
+  const originalFetch = globalThis.fetch;
+  const calls: string[] = [];
+  try {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      calls.push(String(input));
+      return jsonResponse(wirePayload);
+    }) as unknown as typeof fetch;
+
+    await loadAlerts(alertThresholdsQuery({ diskWarn: 80, diskCrit: 90, poolWarn: 85, poolCrit: 92 }));
+    assert.deepEqual(calls, ['/api/alerts?disk_warn=80&disk_crit=90&pool_warn=85&pool_crit=92']);
   } finally {
     globalThis.fetch = originalFetch;
   }
