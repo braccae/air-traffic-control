@@ -329,7 +329,8 @@ func (a *API) requestThresholds(query url.Values) (Thresholds, error) {
 // request per host: stored global, then that host's stored partial overrides,
 // then the query parameters (which win over everything). The query is
 // validated against the global set before any host is read, so a bad query is
-// still a 400.
+// still a 400. A host whose stored overrides conflict with the query resolves
+// to that global+query set instead of an invalid, inverted one.
 func (a *API) requestThresholdResolver(query url.Values) (func(hostID string) Thresholds, error) {
 	global, hosts := a.evaluationOverrides()
 	queryValues, err := parseThresholdQuery(query)
@@ -344,6 +345,13 @@ func (a *API) requestThresholdResolver(query url.Values) (func(hostID string) Th
 	return func(hostID string) Thresholds {
 		thresholds := hosts.forHost(hostID, global)
 		applyThresholdValues(&thresholds, queryValues)
+		if err := thresholds.Validate(); err != nil {
+			// The host's stored overrides conflict with the query (for
+			// example stored disk 99/100 with ?disk_crit=50), which would
+			// invert the pair. Drop them for this request and use the
+			// already validated global+query set instead.
+			return base
+		}
 		return thresholds
 	}, nil
 }
