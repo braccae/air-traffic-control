@@ -50,7 +50,8 @@ APIs only read that cache. They never probe a host, open SSH, run a command or m
 anything.
 
 A host therefore appears in the overview only after its UPS plugin page has been read
-at least once; there is no background collector probing every host on a schedule.
+at least once; after that the background cache manager re-reads it when the cached
+section is older than five minutes, so it stays current without another page visit.
 
 Response:
 

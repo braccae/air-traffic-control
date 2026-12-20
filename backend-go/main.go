@@ -1157,6 +1157,7 @@ func main() {
 	runnerResolver := pluginAPI.RunnerResolver()
 	if nodeResolver != nil && runnerResolver != nil {
 		cacheMgr := cache.NewCacheManager(hostStore, nodeResolver, runnerResolver, pluginAPI.Cache())
+		cacheMgr.SetSectionReader(pluginAPI.CacheSectionRead)
 		cacheMgr.Start()
 		services.cache = cacheMgr
 	} else {
