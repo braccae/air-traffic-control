@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   ALERT_THRESHOLD_FIELDS,
   DEFAULT_ALERT_THRESHOLDS,
+  THRESHOLD_MAX,
   isDefaultAlertThresholds,
   validateAlertThresholds,
   type AlertThresholds,
@@ -15,6 +16,8 @@ const THRESHOLD_INPUT_LABELS: Record<keyof AlertThresholds, string> = {
   diskCrit: 'Disk critical %',
   poolWarn: 'Pool warning %',
   poolCrit: 'Pool critical %',
+  cpuWarn: 'CPU warning °C',
+  cpuCrit: 'CPU critical °C',
 };
 
 export interface AlertThresholdsPanelProps {
@@ -74,8 +77,10 @@ export function AlertThresholdsPanelBody({
 
       <div className="px-4 pb-4 flex flex-col gap-3 border-t border-[#26293c]/60 pt-3">
         <p className="text-[11px] font-mono text-[#8d909b]">
-          Values must be greater than 0 and at most 100; each warning must be below its critical value. Defaults are{' '}
-          {DEFAULT_ALERT_THRESHOLDS.diskWarn}/{DEFAULT_ALERT_THRESHOLDS.diskCrit} for disk and pool.
+          Values must be greater than 0: at most 100 for disk and pool, at most 150 °C for CPU
+          temperature; each warning must be below its critical value. Defaults are{' '}
+          {DEFAULT_ALERT_THRESHOLDS.diskWarn}/{DEFAULT_ALERT_THRESHOLDS.diskCrit} for disk and pool and{' '}
+          {DEFAULT_ALERT_THRESHOLDS.cpuWarn}/{DEFAULT_ALERT_THRESHOLDS.cpuCrit} °C for CPU.
         </p>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -83,7 +88,7 @@ export function AlertThresholdsPanelBody({
             <label key={field} className="flex items-center justify-between gap-2 bg-[#171a2d] px-3 py-2 rounded border border-[#26293c]">
               <span className="text-[11px] font-mono text-[#c3c6d2]">{THRESHOLD_INPUT_LABELS[field]}</span>
               <input
-                type="number" step="any" min={0} max={100}
+                type="number" step="any" min={0} max={THRESHOLD_MAX[field]}
                 value={draft[field]}
                 onChange={event => onDraftChange(field, event.target.value)}
                 data-testid={`alert-thresholds-input-${field}`}
@@ -172,6 +177,8 @@ export function draftFromThresholds(thresholds: AlertThresholds): AlertThreshold
     diskCrit: String(thresholds.diskCrit),
     poolWarn: String(thresholds.poolWarn),
     poolCrit: String(thresholds.poolCrit),
+    cpuWarn: String(thresholds.cpuWarn),
+    cpuCrit: String(thresholds.cpuCrit),
   };
 }
 
@@ -183,6 +190,8 @@ export function parseThresholdDraft(draft: AlertThresholdsDraft): AlertThreshold
     diskCrit: toNumber(draft.diskCrit),
     poolWarn: toNumber(draft.poolWarn),
     poolCrit: toNumber(draft.poolCrit),
+    cpuWarn: toNumber(draft.cpuWarn),
+    cpuCrit: toNumber(draft.cpuCrit),
   };
 }
 

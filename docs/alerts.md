@@ -189,20 +189,22 @@ same daemon snapshot described above.
 ## Threshold overrides in the UI
 
 Above the alert list, the Alerts view renders a collapsed **Threshold overrides**
-panel (`src/components/AlertThresholdsPanel.tsx`) with four inputs: disk warning,
-disk critical, pool warning and pool critical. The CPU temperature thresholds are
-served by the API today; the panel follows in its own increment. It enforces the same rules as the
-API - every value greater than 0 and at most 100, each warning strictly below its
+panel (`src/components/AlertThresholdsPanel.tsx`) with six inputs: disk warning,
+disk critical, pool warning, pool critical, CPU warning and CPU critical. It
+enforces the same rules as the API - every value greater than 0, disk and pool
+at most 100, CPU temperature at most 150 °C, each warning strictly below its
 critical value - and shows violations inline instead of sending the request.
 
-The defaults are 90% warning / 95% critical for both disk and pool. The view
-loads the daemon-persisted values on mount and sends them as query parameters
-only when they differ from the defaults, in the fixed order `disk_warn`,
-`disk_crit`, `pool_warn`, `pool_crit` (defaults request exactly `/api/alerts`).
-Apply and Reset save all four values with `PUT /api/alerts/settings`;
-`localStorage` (key `atc-alert-thresholds`) is only the cache and offline
-fallback, so a failed save keeps the values in effect locally and shows an
-inline error instead. **Reset to defaults** restores 90/95 and saves that too.
+The defaults are 90% warning / 95% critical for both disk and pool and 85 °C
+warning / 95 °C critical for the CPU temperature. The view loads the
+daemon-persisted values on mount and sends them as query parameters only when
+they differ from the defaults, in the fixed order `disk_warn`, `disk_crit`,
+`pool_warn`, `pool_crit`, `cpu_warn`, `cpu_crit` (defaults request exactly
+`/api/alerts`). Apply and Reset save all six values with
+`PUT /api/alerts/settings`; `localStorage` (key `atc-alert-thresholds`) is only
+the cache and offline fallback, so a failed save keeps the values in effect
+locally and shows an inline error instead. **Reset to defaults** restores 90/95
+for disk and pool and 85/95 for CPU, and saves that too.
 
 ## Webhook delivery
 
