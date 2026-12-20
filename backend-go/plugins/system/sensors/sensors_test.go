@@ -18,7 +18,7 @@ import (
 // constant must fail the tests, not be hidden by sharing the constant.
 const (
 	wantProbe = "test -d /sys/class/hwmon"
-	wantRead  = `find /sys/class/hwmon -maxdepth 2 -type f \( -name 'name' -o -name 'temp*' -o -name 'fan*' -o -name 'in*' -o -name 'power*' -o -name 'curr*' \) 2>/dev/null | sort | while IFS= read -r f; do printf '%s\t%s\n' "$f" "$(cat "$f" 2>/dev/null)"; done`
+	wantRead  = `find -L /sys/class/hwmon -maxdepth 2 -type f \( -name 'name' -o -name 'temp*' -o -name 'fan*' -o -name 'in*' -o -name 'power*' -o -name 'curr*' \) 2>/dev/null | sort | while IFS= read -r f; do printf '%s\t%s\n' "$f" "$(cat "$f" 2>/dev/null)"; done`
 )
 
 type fakeResult struct {
@@ -117,6 +117,20 @@ func TestMeta(t *testing.T) {
 		if !p.Compatible(plugin.HostFacts{OSFamily: family}) {
 			t.Errorf("os family %q should be compatible", family)
 		}
+	}
+}
+
+func TestReadCommandFollowsChipSymlinks(t *testing.T) {
+	// /sys/class/hwmon/hwmonN is a symlink to ../../devices/.../hwmon/hwmonN.
+	// find does not follow symlinks by default, so without -L it never
+	// descends into a chip directory and the read prints nothing on real
+	// hardware. The fake runner cannot catch that because it is fed the
+	// expected lines directly, so pin the fixed command here.
+	if !strings.Contains(readCommand, "find -L /sys/class/hwmon") {
+		t.Fatalf("readCommand must follow the hwmon chip symlinks with find -L, got %q", readCommand)
+	}
+	if strings.Contains(readCommand, "find /sys/class/hwmon") {
+		t.Fatalf("readCommand must not run find without -L, got %q", readCommand)
 	}
 }
 

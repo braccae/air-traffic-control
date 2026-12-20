@@ -32,10 +32,14 @@ const (
 	probeCommand = "test -d /sys/class/hwmon"
 	// readCommand prints every hwmon attribute the plugin understands as
 	// "<path>\t<value>": the chip name plus the input, label, threshold and
-	// alarm files of each sensor. find is bounded to two levels (a chip
-	// directory and its attribute files), the output is sorted so the payload
-	// is deterministic, and unreadable files are silently skipped.
-	readCommand = `find /sys/class/hwmon -maxdepth 2 -type f \( -name 'name' -o -name 'temp*' -o -name 'fan*' -o -name 'in*' -o -name 'power*' -o -name 'curr*' \) 2>/dev/null | sort | while IFS= read -r f; do printf '%s\t%s\n' "$f" "$(cat "$f" 2>/dev/null)"; done`
+	// alarm files of each sensor. Every /sys/class/hwmon/hwmonN entry is a
+	// symlink to ../../devices/.../hwmon/hwmonN, and find does not follow
+	// symlinks by default, so -L is required to descend into a chip directory
+	// (without it the command prints nothing on real hardware). -maxdepth still
+	// bounds it to two levels (a chip directory and its attribute files), the
+	// output is sorted so the payload is deterministic, and unreadable files are
+	// silently skipped.
+	readCommand = `find -L /sys/class/hwmon -maxdepth 2 -type f \( -name 'name' -o -name 'temp*' -o -name 'fan*' -o -name 'in*' -o -name 'power*' -o -name 'curr*' \) 2>/dev/null | sort | while IFS= read -r f; do printf '%s\t%s\n' "$f" "$(cat "$f" 2>/dev/null)"; done`
 )
 
 func init() { _ = plugin.Register(New()) }

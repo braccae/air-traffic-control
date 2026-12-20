@@ -14,7 +14,7 @@ The plugin runs exactly these fixed commands over the host connection:
 | Purpose | Command |
 | --- | --- |
 | Probe | `test -d /sys/class/hwmon` |
-| Read | `find /sys/class/hwmon -maxdepth 2 -type f \( -name 'name' -o -name 'temp*' -o -name 'fan*' -o -name 'in*' -o -name 'power*' -o -name 'curr*' \) 2>/dev/null \| sort \| while IFS= read -r f; do printf '%s\t%s\n' "$f" "$(cat "$f" 2>/dev/null)"; done` |
+| Read | `find -L /sys/class/hwmon -maxdepth 2 -type f \( -name 'name' -o -name 'temp*' -o -name 'fan*' -o -name 'in*' -o -name 'power*' -o -name 'curr*' \) 2>/dev/null \| sort \| while IFS= read -r f; do printf '%s\t%s\n' "$f" "$(cat "$f" 2>/dev/null)"; done` |
 
 The read prints one `<path>\t<value>` line per attribute file. `name` names the
 chip; `<kind><n>_input` is a sensor and `<kind><n>_{label,max,crit,min,alarm}`
