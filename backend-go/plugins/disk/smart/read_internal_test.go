@@ -79,8 +79,10 @@ func TestRead_FullLsblkAndSMARTOutput(t *testing.T) {
 	if sda["mountpoint"] != "/mnt/data" || sda["tran"] != "sata" || sda["rota"] != true {
 		t.Errorf("unexpected sda mount/tran/rota: %+v", sda)
 	}
-	if sda["smartStatus"] != "PASSED (0 Errors)" {
-		t.Errorf("sda smartStatus = %v, want PASSED (0 Errors)", sda["smartStatus"])
+	// The stub returns the lsblk/scan output for every command, so the
+	// per-device smartctl -H query yields no parseable health verdict.
+	if sda["smartStatus"] != "UNKNOWN" {
+		t.Errorf("sda smartStatus = %v, want UNKNOWN", sda["smartStatus"])
 	}
 	children, ok := sda["children"].([]map[string]any)
 	if !ok || len(children) != 1 {

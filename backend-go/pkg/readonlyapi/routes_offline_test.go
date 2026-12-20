@@ -3,6 +3,7 @@ package readonlyapi
 import (
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -181,8 +182,13 @@ func TestDisksRouteOffline(t *testing.T) {
 	if first["tran"] != "nvme" {
 		t.Errorf("nvme tran fallback = %v", first["tran"])
 	}
-	if first["mountpoint"] != "/, /boot" || first["smartStatus"] != "PASSED (0 Errors)" {
+	// smartctl is present but the fake host answers no health verdict for the
+	// per-device -H query, so the honest status is UNKNOWN (not PASSED).
+	if first["mountpoint"] != "/, /boot" || first["smartStatus"] != "UNKNOWN" {
 		t.Errorf("first disk = %v", first)
+	}
+	if summary, _ := body["smartHealth"].(map[string]any); summary["unknown"] != float64(2) {
+		t.Errorf("smartHealth = %v, want 2 unknown", body["smartHealth"])
 	}
 	children, _ := first["children"].([]any)
 	if len(children) != 1 {
@@ -204,6 +210,118 @@ func TestDisksRouteOffline(t *testing.T) {
 	}
 	if _, ok := body["smartWarning"]; !ok {
 		t.Fatalf("missing smartWarning in %v", body)
+	}
+	disks, _ = body["disks"].([]any)
+	first, _ = disks[0].(map[string]any)
+	if first["smartStatus"] != "Kernel sysfs: Live" {
+		t.Errorf("smartStatus without smartctl = %v, want kernel sysfs fallback", first["smartStatus"])
+	}
+}
+
+func TestDisksRouteSMARTHealthOffline(t *testing.T) {
+	cases := []struct {
+		name      string
+		device    string
+		smart     string
+		err       error
+		status    string
+		wantCalls int
+	}{
+		{"ATA passed", "sda", "SMART overall-health self-assessment test result: PASSED", nil, "PASSED", 1},
+		{"ATA failed", "sda", "SMART overall-health self-assessment test result: FAILED", nil, "FAILED", 1},
+		{"ATA other wording", "sda", "SMART overall-health self-assessment test result: UNKNOWN", nil, "UNKNOWN", 1},
+		{"NVMe ok", "sda", "SMART Health Status: OK", nil, "PASSED", 1},
+		{"NVMe failed", "sda", "SMART Health Status: FAILED!", nil, "FAILED", 1},
+		{"NVMe other wording", "sda", "SMART Health Status: WARNING", nil, "UNKNOWN", 1},
+		{"no health text", "sda", "smartctl 7.4 2023-08-01 r5530", nil, "UNKNOWN", 1},
+		{"query error", "sda", "Unknown USB bridge", errors.New("exit status 2"), "UNKNOWN", 1},
+		{"unsafe device name", "sda;rm", "SMART overall-health self-assessment test result: PASSED", nil, "UNKNOWN", 0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lsblk := `{"blockdevices":[{"name":"` + tc.device + `","size":1024,"type":"disk"}]}`
+			runner := &fakeRunner{fn: func(cmd string) (string, error) {
+				switch {
+				case strings.Contains(cmd, "===SMART==="):
+					return lsblk + "\n===SMART===\n/dev/x -d scsi", nil
+				case cmd == "smartctl -H /dev/"+tc.device:
+					return tc.smart, tc.err
+				}
+				return "", nil
+			}}
+			api, _ := newHandlerAPI(t, runner)
+
+			body := wantOK(t, doRequest(t, api, http.MethodGet, "/api/nodes/node-1/disks"))
+			disks, _ := body["disks"].([]any)
+			if len(disks) != 1 {
+				t.Fatalf("disks = %d, want 1", len(disks))
+			}
+			first, _ := disks[0].(map[string]any)
+			if first["smartStatus"] != tc.status {
+				t.Errorf("smartStatus = %v, want %s", first["smartStatus"], tc.status)
+			}
+			calls := 0
+			for _, cmd := range runner.commands() {
+				if strings.Contains(cmd, "smartctl -H") {
+					calls++
+				}
+			}
+			if calls != tc.wantCalls {
+				t.Errorf("-H calls = %d, want %d", calls, tc.wantCalls)
+			}
+			if summary, _ := body["smartHealth"].(map[string]any); summary[strings.ToLower(tc.status)] != float64(1) {
+				t.Errorf("smartHealth = %v, want one %s", body["smartHealth"], tc.status)
+			}
+		})
+	}
+}
+
+func TestDisksRouteSMARTHealthQueryCapOffline(t *testing.T) {
+	const total = 40
+	var b strings.Builder
+	b.WriteString(`{"blockdevices":[`)
+	for i := 0; i < total; i++ {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString(`{"name":"d`)
+		b.WriteString(strconv.Itoa(i))
+		b.WriteString(`","size":1024,"type":"disk"}`)
+	}
+	b.WriteString(`]}`)
+
+	runner := &fakeRunner{fn: func(cmd string) (string, error) {
+		switch {
+		case strings.Contains(cmd, "===SMART==="):
+			return b.String() + "\n===SMART===\nscan", nil
+		case strings.HasPrefix(cmd, "smartctl -H "):
+			return "SMART overall-health self-assessment test result: PASSED", nil
+		}
+		return "", nil
+	}}
+	api, _ := newHandlerAPI(t, runner)
+
+	body := wantOK(t, doRequest(t, api, http.MethodGet, "/api/nodes/node-1/disks"))
+	calls := 0
+	for _, cmd := range runner.commands() {
+		if strings.Contains(cmd, "smartctl -H") {
+			calls++
+		}
+	}
+	if calls != 32 {
+		t.Fatalf("-H calls = %d, want 32", calls)
+	}
+	disks, _ := body["disks"].([]any)
+	if last, _ := disks[total-1].(map[string]any); last["smartStatus"] != "UNKNOWN" {
+		t.Errorf("disk past the cap = %v, want UNKNOWN", disks[total-1])
+	}
+	summary, _ := body["smartHealth"].(map[string]any)
+	if summary["passed"] != float64(32) || summary["unknown"] != float64(total-32) {
+		t.Errorf("smartHealth = %v, want passed=32 unknown=8", body["smartHealth"])
+	}
+	if warning, _ := body["smartWarning"].(string); !strings.Contains(warning, "capped at 32") {
+		t.Errorf("smartWarning = %q, want the cap warning", warning)
 	}
 }
 
