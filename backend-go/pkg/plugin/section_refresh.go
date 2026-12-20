@@ -49,11 +49,11 @@ func (s sectionRefreshSettings) sectionDisabled(section string) bool {
 	return ok
 }
 
-// knownSectionNames returns the section names fed by pluginSectionWriters,
-// sorted and de-duplicated. It is derived from the mapping itself so a new
-// section writer is accepted (and listed in errors) without a second list to
-// update.
-func knownSectionNames() []string {
+// KnownSectionNames returns the section names fed by pluginSectionWriters,
+// sorted and de-duplicated. It is derived from the mapping itself (the single
+// source of truth) so a new section writer is accepted (and listed in errors)
+// without a second list to update.
+func KnownSectionNames() []string {
 	seen := make(map[string]struct{}, len(pluginSectionWriters))
 	for _, section := range pluginSectionWriters {
 		seen[section] = struct{}{}
@@ -80,7 +80,7 @@ func ValidateSectionRefresh(interval time.Duration, disabled []string) (time.Dur
 			interval, MinSectionRefreshInterval)
 	}
 
-	known := knownSectionNames()
+	known := KnownSectionNames()
 	knownSet := make(map[string]struct{}, len(known))
 	for _, name := range known {
 		knownSet[name] = struct{}{}

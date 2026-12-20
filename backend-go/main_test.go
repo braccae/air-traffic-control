@@ -1069,7 +1069,7 @@ func TestParseSectionRefreshEnv(t *testing.T) {
 		{name: "below the floor", intervalRaw: "5s", wantErr: "30s"},
 		{name: "sections", disableRaw: "ups,service", wantInterval: plugin.SectionRefreshInterval, wantDisabled: []string{"ups", "service"}},
 		{name: "section whitespace and empties", disableRaw: " ups , ", wantInterval: plugin.SectionRefreshInterval, wantDisabled: []string{"ups"}},
-		{name: "unknown section", disableRaw: "bogus", wantErr: "known sections are service, ups"},
+		{name: "unknown section", disableRaw: "bogus", wantErr: "known sections are " + strings.Join(plugin.KnownSectionNames(), ", ")},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
