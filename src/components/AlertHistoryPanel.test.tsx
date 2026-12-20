@@ -2,8 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToString } from 'react-dom/server';
-import { AlertHistoryPanel } from './AlertHistoryPanel.tsx';
-import type { AlertHistoryEntry } from '../utils/alertHistory.ts';
+import { AlertHistoryList, AlertHistoryPanel } from './AlertHistoryPanel.tsx';
+import {
+  DEFAULT_ALERT_HISTORY_FILTERS,
+  type AlertHistoryEntry,
+  type AlertHistoryFilters,
+} from '../utils/alertHistory.ts';
 
 const entry = (overrides: Partial<AlertHistoryEntry>): AlertHistoryEntry => ({
   id: 0,
@@ -24,6 +28,21 @@ const entries: AlertHistoryEntry[] = [
 ];
 
 const occurrences = (html: string, marker: string): number => html.split(marker).length - 1;
+
+const filters = (overrides: Partial<AlertHistoryFilters> = {}): AlertHistoryFilters => ({
+  ...DEFAULT_ALERT_HISTORY_FILTERS,
+  ...overrides,
+});
+
+/** React inserts `<!-- -->` between adjacent text nodes; strip it before matching prose. */
+const text = (html: string): string => html.replace(/<!--.*?-->/g, '');
+
+/** Whether the element with this test id rendered a disabled attribute (not just a `disabled:` class). */
+const isDisabled = (html: string, testId: string): boolean => {
+  const start = html.indexOf(`data-testid="${testId}"`);
+  if (start < 0) return false;
+  return html.slice(start, html.indexOf('>', start)).includes('disabled=""');
+};
 
 /** Depth-first search of a React element tree for a data-testid. */
 function findByTestId(node: React.ReactNode, testId: string): React.ReactElement<Record<string, unknown>> | undefined {
@@ -104,4 +123,66 @@ test('the limit selector is wired to onLimitChange', () => {
   assert.ok(select);
   (select.props.onChange as (event: { target: { value: string } }) => void)({ target: { value: '50' } });
   assert.deepEqual(changes, [50]);
+});
+
+test('panel renders the filter controls and both export buttons', () => {
+  const html = renderToString(<AlertHistoryPanel entries={entries} limit={20} onLimitChange={() => {}} />);
+
+  for (const id of ['filter-transition', 'filter-severity', 'filter-query', 'export-json', 'export-csv']) {
+    assert.ok(html.includes(`data-testid="alert-history-${id}"`), id);
+  }
+  assert.ok(html.includes('placeholder="Filter hostname, kind, source or message"'));
+  for (const label of ['All transitions', 'Fired', 'Resolved', 'All severities', 'Critical', 'Warning']) {
+    assert.ok(html.includes(`>${label}</option>`), label);
+  }
+  // No filter is active, so neither the Clear button nor the count is shown.
+  assert.equal(html.includes('data-testid="alert-history-filter-clear"'), false);
+  assert.equal(html.includes('data-testid="alert-history-filter-count"'), false);
+});
+
+test('a filtered list renders only matching rows and shows the matching count', () => {
+  const html = text(
+    renderToString(<AlertHistoryList entries={entries} initialFilters={filters({ severity: 'critical' })} />)
+  );
+
+  assert.equal(occurrences(html, 'data-testid="alert-history-row"'), 1);
+  assert.ok(html.includes('>pve-1<'));
+  assert.equal(html.includes('>pve-2<'), false);
+  assert.ok(html.includes('data-testid="alert-history-filter-count"'));
+  assert.ok(html.includes('1 of 2'));
+  assert.ok(html.includes('data-testid="alert-history-filter-clear"'));
+
+  // The query dimension behaves the same and keeps the original order.
+  const byQuery = renderToString(<AlertHistoryList entries={entries} initialFilters={filters({ query: 'recovered' })} />);
+  assert.equal(occurrences(byQuery, 'data-testid="alert-history-row"'), 1);
+  assert.ok(byQuery.includes('pve-2'));
+  assert.equal(byQuery.includes('pool_usage'), false);
+});
+
+test('the empty state distinguishes no history from no matches', () => {
+  const noHistory = renderToString(<AlertHistoryList entries={[]} />);
+  assert.ok(noHistory.includes('No alert history yet.'));
+
+  const noMatch = text(
+    renderToString(<AlertHistoryList entries={entries} initialFilters={filters({ query: 'no-such-thing' })} />)
+  );
+  assert.ok(noMatch.includes('No history entries match the filter.'));
+  assert.equal(occurrences(noMatch, 'data-testid="alert-history-row"'), 0);
+  assert.ok(noMatch.includes('0 of 2'));
+});
+
+test('export buttons are disabled when there are no filtered entries', () => {
+  const empty = renderToString(<AlertHistoryList entries={[]} />);
+  assert.ok(isDisabled(empty, 'alert-history-export-json'));
+  assert.ok(isDisabled(empty, 'alert-history-export-csv'));
+
+  const noMatch = renderToString(
+    <AlertHistoryList entries={entries} initialFilters={filters({ query: 'no-such-thing' })} />
+  );
+  assert.ok(isDisabled(noMatch, 'alert-history-export-json'));
+  assert.ok(isDisabled(noMatch, 'alert-history-export-csv'));
+
+  const some = renderToString(<AlertHistoryList entries={entries} />);
+  assert.equal(isDisabled(some, 'alert-history-export-json'), false);
+  assert.equal(isDisabled(some, 'alert-history-export-csv'), false);
 });

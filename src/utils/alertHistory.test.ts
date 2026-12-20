@@ -3,13 +3,20 @@ import assert from 'node:assert/strict';
 import {
   ALERT_HISTORY_ENDPOINT,
   ALERT_HISTORY_LIMITS,
+  DEFAULT_ALERT_HISTORY_FILTERS,
   DEFAULT_ALERT_HISTORY_LIMIT,
+  alertHistoryExportFilename,
+  filterAlertHistoryEntries,
   formatAlertHistoryTime,
   loadAlertHistory,
   normalizeAlertHistorySeverity,
   normalizeAlertHistoryTransition,
   parseAlertHistoryEntry,
   parseAlertHistoryResponse,
+  serializeAlertHistoryCSV,
+  serializeAlertHistoryJSON,
+  type AlertHistoryEntry,
+  type AlertHistoryFilters,
 } from './alertHistory.ts';
 
 /** Minimal Response stand-in for safeFetchJson, which only reads ok/status/headers/text. */
@@ -142,4 +149,145 @@ test('loadAlertHistory surfaces HTTP, 503 and network failures honestly', async 
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+const historyEntry = (overrides: Partial<AlertHistoryEntry> = {}): AlertHistoryEntry => ({
+  id: 0,
+  recordedAt: '2026-01-02T03:04:05Z',
+  transition: 'unknown',
+  severity: 'unknown',
+  hostname: '',
+  datacenter: '',
+  kind: '',
+  source: '',
+  message: '',
+  ...overrides,
+});
+
+const filters = (overrides: Partial<AlertHistoryFilters> = {}): AlertHistoryFilters => ({
+  ...DEFAULT_ALERT_HISTORY_FILTERS,
+  ...overrides,
+});
+
+test('filterAlertHistoryEntries passes everything with the defaults and never mutates the input', () => {
+  assert.deepEqual(DEFAULT_ALERT_HISTORY_FILTERS, { transition: 'all', severity: 'all', query: '' });
+
+  const input = [historyEntry({ id: 3 }), historyEntry({ id: 1 }), historyEntry({ id: 2 })];
+  const snapshot = JSON.stringify(input);
+  const output = filterAlertHistoryEntries(input, DEFAULT_ALERT_HISTORY_FILTERS);
+
+  assert.deepEqual(output.map(entry => entry.id), [3, 1, 2]);
+  assert.notEqual(output, input); // a new array, not the input itself
+  assert.equal(JSON.stringify(input), snapshot);
+});
+
+test('filterAlertHistoryEntries narrows by transition alone', () => {
+  const entries = [
+    historyEntry({ id: 1, transition: 'fired' }),
+    historyEntry({ id: 2, transition: 'resolved' }),
+    historyEntry({ id: 3, transition: 'unknown' }),
+  ];
+  assert.deepEqual(filterAlertHistoryEntries(entries, filters({ transition: 'fired' })).map(entry => entry.id), [1]);
+  assert.deepEqual(filterAlertHistoryEntries(entries, filters({ transition: 'resolved' })).map(entry => entry.id), [2]);
+  assert.deepEqual(filterAlertHistoryEntries(entries, filters({ transition: 'unknown' })).map(entry => entry.id), [3]);
+  assert.equal(filterAlertHistoryEntries(entries, filters({ transition: 'all' })).length, 3);
+});
+
+test('filterAlertHistoryEntries narrows by severity alone', () => {
+  const entries = [
+    historyEntry({ id: 1, severity: 'critical' }),
+    historyEntry({ id: 2, severity: 'warning' }),
+    historyEntry({ id: 3, severity: 'unknown' }),
+  ];
+  assert.deepEqual(filterAlertHistoryEntries(entries, filters({ severity: 'critical' })).map(entry => entry.id), [1]);
+  assert.deepEqual(filterAlertHistoryEntries(entries, filters({ severity: 'warning' })).map(entry => entry.id), [2]);
+  assert.deepEqual(filterAlertHistoryEntries(entries, filters({ severity: 'unknown' })).map(entry => entry.id), [3]);
+});
+
+test('the query matches hostname, kind, source and message, case-insensitively and trimmed', () => {
+  const entries = [
+    historyEntry({ id: 1, hostname: 'PVE-ALPHA' }),
+    historyEntry({ id: 2, kind: 'pool_usage' }),
+    historyEntry({ id: 3, source: '/srv/Tank' }),
+    historyEntry({ id: 4, message: 'Disk is FULL' }),
+  ];
+  assert.deepEqual(filterAlertHistoryEntries(entries, filters({ query: 'alpha' })).map(entry => entry.id), [1]);
+  assert.deepEqual(filterAlertHistoryEntries(entries, filters({ query: 'POOL' })).map(entry => entry.id), [2]);
+  assert.deepEqual(filterAlertHistoryEntries(entries, filters({ query: '/srv/' })).map(entry => entry.id), [3]);
+  assert.deepEqual(filterAlertHistoryEntries(entries, filters({ query: '  full  ' })).map(entry => entry.id), [4]);
+  // An empty or whitespace-only query matches everything; a miss matches nothing.
+  assert.equal(filterAlertHistoryEntries(entries, filters({ query: '   ' })).length, 4);
+  assert.equal(filterAlertHistoryEntries(entries, filters({ query: 'nope' })).length, 0);
+});
+
+test('filterAlertHistoryEntries combines every dimension and keeps the daemon order', () => {
+  const entries = [
+    historyEntry({ id: 5, transition: 'fired', severity: 'critical', hostname: 'pve-1', message: 'pool full' }),
+    historyEntry({ id: 4, transition: 'fired', severity: 'warning', hostname: 'pve-1', message: 'pool full' }),
+    historyEntry({ id: 3, transition: 'resolved', severity: 'critical', hostname: 'pve-1', message: 'pool full' }),
+    historyEntry({ id: 2, transition: 'fired', severity: 'critical', hostname: 'pve-2', message: 'pool full' }),
+    historyEntry({ id: 1, transition: 'fired', severity: 'critical', hostname: 'pve-1', message: 'disk full' }),
+  ];
+  assert.deepEqual(
+    filterAlertHistoryEntries(entries, filters({ transition: 'fired', severity: 'critical', query: 'pool' })).map(
+      entry => entry.id
+    ),
+    [5, 2]
+  );
+});
+
+test('serializeAlertHistoryJSON is pretty, deterministic and round-trips', () => {
+  const entries = [
+    historyEntry({ id: 2, hostname: 'pve-1', message: 'a "quoted", message' }),
+    historyEntry({ id: 1, transition: 'resolved', severity: 'warning' }),
+  ];
+  const json = serializeAlertHistoryJSON(entries);
+  assert.equal(json, JSON.stringify(entries, null, 2));
+  assert.deepEqual(JSON.parse(json), entries);
+  // Empty input stays a valid empty array, and there is no timestamp in the payload.
+  assert.equal(serializeAlertHistoryJSON([]), '[]');
+  assert.equal(json.includes('exportedAt'), false);
+});
+
+test('serializeAlertHistoryCSV writes only the header for empty input', () => {
+  assert.equal(
+    serializeAlertHistoryCSV([]),
+    'recordedAt,transition,severity,hostname,datacenter,kind,source,message'
+  );
+});
+
+test('serializeAlertHistoryCSV uses CRLF rows and RFC 4180 quoting', () => {
+  const csv = serializeAlertHistoryCSV([
+    historyEntry({
+      recordedAt: '2026-01-02T03:04:05Z',
+      transition: 'fired',
+      severity: 'critical',
+      hostname: 'pve-1',
+      datacenter: 'dc-1',
+      kind: 'pool_usage',
+      source: 'tank',
+      message: 'plain',
+    }),
+    historyEntry({
+      id: 2,
+      hostname: 'host, with comma',
+      source: 'he said "hi"',
+      message: 'line one\nline two',
+    }),
+  ]);
+  const lines = csv.split('\r\n');
+  assert.equal(lines.length, 3);
+  assert.equal(lines[0], 'recordedAt,transition,severity,hostname,datacenter,kind,source,message');
+  assert.equal(lines[1], '2026-01-02T03:04:05Z,fired,critical,pve-1,dc-1,pool_usage,tank,plain');
+  assert.ok(lines[2].includes('"host, with comma"'));
+  assert.ok(lines[2].includes('"he said ""hi"""'));
+  assert.ok(lines[2].includes('"line one\nline two"'));
+});
+
+test('alertHistoryExportFilename zero-pads the local date and time', () => {
+  const now = new Date(2026, 0, 2, 3, 4, 5);
+  assert.equal(alertHistoryExportFilename(now, 'json'), 'alerts-history-20260102-030405.json');
+  assert.equal(alertHistoryExportFilename(now, 'csv'), 'alerts-history-20260102-030405.csv');
+  const later = new Date(2026, 11, 31, 23, 59, 58);
+  assert.equal(alertHistoryExportFilename(later, 'json'), 'alerts-history-20261231-235958.json');
 });

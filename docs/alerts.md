@@ -402,11 +402,21 @@ panel (`src/components/AlertHistoryPanel.tsx`) fed by
 recorded time (UTC, raw RFC3339 string in the `title`), a `fired`/`resolved`
 badge, severity, hostname (datacenter muted), kind/source and message. A small
 selector requests 20, 50 or 100 entries; the daemon defaults to 50 and caps a
-response at 500. The panel only displays what is persisted in the
-`hosts-cache.sqlite` `alert_history` table: it never acknowledges, silences,
-deletes or exports anything. A history failure (for example the `503` when the
-store is unavailable) is shown inside the panel and never blanks or breaks the
-active alerts above it.
+response at 500.
+
+The loaded entries can be filtered client-side by transition (all, fired,
+resolved or unknown), by severity (all, critical, warning or unknown) and by
+free text over hostname, kind, source and message (case-insensitive substring).
+When a filter is active the panel shows the matching count as `N of M` and a
+Clear button, and the empty state distinguishes "no history yet" from "no
+entries match the filter". The filtered entries can be exported as JSON or as
+CSV (header row, RFC 4180 quoting, CRLF line endings) with a timestamped
+filename; both export buttons are disabled when nothing matches. Filtering and
+export only touch the entries already in memory - the panel still never
+acknowledges, silences, deletes or mutates history on the daemon: it only
+displays what is persisted in the `hosts-cache.sqlite` `alert_history` table. A
+history failure (for example the `503` when the store is unavailable) is shown
+inside the panel and never blanks or breaks the active alerts above it.
 
 ## What it does not do
 

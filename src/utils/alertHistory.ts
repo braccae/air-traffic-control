@@ -154,3 +154,87 @@ export async function loadAlertHistory(limit: number): Promise<AlertHistoryLoadR
   }
   return { ok: true, entries: parseAlertHistoryResponse(res.data) };
 }
+
+/** Filter unions: `all` disables one dimension, otherwise the exact wire value. */
+export type AlertHistoryTransitionFilter = 'all' | AlertHistoryTransition;
+export type AlertHistorySeverityFilter = 'all' | AlertDisplaySeverity;
+
+/** Client-side filters over the entries already loaded from the daemon. */
+export interface AlertHistoryFilters {
+  transition: AlertHistoryTransitionFilter;
+  severity: AlertHistorySeverityFilter;
+  /** Free text matched case-insensitively over hostname/kind/source/message. */
+  query: string;
+}
+
+/** No filtering: every entry passes. */
+export const DEFAULT_ALERT_HISTORY_FILTERS: AlertHistoryFilters = {
+  transition: 'all',
+  severity: 'all',
+  query: '',
+};
+
+/**
+ * The entries a filter admits, in their original (newest first) order. Pure:
+ * the input array is never mutated.
+ */
+export function filterAlertHistoryEntries(
+  entries: AlertHistoryEntry[],
+  filters: AlertHistoryFilters
+): AlertHistoryEntry[] {
+  const query = filters.query.trim().toLowerCase();
+  return entries.filter(entry => {
+    if (filters.transition !== 'all' && entry.transition !== filters.transition) return false;
+    if (filters.severity !== 'all' && entry.severity !== filters.severity) return false;
+    if (!query) return true;
+    return [entry.hostname, entry.kind, entry.source, entry.message].some(field =>
+      field.toLowerCase().includes(query)
+    );
+  });
+}
+
+/**
+ * The entries as pretty JSON (two spaces). Deliberately time-independent: the
+ * export timestamp lives in the filename, not the payload.
+ */
+export function serializeAlertHistoryJSON(entries: AlertHistoryEntry[]): string {
+  return JSON.stringify(entries, null, 2);
+}
+
+/** CSV columns in wire order; every one of them is a string field. */
+const CSV_FIELDS = [
+  'recordedAt',
+  'transition',
+  'severity',
+  'hostname',
+  'datacenter',
+  'kind',
+  'source',
+  'message',
+] as const;
+
+/** RFC 4180 field: quote when it holds a comma, quote, CR or LF; double the quotes. */
+function csvField(value: string): string {
+  return /[",\r\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
+}
+
+/**
+ * The entries as CSV: a header row, one row per entry and CRLF line endings
+ * (RFC 4180). Empty input yields only the header row.
+ */
+export function serializeAlertHistoryCSV(entries: AlertHistoryEntry[]): string {
+  const header = CSV_FIELDS.join(',');
+  const rows = entries.map(entry => CSV_FIELDS.map(field => csvField(entry[field])).join(','));
+  return [header, ...rows].join('\r\n');
+}
+
+/**
+ * Download name with the zero-padded local date and time, for example
+ * `alerts-history-20260102-030405.json`.
+ */
+export function alertHistoryExportFilename(now: Date, extension: 'json' | 'csv'): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const date = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}`;
+  const time = `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  return `alerts-history-${date}-${time}.${extension}`;
+}
