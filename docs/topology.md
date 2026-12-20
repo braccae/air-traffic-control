@@ -153,9 +153,30 @@ truncation notice appears only when the caps were hit. The search, datacenter
 and node-kind filters apply to both views; the **List** view is the original
 grouped host cards, unchanged. Zoom is not implemented.
 
+## Live refresh
+
+The page keeps itself current without losing what you were looking at:
+
+- **Polling:** while the view is mounted and auto-refresh is on, it re-reads
+  `GET /api/topology` every 30 seconds (`TOPOLOGY_REFRESH_MS`). The first fetch
+  still happens immediately on mount, and the interval is cleared on unmount,
+  when auto-refresh is switched off, or while the browser tab is hidden.
+- **Refresh:** the manual button re-reads on demand and is disabled while a
+  request is in flight.
+- **Auto-refresh:** on by default. Switching it off clears the interval;
+  switching it back on fetches once immediately and resumes polling.
+- **Updated HH:MM:SS:** shown from the last successful fetch (UTC). It stays
+  hidden until the first success.
+- **Failed refresh:** a warning is shown and the last good graph stays on
+  screen; only a first load that fails replaces the page with the error card.
+
+Filters, search text and the Map/List toggle live in `TopologyMap` state, so a
+refresh never resets them. A request generation counter drops stale responses:
+a slow older fetch can never overwrite a newer graph. All timer and
+`document` access happens inside effects, so server rendering is unchanged.
+
 ## Out of scope (follow-ups)
 
-- Live refresh (the page fetches once when opened).
 - Mutation or link management of any kind.
 - Interface-level nodes: interfaces enrich their host address/MAC today; they
   do not become graph nodes.

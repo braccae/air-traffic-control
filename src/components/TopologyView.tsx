@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { safeFetchJson } from '../utils/apiDefensive.ts';
 
 /**
@@ -63,6 +63,43 @@ export const EMPTY_TOPOLOGY_DATA: TopologyData = {
 };
 
 export const TOPOLOGY_KIND_ORDER = ['host', 'vm', 'container'] as const;
+
+/** How often the topology page re-reads the graph while auto-refresh is on. */
+export const TOPOLOGY_REFRESH_MS = 30_000;
+
+/**
+ * `Updated HH:MM:SS` label (UTC) for the last successful refresh, or an empty
+ * string when there has not been one yet. Pure epoch arithmetic - no `Date` -
+ * so the same epoch always renders the same string in SSR and tests.
+ */
+export function formatUpdatedAt(epochSeconds: number): string {
+  if (!Number.isFinite(epochSeconds) || epochSeconds <= 0) return '';
+  const total = Math.floor(epochSeconds);
+  const pad = (value: number) => String(value).padStart(2, '0');
+  const hours = Math.floor(total / 3600) % 24;
+  const minutes = Math.floor(total / 60) % 60;
+  const seconds = total % 60;
+  return `Updated ${pad(hours)}:${pad(minutes)}:${pad(seconds)}`;
+}
+
+/**
+ * Next monotonic request generation (always >= 1). Every topology fetch takes
+ * one, and only a response that still owns the newest generation may replace
+ * the graph, so a slow older response can never overwrite newer data.
+ */
+export function nextTopologyGeneration(current: number): number {
+  return Number.isFinite(current) && current > 0 ? Math.floor(current) + 1 : 1;
+}
+
+/** Whether a request that started at `generation` may still replace the graph. */
+export function isTopologyGenerationCurrent(generation: number, current: number): boolean {
+  return generation > 0 && generation === current;
+}
+
+/** Poll only while auto-refresh is on and the page is visible. */
+export function shouldPollTopology(autoRefresh: boolean, pageVisible: boolean): boolean {
+  return autoRefresh && pageVisible;
+}
 
 function asRecord(raw: unknown): Record<string, unknown> {
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
@@ -810,11 +847,33 @@ export const TopologyMap: React.FC<{
   initialFilters?: TopologyFilters;
   /** Optional starting view; production opens on the map. */
   initialView?: 'map' | 'list';
-}> = ({ data, loading = false, error = '', initialFilters, initialView = 'map' }) => {
+  /** Epoch seconds of the last successful refresh; 0 (default) hides the label. */
+  updatedAt?: number;
+  /** Auto-refresh toggle state (default on). */
+  autoRefresh?: boolean;
+  /** A topology fetch is in flight: the manual Refresh button is disabled. */
+  refreshing?: boolean;
+  /** Manual refresh handler. */
+  onRefresh?: () => void;
+  /** Auto-refresh toggle handler. */
+  onAutoRefreshChange?: (enabled: boolean) => void;
+}> = ({
+  data,
+  loading = false,
+  error = '',
+  initialFilters,
+  initialView = 'map',
+  updatedAt = 0,
+  autoRefresh = true,
+  refreshing = false,
+  onRefresh,
+  onAutoRefreshChange,
+}) => {
   const [query, setQuery] = useState(initialFilters?.query || '');
   const [datacenter, setDatacenter] = useState(initialFilters?.datacenter || 'all');
   const [kind, setKind] = useState(initialFilters?.kind || 'all');
   const [view, setView] = useState<'map' | 'list'>(initialView);
+  const updatedLabel = formatUpdatedAt(updatedAt);
 
   const datacenters = useMemo(() => listTopologyDatacenters(data.nodes), [data.nodes]);
   const kinds = useMemo(() => listTopologyKinds(data.nodes), [data.nodes]);
@@ -976,7 +1035,50 @@ export const TopologyMap: React.FC<{
               </button>
             ))}
           </div>
+
+          <button
+            type="button"
+            onClick={onRefresh}
+            disabled={refreshing}
+            data-testid="topology-refresh"
+            className="flex items-center gap-1 px-2 py-1 rounded text-[10px] font-mono font-bold uppercase tracking-wider border border-[#26293c] bg-[#0a0d1f] text-[#b0c9ff] hover:bg-[#171a2d] disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            <span className="material-symbols-outlined text-[14px]">refresh</span>
+            Refresh
+          </button>
+
+          <label className="flex items-center gap-1.5 px-2 py-1 rounded border border-[#26293c] bg-[#0a0d1f] text-[10px] font-mono text-[#8d909b] cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={autoRefresh}
+              onChange={event => onAutoRefreshChange?.(event.target.checked)}
+              data-testid="topology-auto-refresh"
+              className="accent-[#8cd6cb]"
+            />
+            <span className="uppercase tracking-wider">Auto-refresh</span>
+          </label>
+
+          {updatedLabel && (
+            <span
+              data-testid="topology-updated"
+              title="Last successful refresh (UTC)"
+              className="text-[10px] font-mono text-[#8d909b]"
+            >
+              {updatedLabel}
+            </span>
+          )}
         </div>
+
+        {error && data.nodes.length > 0 && (
+          <div
+            data-testid="topology-refresh-warning"
+            role="status"
+            className="px-3 py-2 rounded bg-[#2d281b] border border-[#ffd580]/30 text-[10px] font-mono text-[#ffd580] flex items-center gap-2"
+          >
+            <span className="material-symbols-outlined text-[14px]">warning</span>
+            <span>Refresh failed: {error}. Showing the last successful graph.</span>
+          </div>
+        )}
 
         {loading ? (
           <div
@@ -985,7 +1087,7 @@ export const TopologyMap: React.FC<{
           >
             Reading the topology graph from the daemon…
           </div>
-        ) : error ? (
+        ) : error && data.nodes.length === 0 ? (
           <div
             data-testid="topology-error"
             role="alert"
@@ -1135,36 +1237,80 @@ export const TopologyMap: React.FC<{
 };
 
 /**
- * Datacenter-level topology page. Fetches once from the read-only daemon route
- * and renders {@link TopologyMap}; all DOM access stays inside the effect so
- * the view is SSR-safe.
+ * Datacenter-level topology page. Reads the read-only daemon route once on
+ * mount, then every {@link TOPOLOGY_REFRESH_MS} while auto-refresh is on (and
+ * the page is visible), plus on demand. A request generation counter drops
+ * stale responses; all timer and DOM access stays inside effects so the view
+ * is SSR-safe.
  */
 export const TopologyView: React.FC = () => {
   const [data, setData] = useState<TopologyData>(EMPTY_TOPOLOGY_DATA);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
+  const [updatedAt, setUpdatedAt] = useState(0);
+  const [autoRefresh, setAutoRefresh] = useState(true);
+  const [pageVisible, setPageVisible] = useState(true);
+  const generation = useRef(0);
 
-  useEffect(() => {
-    let cancelled = false;
-
+  const load = useCallback(() => {
+    const request = (generation.current = nextTopologyGeneration(generation.current));
+    setRefreshing(true);
     safeFetchJson<unknown>('/api/topology', { timeoutMs: 15000 }).then(res => {
-      if (cancelled) return;
+      // A slow older response must never replace newer data.
+      if (!isTopologyGenerationCurrent(request, generation.current)) return;
+      setRefreshing(false);
+      setLoading(false);
       if (!res.success) {
         setError(res.error || 'Failed to load the topology graph from the daemon');
-        setLoading(false);
         return;
       }
       setData(parseTopologyResponse(res.data));
       setError('');
-      setLoading(false);
+      setUpdatedAt(Math.floor(Date.now() / 1000));
     });
-
-    return () => {
-      cancelled = true;
-    };
   }, []);
 
-  return <TopologyMap data={data} loading={loading} error={error} />;
+  // First fetch immediately on mount.
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  // Pause polling while the tab is hidden. Guarded: SSR has no document.
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+    const sync = () => setPageVisible(!document.hidden);
+    sync();
+    document.addEventListener('visibilitychange', sync);
+    return () => document.removeEventListener('visibilitychange', sync);
+  }, []);
+
+  // Poll while auto-refresh is on and the page is visible; cleanup clears it.
+  useEffect(() => {
+    if (!shouldPollTopology(autoRefresh, pageVisible)) return;
+    if (typeof setInterval !== 'function') return;
+    const interval = setInterval(load, TOPOLOGY_REFRESH_MS);
+    return () => clearInterval(interval);
+  }, [autoRefresh, pageVisible, load]);
+
+  const handleAutoRefreshChange = (enabled: boolean) => {
+    setAutoRefresh(enabled);
+    // Resuming fetches once immediately; the polling effect then takes over.
+    if (enabled) load();
+  };
+
+  return (
+    <TopologyMap
+      data={data}
+      loading={loading}
+      error={error}
+      updatedAt={updatedAt}
+      autoRefresh={autoRefresh}
+      refreshing={refreshing}
+      onRefresh={load}
+      onAutoRefreshChange={handleAutoRefreshChange}
+    />
+  );
 };
 
 export default TopologyView;

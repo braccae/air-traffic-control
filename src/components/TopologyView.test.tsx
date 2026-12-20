@@ -6,16 +6,21 @@ import {
   EMPTY_TOPOLOGY_DATA,
   EMPTY_TOPOLOGY_SUMMARY,
   TOPOLOGY_LAYOUT_LIMITS,
+  TOPOLOGY_REFRESH_MS,
   TopologyMap,
   TopologyView,
   filterTopologyGroups,
   formatTopologyKind,
   formatTopologyReason,
+  formatUpdatedAt,
   groupTopologyNodes,
+  isTopologyGenerationCurrent,
   layoutTopologyGraph,
   listTopologyDatacenters,
   listTopologyKinds,
+  nextTopologyGeneration,
   parseTopologyResponse,
+  shouldPollTopology,
   topologyKindTone,
   topologyLinkTone,
   topologyNodeRadius,
@@ -291,6 +296,11 @@ test('TopologyView is SSR-safe: it renders the loading state without touching wi
   const html = text(renderToString(<TopologyView />));
   assert.ok(html.includes('data-testid="topology-view"'));
   assert.ok(html.includes('data-testid="topology-loading"'));
+  // The refresh controls render on the very first paint; the updated label
+  // waits for a successful fetch, which never happens during SSR.
+  assert.ok(html.includes('data-testid="topology-refresh"'));
+  assert.ok(html.includes('data-testid="topology-auto-refresh"'));
+  assert.ok(!html.includes('data-testid="topology-updated"'));
 });
 
 // ---------------------------------------------------------------------------
@@ -523,4 +533,107 @@ test('the empty state stays in place with no canvas or legend', () => {
   assert.ok(html.includes('data-testid="topology-empty"'));
   assert.ok(!html.includes('data-testid="topology-canvas"'));
   assert.ok(!html.includes('data-testid="topology-canvas-legend"'));
+});
+
+// ---------------------------------------------------------------------------
+// Live refresh
+// ---------------------------------------------------------------------------
+
+/** The opening tag of the first element carrying a test id. */
+const tag = (html: string, testid: string): string =>
+  html.match(new RegExp(`<[a-z]+[^>]*data-testid="${testid}"[^>]*>`))?.[0] || '';
+
+test('formatUpdatedAt renders a stable UTC HH:MM:SS label and hides unset values', () => {
+  assert.equal(formatUpdatedAt(0), '');
+  assert.equal(formatUpdatedAt(-1), '');
+  assert.equal(formatUpdatedAt(Number.NaN), '');
+  assert.equal(formatUpdatedAt(Number.POSITIVE_INFINITY), '');
+  // 2023-11-14T22:13:20Z
+  assert.equal(formatUpdatedAt(1_700_000_000), 'Updated 22:13:20');
+  // 2023-11-15T00:00:05Z: every field is zero-padded.
+  assert.equal(formatUpdatedAt(1_700_006_405), 'Updated 00:00:05');
+  // Fractional epochs truncate instead of leaking milliseconds.
+  assert.equal(formatUpdatedAt(1_700_000_000.9), 'Updated 22:13:20');
+  // Same input, same output: no clock or locale is read.
+  assert.equal(formatUpdatedAt(1_700_000_000), formatUpdatedAt(1_700_000_000));
+});
+
+test('topology request generations are monotonic so a stale response can never win', () => {
+  assert.equal(nextTopologyGeneration(0), 1);
+  assert.equal(nextTopologyGeneration(1), 2);
+  assert.equal(nextTopologyGeneration(41), 42);
+  assert.equal(nextTopologyGeneration(-3), 1);
+  assert.equal(nextTopologyGeneration(Number.NaN), 1);
+
+  assert.equal(isTopologyGenerationCurrent(2, 2), true);
+  assert.equal(isTopologyGenerationCurrent(1, 2), false, 'an older response is stale');
+  assert.equal(isTopologyGenerationCurrent(3, 2), false);
+  assert.equal(isTopologyGenerationCurrent(0, 0), false, 'generation 0 is never a live request');
+});
+
+test('polling runs every 30s only while auto-refresh is on and the page is visible', () => {
+  assert.equal(TOPOLOGY_REFRESH_MS, 30_000);
+  assert.equal(shouldPollTopology(true, true), true);
+  assert.equal(shouldPollTopology(true, false), false);
+  assert.equal(shouldPollTopology(false, true), false);
+  assert.equal(shouldPollTopology(false, false), false);
+});
+
+test('SSR renders the refresh controls and the last updated label', () => {
+  const html = text(renderToString(<TopologyMap data={fullData} updatedAt={1_700_000_000} />));
+
+  assert.ok(html.includes('data-testid="topology-refresh"'));
+  assert.ok(html.includes('data-testid="topology-auto-refresh"'));
+  assert.ok(html.includes('data-testid="topology-updated"'));
+  assert.ok(html.includes('Updated 22:13:20'));
+  assert.ok(html.includes('Auto-refresh'));
+  // Auto-refresh defaults to on, and a healthy refresh shows no warning.
+  assert.ok(tag(html, 'topology-auto-refresh').includes('checked=""'));
+  assert.ok(!html.includes('data-testid="topology-refresh-warning"'));
+  // The controls live next to the existing map and filters.
+  assert.ok(html.includes('data-testid="topology-canvas"'));
+});
+
+test('the updated label stays hidden until the first successful refresh', () => {
+  const html = text(renderToString(<TopologyMap data={fullData} />));
+  assert.ok(!html.includes('data-testid="topology-updated"'));
+});
+
+test('the manual Refresh button is disabled while a fetch is in flight', () => {
+  const idle = tag(text(renderToString(<TopologyMap data={fullData} />)), 'topology-refresh');
+  const busy = tag(text(renderToString(<TopologyMap data={fullData} refreshing />)), 'topology-refresh');
+  // Match the attribute itself, not the `disabled:` utility classes.
+  const isDisabled = (element: string) => /\sdisabled(?:=""|\s|>)/.test(element);
+
+  assert.ok(idle.startsWith('<button'));
+  assert.ok(!isDisabled(idle));
+  assert.ok(isDisabled(busy));
+});
+
+test('a failed refresh warns but keeps the last good graph on screen', () => {
+  const html = text(
+    renderToString(<TopologyMap data={fullData} error="daemon unreachable" updatedAt={1_700_000_000} />)
+  );
+
+  assert.ok(html.includes('data-testid="topology-refresh-warning"'));
+  assert.ok(html.includes('daemon unreachable'));
+  assert.ok(html.includes('Showing the last successful graph'));
+  // The stale graph is still rendered instead of being replaced by the error card.
+  assert.equal(count(html, 'topology-canvas-node'), fullData.nodes.length);
+  assert.ok(!html.includes('data-testid="topology-error"'));
+  // The last good timestamp is kept too.
+  assert.ok(html.includes('Updated 22:13:20'));
+
+  // Without any good graph the error card remains the only state shown.
+  const empty = text(renderToString(<TopologyMap data={EMPTY_TOPOLOGY_DATA} error="daemon unreachable" />));
+  assert.ok(empty.includes('data-testid="topology-error"'));
+  assert.ok(!empty.includes('data-testid="topology-refresh-warning"'));
+});
+
+test('auto-refresh can start paused', () => {
+  const html = text(renderToString(<TopologyMap data={fullData} autoRefresh={false} />));
+  const input = tag(html, 'topology-auto-refresh');
+
+  assert.ok(input.startsWith('<input'));
+  assert.ok(!input.includes('checked'));
 });
