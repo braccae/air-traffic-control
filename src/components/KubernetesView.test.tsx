@@ -4,13 +4,18 @@ import React from 'react';
 import { renderToString } from 'react-dom/server';
 import {
   EMPTY_KUBERNETES_DATA,
+  EMPTY_KUBERNETES_TOTALS,
+  EMPTY_KUBERNETES_UPGRADE,
   KubernetesOverview,
   KubernetesView,
   computeKubernetesTotals,
   filterKubernetesHosts,
+  parseKubernetesHost,
   parseKubernetesResponse,
+  parseKubernetesUpgrade,
   type KubernetesData,
   type KubernetesHost,
+  type KubernetesUpgradeState,
 } from './KubernetesView.tsx';
 
 /** React inserts `<!-- -->` between adjacent text nodes; strip it before matching prose. */
@@ -23,7 +28,13 @@ const host = (
 ): KubernetesHost => ({
   nodes: [],
   workloads: [],
+  upgrade: EMPTY_KUBERNETES_UPGRADE,
   warnings: [],
+  ...overrides,
+});
+
+const upgrade = (overrides: Partial<KubernetesUpgradeState> = {}): KubernetesUpgradeState => ({
+  ...EMPTY_KUBERNETES_UPGRADE,
   ...overrides,
 });
 
@@ -68,6 +79,7 @@ const fullData: KubernetesData = {
     hostsWithCluster: 2,
     nodes: 2,
     nodesReady: 1,
+    nodesOutdated: 0,
     workloads: 2,
     workloadsReady: 1,
     workloadsUnavailable: 1,
@@ -239,6 +251,7 @@ test('computeKubernetesTotals and filterKubernetesHosts agree on real entries', 
     hostsWithCluster: 2,
     nodes: 2,
     nodesReady: 1,
+    nodesOutdated: 0,
     workloads: 2,
     workloadsReady: 1,
     workloadsUnavailable: 3,
@@ -261,4 +274,201 @@ test('computeKubernetesTotals and filterKubernetesHosts agree on real entries', 
     'node-a',
     'node-b',
   ]);
+});
+
+test('parseKubernetesUpgrade collapses missing, null and garbage input to the empty state', () => {
+  for (const raw of [undefined, null, 42, 'nope', [], ['plan'], { plan: 'nope' }]) {
+    const parsed = parseKubernetesUpgrade(raw);
+    assert.equal(parsed.targetVersion, undefined);
+    assert.equal(parsed.nodesTotal, 0);
+    assert.equal(parsed.nodesCurrent, 0);
+    assert.equal(parsed.nodesBehind, 0);
+    assert.equal(parsed.nodesAhead, 0);
+    assert.equal(parsed.nodesUnknown, 0);
+    assert.equal(parsed.outdated, false);
+    assert.deepEqual(parsed.plan, []);
+  }
+});
+
+test('parseKubernetesUpgrade keeps partial counters and clamps malformed numbers', () => {
+  const parsed = parseKubernetesUpgrade({
+    nodesTotal: 3,
+    nodesCurrent: '2',
+    nodesBehind: -1,
+    nodesAhead: 'x',
+    nodesUnknown: 1.5,
+    outdated: 'true',
+  });
+
+  assert.equal(parsed.nodesTotal, 3);
+  assert.equal(parsed.nodesCurrent, 2);
+  assert.equal(parsed.nodesBehind, 0);
+  assert.equal(parsed.nodesAhead, 0);
+  assert.equal(parsed.nodesUnknown, 1.5);
+  assert.equal(parsed.outdated, true);
+  assert.equal(parsed.targetVersion, undefined);
+  assert.deepEqual(parsed.plan, []);
+});
+
+test('parseKubernetesUpgrade drops nameless plan entries and sorts by order then node', () => {
+  const parsed = parseKubernetesUpgrade({
+    targetVersion: ' v1.29.3+k3s1 ',
+    plan: [
+      { order: 3, node: 'worker-b', role: 'worker', from: 'v1.28.0', to: 'v1.29.3+k3s1', ready: false },
+      { order: 1, node: 'cp-2', role: 'control-plane', from: 'v1.29.2+k3s1', to: 'v1.29.3+k3s1', ready: true },
+      { order: 1, node: 'cp-1', role: 'control-plane', from: 'v1.29.2+k3s1', to: 'v1.29.3+k3s1', ready: 'true' },
+      { order: 2, node: '', role: 'worker' },
+      { order: 2 },
+      'nope',
+      null,
+    ],
+  });
+
+  assert.equal(parsed.targetVersion, 'v1.29.3+k3s1');
+  // Dense orders are kept as sent, never renumbered; ties break on node name.
+  assert.deepEqual(parsed.plan.map(step => [step.order, step.node]), [
+    [1, 'cp-1'],
+    [1, 'cp-2'],
+    [3, 'worker-b'],
+  ]);
+  assert.equal(parsed.plan[0].ready, true);
+  assert.equal(parsed.plan[1].role, 'control-plane');
+  assert.equal(parsed.plan[2].ready, false);
+  assert.equal(parsed.plan[2].from, 'v1.28.0');
+  assert.equal(parsed.plan[2].to, 'v1.29.3+k3s1');
+});
+
+test('parseKubernetesHost wires the upgrade state and defaults it when absent', () => {
+  const withoutUpgrade = parseKubernetesHost({ hostId: 'h1', hostname: 'alpha' });
+  assert.ok(withoutUpgrade);
+  assert.equal(withoutUpgrade.upgrade.targetVersion, undefined);
+  assert.equal(withoutUpgrade.upgrade.outdated, false);
+  assert.deepEqual(withoutUpgrade.upgrade.plan, []);
+
+  const withUpgrade = parseKubernetesHost({
+    hostId: 'h2',
+    hostname: 'beta',
+    upgrade: {
+      targetVersion: 'v1.30.0',
+      nodesTotal: 2,
+      nodesCurrent: 1,
+      nodesBehind: 1,
+      outdated: true,
+      plan: [{ order: 1, node: 'worker-1', role: 'worker', from: 'v1.29.0', to: 'v1.30.0', ready: true }],
+    },
+  });
+  assert.ok(withUpgrade);
+  assert.equal(withUpgrade.upgrade.targetVersion, 'v1.30.0');
+  assert.equal(withUpgrade.upgrade.nodesBehind, 1);
+  assert.equal(withUpgrade.upgrade.outdated, true);
+  assert.equal(withUpgrade.upgrade.plan.length, 1);
+  assert.equal(withUpgrade.upgrade.plan[0].node, 'worker-1');
+});
+
+test('parseKubernetesResponse prefers the raw nodesOutdated total and falls back to host counters', () => {
+  const hosts = [
+    { hostId: 'h1', hostname: 'alpha', upgrade: { nodesBehind: 1, nodesAhead: 2, nodesUnknown: 1 } },
+    { hostId: 'h2', hostname: 'beta', upgrade: { nodesBehind: 0, nodesAhead: 0, nodesUnknown: 2 } },
+  ];
+
+  const withRaw = parseKubernetesResponse({ hosts, totals: { nodesOutdated: 9 } });
+  assert.equal(withRaw.totals.nodesOutdated, 9);
+
+  const computed = parseKubernetesResponse({ hosts });
+  assert.equal(computed.totals.nodesOutdated, 6);
+});
+
+test('computeKubernetesTotals sums behind, ahead and unknown nodes per host', () => {
+  const totals = computeKubernetesTotals([
+    host({ hostId: 'a', hostname: 'a', upgrade: upgrade({ nodesBehind: 1, nodesAhead: 1 }) }),
+    host({ hostId: 'b', hostname: 'b', upgrade: upgrade({ nodesAhead: 2, nodesUnknown: 3 }) }),
+  ]);
+  assert.equal(totals.nodesOutdated, 7);
+});
+
+const upgradeData: KubernetesData = {
+  hosts: [
+    host({
+      hostId: 'node-u',
+      hostname: 'upgradable',
+      serverVersion: 'v1.29.3+k3s1',
+      upgrade: upgrade({
+        targetVersion: 'v1.29.3+k3s1',
+        nodesTotal: 3,
+        nodesCurrent: 1,
+        nodesBehind: 1,
+        nodesUnknown: 1,
+        outdated: true,
+        plan: [
+          { order: 1, node: 'cp-1', role: 'control-plane', from: 'v1.29.2+k3s1', to: 'v1.29.3+k3s1', ready: true },
+          { order: 2, node: 'worker-1', role: 'worker', from: '', to: 'v1.29.3+k3s1', ready: false },
+        ],
+      }),
+    }),
+    host({
+      hostId: 'node-c',
+      hostname: 'current',
+      serverVersion: 'v1.29.3+k3s1',
+      upgrade: upgrade({ targetVersion: 'v1.29.3+k3s1', nodesTotal: 1, nodesCurrent: 1 }),
+    }),
+  ],
+  totals: { ...EMPTY_KUBERNETES_TOTALS, hosts: 2, hostsWithCluster: 2, nodes: 4, nodesReady: 3, nodesOutdated: 2 },
+  warnings: [],
+};
+
+test('renders the outdated upgrade badge, target chip and counters', () => {
+  const html = text(renderToString(<KubernetesOverview data={upgradeData} />));
+
+  assert.ok(html.includes('data-testid="kubernetes-upgrade-outdated"'));
+  assert.ok(html.includes('Outdated'));
+  assert.ok(html.includes('target'));
+  assert.ok(html.includes('v1.29.3+k3s1'));
+  for (const label of ['total', 'current', 'behind', 'ahead', 'unknown']) {
+    assert.ok(html.includes(label), `missing counter ${label}`);
+  }
+  assert.ok(!html.includes('No upgrade assessment'));
+});
+
+test('renders one advisory plan row per step with the read-only note', () => {
+  const html = text(renderToString(<KubernetesOverview data={upgradeData} />));
+
+  assert.equal(occurrences(html, 'data-testid="kubernetes-upgrade-plan-row"'), 2);
+  assert.ok(html.includes('Upgrade plan (advisory)'));
+  assert.ok(html.includes('data-node-name="cp-1"'));
+  assert.ok(html.includes('data-node-name="worker-1"'));
+  assert.ok(html.includes('control-plane'));
+  assert.ok(html.includes('v1.29.2+k3s1'));
+  assert.ok(html.includes('drain, cordon, reboot or upgrade'));
+});
+
+test('renders the empty upgrade assessment when the host has no parseable version', () => {
+  const html = text(
+    renderToString(
+      <KubernetesOverview
+        data={{
+          hosts: [host({ hostId: 'node-n', hostname: 'bare' })],
+          totals: { ...EMPTY_KUBERNETES_TOTALS, hosts: 1 },
+          warnings: [],
+        }}
+      />,
+    ),
+  );
+
+  assert.ok(html.includes('data-testid="kubernetes-upgrade-empty"'));
+  assert.ok(html.includes('No upgrade assessment (no parseable version).'));
+  assert.ok(!html.includes('data-testid="kubernetes-upgrade-outdated"'));
+  assert.equal(occurrences(html, 'data-testid="kubernetes-upgrade-plan-row"'), 0);
+});
+
+test('summary shows the nodes outdated total with its hint', () => {
+  const data: KubernetesData = {
+    hosts: [],
+    totals: { ...EMPTY_KUBERNETES_TOTALS, nodesOutdated: 7 },
+    warnings: [],
+  };
+  const html = text(renderToString(<KubernetesOverview data={data} />));
+
+  assert.ok(html.includes('Nodes outdated'));
+  assert.ok(html.includes('behind, ahead or unknown'));
+  assert.ok(html.includes('>7<'));
 });
