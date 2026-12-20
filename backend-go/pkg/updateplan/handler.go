@@ -3,12 +3,15 @@ package updateplan
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"air-traffic-control/backend/pkg/ansqueue"
 	"air-traffic-control/backend/pkg/hostcache"
 )
 
@@ -22,9 +25,18 @@ const (
 	legacySection  = "package"
 )
 
-// Handler serves the read-only update plan endpoint.
+// QueueAppender is the narrow slice of the Ansible queue store the approval
+// endpoints need: stage one task and read the current queue. *ansqueue.Store
+// satisfies it as-is.
+type QueueAppender interface {
+	Enqueue(ansqueue.Task) (ansqueue.Task, error)
+	Snapshot() ansqueue.QueueState
+}
+
+// Handler serves the update plan, playbook and approval endpoints.
 type Handler struct {
 	store   *hostcache.Store
+	queue   QueueAppender
 	timeout time.Duration
 	now     func() time.Time
 }
@@ -33,6 +45,9 @@ type Handler struct {
 type HandlerOptions struct {
 	// Store is the shared hosts-cache.sqlite store (required).
 	Store *hostcache.Store
+	// Queue stages approved OS update tasks. nil disables the queue endpoints
+	// (they answer 503); the read-only plan and playbook keep working.
+	Queue QueueAppender
 	// Timeout bounds the whole plan read. Zero uses DefaultTimeout.
 	Timeout time.Duration
 	// Now is the injectable clock used for Plan.GeneratedAt. nil uses time.Now.
@@ -52,15 +67,16 @@ func NewHandler(opts HandlerOptions) (*Handler, error) {
 	if now == nil {
 		now = time.Now
 	}
-	return &Handler{store: opts.Store, timeout: timeout, now: now}, nil
+	return &Handler{store: opts.Store, queue: opts.Queue, timeout: timeout, now: now}, nil
 }
 
-// Register mounts the plan and playbook routes on mux. The daemon's auth
-// middleware wraps every /api route, so these inherit the same protection as
-// the other APIs.
+// Register mounts the plan, playbook and approval routes on mux. The daemon's
+// auth middleware wraps every /api route, so these inherit the same protection
+// as the other APIs.
 func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/api/updates/plan", h.HandlePlan)
 	mux.HandleFunc("/api/updates/playbook", h.HandlePlaybook)
+	mux.HandleFunc("/api/updates/queue", h.HandleQueue)
 }
 
 // HandlePlan answers GET /api/updates/plan with a Plan built from the cached
@@ -136,6 +152,182 @@ func (h *Handler) HandlePlaybook(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", `attachment; filename="atc-os-updates.yaml"`)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(document)
+}
+
+const (
+	// maxQueueBodyBytes caps the approval JSON body (64 KiB).
+	maxQueueBodyBytes = 64 << 10
+	// queueAllow is the Allow header for the approval endpoint.
+	queueAllow = "GET, POST"
+)
+
+// queueTaskView is the trimmed task shape the GET endpoint returns. Only these
+// fields leave the daemon; steps and connection data stay in the queue.
+type queueTaskView struct {
+	ID             string          `json:"id"`
+	Title          string          `json:"title"`
+	TargetNodeName string          `json:"targetNodeName"`
+	Status         ansqueue.Status `json:"status"`
+	CreatedAt      int64           `json:"createdAt"`
+	ExecutedAt     int64           `json:"executedAt"`
+	Error          string          `json:"error"`
+}
+
+// HandleQueue serves the approval endpoints:
+//
+//	POST /api/updates/queue stages one Ansible queue task per approved host.
+//	GET  /api/updates/queue lists the staged/running OS update tasks.
+//
+// It never executes a task: running the queue stays the explicit
+// /api/queue/execute action.
+func (h *Handler) HandleQueue(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodPost:
+		h.handleQueuePost(w, r)
+	case http.MethodGet:
+		h.handleQueueGet(w)
+	default:
+		w.Header().Set("Allow", queueAllow)
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{
+			"success": false,
+			"error":   "method not allowed",
+		})
+	}
+}
+
+// handleQueuePost validates an approval request against the current plan and
+// stages the compiled tasks in order. A store failure mid-way reports what was
+// already queued instead of pretending the request rolled back.
+func (h *Handler) handleQueuePost(w http.ResponseWriter, r *http.Request) {
+	if h.queue == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"success": false,
+			"error":   "ansible queue unavailable",
+		})
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxQueueBodyBytes)
+	var req QueueRequest
+	decoder := json.NewDecoder(r.Body)
+	if err := decoder.Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"success": false,
+			"error":   "invalid request body",
+		})
+		return
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"success": false,
+			"error":   "invalid request body: expected one JSON object",
+		})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), h.timeout)
+	defer cancel()
+
+	states, err := h.collectStates(ctx)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"success": false,
+			"error":   fmt.Sprintf("read host inventory: %v", err),
+		})
+		return
+	}
+
+	opts := planOptions(r)
+	opts.Now = h.now
+	queueOpts := DefaultQueueOptions()
+	queueOpts.DrainEnabled = opts.DrainEnabled
+	queueOpts.Now = h.now
+
+	result, err := BuildQueueTasks(BuildPlan(states, opts), req, queueOpts)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"success": false,
+			"error":   queueErrorMessage(err),
+		})
+		return
+	}
+
+	queued := make([]string, 0, len(result.Tasks))
+	for i, task := range result.Tasks {
+		stored, enqueueErr := h.queue.Enqueue(task)
+		if enqueueErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{
+				"success": false,
+				"error":   fmt.Sprintf("enqueue OS update task: %v", enqueueErr),
+				"queued":  queued,
+				"hosts":   result.Hosts[:i],
+			})
+			return
+		}
+		queued = append(queued, stored.ID)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success": true,
+		"queued":  queued,
+		"hosts":   result.Hosts,
+	})
+}
+
+// handleQueueGet returns the OS update tasks in the queue, trimmed to the
+// fields the approval view needs.
+func (h *Handler) handleQueueGet(w http.ResponseWriter) {
+	if h.queue == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"success": false,
+			"error":   "ansible queue unavailable",
+		})
+		return
+	}
+
+	state := h.queue.Snapshot()
+	tasks := make([]queueTaskView, 0, len(state.Tasks))
+	for _, task := range state.Tasks {
+		if task.Category != QueueCategory {
+			continue
+		}
+		tasks = append(tasks, queueTaskView{
+			ID:             task.ID,
+			Title:          task.Title,
+			TargetNodeName: task.TargetNodeName,
+			Status:         task.Status,
+			CreatedAt:      task.CreatedAt,
+			ExecutedAt:     task.ExecutedAt,
+			Error:          task.Error,
+		})
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success":   true,
+		"tasks":     tasks,
+		"isRunning": state.IsRunning,
+	})
+}
+
+// queueErrorMessage maps an approval sentinel to a stable operator message. It
+// never echoes request host names back: they are untrusted input.
+func queueErrorMessage(err error) string {
+	switch {
+	case errors.Is(err, ErrApprovalRequired):
+		return fmt.Sprintf("approval required: confirm must be exactly %q", QueueConfirmPhrase)
+	case errors.Is(err, ErrNoHosts):
+		return "no hosts selected"
+	case errors.Is(err, ErrTooManyHosts):
+		return fmt.Sprintf("too many hosts selected (limit %d)", DefaultMaxHosts)
+	case errors.Is(err, ErrUnknownHost):
+		return "a selected host is not in the plan"
+	case errors.Is(err, ErrBlockedHost):
+		return "a selected host is blocked"
+	case errors.Is(err, ErrUnsafeHostname):
+		return "a selected host has an unsafe inventory name"
+	default:
+		return "invalid queue request"
+	}
 }
 
 // planOptions parses the query parameters shared by the plan and playbook

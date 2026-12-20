@@ -419,10 +419,16 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 			roAPI.Register(mux)
 		}
 
+		// The Ansible mutation queue shares the cache file's pooled handle; the
+		// queue store never closes it. It is created before the update plan API
+		// so an approved plan can stage tasks into the same queue.
+		qStore := ansqueue.New(store.SQLDB())
+
 		// Mount the read-only OS update plan API. It aggregates the cached
 		// per-host package and container data into a drain/update/reboot/verify
-		// plan and never executes anything.
-		if upAPI, err := updateplan.NewHandler(updateplan.HandlerOptions{Store: store}); err != nil {
+		// plan and never executes anything. Its approval endpoint only stages
+		// reviewed tasks into the queue; it never runs them.
+		if upAPI, err := updateplan.NewHandler(updateplan.HandlerOptions{Store: store, Queue: qStore}); err != nil {
 			log.Printf("update plan API disabled: %v", err)
 		} else {
 			upAPI.Register(mux)
@@ -432,13 +438,11 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 		pluginAPI = plugin.NewAPI(plugin.APIOptions{Store: store, DBPath: dbPath})
 		mux.HandleFunc("/api/plugins", pluginAPI.HandleListPlugins)
 
-		// Mount the Ansible mutation queue (staging, execution, halting). It
-		// shares the cache file's pooled handle; the queue store never closes it.
+		// Mount the Ansible mutation queue (staging, execution, halting).
 		var queueBroadcast func(event map[string]any)
 		if hub != nil {
 			queueBroadcast = func(event map[string]any) { hub.BroadcastJSON(event) }
 		}
-		qStore := ansqueue.New(store.SQLDB())
 		if qAPI, err := ansqueue.NewAPI(ansqueue.APIOptions{
 			Store: qStore,
 			RunOptions: ansqueue.Options{
