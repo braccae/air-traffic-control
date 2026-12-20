@@ -66,10 +66,22 @@ func TestEvaluateIngress(t *testing.T) {
 			wantMsg:    "expires in 6 days",
 		},
 		{
-			name:       "exactly seven days is a warning",
+			name:       "exactly seven days is critical",
 			raw:        ingressSection(ingressCert(t, path, cn, certNow.Add(7*24*time.Hour))),
+			wantAlerts: []string{"critical/certificate_expiry/" + cn},
+			wantMsg:    "expires in 7 days",
+		},
+		{
+			name:       "seven days and one second is a warning",
+			raw:        ingressSection(ingressCert(t, path, cn, certNow.Add(7*24*time.Hour+time.Second))),
 			wantAlerts: []string{"warning/certificate_expiry/" + cn},
 			wantMsg:    "expires in 7 days",
+		},
+		{
+			name:       "twelve hours is critical and says less than a day",
+			raw:        ingressSection(ingressCert(t, path, cn, certNow.Add(12*time.Hour))),
+			wantAlerts: []string{"critical/certificate_expiry/" + cn},
+			wantMsg:    "expires in less than a day",
 		},
 		{
 			name:       "ten days is a warning",
@@ -82,6 +94,10 @@ func TestEvaluateIngress(t *testing.T) {
 			raw:        ingressSection(ingressCert(t, path, cn, certNow.Add(21*24*time.Hour))),
 			wantAlerts: []string{"warning/certificate_expiry/" + cn},
 			wantMsg:    "expires in 21 days",
+		},
+		{
+			name: "twenty-one days and one second is quiet",
+			raw:  ingressSection(ingressCert(t, path, cn, certNow.Add(21*24*time.Hour+time.Second))),
 		},
 		{
 			name: "twenty-two days is quiet",
