@@ -104,9 +104,10 @@ cap.
 
 ## Limits and failure handling
 
-- Every source is optional: a failed or empty command is one warning naming
-  the source, never an error. A host with none of them still returns a valid
-  payload with empty arrays.
+- Every source is optional: a failed command is one warning naming the source,
+  never an error, and an unreadable MAC or sysctl value is a warning too. Empty
+  stat output is simply no file rows. A host with none of them still returns a
+  valid payload with empty arrays.
 - Only context cancellation or deadline expiry is returned as an error.
 - A nil runner returns an empty payload with the `runner is nil` warning.
 - The output is deterministic apart from `collectedAt`: the same host output
