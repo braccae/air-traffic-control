@@ -281,8 +281,8 @@ test('loadAlerts sends only non-default thresholds as the fixed-order query', as
       return jsonResponse(wirePayload);
     }) as unknown as typeof fetch;
 
-    await loadAlerts(alertThresholdsQuery({ diskWarn: 80, diskCrit: 90, poolWarn: 85, poolCrit: 92 }));
-    assert.deepEqual(calls, ['/api/alerts?disk_warn=80&disk_crit=90&pool_warn=85&pool_crit=92']);
+    await loadAlerts(alertThresholdsQuery({ diskWarn: 80, diskCrit: 90, poolWarn: 85, poolCrit: 92, cpuWarn: 88, cpuCrit: 98 }));
+    assert.deepEqual(calls, ['/api/alerts?disk_warn=80&disk_crit=90&pool_warn=85&pool_crit=92&cpu_warn=88&cpu_crit=98']);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -310,8 +310,15 @@ test('loadAlerts surfaces HTTP and network failures honestly', async () => {
   }
 });
 
-const serverThresholds = { disk_warn: 80, disk_crit: 90, pool_warn: 85, pool_crit: 92 };
-const customThresholds: AlertThresholds = { diskWarn: 80, diskCrit: 90, poolWarn: 85, poolCrit: 92 };
+const serverThresholds = { disk_warn: 80, disk_crit: 90, pool_warn: 85, pool_crit: 92, cpu_warn: 88, cpu_crit: 98 };
+const customThresholds: AlertThresholds = {
+  diskWarn: 80,
+  diskCrit: 90,
+  poolWarn: 85,
+  poolCrit: 92,
+  cpuWarn: 88,
+  cpuCrit: 98,
+};
 
 /** Run fn with global fetch replaced by mock, restoring the original afterwards. */
 async function withFetch<T>(mock: typeof fetch, fn: () => Promise<T>): Promise<T> {
@@ -332,7 +339,7 @@ test('loadAlertSettings GETs /api/alerts/settings and adopts the daemon threshol
       return jsonResponse({
         success: true,
         thresholds: serverThresholds,
-        defaults: { disk_warn: 90, disk_crit: 95, pool_warn: 90, pool_crit: 95 },
+        defaults: { disk_warn: 90, disk_crit: 95, pool_warn: 90, pool_crit: 95, cpu_warn: 85, cpu_crit: 95 },
       });
     }) as unknown as typeof fetch,
     async () => {
@@ -383,7 +390,10 @@ test('saveAlertSettings PUTs the exact JSON body and adopts the daemon answer', 
       assert.equal(calls[0].url, '/api/alerts/settings');
       assert.equal(calls[0].init?.method, 'PUT');
       assert.equal((calls[0].init?.headers as Record<string, string>)['Content-Type'], 'application/json');
-      assert.equal(calls[0].init?.body, '{"disk_warn":80,"disk_crit":90,"pool_warn":85,"pool_crit":92}');
+      assert.equal(
+        calls[0].init?.body,
+        '{"disk_warn":80,"disk_crit":90,"pool_warn":85,"pool_crit":92,"cpu_warn":88,"cpu_crit":98}'
+      );
       assert.deepEqual(result, { ok: true, thresholds: customThresholds });
     }
   );
@@ -410,12 +420,25 @@ test('persistAlertThresholds sends the defaults on Reset and adopts the daemon a
   await withFetch(
     (async (_input: RequestInfo | URL, init?: RequestInit) => {
       bodies.push(init?.body);
-      return jsonResponse({ success: true, thresholds: { disk_warn: 90, disk_crit: 95, pool_warn: 90, pool_crit: 95 } });
+      return jsonResponse({
+        success: true,
+        thresholds: { disk_warn: 90, disk_crit: 95, pool_warn: 90, pool_crit: 95, cpu_warn: 85, cpu_crit: 95 },
+      });
     }) as unknown as typeof fetch,
     async () => {
-      const outcome = await persistAlertThresholds({ diskWarn: 90, diskCrit: 95, poolWarn: 90, poolCrit: 95 });
-      assert.deepEqual(outcome, { thresholds: { diskWarn: 90, diskCrit: 95, poolWarn: 90, poolCrit: 95 }, error: '' });
+      const outcome = await persistAlertThresholds({
+        diskWarn: 90,
+        diskCrit: 95,
+        poolWarn: 90,
+        poolCrit: 95,
+        cpuWarn: 85,
+        cpuCrit: 95,
+      });
+      assert.deepEqual(outcome, {
+        thresholds: { diskWarn: 90, diskCrit: 95, poolWarn: 90, poolCrit: 95, cpuWarn: 85, cpuCrit: 95 },
+        error: '',
+      });
     }
   );
-  assert.deepEqual(bodies, ['{"disk_warn":90,"disk_crit":95,"pool_warn":90,"pool_crit":95}']);
+  assert.deepEqual(bodies, ['{"disk_warn":90,"disk_crit":95,"pool_warn":90,"pool_crit":95,"cpu_warn":85,"cpu_crit":95}']);
 });

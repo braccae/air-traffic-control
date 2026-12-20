@@ -9,17 +9,22 @@ export interface AlertThresholds {
   diskCrit: number;
   poolWarn: number;
   poolCrit: number;
+  cpuWarn: number;
+  cpuCrit: number;
 }
 
 /**
  * Mirrors `alertsapi.DefaultThresholds`: 90% warning / 95% critical for both
- * disk and pool (`UsageWarningPercent` / `UsageCriticalPercent`).
+ * disk and pool (`UsageWarningPercent` / `UsageCriticalPercent`), 85°C warning /
+ * 95°C critical for the CPU temperature (`CPUTempWarningC` / `CPUTempCriticalC`).
  */
 export const DEFAULT_ALERT_THRESHOLDS: AlertThresholds = {
   diskWarn: 90,
   diskCrit: 95,
   poolWarn: 90,
   poolCrit: 95,
+  cpuWarn: 85,
+  cpuCrit: 95,
 };
 
 /** localStorage key holding the operator's overrides as JSON. */
@@ -29,17 +34,39 @@ export const ALERT_THRESHOLDS_STORAGE_KEY = 'atc-alert-thresholds';
 export const ALERT_SETTINGS_ENDPOINT = '/api/alerts/settings';
 
 /** Field order shared by parsing, validation and the query builder. */
-export const ALERT_THRESHOLD_FIELDS = ['diskWarn', 'diskCrit', 'poolWarn', 'poolCrit'] as const;
+export const ALERT_THRESHOLD_FIELDS = [
+  'diskWarn',
+  'diskCrit',
+  'poolWarn',
+  'poolCrit',
+  'cpuWarn',
+  'cpuCrit',
+] as const;
+
+type AlertThresholdField = (typeof ALERT_THRESHOLD_FIELDS)[number];
 
 /** Query parameter each field overrides on `GET /api/alerts`, with its UI label. */
-const THRESHOLD_FIELDS: Record<
-  (typeof ALERT_THRESHOLD_FIELDS)[number],
-  { param: string; label: string }
-> = {
+const THRESHOLD_FIELDS: Record<AlertThresholdField, { param: string; label: string }> = {
   diskWarn: { param: 'disk_warn', label: 'Disk warning' },
   diskCrit: { param: 'disk_crit', label: 'Disk critical' },
   poolWarn: { param: 'pool_warn', label: 'Pool warning' },
   poolCrit: { param: 'pool_crit', label: 'Pool critical' },
+  cpuWarn: { param: 'cpu_warn', label: 'CPU warning' },
+  cpuCrit: { param: 'cpu_crit', label: 'CPU critical' },
+};
+
+/**
+ * Inclusive upper bound per field, mirroring `alertsapi.Thresholds.Validate`:
+ * disk and pool are usage percentages capped at 100, CPU temperature is capped
+ * at 150°C. The lower bound is 0 (exclusive) for every field.
+ */
+export const THRESHOLD_MAX: Record<AlertThresholdField, number> = {
+  diskWarn: 100,
+  diskCrit: 100,
+  poolWarn: 100,
+  poolCrit: 100,
+  cpuWarn: 150,
+  cpuCrit: 150,
 };
 
 function isRecord(raw: unknown): raw is Record<string, unknown> {
@@ -60,15 +87,23 @@ export function parseAlertThresholds(raw: unknown): AlertThresholds {
   const obj = isRecord(raw) ? raw : {};
   // Values may arrive under the UI field names (localStorage) or the daemon's
   // query parameter names (disk_warn, ...): read either, preferring the former.
-  const read = (field: (typeof ALERT_THRESHOLD_FIELDS)[number]): number =>
+  const read = (field: AlertThresholdField): number =>
     toThreshold(obj[field] ?? obj[THRESHOLD_FIELDS[field].param], DEFAULT_ALERT_THRESHOLDS[field]);
-  return { diskWarn: read('diskWarn'), diskCrit: read('diskCrit'), poolWarn: read('poolWarn'), poolCrit: read('poolCrit') };
+  return {
+    diskWarn: read('diskWarn'),
+    diskCrit: read('diskCrit'),
+    poolWarn: read('poolWarn'),
+    poolCrit: read('poolCrit'),
+    cpuWarn: read('cpuWarn'),
+    cpuCrit: read('cpuCrit'),
+  };
 }
 
 /**
  * Mirrors the backend `Thresholds.Validate`: each value finite and in
- * `(0, 100]`, then each warning strictly below its critical value. Returns one
- * message per problem in fixed field order; `[]` when valid.
+ * `(0, max]` (100 for disk/pool, 150°C for CPU), then each warning strictly
+ * below its critical value. Returns one message per problem in fixed field
+ * order; `[]` when valid.
  */
 export function validateAlertThresholds(thresholds: AlertThresholds): string[] {
   const errors: string[] = [];
@@ -76,9 +111,10 @@ export function validateAlertThresholds(thresholds: AlertThresholds): string[] {
 
   for (const field of ALERT_THRESHOLD_FIELDS) {
     const value = thresholds[field];
-    inRange[field] = Number.isFinite(value) && value > 0 && value <= 100;
+    const max = THRESHOLD_MAX[field];
+    inRange[field] = Number.isFinite(value) && value > 0 && value <= max;
     if (!inRange[field]) {
-      errors.push(`${THRESHOLD_FIELDS[field].label} must be greater than 0 and at most 100`);
+      errors.push(`${THRESHOLD_FIELDS[field].label} must be greater than 0 and at most ${max}`);
     }
   }
 
@@ -89,6 +125,9 @@ export function validateAlertThresholds(thresholds: AlertThresholds): string[] {
   }
   if (inRange.poolWarn && inRange.poolCrit && thresholds.poolWarn >= thresholds.poolCrit) {
     errors.push('Pool warning must be below pool critical');
+  }
+  if (inRange.cpuWarn && inRange.cpuCrit && thresholds.cpuWarn >= thresholds.cpuCrit) {
+    errors.push('CPU warning must be below CPU critical');
   }
   return errors;
 }
@@ -114,7 +153,7 @@ function browserStorage(): Storage | undefined {
 }
 
 /**
- * JSON body for `PUT /api/alerts/settings`: all four fields under their query
+ * JSON body for `PUT /api/alerts/settings`: all six fields under their query
  * parameter names, in the fixed `ALERT_THRESHOLD_FIELDS` order.
  */
 export function alertSettingsBody(thresholds: AlertThresholds): string {
