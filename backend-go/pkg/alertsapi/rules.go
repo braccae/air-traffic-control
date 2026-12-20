@@ -1352,7 +1352,7 @@ func certificateExpirySeverity(notAfter, now time.Time) string {
 	switch {
 	case remaining <= 0:
 		return SeverityCritical
-	case remaining < certificateCriticalDays*24*time.Hour:
+	case remaining <= certificateCriticalDays*24*time.Hour:
 		return SeverityCritical
 	case remaining <= certificateWarningDays*24*time.Hour:
 		return SeverityWarning
@@ -1361,18 +1361,21 @@ func certificateExpirySeverity(notAfter, now time.Time) string {
 	}
 }
 
-// certificateExpiryMessage renders one certificate alert with whole days. The
+// certificateExpiryMessage renders one certificate alert with whole days, and
+// "less than a day" when the remaining time is positive but under 24 hours. The
 // path is appended only when it differs from the identity so a CN-based alert
 // still names the file it came from.
 func certificateExpiryMessage(identity string, cert ingressCertificate, now time.Time) string {
 	message := fmt.Sprintf("certificate %s expired", identity)
-	if cert.NotAfter.After(now) {
-		days := int(cert.NotAfter.Sub(now).Hours() / 24)
-		unit := "days"
-		if days == 1 {
-			unit = "day"
+	if remaining := cert.NotAfter.Sub(now); remaining > 0 {
+		switch days := int(remaining.Hours() / 24); {
+		case days == 0:
+			message = fmt.Sprintf("certificate %s expires in less than a day", identity)
+		case days == 1:
+			message = fmt.Sprintf("certificate %s expires in 1 day", identity)
+		default:
+			message = fmt.Sprintf("certificate %s expires in %d days", identity, days)
 		}
-		message = fmt.Sprintf("certificate %s expires in %d %s", identity, days, unit)
 	}
 	if path := strings.TrimSpace(cert.Path); path != "" && path != identity {
 		message += " (" + path + ")"

@@ -377,8 +377,9 @@ The `certificate_expiry` rule reads the cached `ingress` section (the
 identity: `subjectCn` when it is set, else the certificate path. A certificate
 at most **21 days** from `notAfter` is a `warning`, at most **7 days** or
 already expired is a `critical`, and anything further out produces nothing.
-Days are whole days (`int(notAfter.Sub(now).Hours()/24)`), and the message
-appends the path in parentheses when it differs from the identity.
+Days are whole days (`int(notAfter.Sub(now).Hours()/24)`): exactly one day
+reads `1 day`, and a positive remainder under a day reads `less than a day`.
+The message appends the path in parentheses when it differs from the identity.
 
 Renewal history repeats the same identity (Let's Encrypt keeps old copies under
 `archive/`), so only the newest `notAfter` per identity is evaluated: an
