@@ -33,6 +33,13 @@ export const ALERT_THRESHOLDS_STORAGE_KEY = 'atc-alert-thresholds';
 /** Daemon endpoint that persists the global threshold overrides. */
 export const ALERT_SETTINGS_ENDPOINT = '/api/alerts/settings';
 
+/** Host-level limits mirrored from the daemon: ID length and map size. */
+export const HOST_ID_MAX_LENGTH = 128;
+export const HOST_THRESHOLD_MAX_HOSTS = 200;
+
+/** Per-host partial overrides keyed by host ID (the daemon's `hostThresholds`). */
+export type HostThresholdOverrides = Record<string, Partial<AlertThresholds>>;
+
 /** Field order shared by parsing, validation and the query builder. */
 export const ALERT_THRESHOLD_FIELDS = [
   'diskWarn',
@@ -153,26 +160,12 @@ function browserStorage(): Storage | undefined {
 }
 
 /**
- * JSON body for `PUT /api/alerts/settings`: all six fields under their query
- * parameter names, in the fixed `ALERT_THRESHOLD_FIELDS` order.
- */
-export function alertSettingsBody(thresholds: AlertThresholds): string {
-  const body: Record<string, number> = {};
-  for (const field of ALERT_THRESHOLD_FIELDS) {
-    body[THRESHOLD_FIELDS[field].param] = thresholds[field];
-  }
-  return JSON.stringify(body);
-}
-
-/**
  * Tolerant decode of the `GET/PUT /api/alerts/settings` payload. Only a
  * `success: true` envelope with a `thresholds` record yields values, and an
  * invalid set is rejected wholesale. Never throws.
  */
 export function parseAlertSettingsResponse(raw: unknown): AlertThresholds | null {
-  if (!isRecord(raw) || raw.success !== true || !isRecord(raw.thresholds)) return null;
-  const thresholds = parseAlertThresholds(raw.thresholds);
-  return validateAlertThresholds(thresholds).length > 0 ? null : thresholds;
+  return decodeAlertSettingsResponse(raw)?.thresholds ?? null;
 }
 
 /**
@@ -207,4 +200,155 @@ export function saveAlertThresholds(
   } catch {
     // Persistence is best-effort; the applied values still live in React state.
   }
+}
+
+/** Finite number from a number or a non-empty numeric string; undefined otherwise. */
+function toNumeric(value: unknown): number | undefined {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : undefined;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value.trim());
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Tolerant parse of the daemon's `hostThresholds` map. Never throws: a
+ * non-object is `{}`, an invalid host ID or non-object value is dropped, only
+ * the six known fields with in-range finite values survive (numeric strings are
+ * decoded, UI or wire spelling), trimmed duplicate IDs keep the last value, and
+ * at most {@link HOST_THRESHOLD_MAX_HOSTS} entries are kept in insertion order.
+ */
+export function parseHostThresholdOverrides(raw: unknown): HostThresholdOverrides {
+  if (!isRecord(raw)) return {};
+  const parsed = new Map<string, Partial<AlertThresholds>>();
+
+  for (const [rawKey, rawValue] of Object.entries(raw)) {
+    const hostId = rawKey.trim();
+    if (!hostId || hostId.length > HOST_ID_MAX_LENGTH || !isRecord(rawValue)) continue;
+    const partial: Partial<AlertThresholds> = {};
+    for (const field of ALERT_THRESHOLD_FIELDS) {
+      const value = toNumeric(rawValue[field] ?? rawValue[THRESHOLD_FIELDS[field].param]);
+      if (value !== undefined && value > 0 && value <= THRESHOLD_MAX[field]) partial[field] = value;
+    }
+    // Map#set keeps the first position of a duplicate key and replaces its value.
+    parsed.set(hostId, partial);
+  }
+
+  return Object.fromEntries(Array.from(parsed).slice(0, HOST_THRESHOLD_MAX_HOSTS));
+}
+
+/** Decoded settings payload: the global set, the host map and whether the daemon sent it. */
+export interface AlertSettingsDecoded {
+  thresholds: AlertThresholds;
+  hostThresholds: HostThresholdOverrides;
+  supported: boolean;
+}
+
+/**
+ * Full decode of `GET/PUT /api/alerts/settings`: `null` unless the envelope is
+ * `success: true` with a valid global set. `supported` is true only when the
+ * daemon actually sent an object `hostThresholds`; absent (or null) means an
+ * older daemon and the view must not send the field back.
+ */
+export function decodeAlertSettingsResponse(raw: unknown): AlertSettingsDecoded | null {
+  if (!isRecord(raw) || raw.success !== true || !isRecord(raw.thresholds)) return null;
+  const thresholds = parseAlertThresholds(raw.thresholds);
+  if (validateAlertThresholds(thresholds).length > 0) return null;
+  const supported = isRecord(raw.hostThresholds);
+  return {
+    thresholds,
+    hostThresholds: supported ? parseHostThresholdOverrides(raw.hostThresholds) : {},
+    supported,
+  };
+}
+
+/** Wire-shaped host map: trimmed IDs, known fields only, fixed field order. */
+function serializeHostThresholdOverrides(hostThresholds: HostThresholdOverrides): Record<string, Record<string, number>> {
+  const body: Record<string, Record<string, number>> = {};
+  for (const [rawHostId, partial] of Object.entries(hostThresholds)) {
+    const hostId = rawHostId.trim();
+    if (!hostId) continue;
+    const entry: Record<string, number> = {};
+    for (const field of ALERT_THRESHOLD_FIELDS) {
+      const value = partial[field];
+      if (typeof value === 'number' && Number.isFinite(value)) entry[THRESHOLD_FIELDS[field].param] = value;
+    }
+    body[hostId] = entry;
+  }
+  return body;
+}
+
+/**
+ * JSON body for `PUT /api/alerts/settings`. Without a host map the body is
+ * exactly the global set (unchanged legacy shape); with one, a `hostThresholds`
+ * field is added - present means the daemon replaces the whole map, `{}` clears.
+ */
+export function alertSettingsBody(thresholds: AlertThresholds, hostThresholds?: HostThresholdOverrides): string {
+  const body: Record<string, unknown> = {};
+  for (const field of ALERT_THRESHOLD_FIELDS) {
+    body[THRESHOLD_FIELDS[field].param] = thresholds[field];
+  }
+  if (hostThresholds) body.hostThresholds = serializeHostThresholdOverrides(hostThresholds);
+  return JSON.stringify(body);
+}
+
+/** One host's in-progress editor entry: raw text per field, so a partial entry stays editable. */
+export interface HostOverrideDraft {
+  hostId: string;
+  fields: Partial<Record<keyof AlertThresholds, string>>;
+}
+
+/** Validated editor entry: normalized ID, accepted partial override and inline errors. */
+export interface HostOverrideDraftResult {
+  hostId: string;
+  partial: Partial<AlertThresholds>;
+  errors: string[];
+}
+
+/** Empty editor entry, shared so the panel can reset to it. */
+export const EMPTY_HOST_OVERRIDE_DRAFT: HostOverrideDraft = { hostId: '', fields: {} };
+
+/**
+ * Validate one host override from the editor. The ID must be non-empty,
+ * <=128 chars and not already overridden; every non-empty field must be a
+ * finite number in the global range, and merged with the global set the result
+ * must keep each warning below its critical value. Unknown keys are rejected.
+ */
+export function validateHostOverrideDraft(
+  draft: HostOverrideDraft,
+  globalThresholds: AlertThresholds,
+  existingHostIds: string[] = []
+): HostOverrideDraftResult {
+  const hostId = draft.hostId.trim();
+  const errors: string[] = [];
+  const partial: Partial<AlertThresholds> = {};
+
+  if (!hostId) errors.push('Host ID is required');
+  else if (hostId.length > HOST_ID_MAX_LENGTH) errors.push(`Host ID must be at most ${HOST_ID_MAX_LENGTH} characters`);
+  else if (existingHostIds.some(existing => existing.trim() === hostId)) errors.push(`Host ${hostId} already has an override`);
+
+  for (const key of Object.keys(draft.fields)) {
+    if (!(ALERT_THRESHOLD_FIELDS as readonly string[]).includes(key)) errors.push(`Unknown threshold field: ${key}`);
+  }
+
+  for (const field of ALERT_THRESHOLD_FIELDS) {
+    const raw = draft.fields[field];
+    if (raw === undefined || raw.trim() === '') continue;
+    const value = Number(raw.trim());
+    if (!Number.isFinite(value)) {
+      errors.push(`${THRESHOLD_FIELDS[field].label} must be a number`);
+    } else if (value <= 0 || value > THRESHOLD_MAX[field]) {
+      errors.push(`${THRESHOLD_FIELDS[field].label} must be greater than 0 and at most ${THRESHOLD_MAX[field]}`);
+    } else {
+      partial[field] = value;
+    }
+  }
+
+  const ordering = validateAlertThresholds({ ...globalThresholds, ...partial }).filter(error =>
+    error.includes('must be below')
+  );
+  errors.push(...ordering);
+
+  return { hostId, partial, errors };
 }

@@ -94,7 +94,7 @@ by query parameters; it uses the persisted thresholds below.
 
 `GET /api/alerts/settings` returns the global threshold set and `PUT` updates
 it. Both answer
-`{"success": true, "thresholds": {"disk_warn": 90, "disk_crit": 95, "pool_warn": 90, "pool_crit": 95, "cpu_warn": 85, "cpu_crit": 95}, "defaults": {...}}`.
+`{"success": true, "thresholds": {"disk_warn": 90, "disk_crit": 95, "pool_warn": 90, "pool_crit": 95, "cpu_warn": 85, "cpu_crit": 95}, "defaults": {...}, "hostThresholds": {...}}`.
 
 The values live in the daemon's SQLite settings store (`global_settings`, page
 `alerts`) through `SettingsStore`, so they survive restarts and are shared by
@@ -105,6 +105,20 @@ invalid stored set falls back to the defaults (only a store error is a `500`).
 with the query-parameter rules and saves the complete set; an invalid or
 malformed body is a `400` and persists nothing. Without a settings store, `GET`
 serves the defaults and `PUT` returns `503`.
+
+`hostThresholds` maps a host ID to a **partial** threshold set (`disk_warn`,
+`disk_crit`, `pool_warn`, `pool_crit`, `cpu_warn`, `cpu_crit`); `GET` returns
+`{}` when no override is stored, never `null`. `PUT` accepts it optionally:
+absent keeps the stored map, present **replaces the whole map** (`{}` clears
+every override). Host IDs are trimmed, non-empty and at most 128 characters,
+unique after trimming, with at most 200 hosts; an entry may carry only those six
+keys, each value must be in the global range, and merged with the global set
+each warning must stay below its critical value. A violation is the usual `400`
+with `success: false` and an error naming the problem. A host override applies
+to that host's evaluation only; per-request query parameters still win over it.
+A daemon that does not return `hostThresholds` at all is treated as not
+supporting them, and the Alerts view never sends the field back to it, so its
+stored map cannot be cleared by an empty body.
 
 The persisted set is the default for every evaluation, not just the HTTP view:
 the background webhook notifier and anything else calling `Snapshot` read it
@@ -306,6 +320,19 @@ the cache and offline fallback, so a failed save keeps the values in effect
 locally and shows an inline error instead. **Reset to defaults** restores 90/95
 for disk and pool and 85/95 for CPU, and saves that too.
 
+Below the six global inputs the same panel has a **Per-host overrides**
+sub-section, enabled only when the daemon's settings payload contained
+`hostThresholds`. It lists each overridden host with its fields and a Remove
+button, an `n of 200 hosts` count, and an add row: a host ID input suggested
+from the host IDs of the current alerts (labeled by hostname) plus the same six
+optional numeric inputs, where empty inherits the global value. Errors - empty
+or duplicate host ID, unknown field, out-of-range value, or a warning at or
+above its critical value once merged with the global set - render inline and
+disable Apply. Apply sends the global set and the complete host map in one
+`PUT /api/alerts/settings`; a rejected save keeps the local values and shows
+the daemon error. When the daemon does not send `hostThresholds`, the
+sub-section says so and stays disabled instead of silently saving an empty map.
+
 ## Webhook delivery
 
 The daemon can push alert **transitions** to one webhook in the background, so
@@ -434,8 +461,6 @@ no other mutation.
   delivery (the generic webhook exists).
 - Acknowledge state in the Alerts view (the history is displayed read-only,
   with client-side filtering and export).
-- Per-host threshold configuration (the global persisted set now applies to
-  the webhook notifier too; CPU temperature thresholds ride the same set).
 - Disk usage from a dedicated source: the `disks` section would need usage
   columns (or a filesystem-usage section) before a rule can read it.
 - Rules over live host state (for example systemd unit state) once that state is

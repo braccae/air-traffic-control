@@ -5,15 +5,20 @@ import {
   ALERT_THRESHOLD_FIELDS,
   ALERT_THRESHOLDS_STORAGE_KEY,
   DEFAULT_ALERT_THRESHOLDS,
+  HOST_ID_MAX_LENGTH,
+  HOST_THRESHOLD_MAX_HOSTS,
   THRESHOLD_MAX,
   alertSettingsBody,
   alertThresholdsQuery,
+  decodeAlertSettingsResponse,
   isDefaultAlertThresholds,
   loadAlertThresholds,
   parseAlertSettingsResponse,
   parseAlertThresholds,
+  parseHostThresholdOverrides,
   saveAlertThresholds,
   validateAlertThresholds,
+  validateHostOverrideDraft,
   type AlertThresholds,
 } from './alertThresholds.ts';
 
@@ -292,4 +297,131 @@ test('parseAlertSettingsResponse accepts only a valid success envelope', () => {
   ]) {
     assert.equal(parseAlertSettingsResponse(raw), null, `raw: ${JSON.stringify(raw)}`);
   }
+});
+
+test('host limits mirror the daemon', () => {
+  assert.equal(HOST_ID_MAX_LENGTH, 128);
+  assert.equal(HOST_THRESHOLD_MAX_HOSTS, 200);
+});
+
+test('parseHostThresholdOverrides is tolerant and never throws', () => {
+  for (const raw of [null, undefined, 42, 'nope', true, [], ['h1'], [{ disk_warn: 80 }]]) {
+    assert.deepEqual(parseHostThresholdOverrides(raw), {}, `raw: ${JSON.stringify(raw)}`);
+  }
+
+  // A non-object value, an empty key and a 129-char key are dropped.
+  assert.deepEqual(
+    parseHostThresholdOverrides({
+      h1: 'x',
+      h2: null,
+      h3: [1],
+      '': { disk_warn: 80 },
+      ['   ']: { disk_warn: 80 },
+      ['k'.repeat(129)]: { disk_warn: 80 },
+    }),
+    {}
+  );
+  // 128 chars is the inclusive limit.
+  assert.deepEqual(parseHostThresholdOverrides({ ['k'.repeat(128)]: { disk_warn: 80 } }), {
+    ['k'.repeat(128)]: { diskWarn: 80 },
+  });
+
+  // Only the six known keys with finite in-range values survive.
+  assert.deepEqual(
+    parseHostThresholdOverrides({ h1: { bogus: 1, disk_warn: 101, disk_crit: 0, pool_warn: '95', cpu_warn: 'abc' } }),
+    { h1: { poolWarn: 95 } }
+  );
+
+  // Numeric strings decode like toThreshold; UI names win over wire names.
+  assert.deepEqual(parseHostThresholdOverrides({ h1: { disk_warn: '80', cpuWarn: '100', cpu_warn: 90 } }), {
+    h1: { diskWarn: 80, cpuWarn: 100 },
+  });
+
+  // Trimmed duplicates: the last value wins while the first position is kept.
+  assert.deepEqual(
+    parseHostThresholdOverrides({ h1: { disk_warn: 80 }, ' h1 ': { disk_warn: 85 }, h2: { cpu_crit: 120 } }),
+    { h1: { diskWarn: 85 }, h2: { cpuCrit: 120 } }
+  );
+
+  // At most 200 entries, the first 200 in insertion order.
+  const many: Record<string, unknown> = {};
+  for (let index = 0; index < 201; index += 1) many[`h${index}`] = { disk_warn: 80 };
+  const capped = parseHostThresholdOverrides(many);
+  assert.equal(Object.keys(capped).length, 200);
+  assert.ok(capped.h0 && capped.h199);
+  assert.equal(capped.h200, undefined);
+});
+
+test('decodeAlertSettingsResponse distinguishes absent hostThresholds from an empty map', () => {
+  const global = { disk_warn: 90, disk_crit: 95, pool_warn: 90, pool_crit: 95, cpu_warn: 85, cpu_crit: 95 };
+
+  // An older daemon omits the field: unsupported, never treated as "clear the map".
+  assert.deepEqual(decodeAlertSettingsResponse({ success: true, thresholds: global }), {
+    thresholds: DEFAULT_ALERT_THRESHOLDS,
+    hostThresholds: {},
+    supported: false,
+  });
+  // An explicit empty object proves support.
+  assert.deepEqual(decodeAlertSettingsResponse({ success: true, thresholds: global, hostThresholds: {} }), {
+    thresholds: DEFAULT_ALERT_THRESHOLDS,
+    hostThresholds: {},
+    supported: true,
+  });
+  // A non-object field is malformed, so it is not a support signal either.
+  for (const malformed of [null, 'nope', [], 42]) {
+    const decoded = decodeAlertSettingsResponse({ success: true, thresholds: global, hostThresholds: malformed });
+    assert.equal(decoded?.supported, false, `hostThresholds: ${JSON.stringify(malformed)}`);
+  }
+
+  const withHosts = decodeAlertSettingsResponse({
+    success: true,
+    thresholds: global,
+    hostThresholds: { h1: { disk_warn: '80', cpu_crit: 120 } },
+  });
+  assert.deepEqual(withHosts?.hostThresholds, { h1: { diskWarn: 80, cpuCrit: 120 } });
+  assert.equal(withHosts?.supported, true);
+
+  // The global-only parser keeps its behavior, whatever the host field holds.
+  assert.deepEqual(parseAlertSettingsResponse({ success: true, thresholds: global, hostThresholds: 'nope' }), DEFAULT_ALERT_THRESHOLDS);
+  assert.equal(decodeAlertSettingsResponse({ success: true, thresholds: { disk_warn: 0 }, hostThresholds: {} }), null);
+});
+
+test('alertSettingsBody includes hostThresholds only when a map is passed', () => {
+  const globalBody =
+    '{"disk_warn":90,"disk_crit":95,"pool_warn":90,"pool_crit":95,"cpu_warn":85,"cpu_crit":95}';
+  assert.equal(alertSettingsBody(DEFAULT_ALERT_THRESHOLDS), globalBody);
+  // An explicit empty map is the "clear every override" body.
+  assert.equal(alertSettingsBody(DEFAULT_ALERT_THRESHOLDS, {}), `${globalBody.slice(0, -1)},"hostThresholds":{}}`);
+  assert.equal(
+    alertSettingsBody(DEFAULT_ALERT_THRESHOLDS, { h1: { cpuCrit: 120, diskWarn: 80 }, ' h2 ': {} }),
+    `${globalBody.slice(0, -1)},"hostThresholds":{"h1":{"disk_warn":80,"cpu_crit":120},"h2":{}}}`
+  );
+});
+
+test('validateHostOverrideDraft names every rejected field and checks the merged set', () => {
+  assert.deepEqual(validateHostOverrideDraft({ hostId: 'h1', fields: {} }, DEFAULT_ALERT_THRESHOLDS), {
+    hostId: 'h1',
+    partial: {},
+    errors: [],
+  });
+
+  const cases: Array<[Parameters<typeof validateHostOverrideDraft>[0], string[], string[]?]> = [
+    [{ hostId: '  ', fields: {} }, ['Host ID is required']],
+    [{ hostId: ' h1 ', fields: {} }, ['Host h1 already has an override'], ['h1']],
+    [{ hostId: 'k'.repeat(129), fields: {} }, ['Host ID must be at most 128 characters']],
+    [{ hostId: 'h1', fields: { bogus: '1' } as never }, ['Unknown threshold field: bogus']],
+    [{ hostId: 'h1', fields: { diskWarn: '101' } }, ['Disk warning must be greater than 0 and at most 100']],
+    [{ hostId: 'h1', fields: { cpuWarn: 'abc' } }, ['CPU warning must be a number']],
+    // 99 is in range but at or above the global disk critical (95).
+    [{ hostId: 'h1', fields: { diskWarn: '99' } }, ['Disk warning must be below disk critical']],
+  ];
+  for (const [draft, expected, existing] of cases) {
+    assert.deepEqual(validateHostOverrideDraft(draft, DEFAULT_ALERT_THRESHOLDS, existing).errors, expected, JSON.stringify(draft));
+  }
+
+  // A valid partial parses to numbers, and an empty field means "inherit".
+  assert.deepEqual(
+    validateHostOverrideDraft({ hostId: ' h1 ', fields: { diskWarn: '80', cpuCrit: ' 120 ', poolWarn: '' } }, DEFAULT_ALERT_THRESHOLDS),
+    { hostId: 'h1', partial: { diskWarn: 80, cpuCrit: 120 }, errors: [] }
+  );
 });
