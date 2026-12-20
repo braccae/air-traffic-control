@@ -113,3 +113,65 @@ The tests cover the nil runner, missing `ipmitool`, unreachable BMC,
 power on/off/unknown parsing, `mc info` parsing with fallbacks, sensor
 parsing including `na`/`disabled` and malformed rows, FRU parsing, partial
 section warnings and the fully unreadable case.
+
+---
+
+## 7. Cross-host inventory API (`GET /api/bmc`)
+
+`backend-go/pkg/bmcapi` aggregates every host's cached `bmc` section behind one
+read-only endpoint. **No host is probed; this is cached data only** - the
+handler reads `hosts-cache.sqlite`, never runs `ipmitool`, opens SSH or mutates
+anything, so it answers even when a BMC or its host is offline.
+
+| Piece | Location |
+| --- | --- |
+| API | `backend-go/pkg/bmcapi/api.go` |
+| Endpoint | `GET /api/bmc` (mounted in `backend-go/main.go`) |
+| Source data | cached `bmc` host sections written by `system/bmc` |
+
+Response:
+
+```json
+{
+  "success": true,
+  "hosts": [
+    {
+      "hostId": "node-1",
+      "hostname": "server-1",
+      "datacenter": "dc-1",
+      "power": { "state": "on", "raw": "Chassis Power is on" },
+      "controller": { "firmwareRevision": "4.10", "manufacturer": "Super Micro Computer Inc.", "product": "X12 AST2600 BMC" },
+      "sensors": [
+        { "name": "CPU Temp", "reading": "38.000", "unit": "degrees C", "status": "ok", "available": true, "value": 38 }
+      ],
+      "fru": { "productName": "SYS-1029P-WTR", "productSerial": "S123456" },
+      "warnings": []
+    }
+  ],
+  "totals": { "hosts": 1, "hostsWithSensors": 1, "sensors": 1, "sensorsAvailable": 1, "powerOn": 1, "powerOff": 0, "powerUnknown": 0 },
+  "warnings": []
+}
+```
+
+- `hosts[]`: one entry per host with a cached section: `hostId`, `hostname`
+  (name, else short name, else id), `datacenter`, `power` (normalized
+  `on|off|unknown` plus the original `raw` line), `controller`, `sensors`
+  (sorted by name), optional `fru` and `warnings`.
+- `totals`: `hosts`, `hostsWithSensors`, `sensors`, `sensorsAvailable`, and the
+  host-counted `powerOn` / `powerOff` / `powerUnknown`.
+- `warnings`: every per-host warning flattened in host order as
+  `hostname: warning`.
+
+Tolerance rules:
+
+- A host without a cached `bmc` section is skipped silently.
+- A malformed section never fails the request: it becomes a per-host warning
+  while that host still appears and the other hosts are served normally.
+- `sensors` entries that are not objects, have no name or carry a non-numeric
+  `value` are skipped individually with one warning; a `null` value is absent.
+- A `power` state outside `on|off|unknown` is normalized to `unknown` with a
+  warning naming the original value; `controller`/`fru` blocks that are not
+  objects are dropped with a warning.
+- Envelopes (`{"bmc":{...}}` / `{"data":{...}}`) are unwrapped one level and
+  unknown fields are ignored, so older and newer writers keep working.
+
