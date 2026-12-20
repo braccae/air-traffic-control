@@ -140,17 +140,44 @@ func TestParseBootKernels(t *testing.T) {
 		t.Errorf("kernels = %v, want %v", got, want)
 	}
 
-	lines := make([]string, 0, maxBootKernels+1)
-	for i := 0; i < maxBootKernels+1; i++ {
-		lines = append(lines, fmt.Sprintf("/boot/vmlinuz-6.1.%d", i))
-	}
-	if got := parseBootKernels(strings.Join(lines, "\n")); len(got) != maxBootKernels {
-		t.Errorf("kernels = %d, want cap %d", len(got), maxBootKernels)
-	}
+	t.Run("cap keeps the newest versions", func(t *testing.T) {
+		got := parseBootKernels(strings.Join(bootKernelLines(35), "\n"))
+		want := make([]string, 0, maxBootKernels)
+		for i := 35 - maxBootKernels + 1; i <= 35; i++ {
+			want = append(want, fmt.Sprintf("6.1.0-%d-amd64", i))
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("kernels = %v, want the newest %d %v", got, maxBootKernels, want)
+		}
+		if len(got) != maxBootKernels || got[0] != "6.1.0-4-amd64" || got[len(got)-1] != "6.1.0-35-amd64" {
+			t.Errorf("kernels = %v, want %d entries from 6.1.0-4-amd64 to 6.1.0-35-amd64", got, maxBootKernels)
+		}
+	})
+
+	t.Run("duplicate beyond the cap does not evict the newest", func(t *testing.T) {
+		lines := append(bootKernelLines(33), "/boot/vmlinuz-6.1.0-1-amd64")
+		got := parseBootKernels(strings.Join(lines, "\n"))
+		if len(got) != maxBootKernels {
+			t.Fatalf("kernels = %d, want cap %d", len(got), maxBootKernels)
+		}
+		if got[0] != "6.1.0-2-amd64" || got[len(got)-1] != "6.1.0-33-amd64" {
+			t.Errorf("kernels first/last = %q/%q, want 6.1.0-2-amd64/6.1.0-33-amd64", got[0], got[len(got)-1])
+		}
+	})
 
 	if got := parseBootKernels(""); got == nil || len(got) != 0 {
 		t.Errorf("empty kernels = %v, want empty non-nil", got)
 	}
+}
+
+// bootKernelLines renders n ascending /boot/vmlinuz-6.1.0-<i>-amd64 lines, the
+// order produced by the plugin's sort -V command.
+func bootKernelLines(n int) []string {
+	lines := make([]string, 0, n)
+	for i := 1; i <= n; i++ {
+		lines = append(lines, fmt.Sprintf("/boot/vmlinuz-6.1.0-%d-amd64", i))
+	}
+	return lines
 }
 
 func TestParseRebootPackages(t *testing.T) {
@@ -194,4 +221,18 @@ func TestFinalizeKernels(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("newest installed kernel beyond the boot cap", func(t *testing.T) {
+		state := State{
+			BootKernels: parseBootKernels(strings.Join(bootKernelLines(35), "\n")),
+			Release:     "6.1.0-1-amd64",
+		}
+		finalizeKernels(&state)
+		if state.NewestInstalledKernel != "6.1.0-35-amd64" {
+			t.Errorf("newest = %q, want 6.1.0-35-amd64", state.NewestInstalledKernel)
+		}
+		if !state.KernelUpdatePending {
+			t.Error("kernelUpdatePending = false, want true")
+		}
+	})
 }
