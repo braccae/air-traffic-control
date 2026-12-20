@@ -1,7 +1,6 @@
 package settingsframework
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -478,28 +477,5 @@ func (h *Handler) HandleDatacenterPageRoute(w http.ResponseWriter, r *http.Reque
 }
 
 func decodeValuesPayload(body io.Reader) (map[string]any, error) {
-	if body == nil {
-		return map[string]any{}, nil
-	}
-	raw, err := io.ReadAll(body)
-	if err != nil {
-		return nil, err
-	}
-	raw = bytes.TrimSpace(raw)
-	if len(raw) == 0 {
-		return map[string]any{}, nil
-	}
-	var wrapped plugin.SettingsValuesBody
-	if err := json.Unmarshal(raw, &wrapped); err != nil {
-		return nil, err
-	}
-	if wrapped.Values != nil {
-		return wrapped.Values, nil
-	}
-	var flat map[string]any
-	if err := json.Unmarshal(raw, &flat); err != nil {
-		return nil, err
-	}
-	delete(flat, "values")
-	return flat, nil
+	return plugin.DecodeSettingsValuesPayload(body)
 }

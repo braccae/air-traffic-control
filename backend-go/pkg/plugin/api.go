@@ -1446,17 +1446,12 @@ func (a *API) handleSettingsPageRoutes(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "settings store unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		var body SettingsValuesBody
-		if r.Body != nil {
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				http.Error(w, fmt.Sprintf("invalid request body: %v", err), http.StatusBadRequest)
-				return
-			}
+		values, err := DecodeSettingsValuesPayload(r.Body)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("invalid request body: %v", err), http.StatusBadRequest)
+			return
 		}
-		if body.Values == nil {
-			body.Values = map[string]any{}
-		}
-		coerced, err := coerceSettingsValues(page, body.Values)
+		coerced, err := coerceSettingsValues(page, values)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
