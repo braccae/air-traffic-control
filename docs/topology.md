@@ -18,7 +18,7 @@ command.
 | Source      | Stored in                                                                 | What is read                                                              |
 | ----------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
 | `host`      | `hosts.node_json`                                                         | node id, name, `ip`, `tailscaleIp`, `datacenter`                            |
-| `interface` | `host_section_cache` section `interfaces`                                  | per-interface `name`, `ip`, `mac` (used to enrich the host and resolve peers) |
+| `interface` | `host_section_cache` section `interfaces`                                  | per-interface `name`, `ip`, `mac`, `speed` and link error/drop counters (used to enrich the host and resolve peers) |
 | `vm`        | `host_section_cache` section `vms`                                         | VM inventory (`vmid`, `name`, optional `ip`/`mac`)                         |
 | `container` | `host_containers_cache` (`root_containers_json`, `docker_containers_json`) | container inventory (`id`, `name`, optional `ip`/`mac`)                    |
 | `tailscale` | `host_section_cache` section `tailscale` (when cached)                     | peers (`HostName`, `DNSName`, `TailscaleIPs`)                              |

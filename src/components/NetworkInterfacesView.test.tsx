@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { NetworkInterfacesView } from './NetworkInterfacesView.tsx';
+import { NetworkInterfacesView, formatLinkCounters } from './NetworkInterfacesView.tsx';
 import type { NodeItem } from '../types/index.ts';
 
 /** Decodes the handful of entities React emits so text assertions read naturally. */
@@ -131,6 +131,20 @@ test('the title is prop-driven by shortName', () => {
 
   assert.ok(text.includes('Network Interfaces & Link Aggregation (edge-node)'), 'Must use the passed shortName');
   assert.strictEqual(text.includes('(atc-node)'), false, 'Must not keep the previous node name');
+});
+
+test('formatLinkCounters renders only the non-zero groups', () => {
+  const cases: Array<[Parameters<typeof formatLinkCounters>[0], string]> = [
+    [{}, ''],
+    [{ rxErrors: 0, txErrors: 0, rxDropped: 0, txDropped: 0 }, ''],
+    [{ rxErrors: 3, txErrors: 1 }, 'err ↓3 ↑1'],
+    [{ txDropped: 2 }, 'drop ↑2'],
+    [{ rxErrors: 3, txErrors: 1, rxDropped: 2, txDropped: 0 }, 'err ↓3 ↑1 · drop ↓2 ↑0'],
+  ];
+
+  for (const [counters, want] of cases) {
+    assert.strictEqual(formatLinkCounters(counters), want, `formatLinkCounters(${JSON.stringify(counters)})`);
+  }
 });
 
 test('rendering is deterministic for identical props', () => {

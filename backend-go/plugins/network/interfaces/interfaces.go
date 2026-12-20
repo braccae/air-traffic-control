@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"air-traffic-control/backend/pkg/plugin"
@@ -172,12 +173,61 @@ type ipLinkObj struct {
 	MTU       int      `json:"mtu"`
 	Stats64   struct {
 		Rx struct {
-			Bytes float64 `json:"bytes"`
+			Bytes   float64 `json:"bytes"`
+			Errors  int64   `json:"errors"`
+			Dropped int64   `json:"dropped"`
 		} `json:"rx"`
 		Tx struct {
-			Bytes float64 `json:"bytes"`
+			Bytes   float64 `json:"bytes"`
+			Errors  int64   `json:"errors"`
+			Dropped int64   `json:"dropped"`
 		} `json:"tx"`
 	} `json:"stats64"`
+}
+
+// ifaceSysfs is one interface's kernel-reported link speed and duplex.
+type ifaceSysfs struct {
+	speed  int
+	duplex string
+}
+
+// parseSysfsLink parses the `===SYSFS===` section: one
+// `<ifname>\t<speed Mbps>\t<duplex>` line per interface from /sys/class/net.
+// Malformed lines are skipped; a missing section yields an empty map.
+func parseSysfsLink(raw string) map[string]ifaceSysfs {
+	links := make(map[string]ifaceSysfs)
+	for _, line := range strings.Split(raw, "\n") {
+		fields := strings.Split(line, "\t")
+		if len(fields) < 3 {
+			continue
+		}
+		name := strings.TrimSpace(fields[0])
+		if name == "" {
+			continue
+		}
+		speed, err := strconv.Atoi(strings.TrimSpace(fields[1]))
+		if err != nil || speed <= 0 {
+			speed = 0
+		}
+		links[name] = ifaceSysfs{speed: speed, duplex: strings.TrimSpace(fields[2])}
+	}
+	return links
+}
+
+// formatIfaceSpeed renders the kernel's speed/duplex honestly: a non-positive
+// or unparsed speed is "unknown", and duplex is appended only when reported.
+func formatIfaceSpeed(speed int, duplex string) string {
+	if speed <= 0 {
+		return "unknown"
+	}
+	s := fmt.Sprintf("%d Mbps", speed)
+	switch duplex {
+	case "full":
+		s += " (Full Duplex)"
+	case "half":
+		s += " (Half Duplex)"
+	}
+	return s
 }
 
 func formatBytes(b float64) string {
@@ -198,7 +248,7 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 		return nil, fmt.Errorf("runner is nil")
 	}
 
-	cmd := "ip -j addr 2>/dev/null; echo '===LINK==='; ip -j -s link 2>/dev/null"
+	cmd := "ip -j addr 2>/dev/null; echo '===LINK==='; ip -j -s link 2>/dev/null; echo '===SYSFS==='; for d in /sys/class/net/*; do n=${d##*/}; printf '%s\\t%s\\t%s\\n' \"$n\" \"$(cat \"$d/speed\" 2>/dev/null)\" \"$(cat \"$d/duplex\" 2>/dev/null)\"; done"
 	out, err := r.RunCommand(ctx, cmd)
 	if err != nil {
 		return nil, err
@@ -208,14 +258,22 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 	addrRaw := strings.TrimSpace(parts[0])
 	linkRaw := ""
 	if len(parts) > 1 {
-		linkRaw = strings.TrimSpace(parts[1])
+		linkRaw = parts[1]
 	}
+	sysfsRaw := ""
+	if idx := strings.Index(linkRaw, "===SYSFS==="); idx >= 0 {
+		sysfsRaw = linkRaw[idx+len("===SYSFS==="):]
+		linkRaw = linkRaw[:idx]
+	}
+	linkRaw = strings.TrimSpace(linkRaw)
 
 	var addrs []ipAddrObj
 	var links []ipLinkObj
 
 	_ = json.Unmarshal([]byte(addrRaw), &addrs)
-	_ = json.Unmarshal([]byte(linkRaw), &links)
+	_ = json.Unmarshal([]byte(strings.TrimSpace(linkRaw)), &links)
+
+	sysfsLinks := parseSysfsLink(sysfsRaw)
 
 	var ifaces []map[string]any
 	for _, link := range links {
@@ -248,25 +306,26 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 
 		rxBytes := link.Stats64.Rx.Bytes
 		txBytes := link.Stats64.Tx.Bytes
+		rxErrors := link.Stats64.Rx.Errors
+		txErrors := link.Stats64.Tx.Errors
+		rxDropped := link.Stats64.Rx.Dropped
+		txDropped := link.Stats64.Tx.Dropped
 
 		ifaceType := "Physical Ethernet"
-		speed := "1000 Mbps (Full Duplex)"
 		if name == "lo" {
 			ifaceType = "Loopback"
-			speed = "Virtual"
 		} else if strings.HasPrefix(name, "tailscale") {
 			ifaceType = "WireGuard Tunnel"
-			speed = "10 Gbps (Mesh)"
 		} else if strings.Contains(name, ".") {
 			ifaceType = "802.1Q VLAN"
-			speed = "Sub-interface"
 		} else if strings.HasPrefix(name, "docker") || strings.HasPrefix(name, "br-") || strings.HasPrefix(name, "podman") {
 			ifaceType = "Container Bridge"
-			speed = "Virtual"
 		} else if strings.HasPrefix(name, "veth") {
 			ifaceType = "Container veth peer"
-			speed = "Virtual"
 		}
+
+		sysfs := sysfsLinks[name]
+		speed := formatIfaceSpeed(sysfs.speed, sysfs.duplex)
 
 		isUp := false
 		for _, f := range link.Flags {
@@ -297,15 +356,19 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 		}
 
 		ifaces = append(ifaces, map[string]any{
-			"name":   name,
-			"type":   ifaceType,
-			"ip":     ipStr,
-			"mac":    mac,
-			"speed":  speed,
-			"rx":     formatBytes(rxBytes),
-			"tx":     formatBytes(txBytes),
-			"status": status,
-			"mtu":    mtu,
+			"name":      name,
+			"type":      ifaceType,
+			"ip":        ipStr,
+			"mac":       mac,
+			"speed":     speed,
+			"rx":        formatBytes(rxBytes),
+			"tx":        formatBytes(txBytes),
+			"rxErrors":  rxErrors,
+			"txErrors":  txErrors,
+			"rxDropped": rxDropped,
+			"txDropped": txDropped,
+			"status":    status,
+			"mtu":       mtu,
 		})
 	}
 
