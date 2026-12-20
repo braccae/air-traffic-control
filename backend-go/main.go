@@ -671,6 +671,38 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 			digestAPI.Register(mux)
 		}
 
+		// Optional scheduled email delivery of the weekly digest. It is
+		// opt-in: ATC_DIGEST_CRON unset means nothing is scheduled or sent.
+		// The digest reuses the alert SMTP mailbox and never fails startup:
+		// a bad configuration only disables delivery with one log line.
+		if digestCron := strings.TrimSpace(os.Getenv("ATC_DIGEST_CRON")); digestCron != "" {
+			mail, mailOn, err := alertnotify.MailConfigFromEnv(os.Getenv)
+			switch {
+			case err != nil:
+				log.Printf("digest delivery disabled: %v", err)
+			case !mailOn:
+				log.Printf("digest delivery disabled: ATC_ALERT_SMTP_HOST is not set")
+			default:
+				sender, err := digest.NewSender(digest.SenderOptions{
+					Store:   store,
+					History: historyQuery,
+					Mailer:  mail,
+				})
+				if err != nil {
+					log.Printf("digest delivery disabled: %v", err)
+					break
+				}
+				sched, err := digest.NewScheduler(digest.SchedulerOptions{Expression: digestCron, Sender: sender})
+				if err != nil {
+					log.Printf("digest delivery disabled: %v", err)
+					break
+				}
+				sched.Start()
+				services.digest = sched
+				log.Printf("digest delivery: %q, next run %s", digestCron, sched.NextRun().Format(time.RFC3339))
+			}
+		}
+
 		// Mount the node lifecycle and hardware probe API (CRUD, testSsh, probes).
 		if nAPI, err := nodeapi.New(nodeapi.Options{
 			Store:        store,
@@ -1276,6 +1308,7 @@ type closer interface{ Close() error }
 // store is configured).
 type daemonServices struct {
 	cron        stopper
+	digest      stopper
 	cache       stopper
 	agent       stopper
 	sshPool     closer
@@ -1330,6 +1363,12 @@ func (d *daemonServices) stopBackground(ctx context.Context) {
 		{"cron scheduler", func() error {
 			if d.cron != nil {
 				d.cron.Stop()
+			}
+			return nil
+		}},
+		{"digest scheduler", func() error {
+			if d.digest != nil {
+				d.digest.Stop()
 			}
 			return nil
 		}},

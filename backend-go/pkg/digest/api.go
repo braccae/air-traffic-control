@@ -70,26 +70,13 @@ func (a *API) handleDigest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Both store reads are attempted and their errors joined so the failure
-	// path is a single branch: a closed store fails both, and neither error
-	// can be masked by the other.
-	hosts, hostsErr := a.store.GetAllHosts()
-	tasks, tasksErr := a.store.GetAllTasks(tasksLimit)
-	if err := errors.Join(hostsErr, tasksErr); err != nil {
+	hosts, events, tasks, err := readPersisted(a.store, a.history)
+	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 		return
 	}
 
-	var entries []alertsapi.HistoryEntry
-	if a.history != nil {
-		entries, err = a.history.List(historyLimit)
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
-			return
-		}
-	}
-
-	report, err := Build(toHosts(hosts), toAlertEvents(entries), toTasks(tasks), Options{
+	report, err := Build(hosts, events, tasks, Options{
 		Since:    since,
 		Now:      now,
 		MaxItems: limit,
@@ -102,6 +89,28 @@ func (a *API) handleDigest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "digest": report})
+}
+
+// readPersisted loads the digest data sources. A nil history means no alert
+// events. The two store reads are both attempted and their errors joined.
+func readPersisted(store *hostcache.Store, history alertsapi.HistoryQuery) (hosts []Host, events []AlertEvent, tasks []Task, err error) {
+	// Both store reads are attempted and their errors joined so the failure
+	// path is a single branch: a closed store fails both, and neither error
+	// can be masked by the other.
+	records, hostsErr := store.GetAllHosts()
+	taskRecords, tasksErr := store.GetAllTasks(tasksLimit)
+	if err := errors.Join(hostsErr, tasksErr); err != nil {
+		return nil, nil, nil, err
+	}
+
+	var entries []alertsapi.HistoryEntry
+	if history != nil {
+		entries, err = history.List(historyLimit)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	return toHosts(records), toAlertEvents(entries), toTasks(taskRecords), nil
 }
 
 // requestSince parses the optional since parameter. It accepts RFC3339 or a Go

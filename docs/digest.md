@@ -1,15 +1,17 @@
 # Weekly digest
 
 The digest summarizes a fleet over one time window: what changed, what is
-aging and what needs attention. This increment is the digest engine plus a
-read-only preview endpoint and a read-only UI preview; nothing is scheduled or
-emailed yet (see [Not built yet](#not-built-yet)).
+aging and what needs attention. It is available as a read-only preview
+endpoint and UI view, and can optionally be delivered by email on a cron
+schedule (see [Delivery](#delivery)).
 
 The package lives in `backend-go/pkg/digest`:
 
 - `digest.go` - the pure builder (`Build`): no I/O, no clock reads.
 - `render.go` - the deterministic Markdown renderer (`Markdown`).
 - `api.go` - the read-only `GET /api/digest` preview handler.
+- `deliver.go` - the email sender (`Sender`) that builds and mails one digest.
+- `schedule.go` - the cron loop (`Scheduler`) that drives the sender.
 
 ## Data sources
 
@@ -145,12 +147,38 @@ scheduling and sending are not part of it.
 - `maxItems`: 20 by default, 100 maximum; it caps `top`, `stale`, `stuck` and
   `attention` (with `hiddenAttention` for the rest of attention).
 
+## Delivery
+
+Email delivery is opt-in through one daemon environment variable:
+
+| Variable | Meaning |
+| --- | --- |
+| `ATC_DIGEST_CRON` | 5-field cron expression or `@macro` (`@weekly`, `@daily`, ...). Unset or blank means no delivery: nothing is scheduled and nothing is sent. |
+
+The digest is mailed through the alert SMTP mailbox: the same
+`ATC_ALERT_SMTP_*` configuration and recipients the alert notifier uses
+(`ATC_ALERT_SMTP_HOST`, `ATC_ALERT_SMTP_PORT`, `ATC_ALERT_SMTP_FROM`,
+`ATC_ALERT_SMTP_TO`, `ATC_ALERT_SMTP_USERNAME`, `ATC_ALERT_SMTP_PASSWORD`,
+`ATC_ALERT_SMTP_TLS`, `ATC_ALERT_SMTP_TIMEOUT`). There is no second SMTP
+configuration for the digest. If the mailbox is not configured or invalid,
+delivery is disabled with one log line and the daemon keeps running.
+
+Each run builds the digest over the default window of 7 days (`168h`) with 20
+items per list, renders it as Markdown and mails it with the subject
+`ATC weekly digest - YYYY-MM-DD` (the local date of the run).
+
+The scheduler checks every 30 seconds whether the next occurrence is due. A
+send is bounded to 60 seconds and an in-flight send is cancelled on shutdown.
+Occurrences missed while the daemon was down are skipped, never replayed: a
+restart waits for the next occurrence. A failed send is logged and retried
+only at the next occurrence, never in between.
+
 ## Not built yet
 
-These are follow-ups on item 313, deliberately not part of this increment:
+These are follow-ups on item 313:
 
-- scheduling the digest (cron);
-- email delivery.
+- a per-digest recipient list (the digest always uses the alert mailbox);
+- a UI schedule editor (the schedule is set only by `ATC_DIGEST_CRON`).
 
-The delivery layer should consume `Build`/`Markdown` rather than duplicate the
+The delivery layer consumes `Build`/`Markdown` rather than duplicating the
 aggregation; the UI preview consumes the JSON report from `GET /api/digest`.
