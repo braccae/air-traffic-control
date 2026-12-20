@@ -33,6 +33,7 @@ import { TopologyView } from './TopologyView.tsx';
 import { KubernetesView } from './KubernetesView.tsx';
 import { ProxmoxClustersView } from './ProxmoxClustersView.tsx';
 import { HardwareView } from './HardwareView.tsx';
+import { BmcView } from './BmcView.tsx';
 import { OsUpdatesView } from './OsUpdatesView.tsx';
 import { AlertsView } from './AlertsView.tsx';
 import { UpsView } from './UpsView.tsx';
@@ -2235,6 +2236,13 @@ export const DatacenterSettingsView: React.FC<DatacenterSettingsViewProps> = ({
     return (
       <SettingsPageFrame page={meta.id}>
         <HardwareView />
+      </SettingsPageFrame>
+    );
+  }
+  if (meta.id === 'bmc') {
+    return (
+      <SettingsPageFrame page={meta.id}>
+        <BmcView />
       </SettingsPageFrame>
     );
   }

@@ -175,3 +175,21 @@ Tolerance rules:
 - Envelopes (`{"bmc":{...}}` / `{"data":{...}}`) are unwrapped one level and
   unknown fields are ignored, so older and newer writers keep working.
 
+---
+
+## 8. Frontend view
+
+The **BMC & Out-of-Band** page (`src/components/BmcView.tsx`) renders the
+`GET /api/bmc` snapshot under Datacenter Settings → System → BMC & Out-of-Band
+(`#/datacenter/settings/system/bmc`). It shows a summary row (hosts, power
+on/off/unknown, sensors available/total), top-level warnings and one card per
+host with the chassis power badge, controller firmware/manufacturer/product,
+a sensors table (name, reading + unit, status; unavailable rows dimmed), FRU
+identity when present and the host's own warnings.
+
+The page is strictly **read-only over the cached API**: it fetches once, has no
+mutating controls and never runs `ipmitool` or opens a host connection itself.
+Its `parseBmcResponse` tolerates missing or malformed fields (it never throws),
+and the totals are made host-consistent even when the daemon omits them.
+
+
