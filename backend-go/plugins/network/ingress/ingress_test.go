@@ -52,6 +52,8 @@ var testNow = time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 type fakeRunner struct {
 	files    map[string]string
 	failRead map[string]bool
+	links    map[string]string // readlink -f result; an empty value fails the lookup
+	hidden   map[string]bool   // existing paths that find(1) does not list
 	dirs     map[string]bool
 	bins     map[string]bool
 	commands []string
@@ -74,8 +76,16 @@ func (f *fakeRunner) RunCommand(_ context.Context, cmd string) (string, error) {
 	case strings.HasPrefix(cmd, "find "):
 		root := strings.Fields(cmd)[1]
 		lines := []string{}
+		seen := map[string]bool{}
 		for file := range f.files {
-			if strings.HasPrefix(file, root+"/") {
+			if strings.HasPrefix(file, root+"/") && !seen[file] && !f.hidden[file] {
+				seen[file] = true
+				lines = append(lines, file)
+			}
+		}
+		for file := range f.links {
+			if strings.HasPrefix(file, root+"/") && !seen[file] && !f.hidden[file] {
+				seen[file] = true
 				lines = append(lines, file)
 			}
 		}
@@ -83,6 +93,23 @@ func (f *fakeRunner) RunCommand(_ context.Context, cmd string) (string, error) {
 			return "", fmt.Errorf("find: no such file or directory")
 		}
 		return strings.Join(lines, "\n"), nil
+	case strings.HasPrefix(cmd, "readlink -f -- "):
+		marker := " -- '"
+		start := strings.Index(cmd, marker)
+		if start < 0 {
+			return "", fmt.Errorf("unexpected command %q", cmd)
+		}
+		file := strings.TrimSuffix(cmd[start+len(marker):], "'")
+		if resolved, ok := f.links[file]; ok {
+			if resolved == "" {
+				return "", fmt.Errorf("readlink: %s: No such file or directory", file)
+			}
+			return resolved, nil
+		}
+		if _, ok := f.files[file]; ok {
+			return file, nil
+		}
+		return "", fmt.Errorf("readlink: %s: No such file or directory", file)
 	case strings.HasPrefix(cmd, "head -c "):
 		marker := " -- '"
 		start := strings.Index(cmd, marker)
@@ -231,6 +258,171 @@ func TestAllowedPath(t *testing.T) {
 	for _, tc := range cases {
 		if got, ok := AllowedPath(tc.path); ok != tc.ok {
 			t.Errorf("AllowedPath(%q) = %q, %v; want ok=%v", tc.path, got, ok, tc.ok)
+		}
+	}
+}
+
+func TestResolveAllowedPath(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name        string
+		path        string
+		files       map[string]string
+		links       map[string]string
+		wantPath    string
+		wantWarning string
+		wantLookup  bool
+	}{
+		{
+			name:       "regular file resolves to itself",
+			path:       "/etc/nginx/nginx.conf",
+			files:      map[string]string{"/etc/nginx/nginx.conf": "server {}"},
+			wantPath:   "/etc/nginx/nginx.conf",
+			wantLookup: true,
+		},
+		{
+			name:       "link inside the root reads the target",
+			path:       "/etc/nginx/ssl/link.pem",
+			links:      map[string]string{"/etc/nginx/ssl/link.pem": "/etc/nginx/ssl/real.pem"},
+			wantPath:   "/etc/nginx/ssl/real.pem",
+			wantLookup: true,
+		},
+		{
+			name:        "link escaping the root is refused",
+			path:        "/etc/nginx/ssl/evil.pem",
+			links:       map[string]string{"/etc/nginx/ssl/evil.pem": "/etc/shadow"},
+			wantWarning: "/etc/nginx/ssl/evil.pem: resolves outside the allowlist",
+			wantLookup:  true,
+		},
+		{
+			name:       "unresolvable link falls back to the lexical path",
+			path:       "/etc/nginx/ssl/missing.pem",
+			links:      map[string]string{"/etc/nginx/ssl/missing.pem": ""},
+			wantPath:   "/etc/nginx/ssl/missing.pem",
+			wantLookup: true,
+		},
+		{
+			name:       "empty readlink output falls back to the lexical path",
+			path:       "/etc/nginx/ssl/empty.pem",
+			links:      map[string]string{"/etc/nginx/ssl/empty.pem": "  "},
+			wantPath:   "/etc/nginx/ssl/empty.pem",
+			wantLookup: true,
+		},
+		{
+			name: "relative path is refused before readlink",
+			path: "../../etc/shadow",
+		},
+		{
+			name: "cleaned escape is refused before readlink",
+			path: "/etc/nginx/../shadow",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &fakeRunner{files: tc.files, links: tc.links}
+			got, warning := ResolveAllowedPath(ctx, runner, tc.path)
+			if got != tc.wantPath {
+				t.Errorf("path = %q, want %q", got, tc.wantPath)
+			}
+			if warning != tc.wantWarning {
+				t.Errorf("warning = %q, want %q", warning, tc.wantWarning)
+			}
+			if lookups := countPrefix(runner.commands, "readlink -f -- "); (lookups > 0) != tc.wantLookup {
+				t.Errorf("readlink commands = %d, want lookup=%v (commands %v)", lookups, tc.wantLookup, runner.commands)
+			}
+		})
+	}
+}
+
+func TestCollectResolvesSymlinksBeforeReading(t *testing.T) {
+	certPEM, _ := makeTestCert()
+	runner := &fakeRunner{
+		files: map[string]string{
+			"/etc/nginx/conf.d/site.conf": "server { listen 80; }",
+			"/etc/nginx/ssl/real.pem":     string(certPEM),
+		},
+		links: map[string]string{
+			"/etc/nginx/ssl/link.pem":    "/etc/nginx/ssl/real.pem",
+			"/etc/nginx/ssl/evil.pem":    "/etc/shadow",
+			"/etc/nginx/ssl/missing.pem": "",
+		},
+	}
+
+	snapshot := Collect(context.Background(), runner, testNow)
+
+	joined := strings.Join(snapshot.Warnings, "\n")
+	if !strings.Contains(joined, "/etc/nginx/ssl/evil.pem: resolves outside the allowlist") {
+		t.Errorf("warnings = %v, want the outside-allowlist warning", snapshot.Warnings)
+	}
+	if !strings.Contains(joined, "/etc/nginx/ssl/missing.pem: unreadable") {
+		t.Errorf("warnings = %v, want the unreadable warning", snapshot.Warnings)
+	}
+	if len(snapshot.Certificates) != 1 {
+		t.Errorf("certificates = %+v, want the one real certificate", snapshot.Certificates)
+	}
+
+	readReal := false
+	for _, cmd := range runner.commands {
+		if strings.Contains(cmd, "/etc/shadow") {
+			t.Errorf("escaping target reached the runner: %q", cmd)
+		}
+		if !strings.HasPrefix(cmd, "head -c ") {
+			continue
+		}
+		if strings.Contains(cmd, "/etc/nginx/ssl/link.pem") || strings.Contains(cmd, "/etc/nginx/ssl/evil.pem") {
+			t.Errorf("read a link instead of its resolved path: %q", cmd)
+		}
+		if strings.Contains(cmd, "/etc/nginx/ssl/real.pem") {
+			readReal = true
+		}
+	}
+	if !readReal {
+		t.Errorf("commands = %v, want a read of the resolved certificate", runner.commands)
+	}
+}
+
+func TestCollectResolvesReferencedCertificatePaths(t *testing.T) {
+	certPEM, _ := makeTestCert()
+	runner := &fakeRunner{
+		files: map[string]string{
+			"/etc/nginx/nginx.conf": `server { listen 443 ssl; ssl_certificate /etc/letsencrypt/live/hidden/fullchain.pem; }
+server { listen 443 ssl; ssl_certificate /etc/letsencrypt/live/evil/fullchain.pem; }
+server { listen 443 ssl; ssl_certificate /etc/letsencrypt/live/gone/fullchain.pem; }`,
+			"/etc/letsencrypt/live/hidden/fullchain.pem": string(certPEM),
+		},
+		links: map[string]string{
+			"/etc/letsencrypt/live/evil/fullchain.pem": "/etc/shadow",
+		},
+		// find(1) does not list the referenced certificates: only the nginx
+		// config is discovered, so the reference loop has to read them.
+		hidden: map[string]bool{
+			"/etc/letsencrypt/live/hidden/fullchain.pem": true,
+			"/etc/letsencrypt/live/evil/fullchain.pem":   true,
+		},
+	}
+
+	snapshot := Collect(context.Background(), runner, testNow)
+
+	if len(snapshot.Certificates) != 1 {
+		t.Fatalf("certificates = %+v, want the referenced certificate", snapshot.Certificates)
+	}
+	if snapshot.Certificates[0].Path != "/etc/letsencrypt/live/hidden/fullchain.pem" {
+		t.Errorf("cert path = %q", snapshot.Certificates[0].Path)
+	}
+	joined := strings.Join(snapshot.Warnings, "\n")
+	for _, want := range []string{
+		"/etc/letsencrypt/live/evil/fullchain.pem: resolves outside the allowlist",
+		"/etc/letsencrypt/live/gone/fullchain.pem: unreadable",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("warnings = %v, want %q", snapshot.Warnings, want)
+		}
+	}
+	for _, cmd := range runner.commands {
+		escapingTarget := strings.Contains(cmd, "/etc/shadow")
+		escapingLink := strings.Contains(cmd, "/etc/letsencrypt/live/evil/fullchain.pem") && !strings.HasPrefix(cmd, "readlink -f -- ")
+		if escapingTarget || escapingLink {
+			t.Errorf("escaping reference reached the runner: %q", cmd)
 		}
 	}
 }

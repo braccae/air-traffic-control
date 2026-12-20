@@ -4,9 +4,10 @@
 //
 // Read policy: every file is read through the plugin Runner with an explicit
 // program and a validated absolute path. Discovery is limited to fixed
-// allowlisted roots, file sizes and counts are capped, and a missing or
-// unreadable file becomes a warning instead of a failure. Private-key blocks
-// are never parsed, logged or returned: only public certificate metadata,
+// allowlisted roots, every path is resolved on the host and re-checked against
+// the allowlist before it is read, file sizes and counts are capped, and a
+// missing or unreadable file becomes a warning instead of a failure. Private-key
+// blocks are never parsed, logged or returned: only public certificate metadata,
 // route targets and the paths they came from leave the host.
 //
 // This is increment 1: read-only inventory. There are no renew/reload actions
@@ -180,13 +181,20 @@ func Collect(ctx context.Context, r plugin.Runner, now time.Time) atcingress.Sna
 	read := map[string]bool{}
 	referenced := []string{}
 	for _, file := range files {
-		data, warning := readFile(ctx, r, file)
+		target, warning := ResolveAllowedPath(ctx, r, file)
+		if warning != "" {
+			snapshot.Warnings = append(snapshot.Warnings, warning)
+		}
+		if target == "" {
+			continue
+		}
+		data, warning := readFile(ctx, r, target)
 		if warning != "" {
 			snapshot.Warnings = append(snapshot.Warnings, warning)
 			continue
 		}
-		read[file] = true
-		parseFile(file, data, now, &snapshot, &referenced)
+		read[target] = true
+		parseFile(target, data, now, &snapshot, &referenced)
 	}
 
 	// Certificate paths referenced by parsed configs are read too, but only
@@ -195,12 +203,19 @@ func Collect(ctx context.Context, r plugin.Runner, now time.Time) atcingress.Sna
 		if read[file] || len(read) >= atcingress.MaxFiles {
 			continue
 		}
-		data, warning := readFile(ctx, r, file)
+		target, warning := ResolveAllowedPath(ctx, r, file)
+		if warning != "" {
+			snapshot.Warnings = append(snapshot.Warnings, warning)
+		}
+		if target == "" {
+			continue
+		}
+		data, warning := readFile(ctx, r, target)
 		if warning != "" {
 			snapshot.Warnings = append(snapshot.Warnings, warning)
 			continue
 		}
-		certs, warnings := atcingress.ParseCertificates(file, data, now)
+		certs, warnings := atcingress.ParseCertificates(target, data, now)
 		snapshot.Certificates = append(snapshot.Certificates, certs...)
 		snapshot.Warnings = append(snapshot.Warnings, warnings...)
 	}
@@ -244,6 +259,38 @@ func AllowedPath(p string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// ResolveAllowedPath validates p lexically, resolves it on the host with
+// readlink -f, and validates the target again. It returns the path the caller
+// may read plus an optional warning.
+//
+//   - A path that is not absolute, clean and inside a root is refused with no
+//     command at all.
+//   - A resolved target outside every root is refused with one warning naming
+//     the original path; the target is never read or reported.
+//   - A readlink failure (missing file, dangling link, permission) falls back
+//     to the lexical path so the caller's read still reports it as unreadable.
+//   - A resolved target inside a root is returned so the read never follows a
+//     link the allowlist check did not see.
+func ResolveAllowedPath(ctx context.Context, r plugin.Runner, p string) (string, string) {
+	clean, ok := AllowedPath(p)
+	if !ok {
+		return "", ""
+	}
+	out, err := r.RunCommand(ctx, "readlink -f -- "+shellQuote(clean))
+	if err != nil {
+		return clean, ""
+	}
+	resolved := strings.TrimSpace(out)
+	if resolved == "" {
+		return clean, ""
+	}
+	target, ok := AllowedPath(resolved)
+	if !ok {
+		return "", fmt.Sprintf("%s: resolves outside the allowlist", clean)
+	}
+	return target, ""
 }
 
 // readFile reads one file with a hard byte cap. Only the path and an error

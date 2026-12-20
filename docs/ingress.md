@@ -30,17 +30,31 @@ else is skipped with a warning. Nginx `include` directives are not followed
 recursively: every file under `/etc/nginx` is already discovered, and an
 include that resolves outside the allowlist is reported and ignored.
 
+Before a file is read, its path is resolved on the host with
+`readlink -f` and checked against the allowlist again. A symlink that lives
+inside a root but points outside every root is refused, never read, and
+reported once as `<path>: resolves outside the allowlist`. When resolution
+fails (missing file, dangling link, permission), the lexically cleaned path is
+used instead so the existing "unreadable" warning still reports it. A target
+that stays inside the roots is what gets read, so a read never follows a link
+the allowlist check did not see.
+
 ## Security
 
 - **Public certificate metadata only.** The parser extracts `CERTIFICATE` PEM
   blocks through `crypto/x509`. `PRIVATE KEY` blocks and every other block type
   are ignored before parsing, so key material is never decoded, logged or
   returned.
+- **Symlinks are resolved and re-checked.** Every path is canonicalized with
+  `readlink -f` and validated against the allowlist again before it is read. A
+  link that escapes the roots is refused with a warning that names only the
+  original path, never the outside target.
 - **No file bodies in output.** Warnings carry a path and an error class
   ("unreadable", "exceeds the size cap"), never file contents.
 - **No shell interpolation of host data.** Commands are constants plus a
-  validated, single-quoted path (`head -c <cap> -- '<path>'`); there is no
-  `sh -c` wrapper and no host-provided text in a command.
+  validated, single-quoted path (`head -c <cap> -- '<path>'`,
+  `readlink -f -- '<path>'`); there is no `sh -c` wrapper and no
+  host-provided text in a command.
 - **No writes, no mutations.** The collector only reads; the API only reads the
   host cache.
 
