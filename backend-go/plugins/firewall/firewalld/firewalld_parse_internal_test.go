@@ -80,6 +80,29 @@ func TestParseFirewallListAll(t *testing.T) {
 		}
 	})
 
+	t.Run("sudo error is not a zone", func(t *testing.T) {
+		zones, services, ports, _, rules, _, _ := parseFirewallListAll(
+			"sudo: firewall-cmd: command not found",
+			"sudo: firewall-cmd: command not found",
+		)
+		if len(zones) != 0 {
+			t.Fatalf("sudo error parsed as zones: %+v", zones)
+		}
+		if len(services) != 0 || len(ports) != 0 || len(rules) != 0 {
+			t.Errorf("error output produced data: services=%v ports=%v rules=%v", services, ports, rules)
+		}
+	})
+
+	t.Run("daemon not running is not a zone", func(t *testing.T) {
+		zones, _, _, _, _, _, _ := parseFirewallListAll(
+			"FirewallD is not running",
+			"FirewallD is not running",
+		)
+		if len(zones) != 0 {
+			t.Fatalf("not-running message parsed as a zone: %+v", zones)
+		}
+	})
+
 	t.Run("no trusted interface", func(t *testing.T) {
 		_, _, _, _, rules, _, _ := parseFirewallListAll(
 			"public (active)\n  interfaces: eth0\n",

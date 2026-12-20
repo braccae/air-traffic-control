@@ -122,10 +122,11 @@ func TestReadNilRunnerAndMSSQL(t *testing.T) {
 		t.Fatalf("Read error: %v", err)
 	}
 	data := res.(map[string]any)
-	// With no engine detected, Probe's UNAVAILABLE details still name every
-	// engine, so Read inspects all three; only MSSQL is scripted here.
-	if data["count"] != 3 {
-		t.Errorf("count = %v", data["count"])
+	// Nothing is detected on this host, so only the engine with an installed
+	// client (MSSQL) is inspected; the UNAVAILABLE details must not fabricate
+	// the other two.
+	if data["count"] != 1 {
+		t.Errorf("count = %v, want only the engine with a client", data["count"])
 	}
 	var found bool
 	for _, st := range data["engines"].([]EngineStatus) {
@@ -142,6 +143,31 @@ func TestReadNilRunnerAndMSSQL(t *testing.T) {
 	}
 	if !found {
 		t.Error("mssql engine missing from Read result")
+	}
+}
+
+// TestReadUndetectedEnginesAreNotInspected pins the fix for a host with no SQL
+// engine at all: Probe's UNAVAILABLE details name every supported engine, but
+// Read must return zero engines instead of fabricating them as active.
+func TestReadUndetectedEnginesAreNotInspected(t *testing.T) {
+	seen := []string{}
+	res, err := New().Read(context.Background(), scriptedRunner{seen: &seen}, plugin.HostFacts{OSFamily: "linux"})
+	if err != nil {
+		t.Fatalf("Read error: %v", err)
+	}
+	data := res.(map[string]any)
+	if data["count"] != 0 {
+		t.Errorf("count = %v, want 0", data["count"])
+	}
+	if engines := data["engines"].([]EngineStatus); len(engines) != 0 {
+		t.Errorf("engines = %+v, want none", engines)
+	}
+	for _, cmd := range seen {
+		for _, inspect := range []string{"SELECT version();", "SELECT VERSION();", "SELECT @@VERSION;"} {
+			if strings.Contains(cmd, inspect) {
+				t.Errorf("undetected engine was inspected with %q: %s", inspect, cmd)
+			}
+		}
 	}
 }
 

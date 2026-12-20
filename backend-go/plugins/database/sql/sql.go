@@ -272,13 +272,19 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 	engines := make([]EngineStatus, 0)
 
 	det, _ := p.Probe(ctx, r, h)
-	detLower := strings.ToLower(det.Status + " " + det.Details)
+	// Only a positive detection names real engines. The UNAVAILABLE details
+	// list every supported engine ("... PostgreSQL, MariaDB/MySQL, MSSQL"), so
+	// matching against them would fabricate all three as present.
+	detectedEngines := ""
+	if det.Detected {
+		detectedEngines = strings.ToLower(det.Status + " " + det.Details)
+	}
 
 	// 1. Inspect PostgreSQL
 	psqlCli, _ := r.RunCommand(ctx, "command -v psql || true")
 	psqlCli = strings.TrimSpace(psqlCli)
-	if psqlCli != "" || strings.Contains(detLower, "postgres") || h.Overrides["postgres_host"] != "" || h.Overrides["postgres_port"] != "" || h.Overrides["postgres_socket"] != "" || h.Overrides["postgres_user"] != "" || h.Overrides["postgres_database"] != "" {
-		st := inspectPostgres(ctx, r, psqlCli, h, strings.Contains(detLower, "postgres"))
+	if psqlCli != "" || strings.Contains(detectedEngines, "postgres") || h.Overrides["postgres_host"] != "" || h.Overrides["postgres_port"] != "" || h.Overrides["postgres_socket"] != "" || h.Overrides["postgres_user"] != "" || h.Overrides["postgres_database"] != "" {
+		st := inspectPostgres(ctx, r, psqlCli, h, strings.Contains(detectedEngines, "postgres"))
 		if st != nil {
 			engines = append(engines, *st)
 		}
@@ -287,8 +293,8 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 	// 2. Inspect MariaDB / MySQL
 	mysqlCli, _ := r.RunCommand(ctx, "command -v mariadb || command -v mysql || true")
 	mysqlCli = strings.TrimSpace(mysqlCli)
-	if mysqlCli != "" || strings.Contains(detLower, "mariadb") || h.Overrides["mariadb_host"] != "" || h.Overrides["mariadb_port"] != "" || h.Overrides["mariadb_socket"] != "" || h.Overrides["mysql_port"] != "" || h.Overrides["mysql_socket"] != "" || h.Overrides["mariadb_user"] != "" || h.Overrides["mariadb_database"] != "" {
-		st := inspectMariaDB(ctx, r, mysqlCli, h, strings.Contains(detLower, "mariadb"))
+	if mysqlCli != "" || strings.Contains(detectedEngines, "mariadb") || h.Overrides["mariadb_host"] != "" || h.Overrides["mariadb_port"] != "" || h.Overrides["mariadb_socket"] != "" || h.Overrides["mysql_port"] != "" || h.Overrides["mysql_socket"] != "" || h.Overrides["mariadb_user"] != "" || h.Overrides["mariadb_database"] != "" {
+		st := inspectMariaDB(ctx, r, mysqlCli, h, strings.Contains(detectedEngines, "mariadb"))
 		if st != nil {
 			engines = append(engines, *st)
 		}
@@ -297,8 +303,8 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 	// 3. Inspect MSSQL
 	mssqlCli, _ := r.RunCommand(ctx, "command -v sqlcmd || true")
 	mssqlCli = strings.TrimSpace(mssqlCli)
-	if mssqlCli != "" || strings.Contains(detLower, "mssql") || h.Overrides["mssql_host"] != "" || h.Overrides["mssql_port"] != "" || h.Overrides["mssql_socket"] != "" || h.Overrides["mssql_user"] != "" || h.Overrides["mssql_database"] != "" {
-		st := inspectMSSQL(ctx, r, mssqlCli, h, strings.Contains(detLower, "mssql"))
+	if mssqlCli != "" || strings.Contains(detectedEngines, "mssql") || h.Overrides["mssql_host"] != "" || h.Overrides["mssql_port"] != "" || h.Overrides["mssql_socket"] != "" || h.Overrides["mssql_user"] != "" || h.Overrides["mssql_database"] != "" {
+		st := inspectMSSQL(ctx, r, mssqlCli, h, strings.Contains(detectedEngines, "mssql"))
 		if st != nil {
 			engines = append(engines, *st)
 		}
