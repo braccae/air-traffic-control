@@ -573,3 +573,12 @@ test('persistAlertThresholds keeps the local host map when the PUT is rejected',
     }
   );
 });
+
+test('the acknowledgments panel is wired below the silences and above the history', () => {
+  const html = text(renderToString(<AlertsView />));
+  assert.ok(html.includes('data-testid="alert-acknowledgments-panel"'));
+  assert.ok(html.includes('data-testid="alert-acknowledgments-loading"'));
+  assert.ok(html.includes('Alert acknowledgments'));
+  assert.ok(html.indexOf('data-testid="alert-silences-panel"') < html.indexOf('data-testid="alert-acknowledgments-panel"'));
+  assert.ok(html.indexOf('data-testid="alert-acknowledgments-panel"') < html.indexOf('data-testid="alert-history-panel"'));
+});

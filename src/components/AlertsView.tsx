@@ -14,7 +14,7 @@ import {
 } from '../utils/alertThresholds.ts';
 import { AlertThresholdsPanel } from './AlertThresholdsPanel.tsx';
 import { AlertHistoryPanel } from './AlertHistoryPanel.tsx';
-import { AlertSilencesPanel } from './AlertSilencesPanel.tsx';
+import { AlertSilencesPanel, AlertAcknowledgmentsPanel } from './AlertSilencesPanel.tsx';
 import { DigestPanel } from './DigestPanel.tsx';
 import {
   DEFAULT_DIGEST_LIMIT,
@@ -31,7 +31,10 @@ import {
   loadAlertHistory,
   type AlertHistoryEntry,
 } from '../utils/alertHistory.ts';
-import { createSilence, deleteSilence, loadSilences, type AlertSilence, type AlertSilenceMutationResult } from '../utils/alertSilences.ts';
+import {
+  createAcknowledgment, createSilence, deleteAcknowledgment, deleteSilence, loadAcknowledgments, loadSilences,
+  type AlertAcknowledgment, type AlertAcknowledgmentMutationResult, type AlertSilence, type AlertSilenceMutationResult,
+} from '../utils/alertSilences.ts';
 
 /**
  * Read-only active-alerts overview as returned by `GET /api/alerts`.
@@ -658,6 +661,12 @@ export const AlertsView: React.FC = () => {
   const [silencesBusy, setSilencesBusy] = useState(false);
   const [silenceActionError, setSilenceActionError] = useState('');
   const [silencesVersion, setSilencesVersion] = useState(0);
+  const [acknowledgments, setAcknowledgments] = useState<AlertAcknowledgment[]>([]);
+  const [acknowledgmentsLoading, setAcknowledgmentsLoading] = useState(true);
+  const [acknowledgmentsError, setAcknowledgmentsError] = useState('');
+  const [acknowledgmentsBusy, setAcknowledgmentsBusy] = useState(false);
+  const [acknowledgmentActionError, setAcknowledgmentActionError] = useState('');
+  const [acknowledgmentsVersion, setAcknowledgmentsVersion] = useState(0);
 
   const query = alertThresholdsQuery(thresholds);
 
@@ -758,6 +767,34 @@ export const AlertsView: React.FC = () => {
     });
   };
 
+  // Acknowledgments follow the same independent pattern: a failure lands
+  // inside their panel and a mutation bumps the version to refetch the list.
+  useEffect(() => {
+    let cancelled = false;
+    setAcknowledgmentsLoading(true);
+    loadAcknowledgments().then(result => {
+      if (cancelled) return;
+      if (result.ok) {
+        setAcknowledgments(result.acknowledgments);
+        setAcknowledgmentsError('');
+      } else {
+        setAcknowledgmentsError(result.error);
+      }
+      setAcknowledgmentsLoading(false);
+    });
+    return () => { cancelled = true; };
+  }, [acknowledgmentsVersion]);
+
+  const runAcknowledgmentAction = (action: Promise<AlertAcknowledgmentMutationResult>) => {
+    setAcknowledgmentsBusy(true);
+    setAcknowledgmentActionError('');
+    void action.then(result => {
+      setAcknowledgmentsBusy(false);
+      if (result.ok) setAcknowledgmentsVersion(version => version + 1);
+      else setAcknowledgmentActionError(result.error);
+    });
+  };
+
   // Adopt the daemon-persisted thresholds on mount; the browser cache is the
   // initial state and stays in place when the daemon is unreachable.
   useEffect(() => {
@@ -821,6 +858,10 @@ export const AlertsView: React.FC = () => {
       <AlertsOverview data={data} loading={loading} error={error} />
       <AlertSilencesPanel silences={silences} loading={silencesLoading} error={silencesError} createError={silenceActionError} busy={silencesBusy}
         onCreate={input => runSilenceAction(createSilence(input))} onDelete={id => runSilenceAction(deleteSilence(id))} />
+      <AlertAcknowledgmentsPanel acknowledgments={acknowledgments} loading={acknowledgmentsLoading} error={acknowledgmentsError}
+        createError={acknowledgmentActionError} busy={acknowledgmentsBusy}
+        onCreate={input => runAcknowledgmentAction(createAcknowledgment(input))}
+        onDelete={id => runAcknowledgmentAction(deleteAcknowledgment(id))} />
       <AlertHistoryPanel
         entries={filteredHistory}
         loadedCount={historyEntries.length}
