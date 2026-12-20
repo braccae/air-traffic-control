@@ -42,6 +42,7 @@ var alertKinds = []string{
 	KindDiskUsage, KindPoolUsage, KindUPSOnBattery, KindUPSLowBattery,
 	KindUPSOverloaded, KindCPUTemperature, KindSMARTHealth, KindServiceFailed,
 	KindMDRAIDDegraded, KindMDRAIDFailed, KindCertificateExpiry,
+	KindZFSPoolDegraded, KindZFSPoolFailed,
 }
 
 func isAlertKind(kind string) bool {

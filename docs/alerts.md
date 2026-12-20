@@ -21,6 +21,7 @@ Rules read only state the daemon has already cached. Most read
 | `ups_on_battery`, `ups_low_battery`, `ups_overloaded` | `ups` | per-device `name`, `onBattery`, `lowBattery`, `overloaded`, `status` words |
 | `service_failed` | `service` | per-unit `unit`, `active`, `scope` |
 | `certificate_expiry` | `ingress` | per-certificate `path`, `subjectCn`, `notAfter` |
+| `zfs_pool_degraded`, `zfs_pool_failed` | `zfs` | `zpoolStatus` text: per-pool `pool:`, `state:` and `errors:` lines |
 | `cpu_temperature` | `host_telemetry_cache` | the cached telemetry blob's `cpuTempC` (only while the row is fresh) |
 
 The `disks` section (written by `GET /api/nodes/:id/disks` and `disk/smart`)
@@ -34,7 +35,9 @@ refreshed by the background section sweep; see [ingress.md](ingress.md)). The
 `service` section is written by the `system/service` plugin's read, so it only
 exists for a host after an operator has opened the service plugin page for it
 (a background collector is a follow-up); its units are decoded tolerantly, the
-same way the `ups` section is.
+same way the `ups` section is. The `zfs` section is written by the `storage/zfs`
+plugin's read (and refreshed by the background section sweep; see
+[zfs.md](zfs.md)).
 `cpu_temperature` is the only rule that does not read a `host_section_cache`
 row: it reads the telemetry blob written on every telemetry read, and only
 while that row is fresh (see [CPU temperature](#cpu-temperature)).
@@ -56,6 +59,8 @@ if a section is absent, no alert is produced for it.
 | `service_failed`  | a service unit's active state is `failed`          | `critical` |
 | `certificate_expiry` | certificate expires in at most 21 days           | `warning`  |
 | `certificate_expiry` | certificate expires in at most 7 days, or is expired | `critical` |
+| `zfs_pool_degraded` | pool state is `DEGRADED`, `OFFLINE` or unknown  | `warning`  |
+| `zfs_pool_failed` | pool state is `FAULTED`, `UNAVAIL`, `REMOVED` or `SUSPENDED`, or the pool reports data errors | `critical` |
 | `cpu_temperature` | CPU temperature >= 85°C (default)                  | `warning`  |
 | `cpu_temperature` | CPU temperature >= 95°C (default)                  | `critical` |
 
@@ -205,7 +210,7 @@ A silence is one JSON object:
 - `kind` is one of the rule kinds the engine can emit: `disk_usage`,
   `pool_usage`, `ups_on_battery`, `ups_low_battery`, `ups_overloaded`,
   `cpu_temperature`, `smart_health`, `service_failed`, `mdraid_degraded`,
-  `mdraid_failed`, `certificate_expiry`.
+  `mdraid_failed`, `certificate_expiry`, `zfs_pool_degraded`, `zfs_pool_failed`.
 - `hostId` is optional. Empty means every host; otherwise only alerts of that
   host are muted.
 - `until` is the deadline (RFC 3339, UTC on the wire), `created` when the
@@ -387,6 +392,29 @@ archived copy can never keep or escalate a stale alert. An entry without a
 `notAfter` is skipped with a warning, and a malformed payload becomes a per-host
 warning, never an alert. Like every rule it is read-only: it reports an
 expiring certificate, it does not renew one.
+
+## ZFS pool health
+
+The `zfs_pool_degraded` and `zfs_pool_failed` rules read the cached `zfs`
+section (the `storage/zfs` plugin's Read payload) and judge its `zpoolStatus`
+text, line by line: a `pool:` line starts a pool, the following `state:` line is
+its state, and `errors:` lines belong to the current pool. The vdev config tree
+is not parsed in this increment.
+
+Each pool produces at most one alert, with the pool name as `source`:
+
+| Condition | Kind | Severity | Message |
+| --------- | ---- | -------- | ------- |
+| state `FAULTED`, `UNAVAIL`, `REMOVED` or `SUSPENDED` | `zfs_pool_failed` | `critical` | `ZFS pool <pool> is <STATE>` |
+| any errors line other than `No known data errors` | `zfs_pool_failed` | `critical` | `ZFS pool <pool> is <STATE>: <errors>` |
+| state `DEGRADED`, `OFFLINE` or unknown | `zfs_pool_degraded` | `warning` | `ZFS pool <pool> is <STATE>` |
+
+A pool that is `ONLINE` with no data errors produces nothing. The payload is
+decoded tolerantly: `NO_ZPOOL` (an unprivileged host where `zpool status` needs
+root), an empty or missing `zpoolStatus`, a wrong type, `null` and malformed
+JSON are each one per-host warning and never a fake alert. Unknown state words
+still warn, naming the pool and the raw state, rather than being assumed
+healthy.
 
 ## CPU temperature
 

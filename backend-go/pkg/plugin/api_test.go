@@ -20,6 +20,7 @@ import (
 	_ "air-traffic-control/backend/plugins/all"
 	"air-traffic-control/backend/plugins/network/ingress"
 	"air-traffic-control/backend/plugins/storage/mdraid"
+	"air-traffic-control/backend/plugins/storage/zfs"
 )
 
 type dummyRunner struct {
@@ -760,5 +761,84 @@ func TestAPI_PluginReadMDRAIDWithoutStoreDoesNotPanic(t *testing.T) {
 	}
 	if len(state.Arrays) != 1 || state.Arrays[0].Name != "md0" {
 		t.Fatalf("unexpected mdraid read response: %s", rec.Body.String())
+	}
+}
+
+// zfsCommandRunner answers the one composite command storage/zfs issues with
+// the section markers its Read splits on.
+func zfsCommandRunner(zpoolStatus string) *fakeRunner {
+	return &fakeRunner{cmdHandler: func(cmd string) (string, error) {
+		if !strings.Contains(cmd, "zpool status") {
+			return "", nil
+		}
+		return strings.Join([]string{
+			"/mnt/tank/data zfs rw 0 0",
+			"===ZFS===",
+			"tank/data\t/mnt/tank/data",
+			"===ZPOOL===",
+			zpoolStatus,
+			"===ZPOOL_LIST===",
+			"tank\t1.8T\t1.2T\t33\t0\t-",
+		}, "\n"), nil
+	}}
+}
+
+// TestAPI_PluginReadCachesZFSSection pins storage/zfs as a section writer: a
+// successful read is cached under the canonical host ID as the "zfs" section
+// the pool health rule reads.
+func TestAPI_PluginReadCachesZFSSection(t *testing.T) {
+	store := newSectionCacheStore(t)
+	const hostID = "host-zfs-1"
+	seedSectionHost(t, store, hostID)
+
+	zpoolStatus := "  pool: tank\n state: DEGRADED\nconfig:\n\n\tNAME        STATE     READ WRITE CKSUM\n\ttank        DEGRADED     0     0     0\n\t  mirror-0  DEGRADED     0     0     0\n\t    sda     ONLINE       0     0     0\n\t    sdb     FAULTED      3     0     0\nerrors: No known data errors"
+	reg := plugin.NewRegistry()
+	mustRegisterPlugin(t, reg, zfs.New())
+	api := newSectionCacheAPI(t, reg, plugin.NewStoreNodeResolver(store), zfsCommandRunner(zpoolStatus), store)
+
+	if rec := getPluginRead(t, api, "/api/nodes/"+hostID+"/plugins/storage/zfs"); rec.Code != http.StatusOK {
+		t.Fatalf("zfs read = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+
+	entry, ok, err := store.GetHostSection(hostID, "zfs")
+	if err != nil {
+		t.Fatalf("GetHostSection: %v", err)
+	}
+	if !ok {
+		t.Fatal("zfs section was not cached after a successful read")
+	}
+	var payload struct {
+		Findmnt     string `json:"findmnt"`
+		ZFSList     string `json:"zfsList"`
+		ZpoolStatus string `json:"zpoolStatus"`
+		ZpoolList   string `json:"zpoolList"`
+	}
+	if err := json.Unmarshal(entry.DataJSON, &payload); err != nil {
+		t.Fatalf("decode cached zfs section: %v", err)
+	}
+	if !strings.Contains(payload.ZpoolStatus, "pool: tank") || !strings.Contains(payload.ZpoolStatus, "state: DEGRADED") {
+		t.Fatalf("cached zpoolStatus = %q, want the plugin's status text", payload.ZpoolStatus)
+	}
+	if payload.ZFSList == "" || payload.ZpoolList == "" {
+		t.Fatalf("cached zfs payload lost a field: %s", entry.DataJSON)
+	}
+}
+
+func TestAPI_PluginReadZFSWithoutStoreDoesNotPanic(t *testing.T) {
+	reg := plugin.NewRegistry()
+	mustRegisterPlugin(t, reg, zfs.New())
+	api := newSectionCacheAPI(t, reg, newMemoryNodeResolver(),
+		zfsCommandRunner("  pool: tank\n state: ONLINE\nerrors: No known data errors"), nil)
+
+	rec := getPluginRead(t, api, "/api/nodes/node-test-1/plugins/storage/zfs")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("zfs read without a store = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode zfs read response: %v", err)
+	}
+	if !strings.Contains(payload["zpoolStatus"], "state: ONLINE") {
+		t.Fatalf("unexpected zfs read response: %s", rec.Body.String())
 	}
 }
