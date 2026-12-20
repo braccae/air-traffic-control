@@ -27,9 +27,11 @@ import (
 //   - certs.go:79-81 (x509.ParseCertificate error): tls.LoadX509KeyPair parses
 //     Certificate[0] into Leaf before returning (GOROOT src/crypto/tls/tls.go,
 //     "cert.Leaf = x509Cert"), so a successful load guarantees it parses.
-//   - certs.go:119-121, 123-125, 127-129, 131-132 (chmod/write/sync/close of the
-//     temp file): the file was just created by os.CreateTemp on a healthy
-//     filesystem, and there is no fault-injection seam for those calls.
+//   - certs.go:119-121, 127-129, 131-132 (chmod/sync/close of the temp file):
+//     the file was just created by os.CreateTemp on a healthy filesystem, and
+//     there is no fault-injection seam for those calls. The write arm at
+//     certs.go:123-125 is covered via RLIMIT_FSIZE in
+//     TestWriteFileAtomicWriteError (residual_cover_test.go).
 
 // issueClientCertificate mints a client identity for hostID from a fresh
 // file-backed CA.
