@@ -285,6 +285,7 @@ const wireAcknowledgment = {
 
 test('acknowledgment constants mirror the daemon route, kinds, presets, default and cap', () => {
   assert.equal(ALERT_ACKNOWLEDGMENTS_ENDPOINT, '/api/alerts/acknowledgments');
+  // Same 10 kinds and order as alertKinds in backend-go/pkg/alertsapi/silences.go.
   assert.deepEqual([...ALERT_ACKNOWLEDGMENT_KINDS], [
     'disk_usage',
     'pool_usage',
@@ -292,7 +293,10 @@ test('acknowledgment constants mirror the daemon route, kinds, presets, default 
     'ups_low_battery',
     'ups_overloaded',
     'cpu_temperature',
+    'smart_health',
     'service_failed',
+    'mdraid_degraded',
+    'mdraid_failed',
   ]);
   assert.deepEqual([...ALERT_ACKNOWLEDGMENT_DURATION_PRESETS], [60, 240, 1440, 10080]);
   assert.equal(ALERT_ACKNOWLEDGMENT_DEFAULT_MINUTES, 240);

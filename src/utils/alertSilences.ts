@@ -137,9 +137,14 @@ export async function deleteSilence(id: string): Promise<AlertSilenceMutationRes
 /** Client side of the persisted alert acknowledgments (`alertsapi/acknowledgments.go`). */
 export const ALERT_ACKNOWLEDGMENTS_ENDPOINT = '/api/alerts/acknowledgments';
 
-/** Rule kinds an acknowledgment may name, in the daemon's validation order. */
+/**
+ * Rule kinds an acknowledgment may name, in the daemon's validation order.
+ * Mirrors `alertKinds` in `backend-go/pkg/alertsapi/silences.go`: a kind
+ * missing here can never be acknowledged from the UI.
+ */
 export const ALERT_ACKNOWLEDGMENT_KINDS = [
-  'disk_usage', 'pool_usage', 'ups_on_battery', 'ups_low_battery', 'ups_overloaded', 'cpu_temperature', 'service_failed',
+  'disk_usage', 'pool_usage', 'ups_on_battery', 'ups_low_battery', 'ups_overloaded', 'cpu_temperature',
+  'smart_health', 'service_failed', 'mdraid_degraded', 'mdraid_failed',
 ] as const;
 
 export const ALERT_ACKNOWLEDGMENT_DURATION_PRESETS = [60, 240, 1440, 10080] as const;
