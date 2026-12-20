@@ -108,6 +108,7 @@ func (a *API) handleMap(w http.ResponseWriter, r *http.Request) {
 		"success":   true,
 		"addresses": result.Addresses,
 		"conflicts": result.Conflicts,
+		"subnets":   result.Subnets,
 		"summary":   result.Summary,
 	})
 }

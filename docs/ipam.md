@@ -5,8 +5,8 @@ IP the daemon already knows about, flags duplicates, and the **IP Address Map**
 page under *Datacenter Settings → Network & Addressing* renders it as a
 filterable table.
 
-This is increment 1: visibility only. There are no leases, reservations or
-management actions.
+This is visibility only: there are no leases, reservations or management
+actions.
 
 ## Data sources
 
@@ -45,12 +45,43 @@ Entries without a usable address are skipped and counted, never invented:
 An unset host or Tailscale address on a node is normal absence and is not
 counted as a skip.
 
+## Subnet utilization
+
+Prefixes are derived only from interface entries in the cached `interfaces`
+section whose `ip` carries a prefix (`10.0.0.5/24`). An entry without a prefix
+contributes no subnet: the mask is never guessed. IPv6 `%zone` suffixes are
+stripped before parsing, each prefix is canonicalized with `net.ParseCIDR`
+(`10.0.0.5/24` and `10.0.0.9/24` are both `10.0.0.0/24`) and duplicates are
+collapsed across hosts, interfaces and repeats. Loopback, link-local
+(`169.254.0.0/16`, `fe80::/10`), multicast, unspecified and host-only (`/32`,
+`/128`) prefixes are ignored as noise.
+
+For every subnet `observedUsed` counts how many addresses of the final address
+map fall inside it, from every source (host, Tailscale, interface, VM,
+container). **Observed means inventory, not a scan**: ATC only knows addresses
+it has already cached, so the count is a lower bound on real usage.
+
+`usableHosts` is computed only for IPv4 blocks with at most 24 host bits (`/8`
+or longer): `2^(32-prefix) - 2`, with 2 for `/31` point-to-point links. IPv6
+blocks and larger IPv4 blocks report `usableHosts: 0` and omit
+`utilizationPct`, because a percentage over billions of addresses is
+meaningless. `utilizationPct` is `100 * observedUsed / usableHosts`, rounded to
+one decimal and clamped to 100.
+
+Subnets are ordered IPv4 first, then by network address, then by prefix
+length. At most 32 are returned and counted in `summary.subnetCount`; the rest
+are counted in `summary.truncatedSubnets`.
+
 ## Out of scope (follow-ups)
 
 - No mutation or management: no DHCP leases, IP reservations, reassignment, or
   subnet allocation.
-- No new probing: addresses come only from what already exists in the cache.
-- No subnet/CIDR math or per-VLAN utilization views.
+- No new probing: addresses and subnets come only from what already exists in
+  the cache; utilization is an inventory lower bound, not an active scan.
+- No per-VLAN grouping or subnet browsing beyond the flat capped list.
+- Leases are not reachable yet: the `network/dhcpdns` plugin has lease data but
+  writes no host-cache section, so reading leases needs a DHCP lease cache
+  writer first.
 - No VM/container address enrichment beyond what the `vms` and container
   probes return today; when those probes expose addresses they flow through the
   same records automatically.

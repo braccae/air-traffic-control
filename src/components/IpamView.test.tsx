@@ -12,10 +12,12 @@ import {
   listIpamDatacenters,
   listIpamSources,
   parseIpamResponse,
+  parseIpamSubnet,
   sourceTone,
   type IpamAddress,
   type IpamConflict,
   type IpamMapData,
+  type IpamSubnet,
 } from './IpamView.tsx';
 
 /** React inserts `<!-- -->` between adjacent text nodes; strip it before matching prose. */
@@ -29,6 +31,15 @@ const address = (overrides: Partial<IpamAddress> & Pick<IpamAddress, 'ip' | 'sou
   ...overrides,
 });
 
+const subnet = (overrides: Partial<IpamSubnet> & Pick<IpamSubnet, 'cidr'>): IpamSubnet => ({
+  family: 'ipv4',
+  prefixLen: 24,
+  usableHosts: 254,
+  observedUsed: 0,
+  utilizationPct: 0,
+  ...overrides,
+});
+
 const fullData: IpamMapData = {
   addresses: [
     address({ ip: '10.0.0.5', mac: 'aa:bb:cc:dd:ee:01', source: 'host', owner: 'alpha', datacenter: 'dc-1' }),
@@ -37,6 +48,7 @@ const fullData: IpamMapData = {
     address({ ip: '10.0.0.9', source: 'host', owner: 'beta', nodeId: 'node-b', nodeName: 'beta', datacenter: 'dc-2' }),
   ],
   conflicts: [],
+  subnets: [subnet({ cidr: '10.0.0.0/24', observedUsed: 3, utilizationPct: 1.2 })],
   summary: {
     total: 4,
     bySource: { host: 2, interface: 1, tailscale: 1 },
@@ -63,6 +75,7 @@ const conflictData: IpamMapData = {
       ],
     },
   ],
+  subnets: [],
   summary: { total: 3, bySource: { host: 2, interface: 1 }, conflictCount: 1, skipped: 0, skippedByReason: [] },
 };
 
@@ -97,6 +110,7 @@ test('renders partial rows with em dashes instead of inventing values', () => {
   const partial: IpamMapData = {
     addresses: [address({ ip: '10.0.0.42', source: 'host' })],
     conflicts: [],
+    subnets: [],
     summary: { ...EMPTY_IPAM_DATA.summary, total: 1 },
   };
   const html = text(renderToString(<IpamAddressMap data={partial} />));
@@ -192,6 +206,79 @@ test('parseIpamResponse tolerates garbage and normalizes a real payload', () => 
   assert.deepEqual(parsed.summary.bySource, { host: 2 });
   assert.equal(parsed.summary.conflictCount, 1);
   assert.deepEqual(parsed.summary.skippedByReason, [{ reason: 'empty-ip', count: 3 }]);
+});
+
+test('renders the subnet card with utilization for IPv4 and observed-only IPv6', () => {
+  const data: IpamMapData = {
+    ...EMPTY_IPAM_DATA,
+    subnets: [
+      subnet({ cidr: '10.0.0.0/24', observedUsed: 2, usableHosts: 254, utilizationPct: 0.8 }),
+      subnet({ cidr: '2001:db8::/64', family: 'ipv6', prefixLen: 64, usableHosts: 0, observedUsed: 5 }),
+    ],
+    summary: { ...EMPTY_IPAM_DATA.summary, subnetCount: 2, truncatedSubnets: 3 },
+  };
+  const html = text(renderToString(<IpamAddressMap data={data} />));
+
+  assert.ok(html.includes('data-testid="ipam-subnets"'));
+  assert.ok(html.includes('Subnets (2)'));
+  assert.ok(html.includes('10.0.0.0/24'));
+  assert.ok(html.includes('2001:db8::/64'));
+  assert.ok(html.includes('/ 254'));
+  assert.ok(html.includes('width:0.8%'));
+  assert.ok(html.includes('0.8%'));
+  assert.ok(html.includes('not a subnet scan'));
+  assert.ok(html.includes('+3 over the cap'));
+
+  // Only the IPv4 row gets a utilization bar; IPv6 shows observed only.
+  assert.equal((html.match(/data-testid="ipam-subnet-utilization"/g) || []).length, 1);
+});
+
+test('does not render the subnet card when there are no subnets', () => {
+  const html = text(renderToString(<IpamAddressMap data={EMPTY_IPAM_DATA} />));
+  assert.ok(!html.includes('data-testid="ipam-subnets"'));
+});
+
+test('parseIpamSubnet is tolerant and clamps utilization', () => {
+  assert.equal(parseIpamSubnet(null), null);
+  assert.equal(parseIpamSubnet({ prefixLen: 24 }), null); // no cidr -> dropped
+
+  assert.deepEqual(
+    parseIpamSubnet({
+      cidr: ' 10.0.0.0/24 ',
+      family: 'ipv4',
+      prefixLen: '24',
+      usableHosts: '254',
+      observedUsed: 2,
+      utilizationPct: 0.8,
+    }),
+    { cidr: '10.0.0.0/24', family: 'ipv4', prefixLen: 24, usableHosts: 254, observedUsed: 2, utilizationPct: 0.8 },
+  );
+
+  const clamped = parseIpamSubnet({ cidr: '10.0.0.0/24', prefixLen: -1, usableHosts: -5, observedUsed: 'x', utilizationPct: 250 });
+  assert.equal(clamped?.utilizationPct, 100);
+  assert.equal(clamped?.prefixLen, 0);
+  assert.equal(clamped?.usableHosts, 0);
+  assert.equal(clamped?.observedUsed, 0);
+  assert.equal(clamped?.family, 'ipv4'); // missing family defaults
+  assert.equal(parseIpamSubnet({ cidr: '10.0.0.0/24', utilizationPct: -7 })?.utilizationPct, 0);
+});
+
+test('parseIpamResponse normalizes subnets and never throws on garbage', () => {
+  assert.deepEqual(parseIpamResponse({ subnets: 'nope' }).subnets, []);
+  assert.deepEqual(parseIpamResponse({ subnets: [null, 7, {}, { cidr: '' }] }).subnets, []);
+
+  const parsed = parseIpamResponse({
+    subnets: [
+      { cidr: '10.0.0.0/24', family: 'ipv4', prefixLen: 24, usableHosts: 254, observedUsed: 1, utilizationPct: 150 },
+      { cidr: '2001:db8::/64', family: 'ipv6', usableHosts: 0, observedUsed: 2 },
+    ],
+    summary: { subnetCount: 2, truncatedSubnets: 4 },
+  });
+  assert.equal(parsed.subnets.length, 2);
+  assert.equal(parsed.subnets[0].utilizationPct, 100);
+  assert.equal(parsed.subnets[1].family, 'ipv6');
+  assert.equal(parsed.summary.subnetCount, 2);
+  assert.equal(parsed.summary.truncatedSubnets, 4);
 });
 
 test('renders the loading state while the fetch is in flight', () => {

@@ -32,17 +32,34 @@ export interface IpamSkippedCount {
   count: number;
 }
 
+/**
+ * One CIDR derived from cached interface addresses. `observedUsed` counts
+ * addresses ATC already knows about; it is an inventory lower bound, not a
+ * scan of the subnet.
+ */
+export interface IpamSubnet {
+  cidr: string;
+  family: string;
+  prefixLen: number;
+  usableHosts: number;
+  observedUsed: number;
+  utilizationPct: number;
+}
+
 export interface IpamSummary {
   total: number;
   bySource: Record<string, number>;
   conflictCount: number;
   skipped: number;
   skippedByReason: IpamSkippedCount[];
+  subnetCount?: number;
+  truncatedSubnets?: number;
 }
 
 export interface IpamMapData {
   addresses: IpamAddress[];
   conflicts: IpamConflict[];
+  subnets: IpamSubnet[];
   summary: IpamSummary;
 }
 
@@ -52,11 +69,14 @@ export const EMPTY_IPAM_SUMMARY: IpamSummary = {
   conflictCount: 0,
   skipped: 0,
   skippedByReason: [],
+  subnetCount: 0,
+  truncatedSubnets: 0,
 };
 
 export const EMPTY_IPAM_DATA: IpamMapData = {
   addresses: [],
   conflicts: [],
+  subnets: [],
   summary: EMPTY_IPAM_SUMMARY,
 };
 
@@ -120,6 +140,23 @@ export function parseIpamConflict(raw: unknown): IpamConflict | null {
   };
 }
 
+/** Tolerant parser for one subnet row. Rows without a CIDR are dropped. */
+export function parseIpamSubnet(raw: unknown): IpamSubnet | null {
+  const obj = asRecord(raw);
+  const cidr = toText(obj.cidr);
+  if (!cidr) return null;
+  const whole = (value: unknown): number => Math.max(0, Math.trunc(toNumber(value)));
+  const pct = toNumber(obj.utilizationPct);
+  return {
+    cidr,
+    family: toLabel(obj.family) || 'ipv4',
+    prefixLen: Math.min(128, whole(obj.prefixLen)),
+    usableHosts: whole(obj.usableHosts),
+    observedUsed: whole(obj.observedUsed),
+    utilizationPct: Number.isFinite(pct) ? Math.min(100, Math.max(0, pct)) : 0,
+  };
+}
+
 /**
  * Tolerant normalizer for the `/api/ipam` payload. Never throws: a daemon that
  * is down, returns HTML or omits fields all collapse to an empty map.
@@ -132,6 +169,9 @@ export function parseIpamResponse(raw: unknown): IpamMapData {
     : [];
   const conflicts = Array.isArray(obj.conflicts)
     ? obj.conflicts.map(parseIpamConflict).filter((c): c is IpamConflict => c !== null)
+    : [];
+  const subnets = Array.isArray(obj.subnets)
+    ? obj.subnets.map(parseIpamSubnet).filter((s): s is IpamSubnet => s !== null)
     : [];
 
   const summaryRaw = asRecord(obj.summary);
@@ -152,12 +192,15 @@ export function parseIpamResponse(raw: unknown): IpamMapData {
   return {
     addresses,
     conflicts,
+    subnets,
     summary: {
       total: toNumber(summaryRaw.total) || addresses.length,
       bySource,
       conflictCount: toNumber(summaryRaw.conflictCount) || conflicts.length,
       skipped: toNumber(summaryRaw.skipped),
       skippedByReason,
+      subnetCount: toNumber(summaryRaw.subnetCount) || subnets.length,
+      truncatedSubnets: toNumber(summaryRaw.truncatedSubnets),
     },
   };
 }
@@ -360,6 +403,81 @@ export const IpamAddressMap: React.FC<{
                 </div>
               </div>
             ))}
+          </div>
+        </div>
+      )}
+
+      {/* Subnets */}
+      {data.subnets.length > 0 && (
+        <div
+          className="rounded-lg bg-[#121528] border border-[#26293c] p-4 shadow-md flex flex-col gap-3"
+          data-testid="ipam-subnets"
+        >
+          <div className="flex items-center gap-2">
+            <span className="material-symbols-outlined text-[18px] text-[#8cd6cb]">account_tree</span>
+            <h2 className="text-xs font-mono font-bold text-[#dfe1fa] uppercase tracking-wider">
+              Subnets ({data.subnets.length})
+            </h2>
+            {(data.summary.truncatedSubnets || 0) > 0 && (
+              <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-[#2d281b] text-[#ffd580] border border-[#ffd580]/30">
+                +{data.summary.truncatedSubnets} over the cap
+              </span>
+            )}
+          </div>
+
+          <div className="overflow-x-auto rounded border border-[#26293c]">
+            <table className="w-full text-left border-collapse font-mono text-xs">
+              <thead>
+                <tr className="bg-[#171a2d] text-[#8d909b] text-[10px] uppercase border-b border-[#26293c]">
+                  <th className="py-2 px-3">CIDR</th>
+                  <th className="py-2 px-3">Family</th>
+                  <th className="py-2 px-3">Observed / usable</th>
+                  <th className="py-2 px-3">Utilization</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#26293c]/60">
+                {data.subnets.map(subnet => {
+                  // IPv6 (and any block without a safe host count) shows
+                  // observed usage only: a percentage would be meaningless.
+                  const showPct = subnet.family === 'ipv4' && subnet.usableHosts > 0;
+                  const pct = Math.min(100, Math.max(0, subnet.utilizationPct));
+                  return (
+                    <tr key={subnet.cidr} data-testid="ipam-subnet-row" className="hover:bg-[#171a2d]/60">
+                      <td className="py-2 px-3 font-bold text-[#dfe1fa]">{subnet.cidr}</td>
+                      <td className="py-2 px-3">
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                            subnet.family === 'ipv6' ? SOURCE_TONES.tailscale : SOURCE_TONES.interface
+                          }`}
+                        >
+                          {subnet.family}
+                        </span>
+                      </td>
+                      <td className="py-2 px-3 text-[#c3c6d2]">
+                        {subnet.observedUsed}
+                        {showPct ? <span className="text-[#575a68]"> / {subnet.usableHosts}</span> : null}
+                      </td>
+                      <td className="py-2 px-3">
+                        {showPct ? (
+                          <div className="flex items-center gap-2" data-testid="ipam-subnet-utilization">
+                            <div className="h-1.5 w-24 rounded bg-[#26293c] overflow-hidden">
+                              <div className="h-full bg-[#8cd6cb]" style={{ width: `${pct}%` }} />
+                            </div>
+                            <span className="text-[#8cd6cb]">{pct.toFixed(1)}%</span>
+                          </div>
+                        ) : (
+                          cellDash
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="text-[10px] font-mono text-[#8d909b]">
+            Observed from ATC inventory (cached host, interface, VM and container records) — not a subnet scan.
           </div>
         </div>
       )}

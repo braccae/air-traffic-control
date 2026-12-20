@@ -12,6 +12,7 @@ package ipam
 
 import (
 	"bytes"
+	"math"
 	"net"
 	"sort"
 	"strconv"
@@ -100,6 +101,22 @@ type Conflict struct {
 	Addresses []Address `json:"addresses"`
 }
 
+// Subnet is one CIDR derived from cached interface addresses, with the usage
+// ATC can observe. ObservedUsed counts addresses already in the address map:
+// it is an inventory lower bound, never a claim that the subnet was scanned.
+type Subnet struct {
+	CIDR           string  `json:"cidr"`
+	Family         string  `json:"family"` // "ipv4" or "ipv6"
+	PrefixLen      int     `json:"prefixLen"`
+	UsableHosts    int     `json:"usableHosts"`
+	ObservedUsed   int     `json:"observedUsed"`
+	UtilizationPct float64 `json:"utilizationPct"`
+}
+
+// maxSubnets caps the subnet list so one host with many interfaces cannot
+// flood the response. Dropped subnets are counted in Summary.TruncatedSubnets.
+const maxSubnets = 32
+
 // SkippedCount is the number of input entries dropped for one reason.
 type SkippedCount struct {
 	Reason string `json:"reason"`
@@ -116,23 +133,27 @@ const (
 
 // Summary is a small aggregate of the result.
 type Summary struct {
-	Total           int            `json:"total"`
-	BySource        map[string]int `json:"bySource"`
-	ConflictCount   int            `json:"conflictCount"`
-	Skipped         int            `json:"skipped"`
-	SkippedByReason []SkippedCount `json:"skippedByReason"`
+	Total            int            `json:"total"`
+	BySource         map[string]int `json:"bySource"`
+	ConflictCount    int            `json:"conflictCount"`
+	Skipped          int            `json:"skipped"`
+	SkippedByReason  []SkippedCount `json:"skippedByReason"`
+	SubnetCount      int            `json:"subnetCount"`
+	TruncatedSubnets int            `json:"truncatedSubnets"`
 }
 
 // Result is the complete address map.
 type Result struct {
 	Addresses []Address  `json:"addresses"`
 	Conflicts []Conflict `json:"conflicts"`
+	Subnets   []Subnet   `json:"subnets"`
 	Summary   Summary    `json:"summary"`
 }
 
 // Build aggregates the input records into a deduplicated address map with IP
 // and MAC conflicts. Identical (ip, owner, source) claims are collapsed; empty,
-// invalid and loopback addresses are skipped and counted by reason.
+// invalid and loopback addresses are skipped and counted by reason. Subnets are
+// derived from interface addresses that carry a prefix.
 func Build(in Input) Result {
 	nodes := make(map[string]NodeRecord, len(in.Nodes))
 	for _, n := range in.Nodes {
@@ -232,17 +253,160 @@ func Build(in Input) Result {
 	}
 	sort.Slice(reasons, func(i, j int) bool { return reasons[i].Reason < reasons[j].Reason })
 
+	subnets, truncated := buildSubnets(in.Interfaces, addresses)
+
 	return Result{
 		Addresses: addresses,
 		Conflicts: conflicts,
+		Subnets:   subnets,
 		Summary: Summary{
-			Total:           len(addresses),
-			BySource:        bySource,
-			ConflictCount:   len(conflicts),
-			Skipped:         skipped,
-			SkippedByReason: reasons,
+			Total:            len(addresses),
+			BySource:         bySource,
+			ConflictCount:    len(conflicts),
+			Skipped:          skipped,
+			SkippedByReason:  reasons,
+			SubnetCount:      len(subnets),
+			TruncatedSubnets: truncated,
 		},
 	}
+}
+
+// buildSubnets derives canonical subnets from interface addresses that carry a
+// prefix, counts how many final addresses fall inside each, and applies the
+// deterministic order and the cap. The returned int is the number of subnets
+// dropped by the cap.
+func buildSubnets(interfaces []InterfaceRecord, addresses []Address) ([]Subnet, int) {
+	seen := map[string]bool{}
+	prefixes := make([]*net.IPNet, 0, len(interfaces))
+	for _, iface := range interfaces {
+		ipnet := parsePrefix(iface.IP)
+		if ipnet == nil {
+			continue
+		}
+		key := ipnet.String()
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		prefixes = append(prefixes, ipnet)
+	}
+
+	sort.Slice(prefixes, func(i, j int) bool { return comparePrefix(prefixes[i], prefixes[j]) < 0 })
+
+	truncated := 0
+	if len(prefixes) > maxSubnets {
+		truncated = len(prefixes) - maxSubnets
+		prefixes = prefixes[:maxSubnets]
+	}
+
+	subnets := make([]Subnet, 0, len(prefixes))
+	for _, ipnet := range prefixes {
+		subnets = append(subnets, newSubnet(ipnet, addresses))
+	}
+	return subnets, truncated
+}
+
+// parsePrefix extracts a canonical *net.IPNet from a raw interface address.
+// An address without an explicit /prefix contributes no subnet (the mask is
+// never guessed); an IPv6 %zone is stripped before parsing. Loopback,
+// link-local, multicast, unspecified and host-only prefixes are noise and are
+// rejected.
+func parsePrefix(raw string) *net.IPNet {
+	s := strings.TrimSpace(raw)
+	if !strings.Contains(s, "/") {
+		return nil
+	}
+	if i := strings.IndexByte(s, '%'); i >= 0 {
+		j := strings.IndexByte(s[i:], '/')
+		if j < 0 {
+			return nil
+		}
+		s = s[:i] + s[i+j:]
+	}
+
+	_, ipnet, err := net.ParseCIDR(s)
+	if err != nil || ipnet == nil {
+		return nil
+	}
+	ones, bits := ipnet.Mask.Size()
+	if ones == bits { // host-only: /32 or /128
+		return nil
+	}
+	if ipnet.IP.IsLoopback() || ipnet.IP.IsLinkLocalUnicast() ||
+		ipnet.IP.IsMulticast() || ipnet.IP.IsUnspecified() {
+		return nil
+	}
+	return ipnet
+}
+
+// newSubnet fills one Subnet: observed addresses, usable hosts and the
+// utilization percentage when a percentage is meaningful.
+func newSubnet(ipnet *net.IPNet, addresses []Address) Subnet {
+	ones, bits := ipnet.Mask.Size()
+
+	observed := 0
+	for _, a := range addresses {
+		if ip := net.ParseIP(a.IP); ip != nil && ipnet.Contains(ip) {
+			observed++
+		}
+	}
+
+	usable := usableHosts(bits, ones)
+	pct := 0.0
+	if usable > 0 {
+		pct = math.Round(1000*float64(observed)/float64(usable)) / 10
+		if pct > 100 {
+			pct = 100
+		}
+	}
+
+	return Subnet{
+		CIDR:           ipnet.String(),
+		Family:         prefixFamily(ipnet),
+		PrefixLen:      ones,
+		UsableHosts:    usable,
+		ObservedUsed:   observed,
+		UtilizationPct: pct,
+	}
+}
+
+// usableHosts returns the assignable host count for IPv4 blocks of at most
+// 2^24 addresses (24 host bits or fewer, i.e. /8 or longer). IPv6 and larger
+// IPv4 blocks return 0 so no meaningless percentage is computed. A /31 is a
+// point-to-point link with two usable addresses (RFC 3021).
+func usableHosts(bits, ones int) int {
+	if bits != 32 || 32-ones > 24 {
+		return 0
+	}
+	if ones == 31 {
+		return 2
+	}
+	return 1<<(32-ones) - 2
+}
+
+func prefixFamily(ipnet *net.IPNet) string {
+	if _, bits := ipnet.Mask.Size(); bits == 32 {
+		return "ipv4"
+	}
+	return "ipv6"
+}
+
+// comparePrefix orders IPv4 before IPv6, then by network address bytes, then
+// by prefix length.
+func comparePrefix(a, b *net.IPNet) int {
+	af, bf := prefixFamily(a), prefixFamily(b)
+	if af != bf {
+		if af < bf {
+			return -1
+		}
+		return 1
+	}
+	if c := bytes.Compare(a.IP, b.IP); c != 0 {
+		return c
+	}
+	ao, _ := a.Mask.Size()
+	bo, _ := b.Mask.Size()
+	return ao - bo
 }
 
 // detectConflicts groups final addresses by IP and by MAC. A value is only a
