@@ -5,8 +5,11 @@ import (
 	"strings"
 )
 
-// storageCmd is the exact command server.ts:1082 runs for GET /api/nodes/:id/storage.
-const storageCmd = "findmnt -J -l -t ext4,xfs,btrfs,zfs,nfs,cifs,smb3 2>/dev/null || true; " +
+// storageCmd probes mounts plus the ZFS/Btrfs pools for GET /api/nodes/:id/storage.
+// It follows the legacy server.ts:1082 command but adds explicit findmnt
+// capacity columns (SIZE, USED, AVAIL, USE%): the disk_usage alert rule and the
+// UI mounts view need them, and findmnt's default columns carry no capacity.
+const storageCmd = "findmnt -J -l -t ext4,xfs,btrfs,zfs,nfs,cifs,smb3 -o TARGET,SOURCE,FSTYPE,OPTIONS,SIZE,USED,AVAIL,USE% 2>/dev/null || true; " +
 	"echo \"===ZFS===\"; " +
 	"(sudo -n zfs list 2>/dev/null || zfs list 2>/dev/null || echo \"NO_ZFS\"); " +
 	"echo \"===ZPOOL===\"; " +
