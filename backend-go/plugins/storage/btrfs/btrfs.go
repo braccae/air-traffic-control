@@ -122,32 +122,114 @@ func (p *Plugin) Probe(ctx context.Context, r plugin.Runner, h plugin.HostFacts)
 	}, nil
 }
 
-// readCommand batches the filesystem scan and the subvolume listing behind a
-// fixed separator so one round trip returns both sections.
-func readCommand() string {
-	return btrfsElevated("filesystem show") + "; echo '===SUBVOLUMES==='; " + btrfsElevated("subvolume list /")
+// btrfsMountsCommand enumerates the mountpoints of mounted btrfs
+// filesystems. findmnt is preferred because it reports the real target path;
+// /proc/mounts is the always-available fallback for hosts without util-linux.
+const btrfsMountsCommand = `findmnt -rn -t btrfs -o TARGET 2>/dev/null || awk '$3 == "btrfs" { print $2 }' /proc/mounts`
+
+// subvolumeListCommand builds the elevated per-mount subvolume listing.
+func subvolumeListCommand(mountpoint string) string {
+	return btrfsElevated("subvolume list " + shellQuote(mountpoint))
 }
 
+// shellQuote wraps a value in single quotes so mountpoints with spaces or
+// other shell metacharacters reach btrfs unchanged.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// parseBtrfsMounts turns findmnt//proc/mounts output into a de-duplicated list
+// of mountpoints, decoding the octal escapes /proc/mounts uses for spaces.
+func parseBtrfsMounts(out string) []string {
+	seen := make(map[string]struct{})
+	var mounts []string
+	for _, line := range strings.Split(out, "\n") {
+		mountpoint := unescapeMountField(strings.TrimSpace(line))
+		if mountpoint == "" {
+			continue
+		}
+		if _, ok := seen[mountpoint]; ok {
+			continue
+		}
+		seen[mountpoint] = struct{}{}
+		mounts = append(mounts, mountpoint)
+	}
+	return mounts
+}
+
+// unescapeMountField decodes the \040-style octal escapes used by
+// /proc/mounts for whitespace and backslashes in mountpoint names.
+func unescapeMountField(s string) string {
+	if !strings.Contains(s, `\`) {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+3 < len(s) &&
+			s[i+1] >= '0' && s[i+1] <= '7' &&
+			s[i+2] >= '0' && s[i+2] <= '7' &&
+			s[i+3] >= '0' && s[i+3] <= '7' {
+			b.WriteByte((s[i+1]-'0')<<6 | (s[i+2]-'0')<<3 | (s[i+3] - '0'))
+			i += 3
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// Read enumerates the mounted btrfs filesystems and lists the subvolumes of
+// each one. A host without btrfs returns an honest empty payload instead of
+// an error: listing "/" on an ext4 root is not a btrfs failure.
 func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) (any, error) {
 	if r == nil {
 		return nil, fmt.Errorf("runner is nil")
 	}
 
-	out, err := r.RunCommand(ctx, readCommand())
+	// The filesystem scan only feeds the pool cards; keep its text (including
+	// the honest stderr of the final unprivileged attempt) even on failure.
+	fsOut, _ := r.RunCommand(ctx, btrfsElevated("filesystem show"))
+	fsRaw := strings.TrimSpace(fsOut)
+
+	mountsOut, err := r.RunCommand(ctx, btrfsMountsCommand)
 	if err != nil {
 		return nil, err
 	}
+	mounts := parseBtrfsMounts(mountsOut)
+	if len(mounts) == 0 {
+		return map[string]any{
+			"btrfs":      fsRaw,
+			"subvolumes": "",
+			"mounts":     []map[string]any{},
+		}, nil
+	}
 
-	parts := strings.Split(out, "===SUBVOLUMES===")
-	fsRaw := strings.TrimSpace(parts[0])
-	subvolsRaw := ""
-	if len(parts) > 1 {
-		subvolsRaw = strings.TrimSpace(parts[1])
+	results := make([]map[string]any, 0, len(mounts))
+	var sections []string
+	for _, mountpoint := range mounts {
+		out, err := r.RunCommand(ctx, subvolumeListCommand(mountpoint))
+		result := map[string]any{"mountpoint": mountpoint}
+		if err != nil {
+			// One unreadable mount must not hide the others; keep the real
+			// error text so the payload stays honest.
+			message := strings.TrimSpace(out)
+			if message == "" {
+				message = err.Error()
+			}
+			result["error"] = message
+			results = append(results, result)
+			continue
+		}
+		listed := strings.TrimSpace(out)
+		result["subvolumes"] = listed
+		results = append(results, result)
+		sections = append(sections, fmt.Sprintf("===SUBVOLUMES: %s===\n%s", mountpoint, listed))
 	}
 
 	return map[string]any{
 		"btrfs":      fsRaw,
-		"subvolumes": subvolsRaw,
+		"subvolumes": strings.Join(sections, "\n"),
+		"mounts":     results,
 	}, nil
 }
 
