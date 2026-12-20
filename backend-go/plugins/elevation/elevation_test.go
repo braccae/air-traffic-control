@@ -169,8 +169,8 @@ func TestElevationPlugins_ActorCompile(t *testing.T) {
 			if len(taskSpec.Steps) == 0 {
 				t.Fatalf("expected task steps, got 0")
 			}
-			if taskSpec.Steps[0].Params["become_method"] != tc.expected {
-				t.Errorf("expected become_method %q, got %v", tc.expected, taskSpec.Steps[0].Params["become_method"])
+			if taskSpec.Steps[0].BecomeMethod != tc.expected {
+				t.Errorf("expected become_method %q, got %v", tc.expected, taskSpec.Steps[0].BecomeMethod)
 			}
 		})
 	}

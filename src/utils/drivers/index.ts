@@ -1,4 +1,5 @@
 import type { NodeItem, QueuedAnsibleTask, AnsibleModuleCategory } from '../../types/index.ts';
+import { splitStepBecome } from '../ansibleStepKeywords.ts';
 
 export interface MutationDriver {
   category: AnsibleModuleCategory;
@@ -46,11 +47,20 @@ export function isValidCollectionName(collection: string): boolean {
  */
 function normalizeCompiledTask(node: NodeItem, kind: string, taskSpec: any): QueuedAnsibleTask {
   const steps = Array.isArray(taskSpec?.steps)
-    ? taskSpec.steps.map((s: any) => ({
-        name: s.name || 'Task step',
-        module: s.module || 'ansible.builtin.command',
-        parameters: s.params || s.parameters || {},
-      }))
+    ? taskSpec.steps.map((s: any) => {
+        const { fields, parameters } = splitStepBecome({
+          become: s.become,
+          becomeUser: s.becomeUser,
+          becomeMethod: s.becomeMethod,
+          parameters: s.params || s.parameters || {},
+        });
+        return {
+          name: s.name || 'Task step',
+          module: s.module || 'ansible.builtin.command',
+          parameters,
+          ...fields,
+        };
+      })
     : [];
 
   const category = (taskSpec?.category || kind || 'system') as AnsibleModuleCategory;

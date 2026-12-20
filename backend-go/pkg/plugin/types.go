@@ -99,7 +99,21 @@ type TaskStep struct {
 	// IgnoreErrors marks a step whose failure is reported but must not halt the
 	// queue. Ansible runs it with ignore_errors: true.
 	IgnoreErrors bool `json:"ignoreErrors,omitempty"`
+	// Become overrides the play-level privilege escalation for this step. It is
+	// an Ansible task keyword, never a module parameter: a module such as
+	// ansible.builtin.systemd_service rejects "become" as an unsupported
+	// argument. Nil means inherit the play setting.
+	Become *bool `json:"become,omitempty"`
+	// BecomeUser is the user to escalate to for this step (task keyword
+	// become_user). Empty means the play's default (root).
+	BecomeUser string `json:"becomeUser,omitempty"`
+	// BecomeMethod overrides the configured become method for this step (task
+	// keyword become_method, e.g. "sudo", "run0", "doas").
+	BecomeMethod string `json:"becomeMethod,omitempty"`
 }
+
+// BoolPtr returns a pointer to b, for TaskStep.Become.
+func BoolPtr(b bool) *bool { return &b }
 
 // TaskSpec represents a complete declarative mutation task produced by Compile
 type TaskSpec struct {

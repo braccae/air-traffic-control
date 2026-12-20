@@ -274,6 +274,12 @@ export interface AnsibleTaskStep {
   changedWhen?: boolean | string;
   /** Override failure detection: a bool or an Ansible expression. */
   failedWhen?: boolean | string;
+  /** Task-level privilege escalation override (Ansible keyword, never a module argument). */
+  become?: boolean;
+  /** User to escalate to for this step (Ansible keyword become_user). */
+  becomeUser?: string;
+  /** Become method override for this step (Ansible keyword become_method). */
+  becomeMethod?: string;
 }
 
 /** rclone mount strategies. The chosen strategy is what actually gets installed. */

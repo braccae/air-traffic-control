@@ -525,11 +525,11 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 			{
 				Name:   fmt.Sprintf("%s LXC container %s", label, name),
 				Module: "community.general.virt",
+				Become: plugin.BoolPtr(true),
 				Params: map[string]any{
-					"name":   name,
-					"state":  state,
-					"uri":    lxcURI,
-					"become": true,
+					"name":  name,
+					"state": state,
+					"uri":   lxcURI,
 				},
 			},
 		},

@@ -372,12 +372,12 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 		Name: fmt.Sprintf("Run elevated command via doas: %s", cmd),
 		Steps: []plugin.TaskStep{
 			{
-				Name:   fmt.Sprintf("Execute: %s", cmd),
-				Module: "ansible.builtin.command",
+				Name:         fmt.Sprintf("Execute: %s", cmd),
+				Module:       "ansible.builtin.command",
+				Become:       plugin.BoolPtr(true),
+				BecomeMethod: "doas",
 				Params: map[string]any{
-					"cmd":           cmd,
-					"become":        true,
-					"become_method": "doas",
+					"cmd": cmd,
 				},
 			},
 		},

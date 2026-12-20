@@ -425,9 +425,9 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   fmt.Sprintf("Set interface %s %s", ifaceName, state),
 					Module: "ansible.builtin.command",
+					Become: plugin.BoolPtr(true),
 					Params: map[string]any{
-						"cmd":    fmt.Sprintf("ip link set %s %s", ifaceName, state),
-						"become": true,
+						"cmd": fmt.Sprintf("ip link set %s %s", ifaceName, state),
 					},
 				},
 			},
@@ -454,7 +454,6 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 	templateParams := map[string]any{
 		"interface": ifaceName,
 		"type":      ifaceType,
-		"become":    true,
 	}
 
 	if cidr, ok := opts["cidr"].(string); ok && cidr != "" {
@@ -470,6 +469,7 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 	step := plugin.TaskStep{
 		Name:   fmt.Sprintf("Configure network interface %s (%s)", ifaceName, ifaceType),
 		Module: "ansible.builtin.template",
+		Become: plugin.BoolPtr(true),
 		Params: templateParams,
 	}
 

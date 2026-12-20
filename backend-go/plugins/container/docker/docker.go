@@ -7,8 +7,10 @@
 //   - start / stop / restart / remove container and pull image all have real
 //     declarative Ansible modules, so Compile() emits community.docker tasks and
 //     the action is staged through the existing Ansible mutation queue:
-//         * start/stop/restart/remove -> community.docker.docker_container
-//         * pull image                -> community.docker.docker_image
+//
+//   - start/stop/restart/remove -> community.docker.docker_container
+//
+//   - pull image                -> community.docker.docker_image
 //     These are the paths the UI stages.
 //
 //   - The pkg/docker Manager additionally exposes direct socket-API execution
@@ -460,10 +462,10 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 	user, _ := opts["user"].(string)
 
 	becomeUser := user != "" && user != "root"
-	applyBecome := func(params map[string]any) {
+	applyBecome := func(step *plugin.TaskStep) {
 		if becomeUser {
-			params["become"] = true
-			params["become_user"] = user
+			step.Become = plugin.BoolPtr(true)
+			step.BecomeUser = user
 		}
 	}
 
@@ -491,12 +493,12 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 			params["state"] = "absent"
 			title = "Remove"
 		}
-		applyBecome(params)
 		step := plugin.TaskStep{
 			Name:   fmt.Sprintf("%s container %s", title, name),
 			Module: "community.docker.docker_container",
 			Params: params,
 		}
+		applyBecome(&step)
 		return plugin.TaskSpec{
 			Name:  step.Name,
 			Steps: []plugin.TaskStep{step},
@@ -511,12 +513,12 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 			"source": "pull",
 			"state":  "present",
 		}
-		applyBecome(params)
 		step := plugin.TaskStep{
 			Name:   fmt.Sprintf("Pull image %s", image),
 			Module: "community.docker.docker_image",
 			Params: params,
 		}
+		applyBecome(&step)
 		return plugin.TaskSpec{
 			Name:  step.Name,
 			Steps: []plugin.TaskStep{step},

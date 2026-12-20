@@ -310,20 +310,16 @@ func (a *API) stagePluginTaskID(
 						primaryModule = spec.Steps[0].Module
 						steps = make([]ansqueue.Step, len(spec.Steps))
 						for i, s := range spec.Steps {
-							params := make(map[string]any, len(s.Params))
-							for k, v := range s.Params {
-								if k == "become" || k == "become_user" {
-									continue
-								}
-								params[k] = v
-							}
 							steps[i] = ansqueue.Step{
 								Name:         s.Name,
 								Module:       s.Module,
-								Parameters:   params,
+								Parameters:   s.Params,
 								IgnoreErrors: s.IgnoreErrors,
 								DelegateTo:   s.DelegateTo,
 								NoLog:        s.NoLog,
+								Become:       s.Become,
+								BecomeUser:   s.BecomeUser,
+								BecomeMethod: s.BecomeMethod,
 							}
 						}
 					}

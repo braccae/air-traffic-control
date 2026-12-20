@@ -72,6 +72,16 @@ type Step struct {
 	// FailedWhen overrides failure detection: a bool or an Ansible expression
 	// string.
 	FailedWhen any `json:"failedWhen,omitempty"`
+	// Become overrides the play-level privilege escalation for this step. It is
+	// rendered as the Ansible task keyword become, never as a module parameter.
+	// Nil means inherit the play setting.
+	Become *bool `json:"become,omitempty"`
+	// BecomeUser is the user to escalate to for this step (task keyword
+	// become_user). Empty means the play's default (root).
+	BecomeUser string `json:"becomeUser,omitempty"`
+	// BecomeMethod overrides the configured become method for this step (task
+	// keyword become_method).
+	BecomeMethod string `json:"becomeMethod,omitempty"`
 }
 
 // PlaybookRun describes an existing playbook file to run on the queue.

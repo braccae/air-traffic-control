@@ -19,21 +19,21 @@ func TestCompile_CreateExtendRemoveActions(t *testing.T) {
 			action: "create_lv",
 			opts:   map[string]any{"vg": "vg_data", "lv": "lv_app", "size": "20G"},
 			wantParams: map[string]any{
-				"vg": "vg_data", "lv": "lv_app", "size": "20G", "state": "present", "become": true,
+				"vg": "vg_data", "lv": "lv_app", "size": "20G", "state": "present",
 			},
 		},
 		{
 			action: "extend_lv",
 			opts:   map[string]any{"vg": "vg_data", "lv": "lv_app", "size": "+5G"},
 			wantParams: map[string]any{
-				"vg": "vg_data", "lv": "lv_app", "size": "+5G", "resizefs": true, "become": true,
+				"vg": "vg_data", "lv": "lv_app", "size": "+5G", "resizefs": true,
 			},
 		},
 		{
 			action: "remove_lv",
 			opts:   map[string]any{"vg": "vg_data", "lv": "lv_app"},
 			wantParams: map[string]any{
-				"vg": "vg_data", "lv": "lv_app", "state": "absent", "force": true, "become": true,
+				"vg": "vg_data", "lv": "lv_app", "state": "absent", "force": true,
 			},
 		},
 	}
@@ -55,6 +55,9 @@ func TestCompile_CreateExtendRemoveActions(t *testing.T) {
 				if got := step.Params[key]; got != want {
 					t.Errorf("param %q = %#v, want %#v", key, got, want)
 				}
+			}
+			if step.Become == nil || !*step.Become {
+				t.Errorf("expected task-level become, got %+v", step)
 			}
 		})
 	}

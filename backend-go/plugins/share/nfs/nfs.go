@@ -294,21 +294,21 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 		{
 			Name:   fmt.Sprintf("Configure NFS export for %s", path),
 			Module: "ansible.builtin.lineinfile",
+			Become: plugin.BoolPtr(true),
 			Params: map[string]any{
 				"path":   "/etc/exports",
 				"line":   exportLine,
 				"state":  state,
 				"create": true,
 				"mode":   "0644",
-				"become": true,
 			},
 		},
 		{
 			Name:   "Reload NFS exports table",
 			Module: "ansible.builtin.command",
+			Become: plugin.BoolPtr(true),
 			Params: map[string]any{
-				"cmd":    "exportfs -ra",
-				"become": true,
+				"cmd": "exportfs -ra",
 			},
 		},
 	}

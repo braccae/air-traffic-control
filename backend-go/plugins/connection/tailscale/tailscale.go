@@ -818,9 +818,9 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   cmd,
 					Module: "ansible.builtin.command",
+					Become: plugin.BoolPtr(true),
 					Params: map[string]any{
-						"cmd":    cmd,
-						"become": true,
+						"cmd": cmd,
 					},
 				},
 			},
@@ -839,10 +839,10 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   label,
 					Module: "ansible.builtin.systemd_service",
+					Become: plugin.BoolPtr(true),
 					Params: map[string]any{
-						"name":   svc,
-						"state":  "restarted",
-						"become": true,
+						"name":  svc,
+						"state": "restarted",
 					},
 				},
 			},

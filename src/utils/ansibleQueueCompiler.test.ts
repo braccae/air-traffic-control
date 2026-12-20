@@ -854,6 +854,73 @@ describe('compileOnTheFlyPlaybook formatting', () => {
     assert.ok(yaml.includes('    - name: "Run command"\n      ansible.builtin.command:\n        cmd: "true"\n'));
   });
 
+  it('renders step become fields as task keywords, never module parameters', () => {
+    const yaml = compileOnTheFlyPlaybook(
+      makeTask({
+        steps: [
+          {
+            name: 'Restart smbd',
+            module: 'ansible.builtin.systemd_service',
+            become: true,
+            becomeUser: 'apps',
+            becomeMethod: 'sudo',
+            parameters: { name: 'smbd', state: 'restarted' },
+          },
+        ],
+      })
+    );
+    assert.ok(yaml.includes('      become: true\n'));
+    assert.ok(yaml.includes('      become_user: "apps"\n'));
+    assert.ok(yaml.includes('      become_method: "sudo"\n'));
+    const moduleBlock = yaml.slice(yaml.indexOf('ansible.builtin.systemd_service:'));
+    assert.ok(!moduleBlock.includes('become:'));
+    assert.ok(!moduleBlock.includes('become_user:'));
+    assert.ok(!moduleBlock.includes('become_method:'));
+
+    const run0Yaml = compileOnTheFlyPlaybook(
+      makeTask({
+        steps: [
+          {
+            name: 'Elevated',
+            module: 'ansible.builtin.command',
+            become: true,
+            becomeMethod: 'run0',
+            parameters: { cmd: 'true' },
+          },
+        ],
+      })
+    );
+    assert.ok(run0Yaml.includes('      become_method: "community.general.run0"\n'));
+  });
+
+  it('hoists legacy become parameters queued before the fix', () => {
+    const yaml = compileOnTheFlyPlaybook(
+      makeTask({
+        steps: [
+          {
+            name: 'Create LV',
+            module: 'community.general.lvol',
+            parameters: {
+              vg: 'atcvg',
+              lv: 'atclv',
+              size: '1G',
+              become: true,
+              become_user: 'root',
+              become_method: 'sudo',
+            },
+          },
+        ],
+      })
+    );
+    assert.ok(yaml.includes('      become: true\n'));
+    assert.ok(yaml.includes('      become_user: "root"\n'));
+    assert.ok(yaml.includes('      become_method: "sudo"\n'));
+    const moduleBlock = yaml.slice(yaml.indexOf('community.general.lvol:'));
+    assert.ok(!moduleBlock.includes('become:'));
+    assert.ok(!moduleBlock.includes('become_user:'));
+    assert.ok(!moduleBlock.includes('become_method:'));
+  });
+
   it('renders local connections, explicit proxy args and winrm connections', () => {
     const localYaml = compileOnTheFlyPlaybook(
       makeTask({ connection: { plugin: 'connection/local', proxyCommand: 'ssh -W %h:%p bastion' } })

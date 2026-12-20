@@ -390,9 +390,9 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   fmt.Sprintf("Restic backup %s", path),
 					Module: "ansible.builtin.command",
+					Become: plugin.BoolPtr(true),
 					Params: map[string]any{
-						"cmd":    cmd,
-						"become": true,
+						"cmd": cmd,
 					},
 				},
 			},
@@ -410,9 +410,9 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   fmt.Sprintf("Restic check %s", repo),
 					Module: "ansible.builtin.command",
+					Become: plugin.BoolPtr(true),
 					Params: map[string]any{
-						"cmd":    cmd,
-						"become": true,
+						"cmd": cmd,
 					},
 				},
 			},

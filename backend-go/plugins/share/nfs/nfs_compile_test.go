@@ -31,12 +31,14 @@ func TestCompile_NilOptionsUseDefaultsAndCanonicalLayout(t *testing.T) {
 		"state":  "present",
 		"create": true,
 		"mode":   "0644",
-		"become": true,
 	}
 	for key, want := range wantParams {
 		if got := line.Params[key]; got != want {
 			t.Errorf("step param %q = %v, want %v", key, got, want)
 		}
+	}
+	if line.Become == nil || !*line.Become {
+		t.Errorf("expected task-level become, got %+v", line)
 	}
 
 	reload := task.Steps[1]

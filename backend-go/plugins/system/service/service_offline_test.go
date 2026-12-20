@@ -229,8 +229,8 @@ func TestServicePlugin_CompileEdgeBranches(t *testing.T) {
 		if params["scope"] != "user" {
 			t.Errorf("expected scope=user, got %v", params["scope"])
 		}
-		if _, ok := params["become"]; ok {
-			t.Errorf("user daemon-reload must not escalate, got become=%v", params["become"])
+		if spec.Steps[0].Become != nil {
+			t.Errorf("user daemon-reload must not escalate, got become=%v", *spec.Steps[0].Become)
 		}
 		if !strings.Contains(spec.Name, "user daemon") {
 			t.Errorf("expected user daemon name, got %q", spec.Name)
@@ -363,8 +363,8 @@ func TestServicePlugin_CompileEdgeBranches(t *testing.T) {
 			t.Fatalf("Compile error: %v", err)
 		}
 		params := spec.Steps[0].Params
-		if params["become"] != true {
-			t.Errorf("expected become=true for sysv units, got %v", params["become"])
+		if spec.Steps[0].Become == nil || !*spec.Steps[0].Become {
+			t.Errorf("expected become=true for sysv units, got %v", spec.Steps[0].Become)
 		}
 		if _, ok := params["scope"]; ok {
 			t.Errorf("sysv units have no systemd scope, got %v", params["scope"])

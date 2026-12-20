@@ -321,8 +321,8 @@ func TestCompileBranches(t *testing.T) {
 			if step.Params["name"] != tt.wantPath {
 				t.Errorf("name = %v, want %v", step.Params["name"], tt.wantPath)
 			}
-			if step.Params["become"] != true {
-				t.Errorf("expected become=true, got %v", step.Params["become"])
+			if step.Become == nil || !*step.Become {
+				t.Errorf("expected become=true, got %v", step.Become)
 			}
 		})
 	}

@@ -264,12 +264,12 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 		Name: fmt.Sprintf("Run command directly: %s", cmd),
 		Steps: []plugin.TaskStep{
 			{
-				Name:   fmt.Sprintf("Execute: %s", cmd),
-				Module: "ansible.builtin.command",
+				Name:         fmt.Sprintf("Execute: %s", cmd),
+				Module:       "ansible.builtin.command",
+				Become:       plugin.BoolPtr(false),
+				BecomeMethod: "none",
 				Params: map[string]any{
-					"cmd":           cmd,
-					"become":        false,
-					"become_method": "none",
+					"cmd": cmd,
 				},
 			},
 		},
