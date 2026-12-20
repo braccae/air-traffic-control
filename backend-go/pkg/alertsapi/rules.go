@@ -23,16 +23,17 @@ const (
 // alertKinds in silences.go, the mute list: a kind the rules can emit but the
 // list misses can never be silenced or acknowledged.
 const (
-	KindDiskUsage      = "disk_usage"
-	KindPoolUsage      = "pool_usage"
-	KindUPSOnBattery   = "ups_on_battery"
-	KindUPSLowBattery  = "ups_low_battery"
-	KindUPSOverloaded  = "ups_overloaded"
-	KindCPUTemperature = "cpu_temperature"
-	KindSMARTHealth    = "smart_health"
-	KindServiceFailed  = "service_failed"
-	KindMDRAIDDegraded = "mdraid_degraded"
-	KindMDRAIDFailed   = "mdraid_failed"
+	KindDiskUsage         = "disk_usage"
+	KindPoolUsage         = "pool_usage"
+	KindUPSOnBattery      = "ups_on_battery"
+	KindUPSLowBattery     = "ups_low_battery"
+	KindUPSOverloaded     = "ups_overloaded"
+	KindCPUTemperature    = "cpu_temperature"
+	KindSMARTHealth       = "smart_health"
+	KindServiceFailed     = "service_failed"
+	KindMDRAIDDegraded    = "mdraid_degraded"
+	KindMDRAIDFailed      = "mdraid_failed"
+	KindCertificateExpiry = "certificate_expiry"
 )
 
 // Default usage thresholds shared by the disk and pool rules: a resource at or
@@ -130,6 +131,7 @@ const (
 	sectionDisks   = "disks"
 	sectionService = "service"
 	sectionMDRAID  = "mdraid"
+	sectionIngress = "ingress"
 )
 
 // sectionTelemetry is a pseudo-section key, not a host_section_cache row: the
@@ -225,6 +227,11 @@ func EvaluateWithThresholds(host hostcache.NodeRecord, sections map[string]json.
 	}
 	if raw, ok := sections[sectionMDRAID]; ok {
 		a, w := evaluateMDRAID(meta, raw)
+		alerts = append(alerts, a...)
+		warnings = append(warnings, w...)
+	}
+	if raw, ok := sections[sectionIngress]; ok {
+		a, w := evaluateIngress(meta, raw, time.Now())
 		alerts = append(alerts, a...)
 		warnings = append(warnings, w...)
 	}
@@ -1267,6 +1274,177 @@ func decodeMDRAIDArrays(raw json.RawMessage) ([]mdraidArray, []string) {
 		arrays = append(arrays, arr)
 	}
 	return arrays, warnings
+}
+
+// ---------------------------------------------------------------------------
+// ingress section
+// ---------------------------------------------------------------------------
+
+// Certificate expiry thresholds, in days: a certificate at most
+// certificateWarningDays from expiry is a warning, at most
+// certificateCriticalDays (or already expired) is critical.
+const (
+	certificateWarningDays  = 21
+	certificateCriticalDays = 7
+)
+
+// ingressCertificate is the subset of one cached certificate the rule needs.
+type ingressCertificate struct {
+	Path      string    `json:"path"`
+	SubjectCN string    `json:"subjectCn"`
+	NotAfter  time.Time `json:"notAfter"`
+}
+
+// identity names a certificate for alerting: the subject CN when there is one,
+// else the file path. Renewal history (Let's Encrypt archive/) repeats the same
+// identity, so it is also the dedupe key.
+func (c ingressCertificate) identity() string {
+	if cn := strings.TrimSpace(c.SubjectCN); cn != "" {
+		return cn
+	}
+	return strings.TrimSpace(c.Path)
+}
+
+// evaluateIngress judges one cached ingress section: one alert per certificate
+// identity, a warning at most 21 days out, a critical at most 7 days out or
+// already expired. Only the newest NotAfter per identity is evaluated so an
+// archived renewal copy cannot keep an old alert alive.
+func evaluateIngress(meta hostMeta, raw json.RawMessage, now time.Time) ([]Alert, []string) {
+	certs, warnings := decodeIngressCertificates(raw)
+
+	newest := make(map[string]ingressCertificate, len(certs))
+	order := make([]string, 0, len(certs))
+	for _, cert := range certs {
+		identity := cert.identity()
+		if identity == "" {
+			warnings = append(warnings, "ingress certificate: missing path and subject CN, skipped")
+			continue
+		}
+		existing, seen := newest[identity]
+		if !seen {
+			order = append(order, identity)
+		}
+		if !seen || cert.NotAfter.After(existing.NotAfter) {
+			newest[identity] = cert
+		}
+	}
+
+	alerts := []Alert{}
+	for _, identity := range order {
+		cert := newest[identity]
+		severity := certificateExpirySeverity(cert.NotAfter, now)
+		if severity == "" {
+			continue
+		}
+		alerts = append(alerts, meta.alert(severity, KindCertificateExpiry, identity,
+			certificateExpiryMessage(identity, cert, now)))
+	}
+	if warnings == nil {
+		warnings = []string{}
+	}
+	return alerts, warnings
+}
+
+// certificateExpirySeverity maps a NotAfter onto a severity, or "" when the
+// certificate is more than certificateWarningDays away.
+func certificateExpirySeverity(notAfter, now time.Time) string {
+	remaining := notAfter.Sub(now)
+	switch {
+	case remaining <= 0:
+		return SeverityCritical
+	case remaining < certificateCriticalDays*24*time.Hour:
+		return SeverityCritical
+	case remaining <= certificateWarningDays*24*time.Hour:
+		return SeverityWarning
+	default:
+		return ""
+	}
+}
+
+// certificateExpiryMessage renders one certificate alert with whole days. The
+// path is appended only when it differs from the identity so a CN-based alert
+// still names the file it came from.
+func certificateExpiryMessage(identity string, cert ingressCertificate, now time.Time) string {
+	message := fmt.Sprintf("certificate %s expired", identity)
+	if cert.NotAfter.After(now) {
+		days := int(cert.NotAfter.Sub(now).Hours() / 24)
+		unit := "days"
+		if days == 1 {
+			unit = "day"
+		}
+		message = fmt.Sprintf("certificate %s expires in %d %s", identity, days, unit)
+	}
+	if path := strings.TrimSpace(cert.Path); path != "" && path != identity {
+		message += " (" + path + ")"
+	}
+	return message
+}
+
+// decodeIngressCertificates tolerantly decodes a cached ingress section. The
+// canonical shape is the network/ingress Snapshot
+// {"certificates":[...],"routes":[...],"warnings":[...]}; one {"ingress":...}
+// or {"data":...} envelope level is unwrapped like the other rules do. Unknown
+// fields are ignored and a malformed section is a warning, never an error.
+func decodeIngressCertificates(raw json.RawMessage) ([]ingressCertificate, []string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, []string{"ingress section is empty"}
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	if trimmed[0] != '{' {
+		return nil, []string{"ingress section is not a JSON object"}
+	}
+
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return nil, []string{fmt.Sprintf("ingress section: %v", err)}
+	}
+	for _, key := range []string{"ingress", "data"} {
+		inner, ok := obj[key]
+		if !ok {
+			continue
+		}
+		inner = bytes.TrimSpace(inner)
+		if len(inner) == 0 || inner[0] != '{' {
+			continue
+		}
+		var innerObj map[string]json.RawMessage
+		if err := json.Unmarshal(inner, &innerObj); err == nil {
+			obj = innerObj
+			break
+		}
+	}
+
+	certsRaw, ok := obj["certificates"]
+	if !ok {
+		return nil, nil
+	}
+	var entries []json.RawMessage
+	if err := json.Unmarshal(certsRaw, &entries); err != nil {
+		return nil, []string{"ingress certificates field is not a list"}
+	}
+
+	certs := []ingressCertificate{}
+	warnings := []string{}
+	for i, entryRaw := range entries {
+		var cert ingressCertificate
+		if err := json.Unmarshal(entryRaw, &cert); err != nil {
+			warnings = append(warnings, fmt.Sprintf("ingress certificate %d: %v", i, err))
+			continue
+		}
+		if cert.NotAfter.IsZero() {
+			label := strings.TrimSpace(cert.Path)
+			if label == "" {
+				label = fmt.Sprintf("#%d", i)
+			}
+			warnings = append(warnings, fmt.Sprintf("ingress certificate %s: missing notAfter", label))
+			continue
+		}
+		certs = append(certs, cert)
+	}
+	return certs, warnings
 }
 
 // ---------------------------------------------------------------------------

@@ -95,6 +95,12 @@ Unknown keys are ignored and malformed input produces a warning, never a panic.
 
 ## API shape
 
+The collector's `Snapshot` is cached as the `ingress` host section in
+`data/hosts-cache.sqlite` (the `network/ingress` entry of
+`pluginSectionWriters`), and the background section sweep refreshes it, so the
+overview and the `certificate_expiry` alert rule both read current state
+without probing a host.
+
 `GET /api/ingress` aggregates the cached `ingress` section of every host from
 `data/hosts-cache.sqlite`. It never probes a host, opens SSH or writes to the
 cache; an empty cache is `200` with empty arrays.
