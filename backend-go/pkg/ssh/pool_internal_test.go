@@ -577,10 +577,16 @@ func TestClientPoolRunCommandRetriesDeadSession(t *testing.T) {
 
 func TestClientPoolRunCommandContextCancelled(t *testing.T) {
 	execSeen := make(chan struct{})
+	// released keeps the command running until the test cancels. Session.Wait
+	// half-closes stdin, so io.Copy returns on its own; without this the server
+	// would close the channel and unblock Run before cancel() is guaranteed to
+	// have run, making the outcome depend on the scheduler.
+	released := make(chan struct{})
 	d := newFakeDialer(t, fakeBehavior{onExec: func(ch ssh.Channel, req *ssh.Request) {
 		req.Reply(true, nil)
 		close(execSeen)
 		io.Copy(io.Discard, ch)
+		<-released
 	}})
 	p := newFakePool(t, d)
 
@@ -589,10 +595,44 @@ func TestClientPoolRunCommandContextCancelled(t *testing.T) {
 	go func() {
 		<-execSeen
 		cancel()
+		close(released)
 	}()
 
 	_, err := p.runCommandOnce(ctx, fakeConfig("cancel", d), "block")
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+// hiddenDoneContext is a canceled context whose Done channel is hidden.
+// Select then always takes the done arm, which is the state the cancellation
+// race produces when the session's wait error and the cancellation are both
+// ready - except a real select would pick between the two at random, so only a
+// loop would catch it reliably.
+type hiddenDoneContext struct{ context.Context }
+
+func (hiddenDoneContext) Done() <-chan struct{} { return nil }
+
+// TestClientPoolRunCommandCancellationIsDeterministic pins the cancellation
+// contract: once the context is canceled, the error surfaced to the caller is
+// always context.Canceled, never the session's wait/EOF error. Before the fix
+// every iteration returned the wrapped ssh error because the done arm ignored
+// the canceled context.
+func TestClientPoolRunCommandCancellationIsDeterministic(t *testing.T) {
+	d := newFakeDialer(t, fakeBehavior{onExec: func(ch ssh.Channel, req *ssh.Request) {
+		req.Reply(true, nil)
+		ch.Close()
+	}})
+	p := newFakePool(t, d)
+	cfg := fakeConfig("cancel-loop", d)
+
+	const iterations = 200
+	for i := 0; i < iterations; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := p.runCommandOnce(hiddenDoneContext{ctx}, cfg, "block")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("iteration %d: expected context.Canceled, got %v", i, err)
+		}
 	}
 }

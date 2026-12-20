@@ -384,6 +384,15 @@ func (p *ClientPool) runCommandOnce(ctx context.Context, cfg Config, command str
 		_ = session.Signal(ssh.SIGKILL)
 		return "", ctx.Err()
 	case <-done:
+		// Cancellation tears the session down (signal + deferred Close), so Run
+		// can return its wait/EOF error at almost the same moment as ctx.Done.
+		// Select picks randomly between ready cases, so normalize the error path
+		// here too: when the context is already canceled, report the
+		// cancellation rather than the error it caused. A successful Run is
+		// kept as-is, because the command did finish and its output is valid.
+		if ctxErr := ctx.Err(); ctxErr != nil && runErr != nil {
+			return "", ctxErr
+		}
 		if runErr != nil {
 			combined := stdout.String()
 			if stderr.Len() > 0 {
