@@ -156,12 +156,21 @@ module or parameter. Tasks carry no `secretsMasked` and no `extra` fields.
 - The queue store is used through its exported API; this package never executes
   or mutates a queued task.
 
+## Verify step metadata (`register` / `changed_when` / `failed_when`)
+
+Queued verify commands carry the same three Ansible task keywords the playbook
+export has always emitted: `register: atc_verify`, `changed_when: false` and
+`failed_when: false`. The command is read-only, its drift never fails the task,
+and the follow-up assertion (or debug message) reads `atc_verify` instead.
+`ansqueue.Step` now models them as optional `register`, `changedWhen` and
+`failedWhen` fields, and both the Go and TS playbook compilers render them in a
+fixed order (register, changed_when, failed_when, then the module): a bool stays
+a bare YAML scalar and an expression is one JSON-quoted scalar. An old
+`task_json` without the fields decodes to the old behavior, and approval still
+only stages tasks: nothing executes without `/api/queue/execute`.
+
 ## Follow-ups
 
 - A frontend approval panel that stages a reviewed plan.
 - Drain automation (or a per-runtime drain plugin) so draining is not manual.
 - An execution audit trail tying each queue run to its approver and result.
-- Carrying `register`/`changed_when`/`failed_when` through `ansqueue.Step`:
-  today the queued verify assertion references `atc_verify`, which only the
-  playbook export registers, so a queued verify step cannot yet evaluate its
-  assertion.

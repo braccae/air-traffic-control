@@ -134,17 +134,7 @@ func buildTasks(host HostPlan) []playbookTask {
 		case StepReboot:
 			tasks = append(tasks, toPlaybookTasks(rebootSteps(step))...)
 		case StepVerify:
-			for _, mapped := range verifySteps(manager, host.Hostname, step) {
-				task := toPlaybookTask(mapped)
-				// Verify commands are read-only: a constant register name and
-				// no failure on drift (the assertion reports it instead).
-				if mapped.Module == "ansible.builtin.command" {
-					task.Register = verifyRegister
-					task.ChangedWhen = false
-					task.FailedWhen = false
-				}
-				tasks = append(tasks, task)
-			}
+			tasks = append(tasks, toPlaybookTasks(verifySteps(manager, host.Hostname, step))...)
 		}
 	}
 	return tasks
@@ -154,7 +144,13 @@ func buildTasks(host HostPlan) []playbookTask {
 // table itself lives in the shared step helpers below, which the queue
 // compiler uses too, so the two formats cannot drift.
 func toPlaybookTask(step ansqueue.Step) playbookTask {
-	return playbookTask{Name: step.Name, Module: map[string]any{step.Module: step.Parameters}}
+	return playbookTask{
+		Name:        step.Name,
+		Register:    step.Register,
+		ChangedWhen: step.ChangedWhen,
+		FailedWhen:  step.FailedWhen,
+		Module:      map[string]any{step.Module: step.Parameters},
+	}
 }
 
 // toPlaybookTasks converts a slice of queue steps.
@@ -206,34 +202,34 @@ func verifySteps(manager, hostname string, step Step) []ansqueue.Step {
 	switch manager {
 	case "apt":
 		return []ansqueue.Step{
-			commandStep(step.Title, []string{"apt-get", "-s", "-o", "Debug::NoLocking=1", "upgrade"}),
+			verifyCommandStep(step.Title, []string{"apt-get", "-s", "-o", "Debug::NoLocking=1", "upgrade"}),
 			assertStep(assertion, "atc_verify.stdout_lines | select('match', '^Inst') | list | length == 0",
 				fmt.Sprintf("%s still has pending apt upgrades after the update run.", hostname),
 				fmt.Sprintf("%s has no pending apt upgrades.", hostname)),
 		}
 	case "dnf", "yum":
 		return []ansqueue.Step{
-			commandStep(step.Title, []string{"dnf", "-q", "check-update"}),
+			verifyCommandStep(step.Title, []string{"dnf", "-q", "check-update"}),
 			assertStep(assertion, "atc_verify.rc == 0",
 				fmt.Sprintf("%s still has pending dnf updates: rc 100 means updates remain.", hostname),
 				fmt.Sprintf("%s has no pending dnf updates.", hostname)),
 		}
 	case "apk":
 		return []ansqueue.Step{
-			commandStep(step.Title, []string{"apk", "version", "-l", "<"}),
+			verifyCommandStep(step.Title, []string{"apk", "version", "-l", "<"}),
 			assertStep(assertion, "atc_verify.stdout | trim | length == 0",
 				fmt.Sprintf("%s still has packages older than the repository.", hostname),
 				fmt.Sprintf("%s has no outdated packages.", hostname)),
 		}
 	case "bootc":
 		return []ansqueue.Step{
-			commandStep(step.Title, []string{"bootc", "status"}),
+			verifyCommandStep(step.Title, []string{"bootc", "status"}),
 			debugStep(step.Title+" result", fmt.Sprintf(
 				"bootc status: {{ atc_verify.stdout | trim }}. Expected: %s", step.Detail)),
 		}
 	case "rpm-ostree", "rpm_ostree", "ostree":
 		return []ansqueue.Step{
-			commandStep(step.Title, []string{"rpm-ostree", "status"}),
+			verifyCommandStep(step.Title, []string{"rpm-ostree", "status"}),
 			debugStep(step.Title+" result", fmt.Sprintf(
 				"rpm-ostree status: {{ atc_verify.stdout | trim }}. Expected: %s", step.Detail)),
 		}
@@ -252,6 +248,19 @@ func rebootSteps(step Step) []ansqueue.Step {
 // commandStep renders a fixed-argv command.
 func commandStep(name string, argv []string) ansqueue.Step {
 	return moduleStep(name, "ansible.builtin.command", map[string]any{"argv": argv})
+}
+
+// verifyCommandStep renders the read-only verify command. Its result is
+// registered under the fixed verifyRegister name with changed/failed forced to
+// false: drift is reported by the follow-up assertion or debug message, never
+// by failing the task. The queue and the playbook both get these fields from
+// this one helper.
+func verifyCommandStep(name string, argv []string) ansqueue.Step {
+	step := commandStep(name, argv)
+	step.Register = verifyRegister
+	step.ChangedWhen = false
+	step.FailedWhen = false
+	return step
 }
 
 // assertStep renders a read-only assertion; the messages are plain data.

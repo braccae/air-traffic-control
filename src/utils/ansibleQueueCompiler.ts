@@ -408,6 +408,17 @@ export function generateTaskInventory(task: QueuedAnsibleTask): string {
 }
 
 /**
+ * Formats an optional changed_when/failed_when condition as a task keyword:
+ * a bool stays a bare YAML scalar, an expression is one JSON-quoted scalar.
+ */
+function formatStepCondition(value: boolean | string | null | undefined): string | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  return typeof value === 'boolean' ? (value ? 'true' : 'false') : JSON.stringify(value);
+}
+
+/**
  * Compiles a QueuedAnsibleTask into an on-the-fly runnable Ansible Playbook in YAML format.
  */
 export function compileOnTheFlyPlaybook(task: QueuedAnsibleTask): string {
@@ -456,6 +467,17 @@ export function compileOnTheFlyPlaybook(task: QueuedAnsibleTask): string {
     }
     if (step.noLog) {
       lines.push('      no_log: true');
+    }
+    if (step.register) {
+      lines.push(`      register: ${JSON.stringify(step.register)}`);
+    }
+    const changedWhen = formatStepCondition(step.changedWhen);
+    if (changedWhen !== undefined) {
+      lines.push(`      changed_when: ${changedWhen}`);
+    }
+    const failedWhen = formatStepCondition(step.failedWhen);
+    if (failedWhen !== undefined) {
+      lines.push(`      failed_when: ${failedWhen}`);
     }
     lines.push(`      ${step.module}:`);
     for (const [key, val] of Object.entries(step.parameters)) {

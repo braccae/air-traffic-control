@@ -143,6 +143,142 @@ func TestCompileOnTheFlyPlaybookExact(t *testing.T) {
 	}
 }
 
+func TestCompileOnTheFlyPlaybookStepMetadata(t *testing.T) {
+	cases := []struct {
+		name string
+		step Step
+		want []string
+		not  []string
+	}{
+		{
+			name: "verify command registers and suppresses changed/failed",
+			step: Step{
+				Name:        "verify",
+				Module:      "ansible.builtin.command",
+				Parameters:  map[string]any{"argv": []string{"apt-get", "-s", "upgrade"}},
+				NoLog:       true,
+				Register:    "atc_verify",
+				ChangedWhen: false,
+				FailedWhen:  false,
+			},
+			want: []string{
+				"      no_log: true\n",
+				"      register: \"atc_verify\"\n",
+				"      changed_when: false\n",
+				"      failed_when: false\n",
+				"      ansible.builtin.command:\n",
+			},
+		},
+		{
+			name: "expression strings stay quoted",
+			step: Step{
+				Name: "expr", Module: "ansible.builtin.command", Parameters: map[string]any{"cmd": "true"},
+				ChangedWhen: "rc == 100", FailedWhen: "rc != 0 and rc != 100",
+			},
+			want: []string{
+				"      changed_when: \"rc == 100\"\n",
+				"      failed_when: \"rc != 0 and rc != 100\"\n",
+			},
+			not: []string{"register:"},
+		},
+		{
+			name: "true bool stays bare",
+			step: Step{
+				Name: "bare", Module: "ansible.builtin.debug", Parameters: map[string]any{"msg": "x"},
+				ChangedWhen: true,
+			},
+			want: []string{"      changed_when: true\n"},
+			not:  []string{"failed_when:"},
+		},
+		{
+			name: "zero values render no metadata lines",
+			step: Step{Name: "plain", Module: "ansible.builtin.debug", Parameters: map[string]any{"msg": "x"}},
+			not:  []string{"register:", "changed_when:", "failed_when:"},
+		},
+		{
+			name: "hostile register stays one quoted scalar",
+			step: Step{
+				Name: "hostile", Module: "ansible.builtin.command", Parameters: map[string]any{"cmd": "true"},
+				Register: "atc\nverify: \"x\"",
+			},
+			want: []string{"      register: \"atc\\nverify: \\\"x\\\"\"\n"},
+		},
+		{
+			name: "non-bool condition is quoted as an expression",
+			step: Step{
+				Name: "number", Module: "ansible.builtin.debug", Parameters: map[string]any{"msg": "x"},
+				ChangedWhen: 100,
+			},
+			want: []string{"      changed_when: \"100\"\n"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			become := true
+			out := CompileOnTheFlyPlaybook(Task{
+				Title: "step metadata", TargetHostRoute: "10.0.0.5", TargetSSHUser: "core",
+				Become: &become, Steps: []Step{tc.step},
+			})
+			last := -1
+			for _, want := range tc.want {
+				index := strings.Index(out, want)
+				if index < 0 {
+					t.Fatalf("playbook missing %q:\n%s", want, out)
+				}
+				if index <= last {
+					t.Fatalf("%q is out of order:\n%s", want, out)
+				}
+				last = index
+			}
+			for _, unwanted := range tc.not {
+				if strings.Contains(out, unwanted) {
+					t.Fatalf("playbook unexpectedly contains %q:\n%s", unwanted, out)
+				}
+			}
+		})
+	}
+}
+
+func TestStepMetadataJSONCompatibility(t *testing.T) {
+	// An old task_json without the fields decodes to the zero values.
+	var old Step
+	if err := json.Unmarshal([]byte(`{"name":"n","module":"m","parameters":{}}`), &old); err != nil {
+		t.Fatal(err)
+	}
+	if old.Register != "" || old.ChangedWhen != nil || old.FailedWhen != nil {
+		t.Fatalf("old payload decoded to %+v, want zero metadata", old)
+	}
+
+	// Zero values are omitted, so an old reader sees the same keys as before.
+	raw, err := json.Marshal(Step{Name: "n", Module: "m", Parameters: map[string]any{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"register", "changedWhen", "failedWhen"} {
+		if strings.Contains(string(raw), key) {
+			t.Fatalf("zero metadata emitted %q: %s", key, raw)
+		}
+	}
+
+	// Populated values round-trip; false is a value, not an omission.
+	in := Step{
+		Name: "n", Module: "m", Parameters: map[string]any{},
+		Register: "atc_verify", ChangedWhen: false, FailedWhen: "rc != 0",
+	}
+	raw, err = json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out Step
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Register != in.Register || out.ChangedWhen != false || out.FailedWhen != "rc != 0" {
+		t.Fatalf("round-trip = %+v, want %+v", out, in)
+	}
+}
+
 func TestCompileOnTheFlyPlaybookLocalAndProxy(t *testing.T) {
 	become := false
 	task := Task{

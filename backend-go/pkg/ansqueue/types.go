@@ -63,6 +63,15 @@ type Step struct {
 	// NoLog hides the step's arguments and result from Ansible output. Required
 	// for steps whose arguments reference secret material.
 	NoLog bool `json:"noLog,omitempty"`
+	// Register is the Ansible variable the step's result is stored in, so a
+	// later step (for example an assert) can read it.
+	Register string `json:"register,omitempty"`
+	// ChangedWhen overrides change detection: a bool or an Ansible expression
+	// string.
+	ChangedWhen any `json:"changedWhen,omitempty"`
+	// FailedWhen overrides failure detection: a bool or an Ansible expression
+	// string.
+	FailedWhen any `json:"failedWhen,omitempty"`
 }
 
 // PlaybookRun describes an existing playbook file to run on the queue.

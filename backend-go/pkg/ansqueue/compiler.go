@@ -560,6 +560,21 @@ func GenerateTaskInventory(task Task) (string, error) {
 	return out.String(), nil
 }
 
+// stepConditionLine renders one optional task-keyword condition
+// (changed_when or failed_when): a bool stays a bare YAML scalar and anything
+// else is an Ansible expression rendered as one JSON-quoted scalar. The key is
+// always a constant; no payload becomes YAML structure. ok is false for a nil
+// value, so an old task_json renders exactly as before.
+func stepConditionLine(key string, value any) (line string, ok bool) {
+	if value == nil {
+		return "", false
+	}
+	if b, isBool := value.(bool); isBool {
+		return "      " + key + ": " + strconv.FormatBool(b), true
+	}
+	return "      " + key + ": " + jsonQuote(fmt.Sprint(value)), true
+}
+
 // CompileOnTheFlyPlaybook ports compileOnTheFlyPlaybook. Every mutation is a
 // single play against `hosts: all` with the node pinned through the inventory
 // and `--limit`, exactly like the TS generator.
@@ -642,6 +657,17 @@ func CompileOnTheFlyPlaybook(task Task) string {
 		}
 		if step.NoLog {
 			lines = append(lines, "      no_log: true")
+		}
+		if step.Register != "" {
+			// A register name is a variable, but it is still quoted: no
+			// character of it may become YAML structure.
+			lines = append(lines, "      register: "+jsonQuote(step.Register))
+		}
+		if line, ok := stepConditionLine("changed_when", step.ChangedWhen); ok {
+			lines = append(lines, line)
+		}
+		if line, ok := stepConditionLine("failed_when", step.FailedWhen); ok {
+			lines = append(lines, line)
 		}
 		lines = append(lines, "      "+step.Module+":")
 		keys := make([]string, 0, len(step.Parameters))
