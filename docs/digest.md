@@ -2,8 +2,8 @@
 
 The digest summarizes a fleet over one time window: what changed, what is
 aging and what needs attention. This increment is the digest engine plus a
-read-only preview endpoint; nothing is scheduled, emailed or rendered in the UI
-yet (see [Not built yet](#not-built-yet)).
+read-only preview endpoint and a read-only UI preview; nothing is scheduled or
+emailed yet (see [Not built yet](#not-built-yet)).
 
 The package lives in `backend-go/pkg/digest`:
 
@@ -120,6 +120,25 @@ Success is `200` with `{"success":true,"digest":<Report>}`. Bad parameters are
 `400` and a store or history failure is `500`, always with the
 `{"success":false,"error":"..."}` envelope.
 
+## UI
+
+The Alerts view has a read-only weekly digest preview below the alert history.
+It calls `GET /api/digest` with the selected window and item limit:
+
+- window selector: `168h` (7 days) or `720h` (30 days);
+- item-limit selector: `20`, `50` or `100`;
+- a Refresh button that re-requests the same parameters.
+
+It renders the summary counts (window, fired/resolved/firing, hosts
+online/not online, tasks running/failed/stuck), the severity counts in the
+fixed `critical, warning, info, unknown` order, `What changed` from
+`alerts.top`, `What is aging` from `hosts.stale` and `tasks.stuck`, and
+`What needs attention` from `attention` with `(+N more not shown)` when
+`hiddenAttention > 0`. Empty sections print the same fixed sentences as the
+Markdown renderer. A failed request shows the daemon's error inside the panel
+and leaves the alert list above it untouched. The preview only reads:
+scheduling and sending are not part of it.
+
 ## Caps
 
 - History and tasks: 500 rows each per digest.
@@ -131,8 +150,7 @@ Success is `200` with `{"success":true,"digest":<Report>}`. Bad parameters are
 These are follow-ups on item 313, deliberately not part of this increment:
 
 - scheduling the digest (cron);
-- email delivery;
-- a UI view.
+- email delivery.
 
-The UI and delivery layers should consume `Build`/`Markdown` rather than
-duplicate the aggregation.
+The delivery layer should consume `Build`/`Markdown` rather than duplicate the
+aggregation; the UI preview consumes the JSON report from `GET /api/digest`.

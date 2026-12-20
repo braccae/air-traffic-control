@@ -105,6 +105,16 @@ test('AlertsView is SSR-safe: it renders the loading shell without touching wind
   assert.equal(html.includes('data-testid="alert-history-filter-clear"'), false);
 });
 
+test('the digest preview is wired below the history panel with its default selectors', () => {
+  const html = text(renderToString(<AlertsView />));
+  assert.ok(html.includes('data-testid="digest-panel"'));
+  assert.ok(html.includes('data-testid="digest-loading"'));
+  assert.ok(html.includes('data-testid="digest-since"'));
+  assert.ok(html.includes('data-testid="digest-limit"'));
+  assert.ok(html.includes('data-testid="digest-refresh"'));
+  assert.ok(html.indexOf('data-testid="alert-history-panel"') < html.indexOf('data-testid="digest-panel"'));
+});
+
 test('renders the populated payload with summary cards, severity badges and per-host groups', () => {
   const html = text(renderToString(<AlertsOverview data={decoded} />));
 

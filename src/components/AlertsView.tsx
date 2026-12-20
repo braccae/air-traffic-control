@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { safeFetchJson } from '../utils/apiDefensive.ts';
 import {
   ALERT_SETTINGS_ENDPOINT,
@@ -15,6 +15,14 @@ import {
 import { AlertThresholdsPanel } from './AlertThresholdsPanel.tsx';
 import { AlertHistoryPanel } from './AlertHistoryPanel.tsx';
 import { AlertSilencesPanel } from './AlertSilencesPanel.tsx';
+import { DigestPanel } from './DigestPanel.tsx';
+import {
+  DEFAULT_DIGEST_LIMIT,
+  DEFAULT_DIGEST_SINCE_HOURS,
+  decodeDigest,
+  fetchDigest,
+  type DigestReport,
+} from '../utils/digestReport.ts';
 import {
   DEFAULT_ALERT_HISTORY_FILTERS,
   DEFAULT_ALERT_HISTORY_LIMIT,
@@ -637,6 +645,13 @@ export const AlertsView: React.FC = () => {
   const [historyLoading, setHistoryLoading] = useState(true);
   const [historyError, setHistoryError] = useState('');
   const [historyFilters, setHistoryFilters] = useState(DEFAULT_ALERT_HISTORY_FILTERS);
+  const [digestSinceHours, setDigestSinceHours] = useState<number>(DEFAULT_DIGEST_SINCE_HOURS);
+  const [digestLimit, setDigestLimit] = useState<number>(DEFAULT_DIGEST_LIMIT);
+  const [digestReport, setDigestReport] = useState<DigestReport>(() => decodeDigest(null));
+  const [digestLoading, setDigestLoading] = useState(true);
+  const [digestError, setDigestError] = useState('');
+  const [digestVersion, setDigestVersion] = useState(0);
+  const digestGeneration = useRef(0);
   const [silences, setSilences] = useState<AlertSilence[]>([]);
   const [silencesLoading, setSilencesLoading] = useState(true);
   const [silencesError, setSilencesError] = useState('');
@@ -691,6 +706,29 @@ export const AlertsView: React.FC = () => {
   // Client-side only: changing a filter never refetches, it just narrows the
   // rows already loaded above.
   const filteredHistory = filterAlertHistoryEntries(historyEntries, historyFilters);
+
+  // The digest preview is independent of the alert snapshot: its failure is
+  // shown inside the digest panel and never blanks the alert list above. The
+  // generation counter drops a response that lands after a newer request.
+  useEffect(() => {
+    const generation = ++digestGeneration.current;
+    setDigestLoading(true);
+
+    fetchDigest({ sinceHours: digestSinceHours, limit: digestLimit }).then(result => {
+      if (generation !== digestGeneration.current) return;
+      if (result.ok) {
+        setDigestReport(result.report);
+        setDigestError('');
+      } else {
+        setDigestError(result.error);
+      }
+      setDigestLoading(false);
+    });
+
+    return () => {
+      digestGeneration.current += 1;
+    };
+  }, [digestSinceHours, digestLimit, digestVersion]);
 
   // Silences are independent of the snapshot: a failure lands inside the panel
   // and never blanks the alert list. A mutation bumps the version to refetch.
@@ -793,6 +831,16 @@ export const AlertsView: React.FC = () => {
         filters={historyFilters}
         onFiltersChange={setHistoryFilters}
         onExport={format => downloadAlertHistory(filteredHistory, format)}
+      />
+      <DigestPanel
+        report={digestReport}
+        loading={digestLoading}
+        error={digestError}
+        sinceHours={digestSinceHours}
+        onSinceChange={setDigestSinceHours}
+        limit={digestLimit}
+        onLimitChange={setDigestLimit}
+        onRefresh={() => setDigestVersion(version => version + 1)}
       />
     </div>
   );
