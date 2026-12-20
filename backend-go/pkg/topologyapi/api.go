@@ -3,10 +3,10 @@
 //
 // It gathers input only from state the daemon already has: the hosts table,
 // cached interfaces/VM sections, cached container lists, cached
-// tailscale/wireguard peer sections and cached ARP/LLDP neighbor sections. It
-// never probes a host, opens SSH or runs a command, and it never fabricates a
-// node or a link: the pure topology.Build core skips unusable entries and
-// counts them by reason.
+// tailscale/wireguard/cloudflaremesh peer sections and cached ARP/LLDP
+// neighbor sections. It never probes a host, opens SSH or runs a command, and
+// it never fabricates a node or a link: the pure topology.Build core skips
+// unusable entries and counts them by reason.
 package topologyapi
 
 import (
@@ -106,6 +106,12 @@ func (a *API) Snapshot() (topology.Result, error) {
 			return topology.Result{}, fmt.Errorf("read wireguard section for %s: %w", h.ID, err)
 		} else if ok {
 			in.Peers = append(in.Peers, decodePeers(h.ID, topology.SourceWireguard, entry.DataJSON)...)
+		}
+
+		if entry, ok, err := a.store.GetHostSection(h.ID, "cloudflaremesh"); err != nil {
+			return topology.Result{}, fmt.Errorf("read cloudflaremesh section for %s: %w", h.ID, err)
+		} else if ok {
+			in.Peers = append(in.Peers, decodeCloudflareMeshPeers(h.ID, entry.DataJSON)...)
 		}
 
 		// ARP/NDP and LLDP neighbors are another optional source: a
@@ -310,6 +316,44 @@ func decodePeers(nodeID string, source topology.Source, raw json.RawMessage) []t
 			Name:     firstText(e.HostName, e.DNSName, e.Name, endpointHost(e.Endpoint), e.PublicKey),
 			IPs:      ips,
 			Endpoint: strings.TrimSpace(e.Endpoint),
+		})
+	}
+	return out
+}
+
+// decodeCloudflareMeshPeers accepts the cached connection/cloudflaremesh read
+// payload ({"api":{"peers":[{"name":...}]}}) and, for older/foreign writers, a
+// {"peers":[...]} envelope or a bare array. Mesh peers carry no addresses, so
+// name is the only identity decoded: the pure core resolves it against known
+// host names and never invents an address or a link.
+func decodeCloudflareMeshPeers(nodeID string, raw json.RawMessage) []topology.PeerRecord {
+	if len(raw) == 0 {
+		return nil
+	}
+
+	entries := make([]peerEntry, 0, 4)
+
+	// Generic {"peers":[...]} envelope or a bare array.
+	if list, ok := decodeListOrEnvelope[peerEntry](raw, "peers"); ok {
+		entries = append(entries, list...)
+	}
+
+	// The plugin's read payload nests the peer list under api.
+	var payload struct {
+		API struct {
+			Peers []peerEntry `json:"peers"`
+		} `json:"api"`
+	}
+	if err := json.Unmarshal(raw, &payload); err == nil {
+		entries = append(entries, payload.API.Peers...)
+	}
+
+	out := make([]topology.PeerRecord, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, topology.PeerRecord{
+			NodeID: nodeID,
+			Source: topology.SourceCloudflareMesh,
+			Name:   strings.TrimSpace(e.Name),
 		})
 	}
 	return out

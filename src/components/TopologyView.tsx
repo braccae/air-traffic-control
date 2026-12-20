@@ -636,6 +636,7 @@ export function topologyKindTone(kind: string): string {
 const LINK_TONES: Record<string, string> = {
   tailscale: 'bg-[#291e3b] text-[#d9b9ff] border-[#d9b9ff]/30',
   wireguard: 'bg-[#1b2a38] text-[#8cd6cb] border-[#8cd6cb]/30',
+  'cloudflare-mesh': 'bg-[#2d2118] text-[#ffb37a] border-[#ffb37a]/30',
 };
 
 /** Badge tone for a network-link label; unknown labels stay neutral. */
