@@ -146,3 +146,21 @@ empty state. Refreshing re-runs the request with a generation guard, so a late
 response cannot overwrite a newer one. Executing the plan, the queued workflow
 and approval gates are later increments - this page only displays the plan.
 
+## Approval panel
+
+Below the plan the page shows the operator approval panel
+(`src/components/OsUpdatesQueuePanel.tsx`). It lists the plan's hosts, lets the
+operator check up to 10 unblocked ones, requires the exact phrase
+`queue os updates`, and stages the approved host list through
+`POST /api/updates/queue`. Blocked hosts are listed disabled with their first
+blocker. The panel also shows the staged OS update queue from
+`GET /api/updates/queue` (running badge, per-status counts, short task id, host,
+status, created time and error) with a refresh action.
+
+Staging only writes Ansible queue tasks: nothing runs until the queue is
+executed, which stays the separate, explicit human action in the global task
+console. The daemon's error message is shown verbatim on refusal, and when a
+partial staging failure returns already-queued ids, their count is appended so
+the operator can see the partial state. The panel never calls
+`/api/queue/execute`.
+
