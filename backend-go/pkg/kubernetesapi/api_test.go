@@ -1,10 +1,13 @@
 package kubernetesapi
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -151,6 +154,7 @@ func TestOverviewAggregatesAndSortsHosts(t *testing.T) {
 		HostsWithCluster:     2,
 		Nodes:                3,
 		NodesReady:           2,
+		NodesOutdated:        2, // worker-a and server-1 have no kubeletVersion
 		Workloads:            3,
 		WorkloadsReady:       2,
 		WorkloadsUnavailable: 2, // agent is short two available replicas
@@ -296,5 +300,150 @@ func TestOverviewIsDeterministic(t *testing.T) {
 		if got := do(); got != first {
 			t.Fatalf("run %d differs:\n%s\n%s", i, first, got)
 		}
+	}
+}
+
+func TestOverviewUpgradeState(t *testing.T) {
+	api, store := newTestAPI(t)
+
+	seedHost(t, store, `{"id":"node-a","name":"alpha"}`)
+	seedSection(t, store, "node-a", `{
+		"serverVersion":"v1.29.3+k3s1",
+		"nodes":[
+			{"name":"worker-c","ready":true,"roles":["worker"],"kubeletVersion":"garbage"},
+			{"name":"worker-b","ready":true,"roles":["worker"],"kubeletVersion":"v1.30.0"},
+			{"name":"cp-1","ready":true,"roles":["control-plane","master"],"kubeletVersion":"v1.29.1"},
+			{"name":"worker-a","ready":false,"roles":["worker"],"kubeletVersion":"v1.29.1"}
+		]
+	}`)
+
+	rec, body := getOverview(t, api)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/kubernetes = %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(body.Hosts) != 1 {
+		t.Fatalf("hosts = %+v, want 1", body.Hosts)
+	}
+
+	want := UpgradeState{
+		TargetVersion: "v1.30.0",
+		NodesTotal:    4,
+		NodesCurrent:  1,
+		NodesBehind:   2,
+		NodesUnknown:  1,
+		Outdated:      true,
+		Plan: []UpgradeStep{
+			testStep(1, "cp-1", "control-plane", "v1.29.1", "v1.30.0", true),
+			testStep(2, "worker-a", "worker", "v1.29.1", "v1.30.0", false),
+			testStep(3, "worker-c", "worker", "garbage", "v1.30.0", true),
+		},
+	}
+	if got := body.Hosts[0].Upgrade; !reflect.DeepEqual(got, want) {
+		t.Fatalf("upgrade = %+v, want %+v", got, want)
+	}
+	if body.Totals.NodesOutdated != 3 {
+		t.Fatalf("totals.nodesOutdated = %d, want 3", body.Totals.NodesOutdated)
+	}
+}
+
+func TestOverviewMalformedSectionHasZeroUpgrade(t *testing.T) {
+	api, store := newTestAPI(t)
+
+	seedHost(t, store, `{"id":"node-bad","name":"broken"}`)
+	seedSection(t, store, "node-bad", `{not json`)
+
+	rec, body := getOverview(t, api)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/kubernetes = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if len(body.Hosts) != 1 {
+		t.Fatalf("hosts = %+v, want 1", body.Hosts)
+	}
+
+	want := UpgradeState{Plan: []UpgradeStep{}}
+	if got := body.Hosts[0].Upgrade; !reflect.DeepEqual(got, want) {
+		t.Fatalf("upgrade = %+v, want zero state %+v", got, want)
+	}
+	if body.Totals.NodesOutdated != 0 {
+		t.Fatalf("totals.nodesOutdated = %d, want 0", body.Totals.NodesOutdated)
+	}
+}
+
+// errAfterContext returns context.Canceled once its Err budget is spent, so
+// each context check around a store call can be exercised deterministically.
+type errAfterContext struct {
+	context.Context
+	remaining int
+}
+
+func (c *errAfterContext) Err() error {
+	if c.remaining <= 0 {
+		return context.Canceled
+	}
+	c.remaining--
+	return nil
+}
+
+func TestSnapshotStopsOnCanceledContext(t *testing.T) {
+	api, store := newTestAPI(t)
+	seedHost(t, store, `{"id":"node-a","name":"alpha"}`)
+	seedSection(t, store, "node-a", `{"serverVersion":"v1.29.4"}`)
+
+	// The Err checks run before the hosts read (0), after it (1), at the top of
+	// the host loop (2) and after the section read (3).
+	for _, remaining := range []int{0, 1, 2, 3} {
+		ctx := &errAfterContext{Context: context.Background(), remaining: remaining}
+		if _, err := api.Snapshot(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("remaining=%d: Snapshot() error = %v, want context.Canceled", remaining, err)
+		}
+	}
+}
+
+func TestHelperEdgeCases(t *testing.T) {
+	if got := hostnameOf(hostcache.NodeRecord{ShortName: "short"}); got != "short" {
+		t.Fatalf("hostnameOf(shortName) = %q", got)
+	}
+	if got := hostnameOf(hostcache.NodeRecord{ID: "node-id"}); got != "node-id" {
+		t.Fatalf("hostnameOf(id) = %q", got)
+	}
+	if got := datacenterOf(nil); got != "" {
+		t.Fatalf("datacenterOf(nil) = %q", got)
+	}
+	if got := datacenterOf(json.RawMessage(`{not json`)); got != "" {
+		t.Fatalf("datacenterOf(malformed) = %q", got)
+	}
+	upper, lower := Host{Hostname: "Alpha", HostID: "a"}, Host{Hostname: "alpha", HostID: "b"}
+	if !hostLess(upper, lower) || hostLess(lower, upper) {
+		t.Fatal("hostLess must order by exact name when lowercase names tie")
+	}
+	if same := (Host{Hostname: "alpha", HostID: "a"}); !hostLess(same, lower) || hostLess(lower, same) {
+		t.Fatal("hostLess must fall back to host id")
+	}
+}
+
+func TestDecodeSectionWarnsPerField(t *testing.T) {
+	out, warnings := decodeSection(json.RawMessage(`{"serverVersion":42,"context":[],"nodes":"nope","workloads":[{"name":"  "},{"name":"web","desired":-1,"ready":-2,"available":-3}]}`))
+	if len(warnings) != 3 || out.ServerVersion != "" || out.Context != "" || len(out.Nodes) != 0 {
+		t.Fatalf("out = %+v, warnings = %+v", out, warnings)
+	}
+	if w := out.Workloads; len(w) != 1 || w[0].Desired != 0 || w[0].Ready != 0 || w[0].Available != 0 {
+		t.Fatalf("workloads = %+v, want one clamped entry", w)
+	}
+
+	out, warnings = decodeSection(json.RawMessage(`{"nodes":[{"name":"  "}],"workloads":[{"name":""}]}`))
+	if len(warnings) != 0 || len(out.Nodes) != 0 || len(out.Workloads) != 0 {
+		t.Fatalf("out = %+v, warnings = %+v", out, warnings)
+	}
+}
+
+func TestCleanListAndNonNegative(t *testing.T) {
+	if got := cleanList(nil); got != nil {
+		t.Fatalf("cleanList(nil) = %+v", got)
+	}
+	if got := cleanList([]string{" b ", "", "a", "b"}); !reflect.DeepEqual(got, []string{"a", "b"}) {
+		t.Fatalf("cleanList = %+v", got)
+	}
+	if nonNegative(-5) != 0 || nonNegative(5) != 5 {
+		t.Fatal("nonNegative did not clamp")
 	}
 }
