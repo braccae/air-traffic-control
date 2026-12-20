@@ -127,3 +127,22 @@ are no maps in the output, so equal input marshals to byte-identical JSON.
 - Approval gates before a plan can be executed.
 
 Those are follow-up increments; this one only plans.
+
+## The OS Updates page
+
+The plan is rendered in the frontend at **Datacenter → System & Clock → OS
+Updates** (`#/datacenter/settings/system/os-updates`). The page is read-only:
+it calls `GET /api/updates/plan` and shows a fleet summary (hosts in the plan,
+total ordered steps, pending and security updates, reboots, drains, blocked
+hosts and the count of hosts per risk level), then one card per host with its
+manager, risk badge, blockers, warnings and the planner's ordered steps (drain,
+update, reboot, verify). Hosts are rendered in the daemon's deterministic order,
+and a host with no steps shows an explicit "no changes needed" line.
+
+The page is defensive: every payload field is optional and malformed entries
+fall back to defaults (or are dropped) instead of blanking the page, an unknown
+risk value renders as the default `low` badge, and a non-JSON body becomes the
+empty state. Refreshing re-runs the request with a generation guard, so a late
+response cannot overwrite a newer one. Executing the plan, the queued workflow
+and approval gates are later increments - this page only displays the plan.
+
