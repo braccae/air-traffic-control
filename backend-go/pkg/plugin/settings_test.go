@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"air-traffic-control/backend/pkg/plugin"
@@ -234,6 +235,121 @@ func TestAPI_PutSettingsPersists(t *testing.T) {
 	}
 	if loaded["retries"] != float64(12) {
 		t.Fatalf("persisted retries = %v, want 12", loaded["retries"])
+	}
+}
+
+// Flat bodies (no {"values": ...} wrapper) are accepted exactly like wrapped
+// ones: the documented PUT contract must not depend on the envelope.
+func TestAPI_PutSettingsFlatBodyPersists(t *testing.T) {
+	api, store := newSettingsAPI(t)
+	mux := http.NewServeMux()
+	api.RegisterRoutes(mux)
+
+	body := strings.NewReader(`{"mode":"manual","retries":12,"strategy":"fast"}`)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/settings/pages/demo/alpha", body))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	loaded, err := store.Load("demo/alpha")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded["mode"] != "manual" {
+		t.Fatalf("persisted mode = %v, want manual", loaded["mode"])
+	}
+	if loaded["retries"] != float64(12) {
+		t.Fatalf("persisted retries = %v, want 12", loaded["retries"])
+	}
+	if loaded["strategy"] != "fast" {
+		t.Fatalf("persisted strategy = %v, want fast", loaded["strategy"])
+	}
+}
+
+func TestAPI_PutSettingsFlatBodyRejectsUnknownField(t *testing.T) {
+	api, _ := newSettingsAPI(t)
+	mux := http.NewServeMux()
+	api.RegisterRoutes(mux)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/api/settings/pages/demo/alpha", strings.NewReader(`{"nope":"x"}`))
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestAPI_PutSettingsFlatBodyRejectsBadSelectValue(t *testing.T) {
+	api, _ := newSettingsAPI(t)
+	mux := http.NewServeMux()
+	api.RegisterRoutes(mux)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/api/settings/pages/demo/alpha", strings.NewReader(`{"strategy":"wild"}`))
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestAPI_PutSettingsRejectsMalformedJSON(t *testing.T) {
+	api, _ := newSettingsAPI(t)
+	mux := http.NewServeMux()
+	api.RegisterRoutes(mux)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/api/settings/pages/demo/alpha", strings.NewReader(`{"mode":`))
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// A null "values" key is not a wrapped payload; the rest of the object is the
+// flat values map and a literal "values" key must not leak into validation.
+func TestAPI_PutSettingsNullValuesTreatedAsFlat(t *testing.T) {
+	api, store := newSettingsAPI(t)
+	mux := http.NewServeMux()
+	api.RegisterRoutes(mux)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/api/settings/pages/demo/alpha", strings.NewReader(`{"values":null,"mode":"manual"}`))
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if mode, _ := store.Value("demo/alpha", "mode"); mode != "manual" {
+		t.Fatalf("persisted mode = %q, want manual", mode)
+	}
+}
+
+func TestAPI_GetAfterFlatPutReturnsPersistedValues(t *testing.T) {
+	api, _ := newSettingsAPI(t)
+	mux := http.NewServeMux()
+	api.RegisterRoutes(mux)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/api/settings/pages/demo/alpha", strings.NewReader(`{"mode":"manual","retries":7}`))
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT status = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/settings/pages/demo/alpha", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var view plugin.GlobalSettingsPageView
+	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if view.Values["mode"] != "manual" {
+		t.Fatalf("GET mode = %v, want manual", view.Values["mode"])
+	}
+	if view.Values["retries"] != float64(7) {
+		t.Fatalf("GET retries = %v, want 7", view.Values["retries"])
 	}
 }
 
