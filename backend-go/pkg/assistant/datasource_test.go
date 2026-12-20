@@ -205,6 +205,39 @@ func TestGetHost(t *testing.T) {
 	}
 }
 
+func TestGetHostNullNodeJSONRow(t *testing.T) {
+	ctx := context.Background()
+	store := newDatasourceStore(t)
+	ds := mustDatasource(t, store)
+	// A persisted node_json of JSON null is a row whose id/name only live in
+	// the blob, so GetAllHosts reads it back with empty fields and findHost
+	// cannot address it. GetHost must still fail cleanly instead of panicking
+	// on the nil detail map.
+	seedHost(t, store, hostcache.NodeRecord{ID: "null-node", Name: "Null Node", NodeJSON: json.RawMessage(`null`)})
+	if _, err := ds.GetHost(ctx, "null-node"); err == nil {
+		t.Fatal("GetHost on a null node_json row = nil error, want host not found")
+	}
+}
+
+func TestNodeDetail(t *testing.T) {
+	// JSON null decodes into a nil map, and GetHost assigns id/name/status into
+	// the result, so nodeDetail must never return nil.
+	null := nodeDetail(json.RawMessage(`null`))
+	null["id"] = "null-node" // panics with "assignment to entry in nil map" when nodeDetail returns nil
+	if len(null) != 1 {
+		t.Errorf("nodeDetail(null) = %#v, want an empty map", null)
+	}
+	valid := nodeDetail(json.RawMessage(`{"osDescription":"Fedora 40","port":22}`))
+	if valid["osDescription"] != "Fedora 40" || valid["port"] != float64(22) {
+		t.Errorf("nodeDetail(object) = %#v, want the decoded fields", valid)
+	}
+	for _, blob := range []string{``, `{"id":`, `[1,2]`, `"text"`, `null trailing`} {
+		if got := nodeDetail(json.RawMessage(blob)); got == nil || len(got) != 0 {
+			t.Errorf("nodeDetail(%q) = %#v, want a non-nil empty map", blob, got)
+		}
+	}
+}
+
 func TestCachedHostReaders(t *testing.T) {
 	ctx := context.Background()
 	type op struct {
