@@ -31,6 +31,7 @@ import (
 	_ "air-traffic-control/backend/plugins/system/hardware"
 	_ "air-traffic-control/backend/plugins/system/kernel"
 	_ "air-traffic-control/backend/plugins/system/kubernetes"
+	_ "air-traffic-control/backend/plugins/system/processes"
 	_ "air-traffic-control/backend/plugins/system/service"
 	_ "air-traffic-control/backend/plugins/system/ups"
 
