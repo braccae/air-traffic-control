@@ -870,7 +870,7 @@ func startMetrics(ctx context.Context, hosts *hostcache.Store) (*metrics.Store, 
 // alerts API. It mirrors startMetrics: a missing or invalid configuration
 // disables delivery with one log line, and the loop exits when ctx is
 // cancelled. It only reads the host cache and POSTs alert transitions.
-func startAlertNotifier(ctx context.Context, store *hostcache.Store) {
+func startAlertNotifier(ctx context.Context, store *hostcache.Store, settings alertsapi.Settings) {
 	if store == nil {
 		return
 	}
@@ -897,7 +897,10 @@ func startAlertNotifier(ctx context.Context, store *hostcache.Store) {
 		return value
 	}
 
-	alertAPI, err := alertsapi.NewAPI(alertsapi.Options{Store: store})
+	// The notifier reads the same persisted threshold settings as the HTTP
+	// alerts API, so a threshold saved in the Alerts view changes what is
+	// delivered. A nil store keeps the defaults.
+	alertAPI, err := alertsapi.NewAPI(alertsapi.Options{Store: store, Settings: settings})
 	if err != nil {
 		log.Printf("alert delivery disabled: %v", err)
 		return
@@ -1015,7 +1018,7 @@ func main() {
 
 	// Alert webhook delivery runs next to the alerts API: it snapshots the
 	// same read-only evaluation and only POSTs transitions. No host is touched.
-	startAlertNotifier(shutdownCtx, hostStore)
+	startAlertNotifier(shutdownCtx, hostStore, pluginAPI.SettingsStore())
 
 	// Mount the read-only metrics history API outside newServerMux so the
 	// metrics store stays an optional companion of the host cache.
