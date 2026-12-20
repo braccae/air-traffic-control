@@ -3,11 +3,12 @@
 //
 // It reads only state the daemon already has: the cached "storage" section
 // (written by the read-only storage handler and the storage plugins), the
-// cached "ups" section (written by the system/ups plugin) and the cached
-// telemetry blob (written on every telemetry read, evaluated only while it is
-// fresh). It never probes a host, opens SSH, runs a command or mutates
-// anything. A host without cached sections is skipped silently, a malformed
-// section becomes a per-host warning, and no alert is ever fabricated.
+// cached "ups" section (written by the system/ups plugin), the cached "service"
+// section (written by the system/service plugin) and the cached telemetry blob
+// (written on every telemetry read, evaluated only while it is fresh). It never
+// probes a host, opens SSH, runs a command or mutates anything. A host without
+// cached sections is skipped silently, a malformed section becomes a per-host
+// warning, and no alert is ever fabricated.
 package alertsapi
 
 import (
@@ -31,7 +32,7 @@ import (
 const requestTimeout = 5 * time.Second
 
 // evaluatedSections are the cached sections read for every host, in order.
-var evaluatedSections = []string{sectionStorage, sectionUPS, sectionDisks}
+var evaluatedSections = []string{sectionStorage, sectionUPS, sectionDisks, sectionService}
 
 // Totals aggregates one snapshot. Critical and Warning count alerts; Hosts
 // counts the distinct hosts with at least one alert.

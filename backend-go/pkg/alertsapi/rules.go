@@ -28,6 +28,7 @@ const (
 	KindUPSOverloaded  = "ups_overloaded"
 	KindCPUTemperature = "cpu_temperature"
 	KindSMARTHealth    = "smart_health"
+	KindServiceFailed  = "service_failed"
 )
 
 // Default usage thresholds shared by the disk and pool rules: a resource at or
@@ -123,6 +124,7 @@ const (
 	sectionStorage = "storage"
 	sectionUPS     = "ups"
 	sectionDisks   = "disks"
+	sectionService = "service"
 )
 
 // sectionTelemetry is a pseudo-section key, not a host_section_cache row: the
@@ -201,6 +203,11 @@ func EvaluateWithThresholds(host hostcache.NodeRecord, sections map[string]json.
 	}
 	if raw, ok := sections[sectionDisks]; ok {
 		a, w := evaluateDisks(meta, raw)
+		alerts = append(alerts, a...)
+		warnings = append(warnings, w...)
+	}
+	if raw, ok := sections[sectionService]; ok {
+		a, w := evaluateService(meta, raw)
 		alerts = append(alerts, a...)
 		warnings = append(warnings, w...)
 	}
@@ -809,6 +816,167 @@ func decodeStatusWords(raw json.RawMessage) ([]string, string) {
 		}), ""
 	}
 	return nil, "status is not a string or a list of strings"
+}
+
+// ---------------------------------------------------------------------------
+// service section
+// ---------------------------------------------------------------------------
+
+// maxServiceAlerts caps the failed-unit criticals one host can emit, so a host
+// with a broken boot cannot storm the notifier. Units over the cap are counted
+// in one aggregated warning.
+const maxServiceAlerts = 20
+
+// serviceUnit is the subset of one cached service unit the rule needs.
+type serviceUnit struct {
+	unit   string
+	active string
+	scope  string
+}
+
+// evaluateService judges the cached "service" section written by a
+// system/service plugin read. Every unit whose active state is failed is one
+// critical alert, deduplicated by scope and unit and capped at
+// maxServiceAlerts; the hidden units are summarised in one warning.
+func evaluateService(meta hostMeta, raw json.RawMessage) ([]Alert, []string) {
+	units, warning := decodeServiceUnits(raw)
+
+	alerts := []Alert{}
+	seen := make(map[string]struct{}, len(units))
+	failed := 0
+	for _, unit := range units {
+		// Only the active state decides: sub may also read "failed" but
+		// inactive/exited units are not failures.
+		if !strings.EqualFold(unit.active, "failed") {
+			continue
+		}
+		key := unit.scope + "\x00" + unit.unit
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		failed++
+		if failed > maxServiceAlerts {
+			continue
+		}
+		source := unit.unit
+		message := fmt.Sprintf("Service %s failed", unit.unit)
+		if unit.scope != "" && unit.scope != "system" {
+			source = unit.scope + ":" + unit.unit
+			message = fmt.Sprintf("Service %s failed (%s scope)", unit.unit, unit.scope)
+		}
+		alerts = append(alerts, meta.alert(SeverityCritical, KindServiceFailed, source, message))
+	}
+
+	warnings := []string{}
+	if warning != "" {
+		warnings = append(warnings, warning)
+	}
+	if hidden := failed - maxServiceAlerts; hidden > 0 {
+		warnings = append(warnings, fmt.Sprintf("service: %d more failed units not shown", hidden))
+	}
+	return alerts, warnings
+}
+
+// decodeServiceUnits tolerantly extracts the unit list from a cached service
+// section. Accepted shapes, matching the system/service plugin payload and the
+// envelopes a generic plugin read may be wrapped in:
+//   - {"manager":"systemd","services":[{"unit":...,"active":...,"sub":...,"scope":...}]}
+//   - an envelope {"service":{...}} or {"data":{...}}
+//   - a bare array of unit objects
+//
+// A missing, null or empty section is quiet: no data is not a failure. Unknown
+// fields are ignored. A wrong-typed or undecodable section is one warning,
+// never an error or a panic, and malformed entries are counted in one warning.
+func decodeServiceUnits(raw json.RawMessage) ([]serviceUnit, string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, ""
+	}
+
+	var entries []json.RawMessage
+	switch trimmed[0] {
+	case '[':
+		if err := json.Unmarshal(trimmed, &entries); err != nil {
+			return nil, fmt.Sprintf("service section: %v", err)
+		}
+	case '{':
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &obj); err != nil {
+			return nil, fmt.Sprintf("service section: %v", err)
+		}
+		// Unwrap a RootKey/CollectionEnvelope wrapper first, one level only.
+		for _, key := range []string{"service", "data"} {
+			inner, ok := obj[key]
+			if !ok {
+				continue
+			}
+			inner = bytes.TrimSpace(inner)
+			if len(inner) == 0 || inner[0] != '{' {
+				continue
+			}
+			var innerObj map[string]json.RawMessage
+			if err := json.Unmarshal(inner, &innerObj); err == nil {
+				obj = innerObj
+				break
+			}
+		}
+		servicesRaw, ok := obj["services"]
+		if !ok {
+			// An empty object (or one without the list) carries no units.
+			return nil, ""
+		}
+		if err := json.Unmarshal(servicesRaw, &entries); err != nil {
+			return nil, "service section: services field is not a list"
+		}
+	default:
+		return nil, "service section is not a JSON object or unit list"
+	}
+
+	units := []serviceUnit{}
+	malformed := 0
+	for _, entryRaw := range entries {
+		unit, ok := decodeServiceUnit(entryRaw)
+		if !ok {
+			malformed++
+			continue
+		}
+		units = append(units, unit)
+	}
+	if malformed > 0 {
+		return units, fmt.Sprintf("service section: %d malformed entries skipped", malformed)
+	}
+	return units, ""
+}
+
+// decodeServiceUnit reads one unit entry field by field. It reports false for
+// a non-object entry, a wrong-typed field or an entry with no unit name.
+func decodeServiceUnit(raw json.RawMessage) (serviceUnit, bool) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return serviceUnit{}, false
+	}
+	unit := serviceUnit{}
+	for _, field := range []struct {
+		key string
+		dst *string
+	}{
+		{"unit", &unit.unit},
+		{"active", &unit.active},
+		{"scope", &unit.scope},
+	} {
+		value, ok := fields[field.key]
+		if !ok {
+			continue
+		}
+		if err := json.Unmarshal(value, field.dst); err != nil {
+			return serviceUnit{}, false
+		}
+	}
+	unit.unit = strings.TrimSpace(unit.unit)
+	unit.active = strings.TrimSpace(unit.active)
+	unit.scope = strings.ToLower(strings.TrimSpace(unit.scope))
+	return unit, unit.unit != ""
 }
 
 // ---------------------------------------------------------------------------

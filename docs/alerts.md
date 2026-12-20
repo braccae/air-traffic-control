@@ -19,6 +19,7 @@ Rules read only state the daemon has already cached. Most read
 | `disk_usage`   | `storage`      | `findmnt` command output: per-mount `target`/`source`, `size`, `used`, `use%` |
 | `pool_usage`   | `storage`      | `zpoolList` command output: per-pool `SIZE` and `ALLOC` columns             |
 | `ups_on_battery`, `ups_low_battery`, `ups_overloaded` | `ups` | per-device `name`, `onBattery`, `lowBattery`, `overloaded`, `status` words |
+| `service_failed` | `service` | per-unit `unit`, `active`, `scope` |
 | `cpu_temperature` | `host_telemetry_cache` | the cached telemetry blob's `cpuTempC` (only while the row is fresh) |
 
 The `disks` section (written by `GET /api/nodes/:id/disks` and `disk/smart`)
@@ -26,7 +27,11 @@ carries device identity and mount metadata only - no used/free capacity - so it
 cannot back a usage rule today. Mount usage is read from the `storage` section's
 `findmnt` output instead, which the frontend already parses for capacity
 (`src/utils/zfsParser.ts`, `src/utils/datacenterSummary.ts`). The `ups` section
-is the one written by the `system/ups` plugin (see [ups.md](ups.md)).
+is the one written by the `system/ups` plugin (see [ups.md](ups.md)). The
+`service` section is written by the `system/service` plugin's read, so it only
+exists for a host after an operator has opened the service plugin page for it
+(a background collector is a follow-up); its units are decoded tolerantly, the
+same way the `ups` section is.
 `cpu_temperature` is the only rule that does not read a `host_section_cache`
 row: it reads the telemetry blob written on every telemetry read, and only
 while that row is fresh (see [CPU temperature](#cpu-temperature)).
@@ -45,6 +50,7 @@ if a section is absent, no alert is produced for it.
 | `ups_on_battery`  | UPS is on battery (`onBattery` or `OB`)            | `warning`  |
 | `ups_low_battery` | UPS reports a low battery (`lowBattery` or `LB`)   | `critical` |
 | `ups_overloaded`  | UPS is overloaded (`overloaded` or `OVER`)        | `critical` |
+| `service_failed`  | a service unit's active state is `failed`          | `critical` |
 | `cpu_temperature` | CPU temperature >= 85°C (default)                  | `warning`  |
 | `cpu_temperature` | CPU temperature >= 95°C (default)                  | `critical` |
 
@@ -55,7 +61,8 @@ inclusive too: exactly 85°C is a warning and exactly 95°C is critical.
 
 The 90%/95% and 85°C/95°C values above are the **defaults** for the disk, pool
 and CPU temperature rules. They can be overridden per request (see
-[Threshold overrides](#threshold-overrides)); the UPS rules have no thresholds.
+[Threshold overrides](#threshold-overrides)); the UPS and service rules have no
+thresholds.
 Each warning threshold must be strictly below its critical threshold, disk and
 pool values must be finite numbers in `(0, 100]`, CPU temperatures finite
 numbers in `(0, 150]`, and an invalid set is rejected with `400`.
@@ -130,7 +137,7 @@ A silence is one JSON object:
 
 - `kind` is one of the rule kinds from the table above: `disk_usage`,
   `pool_usage`, `ups_on_battery`, `ups_low_battery`, `ups_overloaded`,
-  `cpu_temperature`.
+  `service_failed`, `cpu_temperature`.
 - `hostId` is optional. Empty means every host; otherwise only alerts of that
   host are muted.
 - `until` is the deadline (RFC 3339, UTC on the wire), `created` when the
