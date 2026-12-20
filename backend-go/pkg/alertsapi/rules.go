@@ -34,6 +34,8 @@ const (
 	KindMDRAIDDegraded    = "mdraid_degraded"
 	KindMDRAIDFailed      = "mdraid_failed"
 	KindCertificateExpiry = "certificate_expiry"
+	KindZFSPoolDegraded   = "zfs_pool_degraded"
+	KindZFSPoolFailed     = "zfs_pool_failed"
 )
 
 // Default usage thresholds shared by the disk and pool rules: a resource at or
@@ -232,6 +234,11 @@ func EvaluateWithThresholds(host hostcache.NodeRecord, sections map[string]json.
 	}
 	if raw, ok := sections[sectionIngress]; ok {
 		a, w := evaluateIngress(meta, raw, time.Now())
+		alerts = append(alerts, a...)
+		warnings = append(warnings, w...)
+	}
+	if raw, ok := sections[sectionZFS]; ok {
+		a, w := evaluateZFS(meta, raw)
 		alerts = append(alerts, a...)
 		warnings = append(warnings, w...)
 	}
@@ -1274,6 +1281,171 @@ func decodeMDRAIDArrays(raw json.RawMessage) ([]mdraidArray, []string) {
 		arrays = append(arrays, arr)
 	}
 	return arrays, warnings
+}
+
+// ---------------------------------------------------------------------------
+// zfs section
+// ---------------------------------------------------------------------------
+
+// zfsPool is one pool stanza parsed from `zpool status`: the pool name, its
+// state word and the errors line that follows its config tree.
+type zfsPool struct {
+	Name   string
+	State  string
+	Errors string
+}
+
+// zfsCriticalStates are the state words that mean a pool cannot serve its data
+// safely. DEGRADED and OFFLINE still serve, so they only warn.
+var zfsCriticalStates = map[string]bool{
+	"FAULTED":   true,
+	"UNAVAIL":   true,
+	"REMOVED":   true,
+	"SUSPENDED": true,
+}
+
+// evaluateZFS judges one cached zfs section (the storage/zfs Read payload).
+// At most one alert is emitted per pool: critical when the pool is faulted or
+// reports data errors, warning when it is degraded, offline or in an unknown
+// state, nothing when it is online and clean. A payload that cannot be judged
+// (NO_ZPOOL, empty, malformed, wrong type) is a warning, never a fake alert.
+func evaluateZFS(meta hostMeta, raw json.RawMessage) ([]Alert, []string) {
+	status, warnings := decodeZFSStatus(raw)
+	if status == "" {
+		return []Alert{}, warnings
+	}
+
+	pools, parseWarnings := parseZpoolStatus(status)
+	warnings = append(warnings, parseWarnings...)
+
+	alerts := []Alert{}
+	for _, pool := range pools {
+		severity, kind, ok := zfsPoolSeverity(pool)
+		if !ok {
+			continue
+		}
+		alerts = append(alerts, meta.alert(severity, kind, pool.Name, zfsPoolMessage(pool)))
+	}
+	if warnings == nil {
+		warnings = []string{}
+	}
+	return alerts, warnings
+}
+
+// zfsPoolSeverity maps one pool onto a severity and kind. The third result is
+// false for a healthy pool, which produces nothing.
+func zfsPoolSeverity(pool zfsPool) (severity, kind string, alert bool) {
+	if zfsCriticalStates[pool.State] || pool.hasDataErrors() {
+		return SeverityCritical, KindZFSPoolFailed, true
+	}
+	if pool.State == "ONLINE" {
+		return "", "", false
+	}
+	// DEGRADED, OFFLINE and any state word we do not know still need an
+	// operator: warn rather than guess that the pool is healthy.
+	return SeverityWarning, KindZFSPoolDegraded, true
+}
+
+// hasDataErrors reports whether the errors line is anything other than the
+// clean "No known data errors" sentinel.
+func (p zfsPool) hasDataErrors() bool {
+	errors := strings.TrimSpace(p.Errors)
+	return errors != "" && !strings.EqualFold(errors, "No known data errors")
+}
+
+// zfsPoolMessage renders one pool alert: the pool name, its state and, when
+// there are data errors, the errors line.
+func zfsPoolMessage(pool zfsPool) string {
+	message := fmt.Sprintf("ZFS pool %s is %s", pool.Name, pool.State)
+	if pool.hasDataErrors() {
+		message += ": " + strings.TrimSpace(pool.Errors)
+	}
+	return message
+}
+
+// decodeZFSStatus tolerantly decodes the cached zfs payload and returns the
+// zpool status text. The canonical shape is a direct object with a string
+// zpoolStatus field; a missing or wrong-typed field, an empty value and the
+// NO_ZPOOL sentinel (an unprivileged host with no passwordless sudo) are each
+// one warning and no status, never an error.
+func decodeZFSStatus(raw json.RawMessage) (string, []string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return "", []string{"zfs section is empty"}
+	}
+	if trimmed[0] != '{' {
+		return "", []string{"zfs section is not a JSON object"}
+	}
+
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &payload); err != nil {
+		return "", []string{fmt.Sprintf("zfs section: %v", err)}
+	}
+	statusRaw, ok := payload["zpoolStatus"]
+	if !ok {
+		return "", []string{"zfs section: missing zpoolStatus"}
+	}
+	var status string
+	if err := json.Unmarshal(statusRaw, &status); err != nil {
+		return "", []string{"zfs section: zpoolStatus is not a string"}
+	}
+
+	status = strings.TrimSpace(status)
+	switch status {
+	case "":
+		return "", []string{"zfs section: empty zpoolStatus"}
+	case "NO_ZPOOL":
+		return "", []string{"zfs section: zpool status unavailable (NO_ZPOOL)"}
+	}
+	return status, nil
+}
+
+// parseZpoolStatus parses `zpool status` text line by line, not the vdev config
+// tree: a "pool:" line starts a pool, the following "state:" line is its state
+// and every "errors:" line belongs to the current pool. A pool without a state
+// is skipped with a warning.
+func parseZpoolStatus(status string) ([]zfsPool, []string) {
+	pools := []zfsPool{}
+	warnings := []string{}
+
+	var current *zfsPool
+	flush := func() {
+		if current == nil {
+			return
+		}
+		if current.State == "" {
+			warnings = append(warnings, fmt.Sprintf("zfs pool %s: missing state", current.Name))
+		} else {
+			pools = append(pools, *current)
+		}
+		current = nil
+	}
+
+	for _, line := range strings.Split(status, "\n") {
+		trimmed := strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(trimmed, "pool:"):
+			flush()
+			name := strings.TrimSpace(strings.TrimPrefix(trimmed, "pool:"))
+			if name == "" {
+				warnings = append(warnings, "zfs pool: missing name, skipped")
+				continue
+			}
+			current = &zfsPool{Name: name}
+		case strings.HasPrefix(trimmed, "state:"):
+			if current == nil {
+				continue
+			}
+			current.State = strings.ToUpper(strings.TrimSpace(strings.TrimPrefix(trimmed, "state:")))
+		case strings.HasPrefix(trimmed, "errors:"):
+			if current == nil {
+				continue
+			}
+			current.Errors = strings.TrimSpace(strings.TrimPrefix(trimmed, "errors:"))
+		}
+	}
+	flush()
+	return pools, warnings
 }
 
 // ---------------------------------------------------------------------------

@@ -32,8 +32,13 @@ import (
 // context, so the deadline is checked before every store call instead.
 const requestTimeout = 5 * time.Second
 
+// sectionZFS is the cached storage/zfs Read payload (the zpool status text
+// lives in its zpoolStatus field). It is declared here because the snapshot
+// loop below reads it for every host.
+const sectionZFS = "zfs"
+
 // evaluatedSections are the cached sections read for every host, in order.
-var evaluatedSections = []string{sectionStorage, sectionUPS, sectionDisks, sectionService, sectionMDRAID, sectionIngress}
+var evaluatedSections = []string{sectionStorage, sectionUPS, sectionDisks, sectionService, sectionMDRAID, sectionIngress, sectionZFS}
 
 // Totals aggregates one snapshot. Critical and Warning count alerts; Hosts
 // counts the distinct hosts with at least one alert.
