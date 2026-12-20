@@ -2,6 +2,17 @@ import React, { useState, useEffect } from 'react';
 import type { NodeItem, NodeType } from '../../types/index.ts';
 import { resolveConnectionRoute } from '../../utils/hardwareProbe.ts';
 
+/**
+ * Maps the UPS / NUT server fields onto pluginOverrides. A blank host means the
+ * local upsd, so both keys are cleared; a missing port falls back to NUT's
+ * default 3493.
+ */
+export function buildNutOverrides(host: string, port: number): { nut_host?: string; nut_port?: string } {
+  const trimmed = host.trim();
+  if (!trimmed) return { nut_host: undefined, nut_port: undefined };
+  return { nut_host: trimmed, nut_port: String(port || 3493) };
+}
+
 interface EditNodeModalProps {
   node: NodeItem | null;
   isOpen: boolean;
@@ -58,6 +69,11 @@ export const EditNodeModal: React.FC<EditNodeModalProps> = ({
   const [snmpV3AuthVaultVar, setSnmpV3AuthVaultVar] = useState('');
   const [snmpV3PrivProtocol, setSnmpV3PrivProtocol] = useState('AES');
   const [snmpV3PrivVaultVar, setSnmpV3PrivVaultVar] = useState('');
+
+  // UPS / NUT server overrides for the read-only system/ups plugin. They are
+  // an address and port, not credentials.
+  const [nutHost, setNutHost] = useState('');
+  const [nutPort, setNutPort] = useState(3493);
 
   // VM / LXC specific
   const [hypervisorHost, setHypervisorHost] = useState('');
@@ -152,6 +168,8 @@ export const EditNodeModal: React.FC<EditNodeModalProps> = ({
       setSnmpV3AuthVaultVar(node.pluginOverrides?.snmp_v3_auth_vault_var || '');
       setSnmpV3PrivProtocol(node.pluginOverrides?.snmp_v3_priv_protocol || 'AES');
       setSnmpV3PrivVaultVar(node.pluginOverrides?.snmp_v3_priv_vault_var || '');
+      setNutHost(node.pluginOverrides?.nut_host || '');
+      setNutPort(Number(node.pluginOverrides?.nut_port) || 3493);
       setProbeStatus(null);
     }
   }, [node, isOpen]);
@@ -260,6 +278,7 @@ export const EditNodeModal: React.FC<EditNodeModalProps> = ({
           ...(connectionOverride ? { connection: connectionOverride } : { connection: undefined }),
           ...(elevationOverride ? { elevation: elevationOverride } : { elevation: undefined }),
           ...(packageOverride ? { package: packageOverride } : { package: undefined }),
+          ...buildNutOverrides(nutHost, nutPort),
           ...(nodeType === 'router_switch'
             ? {
                 snmp_version: snmpVersion,
@@ -747,6 +766,45 @@ export const EditNodeModal: React.FC<EditNodeModalProps> = ({
                       className="w-full bg-[#1b1e31] border border-[#26293c] rounded px-2.5 py-1.5 text-[#dfe1fa] focus:border-[#b0c9ff] outline-none"
                     />
                   </div>
+                </div>
+              )}
+
+              {/* UPS / NUT server: an address and port, never credentials. The
+                  plugin is incompatible with Windows, so the block is hidden there. */}
+              {nodeType !== 'windows' && (
+                <div className="rounded border border-[#26293c] bg-[#12152a] p-2.5 flex flex-col gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold text-[#8cd6cb]">
+                    <span className="material-symbols-outlined text-[15px]">battery_charging_full</span>
+                    <span>UPS / NUT server</span>
+                    <span className="ml-auto text-[10px] font-normal text-[#8d909b]">
+                      upsd address for the read-only UPS plugin
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                    <div>
+                      <label className="block text-[#8d909b] mb-1 text-[11px]">NUT SERVER HOST</label>
+                      <input
+                        type="text"
+                        value={nutHost}
+                        onChange={e => setNutHost(e.target.value)}
+                        placeholder="192.168.1.10"
+                        className="w-full bg-[#1b1e31] border border-[#26293c] rounded px-2.5 py-1.5 text-[#dfe1fa] focus:border-[#b0c9ff] outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[#8d909b] mb-1 text-[11px]">NUT SERVER PORT</label>
+                      <input
+                        type="number"
+                        value={nutPort}
+                        onChange={e => setNutPort(Number(e.target.value))}
+                        placeholder="3493"
+                        className="w-full bg-[#1b1e31] border border-[#26293c] rounded px-2.5 py-1.5 text-[#dfe1fa] focus:border-[#b0c9ff] outline-none"
+                      />
+                    </div>
+                  </div>
+                  <p className="text-[10px] text-[#8d909b]">
+                    Points UPS collection at a remote NUT server; leave the host empty to use the local upsd.
+                  </p>
                 </div>
               )}
             </div>

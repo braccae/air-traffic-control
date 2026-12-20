@@ -10,6 +10,9 @@ export interface ProbedHardware {
   arch: string;
   secureBoot: string;
   iommu: string;
+  /** Only present when the host really exposed an IPMI device or an EDAC controller. */
+  ipmi?: string;
+  ecc?: string;
 }
 
 /**
@@ -301,8 +304,8 @@ export function applyHardwareProbeToNode(
       bios: probed.bios || node.specs?.bios || '',
       secureBoot: probed.secureBoot || node.specs?.secureBoot || 'Disabled',
       iommu: probed.iommu || node.specs?.iommu || 'Disabled',
-      ipmi: node.specs?.ipmi || 'DHCP',
-      ecc: node.specs?.ecc || 'Non-ECC',
+      ipmi: probed.ipmi ?? node.specs?.ipmi ?? '',
+      ecc: probed.ecc ?? node.specs?.ecc ?? '',
     },
   };
 }

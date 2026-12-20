@@ -32,12 +32,12 @@ const (
 
 // Settings field names for connection/ssh.
 const (
-	FieldDefaultUser          = "defaultUser"
-	FieldDefaultPort          = "defaultPort"
-	FieldConnectTimeoutSecs   = "connectTimeoutSeconds"
-	FieldAgentForwarding      = "agentForwarding"
-	FieldHostKeyPolicy        = "hostKeyPolicy"
-	FieldPrivateKeyVaultVar   = "privateKeyVaultVar"
+	FieldDefaultUser        = "defaultUser"
+	FieldDefaultPort        = "defaultPort"
+	FieldConnectTimeoutSecs = "connectTimeoutSeconds"
+	FieldAgentForwarding    = "agentForwarding"
+	FieldHostKeyPolicy      = "hostKeyPolicy"
+	FieldPrivateKeyVaultVar = "privateKeyVaultVar"
 )
 
 var (
@@ -57,17 +57,26 @@ func init() {
 	_ = plugin.Register(New())
 }
 
+// clientEntry is one cached SSH client together with the state that GetClient
+// and EvictClient must agree on. closed is set under Plugin.mu before the
+// client is closed, so a goroutine that probed the entry can re-check under the
+// same lock whether it is still safe to hand the client out.
+type clientEntry struct {
+	client *ssh.Client
+	closed bool
+}
+
 // Plugin implements plugin.Plugin, plugin.Dialer, and the v2 newapi contracts
 // for standard SSH connections.
 type Plugin struct {
 	mu      sync.Mutex
-	clients map[string]*ssh.Client
+	clients map[string]*clientEntry
 }
 
 // New returns a new SSH connection plugin.
 func New() *Plugin {
 	return &Plugin{
-		clients: make(map[string]*ssh.Client),
+		clients: make(map[string]*clientEntry),
 	}
 }
 
@@ -406,13 +415,20 @@ func (p *Plugin) EvictClient(h plugin.HostFacts) {
 	user := resolveEffectiveUser(h)
 	port := resolveEffectivePort(h)
 	key := fmt.Sprintf("%s@%s:%d", user, host, port)
+
+	// Mark the entry closed while still holding the lock: a concurrent
+	// GetClient that probed it can then see, under the same lock, that it must
+	// not hand the client out. The actual close happens outside the lock.
 	p.mu.Lock()
-	if c, ok := p.clients[key]; ok {
+	entry, ok := p.clients[key]
+	if ok {
 		delete(p.clients, key)
-		p.mu.Unlock()
-		_ = c.Close()
-	} else {
-		p.mu.Unlock()
+		entry.closed = true
+	}
+	p.mu.Unlock()
+
+	if ok {
+		_ = entry.client.Close()
 	}
 }
 
@@ -428,50 +444,76 @@ func (p *Plugin) GetClient(h plugin.HostFacts) (*ssh.Client, error) {
 
 	key := fmt.Sprintf("%s@%s:%d", user, host, port)
 
-	p.mu.Lock()
-	if client, ok := p.clients[key]; ok {
-		p.mu.Unlock()
-		if _, _, err := client.SendRequest("keepalive@openssh.com", false, nil); err == nil {
-			return client, nil
-		}
+	for {
 		p.mu.Lock()
-		delete(p.clients, key)
+		entry, cached := p.clients[key]
 		p.mu.Unlock()
-		_ = client.Close()
-	} else {
-		p.mu.Unlock()
-	}
 
-	cfg, err := BuildClientConfig(h)
-	if err != nil {
-		return nil, err
-	}
-
-	addr := net.JoinHostPort(host, strconv.Itoa(port))
-	conn, err := net.DialTimeout("tcp", addr, cfg.Timeout)
-	if err != nil {
-		return nil, fmt.Errorf("failed to dial ssh to %s: %w", addr, err)
-	}
-
-	sshConn, chans, reqs, err := ssh.NewClientConn(conn, addr, cfg)
-	if err != nil {
-		conn.Close()
-		if len(cfg.Auth) == 0 {
-			return nil, fmt.Errorf(
-				"ssh handshake failed to %s: %w (no credential offered: node has no vaultSecretId, no private_key/password override, and no ssh-agent socket — assign a vault secret or use authMethod=tailscale-ssh)",
-				addr, err,
-			)
+		if cached {
+			// The keepalive probe is a write, not a round trip: it can succeed
+			// even on a client that is being closed. Re-check the entry under
+			// the lock afterwards so a client marked closed by a concurrent
+			// GetClient/EvictClient is never returned.
+			if _, _, err := entry.client.SendRequest("keepalive@openssh.com", false, nil); err == nil {
+				p.mu.Lock()
+				current, ok := p.clients[key]
+				usable := ok && current == entry && !entry.closed
+				p.mu.Unlock()
+				if usable {
+					return entry.client, nil
+				}
+				// The entry was evicted while probing; reconnect below and let
+				// the post-dial check adopt whatever entry is current then.
+			} else {
+				p.mu.Lock()
+				if p.clients[key] == entry {
+					delete(p.clients, key)
+					entry.closed = true
+				}
+				p.mu.Unlock()
+				_ = entry.client.Close()
+			}
 		}
-		return nil, fmt.Errorf("ssh handshake failed to %s: %w", addr, err)
+
+		cfg, err := BuildClientConfig(h)
+		if err != nil {
+			return nil, err
+		}
+
+		addr := net.JoinHostPort(host, strconv.Itoa(port))
+		conn, err := net.DialTimeout("tcp", addr, cfg.Timeout)
+		if err != nil {
+			return nil, fmt.Errorf("failed to dial ssh to %s: %w", addr, err)
+		}
+
+		sshConn, chans, reqs, err := ssh.NewClientConn(conn, addr, cfg)
+		if err != nil {
+			conn.Close()
+			if len(cfg.Auth) == 0 {
+				return nil, fmt.Errorf(
+					"ssh handshake failed to %s: %w (no credential offered: node has no vaultSecretId, no private_key/password override, and no ssh-agent socket — assign a vault secret or use authMethod=tailscale-ssh)",
+					addr, err,
+				)
+			}
+			return nil, fmt.Errorf("ssh handshake failed to %s: %w", addr, err)
+		}
+
+		client := ssh.NewClient(sshConn, chans, reqs)
+
+		// Another caller may have connected while this one was dialing. Adopt
+		// its entry instead of overwriting it (which would leak this client and
+		// make later callers see a different client for the same key).
+		p.mu.Lock()
+		if existing, ok := p.clients[key]; ok && !existing.closed {
+			p.mu.Unlock()
+			_ = client.Close()
+			continue
+		}
+		p.clients[key] = &clientEntry{client: client}
+		p.mu.Unlock()
+
+		return client, nil
 	}
-
-	client := ssh.NewClient(sshConn, chans, reqs)
-
-	p.mu.Lock()
-	p.clients[key] = client
-	p.mu.Unlock()
-
-	return client, nil
 }
 
 // Probe checks connectivity to the target host.
@@ -710,13 +752,13 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   fmt.Sprintf("Ensure authorized_keys entry for %s is %s", user, state),
 					Module: "ansible.builtin.lineinfile",
+					Become: plugin.BoolPtr(true),
 					Params: map[string]any{
 						"path":   fmt.Sprintf("~%s/.ssh/authorized_keys", user),
 						"line":   pubKey,
 						"state":  state,
 						"create": true,
 						"mode":   "0600",
-						"become": true,
 					},
 				},
 			},
@@ -737,10 +779,10 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   fmt.Sprintf("Restart OpenSSH daemon (%s)", service),
 					Module: "ansible.builtin.service",
+					Become: plugin.BoolPtr(true),
 					Params: map[string]any{
-						"name":   service,
-						"state":  "restarted",
-						"become": true,
+						"name":  service,
+						"state": "restarted",
 					},
 				},
 			},

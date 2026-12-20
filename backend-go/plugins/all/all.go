@@ -27,6 +27,7 @@ import (
 	_ "air-traffic-control/backend/plugins/system/auth"
 	_ "air-traffic-control/backend/plugins/system/bmc"
 	_ "air-traffic-control/backend/plugins/system/clock"
+	_ "air-traffic-control/backend/plugins/system/cron"
 	_ "air-traffic-control/backend/plugins/system/hardware"
 	_ "air-traffic-control/backend/plugins/system/kubernetes"
 	_ "air-traffic-control/backend/plugins/system/service"
@@ -35,6 +36,7 @@ import (
 	// Storage plugins
 	_ "air-traffic-control/backend/plugins/storage/btrfs"
 	_ "air-traffic-control/backend/plugins/storage/lvm"
+	_ "air-traffic-control/backend/plugins/storage/mdraid"
 	_ "air-traffic-control/backend/plugins/storage/zfs"
 
 	// Share plugins

@@ -369,8 +369,7 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 
 	norm := strings.ToLower(strings.TrimSpace(action))
 	params := map[string]any{
-		"name":   svc,
-		"become": true,
+		"name": svc,
 	}
 	var label string
 
@@ -395,6 +394,7 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 			{
 				Name:   label,
 				Module: "ansible.builtin.systemd_service",
+				Become: plugin.BoolPtr(true),
 				Params: params,
 			},
 		},

@@ -549,48 +549,6 @@ func TestMutationPackagesCheckManagers(t *testing.T) {
 	}
 }
 
-func TestMutationPackagesApplyManagers(t *testing.T) {
-	runner := &stubRunner{}
-	api, store := newMutationHandlerAPI(t, runner)
-
-	cases := []struct {
-		name  string
-		probe string
-		body  string
-		fail  bool
-	}{
-		{"explicit bootc", "", `{"manager":"bootc"}`, false},
-		{"explicit rpm-ostree", "", `{"manager":"rpm-ostree"}`, false},
-		{"explicit apt", "", `{"manager":"apt"}`, false},
-		{"explicit apk", "", `{"manager":"apk"}`, false},
-		{"autodetect bootc", "bootc", `{}`, false},
-		{"autodetect rpm-ostree", "rpm-ostree", `{}`, false},
-		{"autodetect apt", "apt-get", `{}`, false},
-		{"autodetect apk", "apk", `{}`, false},
-		{"autodetect dnf", "none", `{}`, false},
-		{"apply failure", "", `{"manager":"dnf"}`, true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			runner.runFn = func(_ context.Context, _ *Object, cmd string, _ time.Duration) (string, error) {
-				if strings.Contains(cmd, "which ") {
-					return tc.probe, nil
-				}
-				if tc.fail {
-					return "", errors.New("upgrade failed")
-				}
-				return "upgraded", nil
-			}
-			rec := httptest.NewRecorder()
-			api.handlePackagesApply(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.body)), "node-1")
-			if rec.Code != http.StatusOK {
-				t.Fatalf("apply = %d: %s", rec.Code, rec.Body.String())
-			}
-			waitForBackgroundTasks(t, store)
-		})
-	}
-}
-
 func TestFindNodeBranches(t *testing.T) {
 	store := openRefreshStore(t)
 	api := &API{store: &fixedHostsStore{Store: store}}

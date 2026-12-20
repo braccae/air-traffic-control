@@ -31,8 +31,8 @@ func TestInterfacesPlugin_CompileConnectDefaults(t *testing.T) {
 	if step.Params["type"] != "wireguard" {
 		t.Errorf("type = %v, want wireguard", step.Params["type"])
 	}
-	if step.Params["become"] != true {
-		t.Errorf("become = %v, want true", step.Params["become"])
+	if step.Become == nil || !*step.Become {
+		t.Errorf("become = %v, want true", step.Become)
 	}
 	for _, optional := range []string{"cidr", "gateway", "dns"} {
 		if _, ok := step.Params[optional]; ok {
@@ -168,8 +168,8 @@ func TestInterfacesPlugin_CompileToggleVariants(t *testing.T) {
 			if step.Params["cmd"] != tc.wantCmd {
 				t.Errorf("cmd = %v, want %q", step.Params["cmd"], tc.wantCmd)
 			}
-			if step.Params["become"] != true {
-				t.Errorf("become = %v, want true", step.Params["become"])
+			if step.Become == nil || !*step.Become {
+				t.Errorf("become = %v, want true", step.Become)
 			}
 		})
 	}

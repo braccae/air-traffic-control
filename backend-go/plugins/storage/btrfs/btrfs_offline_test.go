@@ -174,75 +174,151 @@ func TestReadBranches(t *testing.T) {
 	ctx := context.Background()
 	host := plugin.HostFacts{OSFamily: "linux"}
 
-	tests := []struct {
-		name    string
-		runner  plugin.Runner
-		wantFS  string
-		wantSub string
-		wantErr bool
-	}{
-		{
-			name:    "nil runner errors",
-			runner:  nil,
-			wantErr: true,
-		},
-		{
-			name: "runner error propagates",
-			runner: scriptedRunner{fn: func(string) (string, error) {
-				return "", errors.New("ssh: connection refused")
-			}},
-			wantErr: true,
-		},
-		{
-			name: "output without subvolume separator",
-			runner: scriptedRunner{fn: func(string) (string, error) {
-				return "  Label: 'pool'  uuid: 1234\n", nil
-			}},
-			wantFS:  "Label: 'pool'  uuid: 1234",
-			wantSub: "",
-		},
-		{
-			name: "output with filesystems and subvolumes",
-			runner: scriptedRunner{fn: func(string) (string, error) {
-				return "Label: 'pool'  uuid: 1234\n===SUBVOLUMES===\nID 256 gen 10 top level 5 path @home\n", nil
-			}},
-			wantFS:  "Label: 'pool'  uuid: 1234",
-			wantSub: "ID 256 gen 10 top level 5 path @home",
-		},
-		{
-			name: "empty subvolume section",
-			runner: scriptedRunner{fn: func(string) (string, error) {
-				return "===SUBVOLUMES===\n", nil
-			}},
-			wantFS:  "",
-			wantSub: "",
-		},
-	}
+	isMountScan := func(cmd string) bool { return strings.Contains(cmd, "findmnt -rn -t btrfs") }
+	isSubvolList := func(cmd string) bool { return strings.Contains(cmd, "btrfs subvolume list") }
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := btrfs.New().Read(ctx, tt.runner, host)
-			if (err != nil) != tt.wantErr {
-				t.Fatalf("Read() error = %v, wantErr %v", err, tt.wantErr)
+	t.Run("nil runner errors", func(t *testing.T) {
+		got, err := btrfs.New().Read(ctx, nil, host)
+		if err == nil {
+			t.Fatal("expected an error for a nil runner")
+		}
+		if got != nil {
+			t.Errorf("expected nil payload on error, got %+v", got)
+		}
+	})
+
+	t.Run("mount scan error propagates", func(t *testing.T) {
+		runner := scriptedRunner{fn: func(cmd string) (string, error) {
+			if isMountScan(cmd) {
+				return "", errors.New("ssh: connection refused")
 			}
-			if tt.wantErr {
-				if got != nil {
-					t.Errorf("expected nil payload on error, got %+v", got)
-				}
-				return
+			return "", nil
+		}}
+		got, err := btrfs.New().Read(ctx, runner, host)
+		if err == nil {
+			t.Fatal("expected the mount scan error to propagate")
+		}
+		if got != nil {
+			t.Errorf("expected nil payload on error, got %+v", got)
+		}
+	})
+
+	// The reported real-host defect: Debian with an ext4 root and no btrfs.
+	t.Run("host without btrfs returns an honest empty result", func(t *testing.T) {
+		runner := scriptedRunner{fn: func(cmd string) (string, error) {
+			switch {
+			case strings.Contains(cmd, "filesystem show"):
+				return "ERROR: no btrfs filesystem found\n", errors.New("exit status 1")
+			case isMountScan(cmd):
+				return "", nil
+			default:
+				t.Fatalf("unexpected command on a host without btrfs: %s", cmd)
+				return "", nil
 			}
-			m, ok := got.(map[string]any)
-			if !ok {
-				t.Fatalf("expected map payload, got %T", got)
+		}}
+		got, err := btrfs.New().Read(ctx, runner, host)
+		if err != nil {
+			t.Fatalf("Read() must not fail when no btrfs is mounted, got: %v", err)
+		}
+		m := got.(map[string]any)
+		if m["subvolumes"] != "" {
+			t.Errorf("subvolumes = %q, want empty", m["subvolumes"])
+		}
+		if mounts := m["mounts"].([]map[string]any); len(mounts) != 0 {
+			t.Errorf("mounts = %+v, want none", mounts)
+		}
+	})
+
+	t.Run("one mounted btrfs filesystem lists its subvolumes", func(t *testing.T) {
+		var subvolCommands []string
+		runner := scriptedRunner{fn: func(cmd string) (string, error) {
+			switch {
+			case strings.Contains(cmd, "filesystem show"):
+				return "Label: 'pool'  uuid: 1234\n\tTotal devices 1 FS bytes used 1.00GiB\n", nil
+			case isMountScan(cmd):
+				return "/mnt/atc-btrfs\n", nil
+			case isSubvolList(cmd):
+				subvolCommands = append(subvolCommands, cmd)
+				return "ID 256 gen 10 top level 5 path atc-subvol\n", nil
+			default:
+				return "", nil
 			}
-			if m["btrfs"] != tt.wantFS {
-				t.Errorf("btrfs = %q, want %q", m["btrfs"], tt.wantFS)
+		}}
+		got, err := btrfs.New().Read(ctx, runner, host)
+		if err != nil {
+			t.Fatalf("Read() failed: %v", err)
+		}
+		m := got.(map[string]any)
+		if fs := m["btrfs"].(string); !strings.Contains(fs, "Label: 'pool'") {
+			t.Errorf("btrfs = %q, want the filesystem scan text", fs)
+		}
+		wantSub := "===SUBVOLUMES: /mnt/atc-btrfs===\nID 256 gen 10 top level 5 path atc-subvol"
+		if m["subvolumes"] != wantSub {
+			t.Errorf("subvolumes = %q, want %q", m["subvolumes"], wantSub)
+		}
+		if len(subvolCommands) != 1 || !strings.Contains(subvolCommands[0], "'/mnt/atc-btrfs'") {
+			t.Errorf("subvolume commands = %+v, want a single quoted /mnt/atc-btrfs listing", subvolCommands)
+		}
+		mounts := m["mounts"].([]map[string]any)
+		if len(mounts) != 1 || mounts[0]["mountpoint"] != "/mnt/atc-btrfs" {
+			t.Fatalf("mounts = %+v, want one /mnt/atc-btrfs entry", mounts)
+		}
+		if mounts[0]["subvolumes"] != "ID 256 gen 10 top level 5 path atc-subvol" {
+			t.Errorf("mount subvolumes = %q", mounts[0]["subvolumes"])
+		}
+	})
+
+	t.Run("per-mount error is recorded without failing the read", func(t *testing.T) {
+		runner := scriptedRunner{fn: func(cmd string) (string, error) {
+			switch {
+			case strings.Contains(cmd, "filesystem show"):
+				return "", nil
+			case isMountScan(cmd):
+				return "/bad\n/good\n", nil
+			case strings.Contains(cmd, "subvolume list '/bad'"):
+				return "ERROR: permission denied\n", errors.New("exit status 1")
+			case strings.Contains(cmd, "subvolume list '/good'"):
+				return "ID 257 gen 7 top level 5 path good\n", nil
+			default:
+				return "", nil
 			}
-			if m["subvolumes"] != tt.wantSub {
-				t.Errorf("subvolumes = %q, want %q", m["subvolumes"], tt.wantSub)
+		}}
+		got, err := btrfs.New().Read(ctx, runner, host)
+		if err != nil {
+			t.Fatalf("one unreadable mount must not fail the whole read: %v", err)
+		}
+		mounts := got.(map[string]any)["mounts"].([]map[string]any)
+		if len(mounts) != 2 {
+			t.Fatalf("mounts = %+v, want two entries", mounts)
+		}
+		if mounts[0]["error"] != "ERROR: permission denied" {
+			t.Errorf("bad mount error = %v", mounts[0]["error"])
+		}
+		if mounts[1]["subvolumes"] != "ID 257 gen 7 top level 5 path good" {
+			t.Errorf("good mount subvolumes = %v", mounts[1]["subvolumes"])
+		}
+	})
+
+	t.Run("duplicate mountpoints are listed once", func(t *testing.T) {
+		var listings int
+		runner := scriptedRunner{fn: func(cmd string) (string, error) {
+			switch {
+			case isMountScan(cmd):
+				return "/mnt/a\n/mnt/a\n", nil
+			case isSubvolList(cmd):
+				listings++
+				return "ID 256 gen 1 top level 5 path a\n", nil
+			default:
+				return "", nil
 			}
-		})
-	}
+		}}
+		if _, err := btrfs.New().Read(ctx, runner, host); err != nil {
+			t.Fatalf("Read() failed: %v", err)
+		}
+		if listings != 1 {
+			t.Errorf("subvolume listings = %d, want 1", listings)
+		}
+	})
 }
 
 func TestCompileBranches(t *testing.T) {
@@ -321,8 +397,8 @@ func TestCompileBranches(t *testing.T) {
 			if step.Params["name"] != tt.wantPath {
 				t.Errorf("name = %v, want %v", step.Params["name"], tt.wantPath)
 			}
-			if step.Params["become"] != true {
-				t.Errorf("expected become=true, got %v", step.Params["become"])
+			if step.Become == nil || !*step.Become {
+				t.Errorf("expected become=true, got %v", step.Become)
 			}
 		})
 	}

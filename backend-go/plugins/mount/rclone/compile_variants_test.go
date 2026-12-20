@@ -34,8 +34,8 @@ func TestRcloneCompileInstall_UserScope(t *testing.T) {
 		if s.Params["scope"] != "user" {
 			t.Errorf("expected scope=user, got %+v", s.Params)
 		}
-		if _, ok := s.Params["become"]; ok {
-			t.Errorf("user scope must not set become: %+v", s.Params)
+		if s.Become != nil {
+			t.Errorf("user scope must not set become: %+v", s)
 		}
 	}
 	if systemdSteps == 0 {
@@ -132,8 +132,8 @@ func TestRcloneCompileRemove_UnitSelectionAndSteps(t *testing.T) {
 		if s.Params["scope"] != "user" {
 			t.Errorf("expected scope=user, got %+v", s.Params)
 		}
-		if _, ok := s.Params["become"]; ok {
-			t.Errorf("user scope must not set become: %+v", s.Params)
+		if s.Become != nil {
+			t.Errorf("user scope must not set become: %+v", s)
 		}
 	}
 }

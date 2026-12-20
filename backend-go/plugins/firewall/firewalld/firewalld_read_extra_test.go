@@ -87,6 +87,24 @@ func TestFirewalldPlugin_ReadPartialSections(t *testing.T) {
 		}
 	})
 
+	t.Run("sudo error reports no zones and keeps the error", func(t *testing.T) {
+		const sudoErr = "sudo: firewall-cmd: command not found"
+		m := read(t, sudoErr+"\n===ZONES===\n"+sudoErr+"\n===LIST_ALL===\n"+sudoErr+"\n===NFT===\nNO_NFT\n")
+		if m["status"] != "inactive" || m["backend"] != "" {
+			t.Errorf("unexpected status/backend: %+v", m)
+		}
+		zones, ok := m["zones"].(map[string]any)
+		if !ok {
+			t.Fatalf("zones is %T, want map[string]any", m["zones"])
+		}
+		if len(zones) != 0 {
+			t.Errorf("expected no zones from error output, got %+v", zones)
+		}
+		if m["error"] != sudoErr {
+			t.Errorf("error = %v, want %q", m["error"], sudoErr)
+		}
+	})
+
 	t.Run("inactive clears parsed rules", func(t *testing.T) {
 		m := read(t, "not running\n===ZONES===\npublic\n  interfaces: eth0\n===LIST_ALL===\n  services: ssh\n  ports: 22/tcp\n  masquerade: yes\n  forward-ports: port=8080:proto=tcp:toport=80\n===NFT===\ntable inet firewalld\n")
 		if m["status"] != "inactive" || m["backend"] != "" {

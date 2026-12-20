@@ -12,9 +12,11 @@ import (
 	"testing"
 	"time"
 
+	"air-traffic-control/backend/pkg/hardwareapi"
 	"air-traffic-control/backend/pkg/hostcache"
 	"air-traffic-control/backend/pkg/plugin"
 	"air-traffic-control/backend/pkg/upsapi"
+	"air-traffic-control/backend/plugins/system/hardware"
 	"air-traffic-control/backend/plugins/system/service"
 	"air-traffic-control/backend/plugins/system/ups"
 )
@@ -51,6 +53,35 @@ func (serviceCommandRunner) RunCommand(_ context.Context, cmd string) (string, e
 		return `[{"unit":"nginx.service","load":"loaded","active":"failed","sub":"failed","description":"A high performance web server"}]`, nil
 	case strings.Contains(cmd, "list-unit-files"):
 		return `[]`, nil
+	}
+	return "", nil
+}
+
+// hardwareCommandRunner answers the batched system/hardware read with fixed
+// fixture text; the ===HW_*=== sentinels are the plugin's wire protocol.
+type hardwareCommandRunner struct{}
+
+func (hardwareCommandRunner) RunCommand(_ context.Context, cmd string) (string, error) {
+	if strings.HasPrefix(cmd, "command -v") {
+		return "/usr/bin/lscpu\n/usr/bin/lsblk\n", nil
+	}
+	if strings.HasPrefix(cmd, "lscpu") {
+		return strings.Join([]string{
+			"Architecture:            x86_64",
+			"CPU(s):                  4",
+			"Model name:              Test CPU",
+			"===HW_MEMORY===",
+			"MemTotal:       2048000 kB",
+			"===HW_PCI===",
+			`00:02.0 "VGA compatible controller [0300]" "Test Vendor [1234]" "Test GPU [5678]"`,
+			"===HW_GPU===",
+			"===HW_DISKS===",
+			`NAME="sda" TYPE="disk" SIZE="10G" MODEL="Test Disk" SERIAL="S1" ROTA="0" TRAN="sata"`,
+			"===HW_DMI===",
+			"Test Inc.",
+			"Test Model",
+			"SN123",
+		}, "\n"), nil
 	}
 	return "", nil
 }
@@ -350,6 +381,48 @@ func TestAPI_CacheSectionReadStoresAbsentSection(t *testing.T) {
 	}
 	if payload["state"] != "fresh" {
 		t.Fatalf("cached payload = %s, want state fresh", entry.DataJSON)
+	}
+}
+
+// TestAPI_CacheSectionReadStoresHardwareSection pins the fix for the always
+// empty /api/hardware view: system/hardware is a section writer, so the
+// background sweep must cache its payload where hardwareapi reads it.
+func TestAPI_CacheSectionReadStoresHardwareSection(t *testing.T) {
+	store := newSectionCacheStore(t)
+	const hostID = "host-hardware-1"
+	seedSectionHost(t, store, hostID)
+
+	reg := plugin.NewRegistry()
+	mustRegisterPlugin(t, reg, hardware.New())
+	api := newSectionCacheAPI(t, reg, plugin.NewStoreNodeResolver(store), hardwareCommandRunner{}, store)
+
+	stored, err := api.CacheSectionRead(context.Background(), sectionHostFacts(hostID), hardwareCommandRunner{}, hardware.PluginID)
+	if err != nil {
+		t.Fatalf("CacheSectionRead: %v", err)
+	}
+	if !stored {
+		t.Fatal("CacheSectionRead = false, want true for the hardware section")
+	}
+	if _, ok, err := store.GetHostSection(hostID, "hardware"); err != nil || !ok {
+		t.Fatalf("hardware section not cached: ok=%v err=%v", ok, err)
+	}
+
+	hwAPI, err := hardwareapi.NewAPI(hardwareapi.Options{Store: store})
+	if err != nil {
+		t.Fatalf("hardwareapi.NewAPI: %v", err)
+	}
+	snapshot, err := hwAPI.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if len(snapshot.Hosts) != 1 || snapshot.Hosts[0].HostID != hostID {
+		t.Fatalf("hardware hosts = %+v, want exactly the cached host", snapshot.Hosts)
+	}
+	if cpu := snapshot.Hosts[0].Components.CPU; len(cpu) != 1 || cpu[0].Name != "Test CPU" {
+		t.Fatalf("cpu components = %+v", cpu)
+	}
+	if snapshot.Summary.Components == 0 {
+		t.Fatal("summary counted no components")
 	}
 }
 

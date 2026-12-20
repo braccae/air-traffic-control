@@ -3,6 +3,7 @@ package plugin
 import (
 	"context"
 	"net"
+	"strings"
 )
 
 // Kind identifies the category of a plugin
@@ -98,13 +99,65 @@ type TaskStep struct {
 	// IgnoreErrors marks a step whose failure is reported but must not halt the
 	// queue. Ansible runs it with ignore_errors: true.
 	IgnoreErrors bool `json:"ignoreErrors,omitempty"`
+	// Become overrides the play-level privilege escalation for this step. It is
+	// an Ansible task keyword, never a module parameter: a module such as
+	// ansible.builtin.systemd_service rejects "become" as an unsupported
+	// argument. Nil means inherit the play setting.
+	Become *bool `json:"become,omitempty"`
+	// BecomeUser is the user to escalate to for this step (task keyword
+	// become_user). Empty means the play's default (root).
+	BecomeUser string `json:"becomeUser,omitempty"`
+	// BecomeMethod overrides the configured become method for this step (task
+	// keyword become_method, e.g. "sudo", "run0", "doas").
+	BecomeMethod string `json:"becomeMethod,omitempty"`
 }
+
+// BoolPtr returns a pointer to b, for TaskStep.Become.
+func BoolPtr(b bool) *bool { return &b }
 
 // TaskSpec represents a complete declarative mutation task produced by Compile
 type TaskSpec struct {
 	Name          string            `json:"name"`
 	Steps         []TaskStep        `json:"steps"`
 	SecretsMasked map[string]string `json:"secretsMasked,omitempty"`
+}
+
+// PackageNames returns the package list carried by a task request: the "names"
+// list when present, otherwise the single "name" value. Entries are trimmed,
+// blanks dropped and duplicates collapsed in first-seen order. Package plugins
+// use it so one declarative step can install or upgrade exactly the requested
+// set instead of only the first name.
+func PackageNames(opts map[string]any) []string {
+	var raw []string
+	switch v := opts["names"].(type) {
+	case []string:
+		raw = v
+	case []any:
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				raw = append(raw, s)
+			}
+		}
+	case string:
+		raw = []string{v}
+	}
+	if len(raw) == 0 {
+		if name, ok := opts["name"].(string); ok {
+			raw = []string{name}
+		}
+	}
+
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, name := range raw {
+		name = strings.TrimSpace(name)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out
 }
 
 // Runner provides command execution and network dial capabilities to probes and readers

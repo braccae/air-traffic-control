@@ -872,7 +872,19 @@ func TestHub_BroadcastDropsSlowClient(t *testing.T) {
 
 	waitForMetric(t, hub, "active_connections", 1)
 
-	// Flood the hub: the client never reads, so writePump blocks and the
+	// The gauge is bumped before the client is handed to the hub's register
+	// channel, so it does not prove the client is registered yet. If the flood
+	// below is drained in that window there is no client to overflow and
+	// nothing is ever dropped. The first initial-state frame is queued only by
+	// registerClient (after the client is in h.clients) and written by
+	// writePump, so reading it back is a deterministic registration barrier.
+	_ = ws.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, _, err := ws.ReadMessage(); err != nil {
+		t.Fatalf("reading initial state frame: %v", err)
+	}
+	_ = ws.SetReadDeadline(time.Time{})
+
+	// Flood the hub: the client never reads again, so writePump blocks and the
 	// outbound queue overflows, making broadcast drop the client.
 	for i := 0; i < 600; i++ {
 		hub.BroadcastJSON(map[string]any{"type": "flood", "i": i})

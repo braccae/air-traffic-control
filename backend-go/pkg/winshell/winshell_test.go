@@ -140,6 +140,45 @@ func TestRunRejectsNilRunner(t *testing.T) {
 	}
 }
 
+func TestRunFallbackRejectsEmptyScript(t *testing.T) {
+	r := &fakeRunner{}
+	if _, err := Run(context.Background(), r, plugin.HostFacts{}, "   "); err == nil {
+		t.Fatal("expected an error for an empty script on a non-PowerShell runner")
+	}
+	if r.command != "" {
+		t.Fatalf("runner should not be invoked, got %q", r.command)
+	}
+}
+
+func TestRunNativeRunnerEmptyStderr(t *testing.T) {
+	// combine has nothing to append when stderr is empty, so the output is
+	// exactly stdout - on both the runner-error and the non-zero-exit paths.
+	t.Run("runner error", func(t *testing.T) {
+		r := &fakePowerShellRunner{
+			fakeRunner: fakeRunner{err: errors.New("boom")},
+			result:     Result{Stdout: "partial"},
+		}
+		out, err := Run(context.Background(), r, plugin.HostFacts{}, "Get-Service")
+		if err == nil {
+			t.Fatal("expected the runner error")
+		}
+		if out != "partial" {
+			t.Fatalf("out = %q", out)
+		}
+	})
+
+	t.Run("non-zero exit", func(t *testing.T) {
+		r := &fakePowerShellRunner{result: Result{Stdout: "out", ExitCode: 3}}
+		out, err := Run(context.Background(), r, plugin.HostFacts{}, "Get-Service")
+		if err == nil || !strings.Contains(err.Error(), "code 3") {
+			t.Fatalf("expected an exit code error, got %v", err)
+		}
+		if out != "out" {
+			t.Fatalf("out = %q", out)
+		}
+	})
+}
+
 func TestDecodeJSONList(t *testing.T) {
 	type item struct {
 		Name string `json:"Name"`
@@ -179,6 +218,12 @@ func TestDecodeJSONList(t *testing.T) {
 
 	t.Run("malformed", func(t *testing.T) {
 		if _, err := DecodeJSONList[item](`{"Name":`); err == nil {
+			t.Fatal("expected a decode error")
+		}
+	})
+
+	t.Run("malformed array", func(t *testing.T) {
+		if _, err := DecodeJSONList[item](`[{"Name":"a"},`); err == nil {
 			t.Fatal("expected a decode error")
 		}
 	})

@@ -483,10 +483,9 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 		}
 
 		params := map[string]any{
-			"rule":   ruleType,
-			"port":   portSpec,
-			"proto":  proto,
-			"become": true,
+			"rule":  ruleType,
+			"port":  portSpec,
+			"proto": proto,
 		}
 		if deleteRule {
 			params["delete"] = true
@@ -511,6 +510,7 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   title,
 					Module: "community.general.ufw",
+					Become: plugin.BoolPtr(true),
 					Params: params,
 				},
 			},

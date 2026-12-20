@@ -87,3 +87,15 @@ func TestApkPlugin_ValidateActionNormalizesInput(t *testing.T) {
 		t.Errorf("expected case-insensitive, trimmed action to validate, got %v", err)
 	}
 }
+
+func TestApkPlugin_CompileMultipleNames(t *testing.T) {
+	p := apk.New()
+	spec, err := p.Compile(plugin.HostFacts{NodeID: "node-alpine", OSFamily: "linux"}, "install", map[string]any{"names": []string{"htop", "curl"}})
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	names, ok := spec.Steps[0].Params["name"].([]string)
+	if !ok || len(names) != 2 || names[0] != "htop" || names[1] != "curl" {
+		t.Fatalf("name = %#v, want the full list in one transaction", spec.Steps[0].Params["name"])
+	}
+}

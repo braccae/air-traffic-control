@@ -1,19 +1,28 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { safeFetchJson } from '../utils/apiDefensive.ts';
 import {
   ALERT_SETTINGS_ENDPOINT,
   DEFAULT_ALERT_THRESHOLDS,
   alertSettingsBody,
   alertThresholdsQuery,
+  decodeAlertSettingsResponse,
   loadAlertThresholds,
-  parseAlertSettingsResponse,
   saveAlertThresholds,
   validateAlertThresholds,
   type AlertThresholds,
+  type HostThresholdOverrides,
 } from '../utils/alertThresholds.ts';
 import { AlertThresholdsPanel } from './AlertThresholdsPanel.tsx';
 import { AlertHistoryPanel } from './AlertHistoryPanel.tsx';
 import { AlertSilencesPanel } from './AlertSilencesPanel.tsx';
+import { DigestPanel } from './DigestPanel.tsx';
+import {
+  DEFAULT_DIGEST_LIMIT,
+  DEFAULT_DIGEST_SINCE_HOURS,
+  decodeDigest,
+  fetchDigest,
+  type DigestReport,
+} from '../utils/digestReport.ts';
 import {
   DEFAULT_ALERT_HISTORY_FILTERS,
   DEFAULT_ALERT_HISTORY_LIMIT,
@@ -245,8 +254,13 @@ export async function loadAlerts(query = ''): Promise<AlertsLoadResult> {
   return { ok: true, data: parseAlertsResponse(res.data) };
 }
 
-/** Outcome of one alert-settings request, split so the view can show an honest error. */
-export type AlertSettingsResult = { ok: true; thresholds: AlertThresholds } | { ok: false; error: string };
+/**
+ * Outcome of one alert-settings request, split so the view can show an honest
+ * error. `supported` says whether the daemon sent `hostThresholds` at all.
+ */
+export type AlertSettingsResult =
+  | { ok: true; thresholds: AlertThresholds; hostThresholds: HostThresholdOverrides; supported: boolean }
+  | { ok: false; error: string };
 
 /**
  * One request against the persisted alert settings with a 15s abort deadline.
@@ -263,8 +277,10 @@ async function requestAlertSettings(init: RequestInit = {}): Promise<AlertSettin
       const error = asRecord(payload).error;
       return { ok: false, error: typeof error === 'string' && error.trim() ? error.trim() : `HTTP ${res.status}` };
     }
-    const thresholds = parseAlertSettingsResponse(payload);
-    return thresholds ? { ok: true, thresholds } : { ok: false, error: 'Invalid alert settings response' };
+    const decoded = decodeAlertSettingsResponse(payload);
+    return decoded
+      ? { ok: true, ...decoded }
+      : { ok: false, error: 'Invalid alert settings response' };
   } catch (err) {
     return { ok: false, error: err instanceof Error && err.message ? err.message : 'Failed to reach the daemon' };
   } finally {
@@ -277,29 +293,64 @@ export function loadAlertSettings(): Promise<AlertSettingsResult> {
   return requestAlertSettings();
 }
 
-/** Persist the complete threshold set on the daemon (PUT /api/alerts/settings). */
-export function saveAlertSettings(thresholds: AlertThresholds): Promise<AlertSettingsResult> {
+/**
+ * Persist the complete threshold set on the daemon (PUT /api/alerts/settings).
+ * `hostThresholds` is optional: absent keeps the stored map, present replaces
+ * it (`{}` clears). An unsupported daemon must be called without it.
+ */
+export function saveAlertSettings(
+  thresholds: AlertThresholds,
+  hostThresholds?: HostThresholdOverrides
+): Promise<AlertSettingsResult> {
   return requestAlertSettings({
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: alertSettingsBody(thresholds),
+    body: alertSettingsBody(thresholds, hostThresholds),
   });
+}
+
+/** Optional host map for one persist; `supported: false` never sends it. */
+export interface PersistThresholdsOptions {
+  hostThresholds?: HostThresholdOverrides;
+  hostThresholdsSupported?: boolean;
+}
+
+/** Local-first outcome: the adopted values, the map when one was involved, and the daemon error. */
+export interface PersistedThresholds {
+  thresholds: AlertThresholds;
+  error: string;
+  hostThresholds?: HostThresholdOverrides;
 }
 
 /**
  * Local-first apply used by Apply and Reset: cache and adopt the attempted set
  * immediately, then reconcile with the daemon. A rejected PUT keeps the local
- * values and returns its error text; it never throws.
+ * values (and host map) and returns its error text; it never throws.
  */
 export async function persistAlertThresholds(
-  next: AlertThresholds
-): Promise<{ thresholds: AlertThresholds; error: string }> {
-  if (validateAlertThresholds(next).length > 0) return { thresholds: next, error: '' };
+  next: AlertThresholds,
+  options: PersistThresholdsOptions = {}
+): Promise<PersistedThresholds> {
+  const touchesHosts = options.hostThresholds !== undefined;
+  const hostThresholds = options.hostThresholds;
+  const sendHosts = touchesHosts && options.hostThresholdsSupported === true;
+  const keep = (error: string): PersistedThresholds =>
+    touchesHosts ? { thresholds: next, hostThresholds, error } : { thresholds: next, error };
+
+  if (validateAlertThresholds(next).length > 0) return keep('');
   saveAlertThresholds(next);
-  const result = await saveAlertSettings(next);
-  if (!result.ok) return { thresholds: next, error: result.error };
+  const result = await saveAlertSettings(next, sendHosts ? hostThresholds : undefined);
+  if (!result.ok) return keep(result.error);
   saveAlertThresholds(result.thresholds);
-  return { thresholds: result.thresholds, error: '' };
+  // Adopt the daemon's normalized map only when the answer actually carries it;
+  // an old daemon's success envelope must not clear the operator's local map.
+  return touchesHosts
+    ? {
+        thresholds: result.thresholds,
+        hostThresholds: sendHosts && result.supported ? result.hostThresholds : hostThresholds,
+        error: '',
+      }
+    : { thresholds: result.thresholds, error: '' };
 }
 
 const SEVERITY_BADGE: Record<AlertDisplaySeverity, string> = {
@@ -584,12 +635,23 @@ export const AlertsView: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [thresholds, setThresholds] = useState<AlertThresholds>(() => loadAlertThresholds());
+  // Unknown until the GET answers: only an explicit hostThresholds object in
+  // the payload proves the daemon understands the field, so never send it before.
+  const [hostThresholdsSupported, setHostThresholdsSupported] = useState(false);
+  const [hostThresholds, setHostThresholds] = useState<HostThresholdOverrides>({});
   const [settingsError, setSettingsError] = useState('');
   const [historyLimit, setHistoryLimit] = useState(DEFAULT_ALERT_HISTORY_LIMIT);
   const [historyEntries, setHistoryEntries] = useState<AlertHistoryEntry[]>([]);
   const [historyLoading, setHistoryLoading] = useState(true);
   const [historyError, setHistoryError] = useState('');
   const [historyFilters, setHistoryFilters] = useState(DEFAULT_ALERT_HISTORY_FILTERS);
+  const [digestSinceHours, setDigestSinceHours] = useState<number>(DEFAULT_DIGEST_SINCE_HOURS);
+  const [digestLimit, setDigestLimit] = useState<number>(DEFAULT_DIGEST_LIMIT);
+  const [digestReport, setDigestReport] = useState<DigestReport>(() => decodeDigest(null));
+  const [digestLoading, setDigestLoading] = useState(true);
+  const [digestError, setDigestError] = useState('');
+  const [digestVersion, setDigestVersion] = useState(0);
+  const digestGeneration = useRef(0);
   const [silences, setSilences] = useState<AlertSilence[]>([]);
   const [silencesLoading, setSilencesLoading] = useState(true);
   const [silencesError, setSilencesError] = useState('');
@@ -645,6 +707,29 @@ export const AlertsView: React.FC = () => {
   // rows already loaded above.
   const filteredHistory = filterAlertHistoryEntries(historyEntries, historyFilters);
 
+  // The digest preview is independent of the alert snapshot: its failure is
+  // shown inside the digest panel and never blanks the alert list above. The
+  // generation counter drops a response that lands after a newer request.
+  useEffect(() => {
+    const generation = ++digestGeneration.current;
+    setDigestLoading(true);
+
+    fetchDigest({ sinceHours: digestSinceHours, limit: digestLimit }).then(result => {
+      if (generation !== digestGeneration.current) return;
+      if (result.ok) {
+        setDigestReport(result.report);
+        setDigestError('');
+      } else {
+        setDigestError(result.error);
+      }
+      setDigestLoading(false);
+    });
+
+    return () => {
+      digestGeneration.current += 1;
+    };
+  }, [digestSinceHours, digestLimit, digestVersion]);
+
   // Silences are independent of the snapshot: a failure lands inside the panel
   // and never blanks the alert list. A mutation bumps the version to refetch.
   useEffect(() => {
@@ -682,6 +767,8 @@ export const AlertsView: React.FC = () => {
       if (result.ok) {
         setThresholds(result.thresholds);
         saveAlertThresholds(result.thresholds);
+        setHostThresholdsSupported(result.supported);
+        if (result.supported) setHostThresholds(result.hostThresholds);
         setSettingsError('');
       } else {
         setSettingsError(result.error);
@@ -692,14 +779,28 @@ export const AlertsView: React.FC = () => {
     };
   }, []);
 
-  const persistThresholds = (next: AlertThresholds) => {
+  // Host ID suggestions: the only host inventory this view has, labeled by hostname.
+  const hostSuggestions = useMemo(() => {
+    const byId = new Map<string, string>();
+    for (const entry of data.alerts) {
+      if (entry.hostId && !byId.has(entry.hostId)) byId.set(entry.hostId, entry.hostname);
+    }
+    return Array.from(byId, ([hostId, hostname]) => ({ hostId, hostname }));
+  }, [data.alerts]);
+
+  const persistThresholds = (next: AlertThresholds, hostOverrides: HostThresholdOverrides = hostThresholds) => {
     // The panel validates already; re-check so no invalid value can reach
     // storage or the request even if this handler is called directly.
     if (validateAlertThresholds(next).length > 0) return;
     // Apply locally first: a failed PUT must still show what was asked for.
     setThresholds(next);
-    void persistAlertThresholds(next).then(outcome => {
+    setHostThresholds(hostOverrides);
+    void persistAlertThresholds(next, {
+      hostThresholds: hostOverrides,
+      hostThresholdsSupported,
+    }).then(outcome => {
       setThresholds(outcome.thresholds);
+      if (outcome.hostThresholds) setHostThresholds(outcome.hostThresholds);
       setSettingsError(outcome.error);
     });
   };
@@ -708,6 +809,10 @@ export const AlertsView: React.FC = () => {
     <div className="flex flex-col gap-4 w-full" data-testid="alerts-view-container">
       <AlertThresholdsPanel
         value={thresholds}
+        hostThresholds={hostThresholds}
+        hostThresholdsSupported={hostThresholdsSupported}
+        hostSuggestions={hostSuggestions}
+        onHostThresholdsChange={setHostThresholds}
         onApply={persistThresholds}
         onReset={() => persistThresholds(DEFAULT_ALERT_THRESHOLDS)}
         effectiveQuery={query}
@@ -726,6 +831,16 @@ export const AlertsView: React.FC = () => {
         filters={historyFilters}
         onFiltersChange={setHistoryFilters}
         onExport={format => downloadAlertHistory(filteredHistory, format)}
+      />
+      <DigestPanel
+        report={digestReport}
+        loading={digestLoading}
+        error={digestError}
+        sinceHours={digestSinceHours}
+        onSinceChange={setDigestSinceHours}
+        limit={digestLimit}
+        onLimitChange={setDigestLimit}
+        onRefresh={() => setDigestVersion(version => version + 1)}
       />
     </div>
   );

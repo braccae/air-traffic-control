@@ -468,9 +468,12 @@ func (a *API) handleRemoteSubtree(w http.ResponseWriter, r *http.Request) {
 		queueSteps := make([]ansqueue.Step, 0, len(taskSpec.Steps))
 		for _, s := range taskSpec.Steps {
 			queueSteps = append(queueSteps, ansqueue.Step{
-				Name:       s.Name,
-				Module:     s.Module,
-				Parameters: s.Params,
+				Name:         s.Name,
+				Module:       s.Module,
+				Parameters:   s.Params,
+				Become:       s.Become,
+				BecomeUser:   s.BecomeUser,
+				BecomeMethod: s.BecomeMethod,
 			})
 		}
 

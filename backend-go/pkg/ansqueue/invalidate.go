@@ -36,7 +36,7 @@ var categorySections = map[string][]string{
 	"storage":   {"disks", "storage"},
 	"shares":    {"shares"},
 	"container": nil, // no section: the container row is deleted instead
-	"package":   {"system", "systemd"},
+	"package":   {"packages", "system", "systemd"},
 	"vm":        {"vms"},
 	"telemetry": nil, // no section: the telemetry row is deleted instead
 }

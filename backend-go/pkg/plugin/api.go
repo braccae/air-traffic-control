@@ -602,6 +602,9 @@ type API struct {
 	// store backs host_section_cache writes for plugin reads. Optional: nil
 	// (read-only mode) disables section caching.
 	store *hostcache.Store
+	// sectionRefresh tunes the background section refresh. It is startup-only
+	// state (see ConfigureSectionRefresh), never written from a handler.
+	sectionRefresh sectionRefreshSettings
 	// collections installs controller-side Galaxy collections the detected
 	// capabilities need. Optional: nil disables the auto-install behaviour.
 	collections *collections.Manager
@@ -1104,18 +1107,16 @@ func (a *API) handleNodeModules(w http.ResponseWriter, r *http.Request, nodeID s
 // pluginSectionWriters maps a plugin ID whose Read payload is cached into
 // host_section_cache to the section name. Only plugins whose payload shape
 // matches that section's documented readers are listed: the aggregation APIs
-// (upsapi, alertsapi) tolerate the direct plugin payload, and no other writer
-// owns "ups" or "service". Do not add a plugin whose RootKey collides with a
-// section a specialized handler already writes with a different shape (e.g.
-// the readonlyapi "interfaces" handler).
+// (upsapi, alertsapi, hardwareapi) tolerate the direct plugin payload, and no
+// other writer owns "ups", "service" or "hardware". Do not add a plugin whose
+// RootKey collides with a section a specialized handler already writes with a
+// different shape (e.g. the readonlyapi "interfaces" handler).
 var pluginSectionWriters = map[string]string{
-	"system/ups":     "ups",
-	"system/service": "service",
+	"storage/mdraid":  "mdraid",
+	"system/ups":      "ups",
+	"system/service":  "service",
+	"system/hardware": "hardware",
 }
-
-// SectionRefreshInterval is the minimum age of a cached section before the
-// background cache manager re-reads it.
-const SectionRefreshInterval = 5 * time.Minute
 
 // sectionReadTimeout bounds one background section read so a wedged host
 // command cannot stall the cache sweep.
@@ -1137,12 +1138,20 @@ func (a *API) storeSection(pluginID, nodeID string, data any) error {
 }
 
 // CacheSectionRead refreshes the host_section_cache section fed by pluginID
-// when the cached copy is older than SectionRefreshInterval. It returns
-// whether a read was stored. A plugin that is not a section writer, or a
-// nil store, is a no-op.
+// when the cached copy is older than the configured refresh interval
+// (SectionRefreshInterval unless ConfigureSectionRefresh changed it). It
+// returns whether a read was stored. A plugin that is not a section writer, a
+// nil store, a zero interval (refresh disabled) or a disabled section is a
+// no-op. Disabling only affects this background path: an explicit plugin read
+// still caches through storeSection.
 func (a *API) CacheSectionRead(ctx context.Context, facts HostFacts, runner Runner, pluginID string) (bool, error) {
 	section, ok := pluginSectionWriters[pluginID]
 	if !ok || a == nil || a.store == nil {
+		return false, nil
+	}
+
+	interval := a.sectionRefresh.effectiveInterval()
+	if interval == 0 || a.sectionRefresh.sectionDisabled(section) {
 		return false, nil
 	}
 
@@ -1159,7 +1168,7 @@ func (a *API) CacheSectionRead(ctx context.Context, facts HostFacts, runner Runn
 	if err != nil {
 		return false, err
 	}
-	if found && time.Since(time.UnixMilli(entry.UpdatedAt)) < SectionRefreshInterval {
+	if found && time.Since(time.UnixMilli(entry.UpdatedAt)) < interval {
 		return false, nil
 	}
 
@@ -1438,17 +1447,12 @@ func (a *API) handleSettingsPageRoutes(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "settings store unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		var body SettingsValuesBody
-		if r.Body != nil {
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-				http.Error(w, fmt.Sprintf("invalid request body: %v", err), http.StatusBadRequest)
-				return
-			}
+		values, err := DecodeSettingsValuesPayload(r.Body)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("invalid request body: %v", err), http.StatusBadRequest)
+			return
 		}
-		if body.Values == nil {
-			body.Values = map[string]any{}
-		}
-		coerced, err := coerceSettingsValues(page, body.Values)
+		coerced, err := coerceSettingsValues(page, values)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return

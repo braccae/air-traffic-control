@@ -245,7 +245,7 @@ func TestDoasPlugin_V2InterfacesAndCapabilities(t *testing.T) {
 	if len(spec.Steps) != 1 || spec.Steps[0].Module != "ansible.builtin.command" {
 		t.Fatalf("unexpected compiled steps: %+v", spec.Steps)
 	}
-	if spec.Steps[0].Params["cmd"] != "systemctl restart caddy" || spec.Steps[0].Params["become"] != true || spec.Steps[0].Params["become_method"] != "doas" {
+	if spec.Steps[0].Params["cmd"] != "systemctl restart caddy" || spec.Steps[0].Become == nil || !*spec.Steps[0].Become || spec.Steps[0].BecomeMethod != "doas" {
 		t.Errorf("unexpected step params: %+v", spec.Steps[0].Params)
 	}
 	if spec.SecretsMasked["becomePassVaultVar"] == "" {

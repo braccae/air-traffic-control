@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/crypto/ssh"
+
 	"air-traffic-control/backend/pkg/plugin"
 	sshplugin "air-traffic-control/backend/plugins/connection/ssh"
 )
@@ -68,26 +70,96 @@ func TestPlugin_GetClientCachesAndEvicts(t *testing.T) {
 }
 
 func TestPlugin_GetClientReplacesStaleClient(t *testing.T) {
-	addr, cleanup := startMockSSHServer(t, false)
-	defer cleanup()
+	srv := startMockSSHServerControlled(t, false)
+	defer srv.Close()
 	p := sshplugin.New()
-	facts := mockServerFacts(t, addr)
+	facts := mockServerFacts(t, srv.Addr())
 
 	c1, err := p.GetClient(facts)
 	if err != nil {
 		t.Fatalf("GetClient failed: %v", err)
 	}
-	// Closing the cached client makes the keepalive probe fail, so GetClient
-	// must drop it and reconnect.
-	if err := c1.Close(); err != nil {
-		t.Fatalf("failed to close client: %v", err)
+	// Closing the cached client is not an honest stale simulation: the
+	// keepalive probe is SendRequest(..., wantReply=false), which only reports
+	// that the request packet was written to the mux, and x/crypto's Close can
+	// return while the mux reader is still blocked on the socket (the fd is
+	// only closed once the last reference drops). A write racing that close
+	// therefore still "succeeds". Kill the connection from the server side and
+	// wait for the client's mux loop to observe EOF and close its transport, so
+	// the probe is guaranteed to see a dead connection.
+	srv.CloseConnections()
+	if err := c1.Wait(); err == nil {
+		t.Fatal("expected the client mux loop to shut down after the server closed the connection")
 	}
+
 	c2, err := p.GetClient(facts)
 	if err != nil {
 		t.Fatalf("GetClient after stale client failed: %v", err)
 	}
 	if c2 == c1 {
 		t.Fatal("expected GetClient to replace the stale cached client")
+	}
+}
+
+// TestPlugin_GetClientConcurrentMissKeepsOneCachedClient pins the cache entry
+// contract for concurrent misses: the caller that finishes dialing second must
+// adopt the entry already in the cache instead of overwriting it (which leaked
+// a live client and made later GetClient calls return a different client for
+// the same key).
+func TestPlugin_GetClientConcurrentMissKeepsOneCachedClient(t *testing.T) {
+	srv := startMockSSHServerControlled(t, false)
+	defer srv.Close()
+	p := sshplugin.New()
+	facts := mockServerFacts(t, srv.Addr())
+
+	// Seed the cache, then kill the seeded client so the next GetClient takes
+	// the probe-failure path and reconnects.
+	seeded, err := p.GetClient(facts)
+	if err != nil {
+		t.Fatalf("GetClient failed: %v", err)
+	}
+	srv.CloseConnections()
+	if err := seeded.Wait(); err == nil {
+		t.Fatal("expected the seeded client mux loop to shut down after the server closed the connection")
+	}
+
+	// Hold the first reconnection before its SSH handshake completes, so the
+	// second caller is guaranteed to run while the first one is still dialing.
+	held, release := srv.HoldNextConnection()
+	defer release()
+
+	type result struct {
+		client *ssh.Client
+		err    error
+	}
+	firstCh := make(chan result, 1)
+	go func() {
+		c, err := p.GetClient(facts)
+		firstCh <- result{client: c, err: err}
+	}()
+
+	<-held
+
+	second, err := p.GetClient(facts)
+	if err != nil {
+		t.Fatalf("second GetClient failed: %v", err)
+	}
+
+	release()
+	first := <-firstCh
+	if first.err != nil {
+		t.Fatalf("first GetClient failed: %v", first.err)
+	}
+	if first.client != second {
+		t.Fatal("expected both concurrent GetClient callers to share the single cached client")
+	}
+
+	third, err := p.GetClient(facts)
+	if err != nil {
+		t.Fatalf("third GetClient failed: %v", err)
+	}
+	if third != second {
+		t.Fatal("expected the cache to keep the shared client")
 	}
 }
 

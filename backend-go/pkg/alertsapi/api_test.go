@@ -569,3 +569,28 @@ func TestAlertHistoryEndpoint(t *testing.T) {
 		})
 	}
 }
+
+func TestAlertsReachCachedMDRAIDSection(t *testing.T) {
+	api, store := newTestAPI(t)
+
+	seedHost(t, store, `{"id":"node-a","name":"alpha","datacenter":"dc-1"}`)
+	seedSection(t, store, "node-a", sectionMDRAID, mdraidSection(
+		`{"name":"md0","state":["active"],"raidDevices":2,"workingDevices":1,"degraded":true}`,
+		`{"name":"md1","state":["inactive"],"raidDevices":2,"workingDevices":0,"degraded":true}`))
+
+	rec, body := getAlerts(t, api)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/alerts = %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(body.Warnings) != 0 {
+		t.Fatalf("warnings = %v, want none", body.Warnings)
+	}
+	got := strings.Join(alertKeys(body.Alerts), " ")
+	want := "critical/mdraid_failed/md1 warning/mdraid_degraded/md0"
+	if got != want {
+		t.Fatalf("alerts = %q, want %q", got, want)
+	}
+	if body.Totals != (Totals{Critical: 1, Warning: 1, Hosts: 1}) {
+		t.Fatalf("totals = %+v", body.Totals)
+	}
+}

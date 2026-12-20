@@ -178,6 +178,36 @@ type ForwardPort struct {
 
 var zoneHeaderRegex = regexp.MustCompile(`^([a-zA-Z0-9_\-]+)`)
 
+// firewalldErrorLine returns the first line of out that is command error
+// output (sudo refusal, missing binary, permission failure) rather than real
+// firewalld data, or "" when out is clean. It keeps the error text so the read
+// payload can report it instead of disguising it as a zone.
+func firewalldErrorLine(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		lower := strings.ToLower(trimmed)
+		for _, marker := range []string{"sudo:", "command not found", "permission denied", "authorization failed", "unknown command"} {
+			if strings.Contains(lower, marker) {
+				return trimmed
+			}
+		}
+	}
+	return ""
+}
+
+// firewalldZoneNoise reports whether a --get-active-zones line is diagnostic
+// output rather than a zone header. "FirewallD is not running" would otherwise
+// match the header regex as a zone named FirewallD.
+func firewalldZoneNoise(line string) bool {
+	if firewalldErrorLine(line) != "" {
+		return true
+	}
+	return strings.Contains(strings.ToLower(line), "not running")
+}
+
 // validPortOrRange reports whether s is a single port (1-65535) or a "START-END" range.
 func validPortOrRange(s string) bool {
 	s = strings.TrimSpace(s)
@@ -302,6 +332,12 @@ func parseFirewallListAll(listAllRaw, activeZonesRaw string) (map[string]any, []
 	currentZone := ""
 
 	for _, line := range zoneLines {
+		// Error output from a failed sudo/firewall-cmd invocation is never a
+		// zone header, and a bogus header must not capture the lines after it.
+		if firewalldZoneNoise(line) {
+			currentZone = ""
+			continue
+		}
 		if match := zoneHeaderRegex.FindStringSubmatch(line); len(match) > 0 && !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
 			currentZone = match[1]
 			zones[currentZone] = map[string][]string{
@@ -511,6 +547,9 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 	zones, services, ports, _, rules, forwardPorts, masquerade := parseFirewallListAll(listAllRaw, zonesRaw)
 
 	if !isRunning {
+		// Without the daemon there are no active zones either; anything
+		// parsed from its error output would be fabricated state.
+		zones = map[string]any{}
 		rules = []ParsedFirewallRule{}
 		forwardPorts = []ForwardPort{}
 		masquerade = false
@@ -527,7 +566,7 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 		}
 	}
 
-	return map[string]any{
+	payload := map[string]any{
 		"status":         status,
 		"nftablesActive": hasNft,
 		"backend":        backend,
@@ -537,7 +576,11 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 		"rules":          rules,
 		"forwardPorts":   forwardPorts,
 		"masquerade":     masquerade,
-	}, nil
+	}
+	if errLine := firewalldErrorLine(stateRaw); errLine != "" {
+		payload["error"] = errLine
+	}
+	return payload, nil
 }
 
 func (p *Plugin) ManagementActions() []newapi.ManagementActionSpec {
@@ -744,7 +787,6 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 			"permanent": true,
 			"state":     state,
 			"immediate": true,
-			"become":    true,
 		}
 		if zone, ok := opts["zone"].(string); ok && zone != "" {
 			params["zone"] = zone
@@ -756,6 +798,7 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   fmt.Sprintf("Allow port %s in firewall", portProto),
 					Module: "ansible.posix.firewalld",
+					Become: plugin.BoolPtr(true),
 					Params: params,
 				},
 			},
@@ -776,7 +819,6 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 			"permanent": true,
 			"state":     state,
 			"immediate": true,
-			"become":    true,
 		}
 		if zone, ok := opts["zone"].(string); ok && zone != "" {
 			params["zone"] = zone
@@ -788,6 +830,7 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   fmt.Sprintf("Allow service %s in firewall", svc),
 					Module: "ansible.posix.firewalld",
+					Become: plugin.BoolPtr(true),
 					Params: params,
 				},
 			},
@@ -859,13 +902,13 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 					{
 						Name:   fmt.Sprintf("Remove port forward %s/%s -> %s:%s", port, proto, target, toport),
 						Module: "ansible.posix.firewalld",
+						Become: plugin.BoolPtr(true),
 						Params: map[string]any{
 							"zone":         zone,
 							"port_forward": []map[string]any{forwardSpec},
 							"state":        "disabled",
 							"permanent":    true,
 							"immediate":    true,
-							"become":       true,
 						},
 					},
 				},
@@ -878,25 +921,25 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   fmt.Sprintf("Enable masquerade on zone %s", zone),
 					Module: "ansible.posix.firewalld",
+					Become: plugin.BoolPtr(true),
 					Params: map[string]any{
 						"zone":       zone,
 						"masquerade": "true",
 						"state":      "enabled",
 						"permanent":  true,
 						"immediate":  true,
-						"become":     true,
 					},
 				},
 				{
 					Name:   fmt.Sprintf("Forward %s/%s -> %s:%s in zone %s", port, proto, target, toport, zone),
 					Module: "ansible.posix.firewalld",
+					Become: plugin.BoolPtr(true),
 					Params: map[string]any{
 						"zone":         zone,
 						"port_forward": []map[string]any{forwardSpec},
 						"state":        "enabled",
 						"permanent":    true,
 						"immediate":    true,
-						"become":       true,
 					},
 				},
 			},
@@ -930,13 +973,13 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   title,
 					Module: "ansible.posix.firewalld",
+					Become: plugin.BoolPtr(true),
 					Params: map[string]any{
 						"zone":       zone,
 						"masquerade": "true",
 						"state":      state,
 						"permanent":  true,
 						"immediate":  true,
-						"become":     true,
 					},
 				},
 			},

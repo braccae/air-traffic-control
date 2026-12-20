@@ -647,12 +647,13 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 		params := map[string]any{"daemon_reload": true}
 		name := fmt.Sprintf("Reload systemd daemon on %s", h.NodeID)
 		stepName := "Reload systemd manager"
+		var become *bool
 		if scope == systemd.ScopeUser {
 			params["scope"] = string(systemd.ScopeUser)
 			name = fmt.Sprintf("Reload systemd user daemon on %s", h.NodeID)
 			stepName = "Reload systemd user manager"
 		} else {
-			params["become"] = true
+			become = plugin.BoolPtr(true)
 		}
 		return plugin.TaskSpec{
 			Name: name,
@@ -661,6 +662,7 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 					Name:   stepName,
 					Module: "ansible.builtin.systemd_service",
 					Params: params,
+					Become: become,
 				},
 			},
 		}, nil
@@ -688,7 +690,6 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 		params := map[string]any{
 			"msg":            msg,
 			"reboot_timeout": timeout,
-			"become":         true,
 		}
 
 		return plugin.TaskSpec{
@@ -698,6 +699,7 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 					Name:   fmt.Sprintf("Reboot host (%s)", msg),
 					Module: "ansible.builtin.reboot",
 					Params: params,
+					Become: plugin.BoolPtr(true),
 				},
 			},
 		}, nil
@@ -762,12 +764,13 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 		return plugin.TaskSpec{}, fmt.Errorf("unsupported service action: %s", action)
 	}
 
+	var become *bool
 	if !isNonSystemd && scope == systemd.ScopeUser {
 		// `scope: user` drives the per-user manager as the connecting user, so
 		// no privilege escalation is requested for user units.
 		params["scope"] = string(systemd.ScopeUser)
 	} else {
-		params["become"] = true
+		become = plugin.BoolPtr(true)
 	}
 
 	label := fmt.Sprintf("%s service %s", strings.Title(normAction), name)
@@ -782,6 +785,7 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				Name:   label,
 				Module: module,
 				Params: params,
+				Become: become,
 			},
 		},
 	}, nil
@@ -820,21 +824,21 @@ func compileDropIn(h plugin.HostFacts, opts map[string]any) (plugin.TaskSpec, er
 			{
 				Name:   fmt.Sprintf("Write ATC drop-in %s", dest),
 				Module: "ansible.builtin.copy",
+				Become: plugin.BoolPtr(true),
 				Params: map[string]any{
 					"dest":    dest,
 					"content": content,
 					"owner":   "root",
 					"group":   "root",
 					"mode":    "0644",
-					"become":  true,
 				},
 			},
 			{
 				Name:   "Reload systemd manager",
 				Module: "ansible.builtin.systemd_service",
+				Become: plugin.BoolPtr(true),
 				Params: map[string]any{
 					"daemon_reload": true,
-					"become":        true,
 				},
 			},
 		},

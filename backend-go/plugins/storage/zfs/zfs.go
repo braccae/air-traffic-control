@@ -345,10 +345,10 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   fmt.Sprintf("Ensure ZFS pool %s scrub is %s", pool, state),
 					Module: "community.general.zpool",
+					Become: plugin.BoolPtr(true),
 					Params: map[string]any{
-						"name":   pool,
-						"state":  state,
-						"become": true,
+						"name":  pool,
+						"state": state,
 					},
 				},
 			},
@@ -367,10 +367,10 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   fmt.Sprintf("Create snapshot %s", target),
 					Module: "community.general.zfs",
+					Become: plugin.BoolPtr(true),
 					Params: map[string]any{
-						"name":   target,
-						"state":  "present",
-						"become": true,
+						"name":  target,
+						"state": "present",
 					},
 				},
 			},
@@ -382,9 +382,8 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 			return plugin.TaskSpec{}, fmt.Errorf("dataset name is required")
 		}
 		params := map[string]any{
-			"name":   name,
-			"state":  "present",
-			"become": true,
+			"name":  name,
+			"state": "present",
 		}
 		if mp, ok := opts["mountpoint"].(string); ok && mp != "" {
 			params["mountpoint"] = mp
@@ -395,6 +394,7 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   fmt.Sprintf("Create ZFS dataset %s", name),
 					Module: "community.general.zfs",
+					Become: plugin.BoolPtr(true),
 					Params: params,
 				},
 			},
@@ -411,10 +411,10 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   fmt.Sprintf("Destroy ZFS dataset %s", name),
 					Module: "community.general.zfs",
+					Become: plugin.BoolPtr(true),
 					Params: map[string]any{
-						"name":   name,
-						"state":  "absent",
-						"become": true,
+						"name":  name,
+						"state": "absent",
 					},
 				},
 			},

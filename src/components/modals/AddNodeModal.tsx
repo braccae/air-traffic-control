@@ -408,10 +408,10 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
           ramGiB: hardware.ramGiB,
           motherboard: hardware.motherboard,
           bios: hardware.bios,
-          ipmi: 'DHCP',
-          ecc: 'Active',
-          secureBoot: hardware.secureBoot || 'Enabled',
-          iommu: hardware.iommu || 'Enabled',
+          ipmi: hardware.ipmi ?? '',
+          ecc: hardware.ecc ?? '',
+          secureBoot: hardware.secureBoot || '',
+          iommu: hardware.iommu || '',
         }
       : undefined;
 

@@ -237,6 +237,9 @@ func TestAPIExecuteEnvelope(t *testing.T) {
 	if result["success"] != true || result["taskId"] != "task-run" || result["failed"] != false {
 		t.Fatalf("result = %v", result)
 	}
+	if result["status"] != "completed" {
+		t.Fatalf("result.status = %v, want completed", result["status"])
+	}
 	if _, ok := result["jsonOutput"].(map[string]any); !ok {
 		t.Fatalf("jsonOutput not an object: %v", result["jsonOutput"])
 	}
@@ -282,6 +285,9 @@ func TestAPIExecuteHaltEnvelope(t *testing.T) {
 	result := body["result"].(map[string]any)
 	if result["failed"] != true || result["error"] != "Assertion failed" {
 		t.Fatalf("result = %v", result)
+	}
+	if result["status"] != "failed" {
+		t.Fatalf("result.status = %v, want failed", result["status"])
 	}
 	if store.Snapshot().Tasks[1].Status != StatusStaged {
 		t.Fatal("the next task must stay staged after a halt")

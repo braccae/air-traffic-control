@@ -380,16 +380,17 @@ func compileInstall(h plugin.HostFacts, opts map[string]any) (plugin.TaskSpec, e
 		{
 			Name:   fmt.Sprintf("Ensure rclone config directory for %s", name),
 			Module: "ansible.builtin.file",
+			Become: plugin.BoolPtr(true),
 			Params: map[string]any{
-				"path":   "/root/.config/rclone",
-				"state":  "directory",
-				"mode":   "0700",
-				"become": true,
+				"path":  "/root/.config/rclone",
+				"state": "directory",
+				"mode":  "0700",
 			},
 		},
 		{
 			Name:   fmt.Sprintf("Write obscured rclone remote %s", name),
 			Module: "ansible.builtin.blockinfile",
+			Become: plugin.BoolPtr(true),
 			Params: map[string]any{
 				"path":   "/root/.config/rclone/rclone.conf",
 				"create": true,
@@ -397,7 +398,6 @@ func compileInstall(h plugin.HostFacts, opts map[string]any) (plugin.TaskSpec, e
 				"marker": fmt.Sprintf("# {mark} ATC rclone remote: %s", name),
 				"block":  configContent,
 				"no_log": true,
-				"become": true,
 			},
 		},
 	}
@@ -420,23 +420,23 @@ func compileInstall(h plugin.HostFacts, opts map[string]any) (plugin.TaskSpec, e
 			plugin.TaskStep{
 				Name:   fmt.Sprintf("Create directory %s", target),
 				Module: "ansible.builtin.file",
+				Become: plugin.BoolPtr(true),
 				Params: map[string]any{
-					"path":   target,
-					"state":  "directory",
-					"mode":   "0755",
-					"become": true,
+					"path":  target,
+					"state": "directory",
+					"mode":  "0755",
 				},
 			},
 			plugin.TaskStep{
 				Name:   fmt.Sprintf("Mount rclone remote %s via fstab", name),
 				Module: "ansible.posix.mount",
+				Become: plugin.BoolPtr(true),
 				Params: map[string]any{
 					"path":   target,
 					"src":    fmt.Sprintf("%s:", name),
 					"fstype": "fuse.rclone",
 					"opts":   fmt.Sprintf("x-systemd.automount,_netdev,user,args2env,%s", strings.ReplaceAll(mountOptions, " ", ",")),
 					"state":  "mounted",
-					"become": true,
 				},
 			},
 		)
@@ -466,10 +466,17 @@ func systemdUnitParams(scope systemd.Scope, extra map[string]any) map[string]any
 	}
 	if scope == systemd.ScopeUser {
 		params["scope"] = string(systemd.ScopeUser)
-	} else {
-		params["become"] = true
 	}
 	return params
+}
+
+// systemdUnitBecome is the task-level escalation for a systemd step: system
+// units are managed as root, user units as the connecting user.
+func systemdUnitBecome(scope systemd.Scope) *bool {
+	if scope == systemd.ScopeUser {
+		return nil
+	}
+	return plugin.BoolPtr(true)
 }
 
 // serviceUnitSteps compiles the systemd unit(s), their `/etc/systemd/system/<unit>.d/atc-rclone.conf`
@@ -479,11 +486,11 @@ func serviceUnitSteps(name, target, mountOptions, mountUser string, scope system
 		{
 			Name:   fmt.Sprintf("Create directory %s", target),
 			Module: "ansible.builtin.file",
+			Become: plugin.BoolPtr(true),
 			Params: map[string]any{
-				"path":   target,
-				"state":  "directory",
-				"mode":   "0755",
-				"become": true,
+				"path":  target,
+				"state": "directory",
+				"mode":  "0755",
 			},
 		},
 	}
@@ -504,54 +511,55 @@ func serviceUnitSteps(name, target, mountOptions, mountUser string, scope system
 			plugin.TaskStep{
 				Name:   fmt.Sprintf("Install %s", mountUnitName),
 				Module: "ansible.builtin.copy",
+				Become: plugin.BoolPtr(true),
 				Params: map[string]any{
 					"dest":    fmt.Sprintf("/etc/systemd/system/%s", mountUnitName),
 					"content": mountUnit(name, target, mountOptions),
 					"owner":   "root",
 					"group":   "root",
 					"mode":    "0644",
-					"become":  true,
 				},
 			},
 			plugin.TaskStep{
 				Name:   fmt.Sprintf("Ensure drop-in directory %s", dropInDir),
 				Module: "ansible.builtin.file",
+				Become: plugin.BoolPtr(true),
 				Params: map[string]any{
-					"path":   dropInDir,
-					"state":  "directory",
-					"owner":  "root",
-					"group":  "root",
-					"mode":   "0755",
-					"become": true,
+					"path":  dropInDir,
+					"state": "directory",
+					"owner": "root",
+					"group": "root",
+					"mode":  "0755",
 				},
 			},
 			plugin.TaskStep{
 				Name:   fmt.Sprintf("Write ATC drop-in %s", dropInFile),
 				Module: "ansible.builtin.copy",
+				Become: plugin.BoolPtr(true),
 				Params: map[string]any{
 					"dest":    dropInFile,
 					"content": mountDropIn(name, target, mountOptions),
 					"owner":   "root",
 					"group":   "root",
 					"mode":    "0644",
-					"become":  true,
 				},
 			},
 			plugin.TaskStep{
 				Name:   fmt.Sprintf("Install %s", automountUnitName),
 				Module: "ansible.builtin.copy",
+				Become: plugin.BoolPtr(true),
 				Params: map[string]any{
 					"dest":    fmt.Sprintf("/etc/systemd/system/%s", automountUnitName),
 					"content": automountUnit(name, target),
 					"owner":   "root",
 					"group":   "root",
 					"mode":    "0644",
-					"become":  true,
 				},
 			},
 			plugin.TaskStep{
 				Name:   "Reload systemd manager configuration",
 				Module: "ansible.builtin.systemd_service",
+				Become: systemdUnitBecome(scope),
 				Params: systemdUnitParams(scope, map[string]any{
 					"daemon_reload": true,
 				}),
@@ -559,6 +567,7 @@ func serviceUnitSteps(name, target, mountOptions, mountUser string, scope system
 			plugin.TaskStep{
 				Name:   fmt.Sprintf("Enable and start %s", automountUnitName),
 				Module: "ansible.builtin.systemd_service",
+				Become: systemdUnitBecome(scope),
 				Params: systemdUnitParams(scope, map[string]any{
 					"name":    automountUnitName,
 					"enabled": true,
@@ -580,42 +589,43 @@ func serviceUnitSteps(name, target, mountOptions, mountUser string, scope system
 		plugin.TaskStep{
 			Name:   fmt.Sprintf("Install %s", svcUnitName),
 			Module: "ansible.builtin.copy",
+			Become: plugin.BoolPtr(true),
 			Params: map[string]any{
 				"dest":    fmt.Sprintf("/etc/systemd/system/%s", svcUnitName),
 				"content": serviceUnit(name, target, mountOptions, mountUser),
 				"owner":   "root",
 				"group":   "root",
 				"mode":    "0644",
-				"become":  true,
 			},
 		},
 		plugin.TaskStep{
 			Name:   fmt.Sprintf("Ensure drop-in directory %s", dropInDir),
 			Module: "ansible.builtin.file",
+			Become: plugin.BoolPtr(true),
 			Params: map[string]any{
-				"path":   dropInDir,
-				"state":  "directory",
-				"owner":  "root",
-				"group":  "root",
-				"mode":   "0755",
-				"become": true,
+				"path":  dropInDir,
+				"state": "directory",
+				"owner": "root",
+				"group": "root",
+				"mode":  "0755",
 			},
 		},
 		plugin.TaskStep{
 			Name:   fmt.Sprintf("Write ATC drop-in %s", dropInFile),
 			Module: "ansible.builtin.copy",
+			Become: plugin.BoolPtr(true),
 			Params: map[string]any{
 				"dest":    dropInFile,
 				"content": serviceDropIn(name, target, mountOptions, mountUser),
 				"owner":   "root",
 				"group":   "root",
 				"mode":    "0644",
-				"become":  true,
 			},
 		},
 		plugin.TaskStep{
 			Name:   "Reload systemd manager configuration",
 			Module: "ansible.builtin.systemd_service",
+			Become: systemdUnitBecome(scope),
 			Params: systemdUnitParams(scope, map[string]any{
 				"daemon_reload": true,
 			}),
@@ -623,6 +633,7 @@ func serviceUnitSteps(name, target, mountOptions, mountUser string, scope system
 		plugin.TaskStep{
 			Name:   fmt.Sprintf("Enable and start %s", svcUnitName),
 			Module: "ansible.builtin.systemd_service",
+			Become: systemdUnitBecome(scope),
 			Params: systemdUnitParams(scope, map[string]any{
 				"name":    svcUnitName,
 				"enabled": true,
@@ -646,64 +657,67 @@ func scriptPolicySteps(name, target, mountOptions, mountUser string, scope syste
 		{
 			Name:   fmt.Sprintf("Create directory %s", target),
 			Module: "ansible.builtin.file",
-			Params: map[string]any{"path": target, "state": "directory", "mode": "0755", "become": true},
+			Become: plugin.BoolPtr(true),
+			Params: map[string]any{"path": target, "state": "directory", "mode": "0755"},
 		},
 		{
 			Name:   fmt.Sprintf("Install rclone-mount-%s.sh", name),
 			Module: "ansible.builtin.copy",
+			Become: plugin.BoolPtr(true),
 			Params: map[string]any{
 				"dest":    fmt.Sprintf("/usr/local/bin/rclone-mount-%s.sh", name),
 				"content": mountScript(name, target, mountOptions),
 				"owner":   "root",
 				"group":   "root",
 				"mode":    "0755",
-				"become":  true,
 			},
 		},
 		{
 			Name:   fmt.Sprintf("Install %s", svcUnitName),
 			Module: "ansible.builtin.copy",
+			Become: plugin.BoolPtr(true),
 			Params: map[string]any{
 				"dest":    fmt.Sprintf("/etc/systemd/system/%s", svcUnitName),
 				"content": scriptUnit(name),
 				"owner":   "root",
 				"group":   "root",
 				"mode":    "0644",
-				"become":  true,
 			},
 		},
 		{
 			Name:   fmt.Sprintf("Ensure drop-in directory %s", dropInDir),
 			Module: "ansible.builtin.file",
+			Become: plugin.BoolPtr(true),
 			Params: map[string]any{
-				"path":   dropInDir,
-				"state":  "directory",
-				"owner":  "root",
-				"group":  "root",
-				"mode":   "0755",
-				"become": true,
+				"path":  dropInDir,
+				"state": "directory",
+				"owner": "root",
+				"group": "root",
+				"mode":  "0755",
 			},
 		},
 		{
 			Name:   fmt.Sprintf("Write ATC drop-in %s", dropInFile),
 			Module: "ansible.builtin.copy",
+			Become: plugin.BoolPtr(true),
 			Params: map[string]any{
 				"dest":    dropInFile,
 				"content": serviceDropIn(name, target, mountOptions, mountUser),
 				"owner":   "root",
 				"group":   "root",
 				"mode":    "0644",
-				"become":  true,
 			},
 		},
 		{
 			Name:   "Reload systemd manager configuration",
 			Module: "ansible.builtin.systemd_service",
+			Become: systemdUnitBecome(scope),
 			Params: systemdUnitParams(scope, map[string]any{"daemon_reload": true}),
 		},
 		{
 			Name:   fmt.Sprintf("Enable and start %s", svcUnitName),
 			Module: "ansible.builtin.systemd_service",
+			Become: systemdUnitBecome(scope),
 			Params: systemdUnitParams(scope, map[string]any{
 				"name":    svcUnitName,
 				"enabled": true,
@@ -741,6 +755,7 @@ func compileRemove(_ plugin.HostFacts, opts map[string]any) (plugin.TaskSpec, er
 		{
 			Name:   fmt.Sprintf("Stop %s", normalizedUnit),
 			Module: "ansible.builtin.systemd_service",
+			Become: systemdUnitBecome(scope),
 			Params: systemdUnitParams(scope, map[string]any{
 				"name":    normalizedUnit,
 				"state":   "stopped",
@@ -750,29 +765,29 @@ func compileRemove(_ plugin.HostFacts, opts map[string]any) (plugin.TaskSpec, er
 		{
 			Name:   fmt.Sprintf("Remove %s unit file", normalizedUnit),
 			Module: "ansible.builtin.file",
+			Become: plugin.BoolPtr(true),
 			Params: map[string]any{
-				"path":   fmt.Sprintf("/etc/systemd/system/%s", normalizedUnit),
-				"state":  "absent",
-				"become": true,
+				"path":  fmt.Sprintf("/etc/systemd/system/%s", normalizedUnit),
+				"state": "absent",
 			},
 		},
 		{
 			Name:   fmt.Sprintf("Remove %s drop-in directory", normalizedUnit),
 			Module: "ansible.builtin.file",
+			Become: plugin.BoolPtr(true),
 			Params: map[string]any{
-				"path":   DropInDir(normalizedUnit),
-				"state":  "absent",
-				"become": true,
+				"path":  DropInDir(normalizedUnit),
+				"state": "absent",
 			},
 		},
 		{
 			Name:   fmt.Sprintf("Remove rclone config section for %s", name),
 			Module: "ansible.builtin.blockinfile",
+			Become: plugin.BoolPtr(true),
 			Params: map[string]any{
 				"path":   "/root/.config/rclone/rclone.conf",
 				"marker": fmt.Sprintf("# {mark} ATC rclone remote: %s", name),
 				"state":  "absent",
-				"become": true,
 			},
 		},
 	}
@@ -781,10 +796,10 @@ func compileRemove(_ plugin.HostFacts, opts map[string]any) (plugin.TaskSpec, er
 		steps = append(steps, plugin.TaskStep{
 			Name:   fmt.Sprintf("Unmount %s", target),
 			Module: "ansible.posix.mount",
+			Become: plugin.BoolPtr(true),
 			Params: map[string]any{
-				"path":   target,
-				"state":  "unmounted",
-				"become": true,
+				"path":  target,
+				"state": "unmounted",
 			},
 		})
 	}
@@ -792,6 +807,7 @@ func compileRemove(_ plugin.HostFacts, opts map[string]any) (plugin.TaskSpec, er
 	steps = append(steps, plugin.TaskStep{
 		Name:   "Reload systemd manager configuration",
 		Module: "ansible.builtin.systemd_service",
+		Become: systemdUnitBecome(scope),
 		Params: systemdUnitParams(scope, map[string]any{"daemon_reload": true}),
 	})
 

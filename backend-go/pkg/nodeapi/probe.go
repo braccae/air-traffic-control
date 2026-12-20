@@ -20,6 +20,11 @@ type ProbedHardware struct {
 	Arch          string `json:"arch"`
 	SecureBoot    string `json:"secureBoot"`
 	IOMMU         string `json:"iommu"`
+	// IPMI and ECC are only ever set from what the host really exposes
+	// (/dev/ipmi*, EDAC memory controllers). When absent they are explicit
+	// "None"/"Unknown" instead of an invented DHCP address or Active ECC.
+	IPMI string `json:"ipmi"`
+	ECC  string `json:"ecc"`
 }
 
 // ConnectionRoutes specifies primary and fallback host addresses for network routing.
@@ -69,6 +74,10 @@ func ProbeCommand() string {
 		`test -d /sys/firmware/efi && echo "efi" || echo "legacy"`,
 		`echo "===IOMMU==="`,
 		`ls /sys/kernel/iommu_groups 2>/dev/null | head -n 1 || echo ""`,
+		`echo "===IPMI==="`,
+		`ls /dev/ipmi* 2>/dev/null | head -n 1 || echo ""`,
+		`echo "===ECC==="`,
+		`ls /sys/devices/system/edac/mc 2>/dev/null | head -n 1 || echo ""`,
 	}
 	return strings.Join(parts, "; ")
 }
@@ -207,7 +216,11 @@ func ParseDmiInfo(content string) (string, string) {
 			model = productName
 		}
 		extra := ""
-		if productName != "" && productName != boardName && productName != brand {
+		// Only annotate when the product name adds something the chosen model
+		// does not already say. QEMU reports an empty board_name and repeats
+		// the same string as product_name, which used to render as
+		// "Standard PC (...) (Standard PC (...))".
+		if productName != "" && productName != model && productName != brand {
 			extra = fmt.Sprintf(" (%s)", productName)
 		}
 		motherboard = reSpaces.ReplaceAllString(strings.TrimSpace(fmt.Sprintf("%s %s%s", brand, model, extra)), " ")
@@ -258,7 +271,7 @@ func ParseHardwareProbeOutput(raw string) ProbedHardware {
 	}
 
 	sections := make(map[string]string)
-	sectionKeys := []string{"ARCH", "OS_RELEASE", "CPUINFO", "MEMINFO", "DMI", "EFI", "IOMMU"}
+	sectionKeys := []string{"ARCH", "OS_RELEASE", "CPUINFO", "MEMINFO", "DMI", "EFI", "IOMMU", "IPMI", "ECC"}
 
 	for i, key := range sectionKeys {
 		marker := fmt.Sprintf("===%s===", key)
@@ -314,6 +327,27 @@ func ParseHardwareProbeOutput(raw string) ProbedHardware {
 		}
 	}
 
+	// A host with no /dev/ipmi* has no local IPMI device to configure, so the
+	// honest value is None rather than a made-up DHCP address. EDAC presence
+	// is the only rootless ECC signal; without it we say Unknown instead of
+	// claiming Active or Non-ECC. When the section is absent altogether the
+	// output is partial and we carry no evidence, so the field stays empty and
+	// ApplyProbe leaves whatever the node already had.
+	ipmi := ""
+	if section, ok := sections["IPMI"]; ok {
+		ipmi = "None"
+		if strings.TrimSpace(section) != "" {
+			ipmi = "Detected"
+		}
+	}
+	ecc := ""
+	if section, ok := sections["ECC"]; ok {
+		ecc = "Unknown"
+		if strings.TrimSpace(section) != "" {
+			ecc = "Detected (EDAC)"
+		}
+	}
+
 	return ProbedHardware{
 		CPU:           cpuModel,
 		VCPUs:         vcpus,
@@ -324,6 +358,8 @@ func ParseHardwareProbeOutput(raw string) ProbedHardware {
 		Arch:          arch,
 		SecureBoot:    secureBoot,
 		IOMMU:         iommu,
+		IPMI:          ipmi,
+		ECC:           ecc,
 	}
 }
 
@@ -424,11 +460,14 @@ func ApplyProbe(node *Object, probed ProbedHardware) *Object {
 		specsObj.SetString("iommu", "Disabled")
 	}
 
-	if ipmi, ok := specsObj.GetString("ipmi"); !ok || ipmi == "" {
-		specsObj.SetString("ipmi", "DHCP")
+	// Overwrite stale claims with what the probe really saw. A partial probe
+	// that carries no IPMI/ECC section leaves the existing value alone; a real
+	// probe always reports both (None/Unknown when the host exposes neither).
+	if probed.IPMI != "" {
+		specsObj.SetString("ipmi", probed.IPMI)
 	}
-	if ecc, ok := specsObj.GetString("ecc"); !ok || ecc == "" {
-		specsObj.SetString("ecc", "Non-ECC")
+	if probed.ECC != "" {
+		specsObj.SetString("ecc", probed.ECC)
 	}
 
 	specsBytes, _ := specsObj.MarshalJSON()

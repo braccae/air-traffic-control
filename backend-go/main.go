@@ -33,6 +33,7 @@ import (
 	"air-traffic-control/backend/pkg/collections"
 	"air-traffic-control/backend/pkg/contextmenu"
 	"air-traffic-control/backend/pkg/cronapi"
+	"air-traffic-control/backend/pkg/digest"
 	"air-traffic-control/backend/pkg/forecast"
 	"air-traffic-control/backend/pkg/glances"
 	"air-traffic-control/backend/pkg/hardwareapi"
@@ -661,6 +662,47 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 			alAPI.Register(mux)
 		}
 
+		// Mount the read-only weekly digest preview. It only reads the cached
+		// hosts, the persisted alert history and the queue tasks: nothing is
+		// scheduled, delivered or mutated.
+		if digestAPI, err := digest.NewAPI(store, historyQuery); err != nil {
+			log.Printf("digest API disabled: %v", err)
+		} else {
+			digestAPI.Register(mux)
+		}
+
+		// Optional scheduled email delivery of the weekly digest. It is
+		// opt-in: ATC_DIGEST_CRON unset means nothing is scheduled or sent.
+		// The digest reuses the alert SMTP mailbox and never fails startup:
+		// a bad configuration only disables delivery with one log line.
+		if digestCron := strings.TrimSpace(os.Getenv("ATC_DIGEST_CRON")); digestCron != "" {
+			mail, mailOn, err := alertnotify.MailConfigFromEnv(os.Getenv)
+			switch {
+			case err != nil:
+				log.Printf("digest delivery disabled: %v", err)
+			case !mailOn:
+				log.Printf("digest delivery disabled: ATC_ALERT_SMTP_HOST is not set")
+			default:
+				sender, err := digest.NewSender(digest.SenderOptions{
+					Store:   store,
+					History: historyQuery,
+					Mailer:  mail,
+				})
+				if err != nil {
+					log.Printf("digest delivery disabled: %v", err)
+					break
+				}
+				sched, err := digest.NewScheduler(digest.SchedulerOptions{Expression: digestCron, Sender: sender})
+				if err != nil {
+					log.Printf("digest delivery disabled: %v", err)
+					break
+				}
+				sched.Start()
+				services.digest = sched
+				log.Printf("digest delivery: %q, next run %s", digestCron, sched.NextRun().Format(time.RFC3339))
+			}
+		}
+
 		// Mount the node lifecycle and hardware probe API (CRUD, testSsh, probes).
 		if nAPI, err := nodeapi.New(nodeapi.Options{
 			Store:        store,
@@ -843,6 +885,55 @@ func readProcLoadAvg() (float64, error) {
 	var l1 float64
 	_, err = fmt.Sscanf(string(data), "%f", &l1)
 	return l1, err
+}
+
+// parseSectionRefreshEnv parses ATC_SECTION_REFRESH_INTERVAL and
+// ATC_SECTION_REFRESH_DISABLE. An empty interval keeps the 5m default, "0"
+// disables the background refresh, and any other value must be a Go duration of
+// at least plugin.MinSectionRefreshInterval. Disabled sections are
+// comma-separated section names normalized by the plugin package. The interval
+// is parsed first so a bad duration is reported even when the section list is
+// also invalid.
+func parseSectionRefreshEnv(intervalRaw, disableRaw string) (time.Duration, []string, error) {
+	interval := plugin.SectionRefreshInterval
+	if raw := strings.TrimSpace(intervalRaw); raw != "" {
+		parsed, err := time.ParseDuration(raw)
+		if err != nil {
+			return 0, nil, fmt.Errorf("ATC_SECTION_REFRESH_INTERVAL: parse %q: %w", raw, err)
+		}
+		interval = parsed
+	}
+	var disabled []string
+	if strings.TrimSpace(disableRaw) != "" {
+		// ValidateSectionRefresh splits comma-separated entries itself.
+		disabled = []string{disableRaw}
+	}
+	return plugin.ValidateSectionRefresh(interval, disabled)
+}
+
+// configureSectionRefresh applies the ATC_SECTION_REFRESH_* settings to the
+// plugin API and logs the effective configuration once. It mirrors the
+// ATC_METRICS_INTERVAL handling: a parse or validation error is logged and the
+// safe default is kept, never a startup failure.
+func configureSectionRefresh(api *plugin.API, intervalRaw, disableRaw string) {
+	interval, disabled, err := parseSectionRefreshEnv(intervalRaw, disableRaw)
+	if err != nil {
+		log.Printf("section refresh: invalid configuration: %v (using %s)", err, plugin.SectionRefreshInterval)
+		interval, disabled = plugin.SectionRefreshInterval, nil
+	}
+	if err := api.ConfigureSectionRefresh(interval, disabled); err != nil {
+		log.Printf("section refresh: %v (keeping the previous settings)", err)
+		return
+	}
+	if interval == 0 {
+		log.Printf("section refresh: background refresh disabled")
+		return
+	}
+	if len(disabled) > 0 {
+		log.Printf("section refresh: every %s; disabled sections: %s", interval, strings.Join(disabled, ", "))
+		return
+	}
+	log.Printf("section refresh: every %s", interval)
 }
 
 // startMetrics opens the metrics history store next to the host cache and
@@ -1156,6 +1247,7 @@ func main() {
 	nodeResolver := pluginAPI.NodeResolver()
 	runnerResolver := pluginAPI.RunnerResolver()
 	if nodeResolver != nil && runnerResolver != nil {
+		configureSectionRefresh(pluginAPI, os.Getenv("ATC_SECTION_REFRESH_INTERVAL"), os.Getenv("ATC_SECTION_REFRESH_DISABLE"))
 		cacheMgr := cache.NewCacheManager(hostStore, nodeResolver, runnerResolver, pluginAPI.Cache())
 		cacheMgr.SetSectionReader(pluginAPI.CacheSectionRead)
 		cacheMgr.Start()
@@ -1216,6 +1308,7 @@ type closer interface{ Close() error }
 // store is configured).
 type daemonServices struct {
 	cron        stopper
+	digest      stopper
 	cache       stopper
 	agent       stopper
 	sshPool     closer
@@ -1270,6 +1363,12 @@ func (d *daemonServices) stopBackground(ctx context.Context) {
 		{"cron scheduler", func() error {
 			if d.cron != nil {
 				d.cron.Stop()
+			}
+			return nil
+		}},
+		{"digest scheduler", func() error {
+			if d.digest != nil {
+				d.digest.Stop()
 			}
 			return nil
 		}},

@@ -323,3 +323,62 @@ func TestSnapshotHonorsCancelledContext(t *testing.T) {
 		t.Fatalf("Snapshot(cancelled) error = %v, want context.Canceled", err)
 	}
 }
+
+func TestOverviewInstantCommands(t *testing.T) {
+	api, store := newTestAPI(t)
+	seedHost(t, store, `{"id":"node-a","name":"alpha"}`)
+	seedUPSSection(t, store, "node-a", `{"devices":[
+		{"name":"ups-a","commands":[
+			{"name":"shutdown.return","description":" Return after shutdown "},
+			{"name":"load.off"},
+			{"name":"  "},
+			{"name":""},
+			{"name":"load.off","description":"duplicate"},
+			{"description":"no name"},
+			"beeper.disable",
+			{"name":5},
+			null
+		]},
+		{"name":"ups-b","commands":null}
+	]}`)
+
+	_, body := getUPS(t, api)
+	if len(body.Hosts) != 1 || len(body.Hosts[0].Devices) != 2 {
+		t.Fatalf("hosts = %+v, want one host with two devices", body.Hosts)
+	}
+
+	commands := body.Hosts[0].Devices[0].Commands
+	want := []Command{
+		{Name: "shutdown.return", Description: "Return after shutdown"},
+		{Name: "load.off"},
+	}
+	if len(commands) != len(want) {
+		t.Fatalf("commands = %+v, want %+v", commands, want)
+	}
+	for i := range want {
+		if commands[i] != want[i] {
+			t.Errorf("commands[%d] = %+v, want %+v", i, commands[i], want[i])
+		}
+	}
+	if len(body.Hosts[0].Devices[1].Commands) != 0 {
+		t.Errorf("ups-b commands = %+v, want none for a null field", body.Hosts[0].Devices[1].Commands)
+	}
+}
+
+func TestOverviewCommandsNotAListWarns(t *testing.T) {
+	api, store := newTestAPI(t)
+	seedHost(t, store, `{"id":"node-a","name":"alpha"}`)
+	seedUPSSection(t, store, "node-a", `{"devices":[{"name":"ups-a","commands":"load.off"}]}`)
+
+	_, body := getUPS(t, api)
+	if len(body.Hosts) != 1 {
+		t.Fatalf("hosts = %+v, want one", body.Hosts)
+	}
+	host := body.Hosts[0]
+	if len(host.Devices) != 1 || host.Devices[0].Name != "ups-a" {
+		t.Fatalf("devices = %+v, want ups-a to survive", host.Devices)
+	}
+	if len(host.Warnings) != 1 || !strings.Contains(host.Warnings[0], "ignoring commands: not a list") {
+		t.Fatalf("warnings = %+v, want the commands type warning", host.Warnings)
+	}
+}

@@ -107,10 +107,7 @@ func (d *CacheDataSource) GetHost(_ context.Context, query string) (any, error) 
 	if err != nil {
 		return nil, err
 	}
-	detail := map[string]any{}
-	if len(rec.NodeJSON) > 0 {
-		_ = json.Unmarshal(rec.NodeJSON, &detail)
-	}
+	detail := nodeDetail(rec.NodeJSON)
 	detail["id"] = rec.ID
 	detail["name"] = rec.Name
 	detail["status"] = rec.Status
@@ -118,6 +115,17 @@ func (d *CacheDataSource) GetHost(_ context.Context, query string) (any, error) 
 		detail["credentialReference"] = "vault secret configured"
 	}
 	return redactSecrets(detail), nil
+}
+
+// nodeDetail decodes a host's node_json into a detail map. A missing, malformed
+// or JSON null blob leaves the map empty so callers can always assign into it.
+func nodeDetail(raw json.RawMessage) map[string]any {
+	detail := map[string]any{}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err == nil && decoded != nil {
+		detail = decoded
+	}
+	return detail
 }
 
 // HostContainers returns the cached container probe for a host.

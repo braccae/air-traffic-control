@@ -609,8 +609,8 @@ rel-1.16.2-0-gea1b7a073390-prebuilt.qemu.org
       assert.equal(updated.specs.bios, '');
       assert.equal(updated.specs.secureBoot, 'Disabled');
       assert.equal(updated.specs.iommu, 'Disabled');
-      assert.equal(updated.specs.ipmi, 'DHCP');
-      assert.equal(updated.specs.ecc, 'Non-ECC');
+      assert.equal(updated.specs.ipmi, '');
+      assert.equal(updated.specs.ecc, '');
     });
   });
 });

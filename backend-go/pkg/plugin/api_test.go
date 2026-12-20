@@ -17,6 +17,7 @@ import (
 	"air-traffic-control/backend/pkg/hostcache"
 	"air-traffic-control/backend/pkg/plugin"
 	_ "air-traffic-control/backend/plugins/all"
+	"air-traffic-control/backend/plugins/storage/mdraid"
 )
 
 type dummyRunner struct {
@@ -638,5 +639,67 @@ func TestResolveRunner_FallsBackWhenPluginMissing(t *testing.T) {
 	}
 	if runner == nil {
 		t.Fatal("ResolveRunner fallback returned nil runner")
+	}
+}
+
+// mdraidCommandRunner answers the one command storage/mdraid issues.
+func mdraidCommandRunner(mdstat string) *fakeRunner {
+	return &fakeRunner{cmdHandler: func(cmd string) (string, error) {
+		if cmd == "cat /proc/mdstat" {
+			return mdstat, nil
+		}
+		return "", nil
+	}}
+}
+
+// TestAPI_PluginReadCachesMDRAIDSection pins storage/mdraid as a section
+// writer: a successful read is cached under the canonical host ID as the
+// "mdraid" section the alerts rule reads.
+func TestAPI_PluginReadCachesMDRAIDSection(t *testing.T) {
+	store := newSectionCacheStore(t)
+	const hostID = "host-mdraid-1"
+	seedSectionHost(t, store, hostID)
+
+	reg := plugin.NewRegistry()
+	mustRegisterPlugin(t, reg, mdraid.New())
+	api := newSectionCacheAPI(t, reg, plugin.NewStoreNodeResolver(store),
+		mdraidCommandRunner("md0 : active raid1 sda1[0] sdb1[1]\n      100 blocks super 1.2 [2/2] [UU]\n"), store)
+
+	if rec := getPluginRead(t, api, "/api/nodes/"+hostID+"/plugins/storage/mdraid"); rec.Code != http.StatusOK {
+		t.Fatalf("mdraid read = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+
+	entry, ok, err := store.GetHostSection(hostID, "mdraid")
+	if err != nil {
+		t.Fatalf("GetHostSection: %v", err)
+	}
+	if !ok {
+		t.Fatal("mdraid section was not cached after a successful read")
+	}
+	var state mdraid.State
+	if err := json.Unmarshal(entry.DataJSON, &state); err != nil {
+		t.Fatalf("decode cached mdraid section: %v", err)
+	}
+	if len(state.Arrays) != 1 || state.Arrays[0].Name != "md0" || state.Arrays[0].Degraded {
+		t.Fatalf("unexpected cached mdraid state: %+v", state)
+	}
+}
+
+func TestAPI_PluginReadMDRAIDWithoutStoreDoesNotPanic(t *testing.T) {
+	reg := plugin.NewRegistry()
+	mustRegisterPlugin(t, reg, mdraid.New())
+	api := newSectionCacheAPI(t, reg, newMemoryNodeResolver(),
+		mdraidCommandRunner("md0 : active raid1 sda1[0]\n      100 blocks [1/1] [U]\n"), nil)
+
+	rec := getPluginRead(t, api, "/api/nodes/node-test-1/plugins/storage/mdraid")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("mdraid read without a store = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var state mdraid.State
+	if err := json.Unmarshal(rec.Body.Bytes(), &state); err != nil {
+		t.Fatalf("decode mdraid read response: %v", err)
+	}
+	if len(state.Arrays) != 1 || state.Arrays[0].Name != "md0" {
+		t.Fatalf("unexpected mdraid read response: %s", rec.Body.String())
 	}
 }

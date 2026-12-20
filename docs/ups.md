@@ -10,8 +10,14 @@ NUT splits into a driver that talks to the UPS (USB or serial), a server (`upsd`
 exposes device state, and clients such as `upsc` that query the server. ATC runs the
 `upsc` client over the host connection:
 
-- `upsc -l` lists the UPS names known to the local (or configured remote) `upsd`.
-- `upsc <name>` prints that device's variables as `key: value` lines.
+- `upsc -l [hostname[:port]]` lists the UPS names known to the local (or configured
+  remote) `upsd`.
+- `upsc <name>[@hostname[:port]]` prints that device's variables as `key: value` lines.
+
+The server is addressed positionally, and `hostname` defaults to `localhost` while
+`port` defaults to `3493`. `upsc` has no option for choosing the server: `-h` prints
+its help text, not a host. Read-only NUT access needs no credentials (`upsc` accepts
+none); a protected server is configured with `nutauth.conf`, passed with `-A`.
 
 The client comes from the NUT client package (`nut-client` on apt/dnf, `nut` on apk).
 The plugin needs no controller-side Ansible collections.
@@ -29,15 +35,48 @@ For each device (at most 8, sorted by name for deterministic output) it parses:
 Unknown variables are ignored, and a malformed numeric value is skipped with a warning
 naming the device and variable instead of failing the whole collection. Device names are
 validated against `^[A-Za-z0-9._-]+$` before they are used in a command, because the
-runner executes a command string. If `upsc -l` reports nothing but plain `upsc` works,
+runner executes a command string. If `upsc -l` reports nothing but `upsc ups` works,
 the default device name `ups` is used. Command failures become warnings; only context
 cancellation or deadline expiry is returned as an error.
+
+After a device's `upsc` query succeeds, the plugin also inventories its instant commands
+with `upscmd -l <name>[@hostname[:port]]`, addressed positionally exactly like `upsc`.
+Each `name - description` line (or a bare `name` when the description query fails) is
+kept, with the name validated against `^[A-Za-z0-9._-]+$`, deduplicated, sorted and
+capped at 32 per device. This is listing only: no `upscmd` form without `-l` is ever run
+and no credentials are passed. A failed listing is a warning, not a device failure.
+
+## Per-host NUT server settings
+
+By default `upsc` talks to the local `upsd`. When the UPS is attached to another
+machine, set the NUT server for the host in the node edit modal (**Edit Node &
+Connection Settings → Connection & Authentication Options → UPS / NUT server**).
+The values are stored as `pluginOverrides` keys on the node:
+
+- `nut_host` - hostname or IP of the remote `upsd`; empty (the default) means the
+  local server.
+- `nut_port` - its TCP port, default `3493`.
+
+Every `upsc` call in a UPS collection addresses that server positionally:
+`upsc -l <host>[:<port>]` to list devices and `upsc <name>@<host>[:<port>]` to query
+one, including the `ups ups` fallback when listing returns nothing. With no override
+the commands stay local (`upsc -l`, `upsc <name>`). A port without a host targets
+`localhost:<port>`, matching `upsc`'s default host. The host must match
+`^[A-Za-z0-9._:-]+$` (hostnames, IPv4 and bare IPv6; no zone IDs or shell
+metacharacters) and the port must be an integer in `1..65535`. A configured value
+that fails validation is ignored with a warning in the collection result, and
+collection continues against the local default. An IPv6 host with a port is
+written as the host alone: `host:port` would be ambiguous and `upsc` documents no
+bracket syntax, so the port is dropped with a warning. These are not credentials:
+read-only `upsc` needs none, and a protected `upsd` is handled through
+`nutauth.conf` (`-A`) instead, which is not wired up yet.
 
 ## Read-only by design
 
 There is no `Actor`, no actions, no context menu, no settings page in the plugin
-itself and no mutation path. It never stops a service, switches a UPS outlet, or shuts
-a host down. There is no Ansible playbook in this plugin.
+itself and no mutation path. It honors the per-host `nut_host` / `nut_port`
+overrides above, but never stops a service, switches a UPS outlet, or shuts a host
+down. There is no Ansible playbook in this plugin.
 
 ## Cross-host aggregation API (`GET /api/ups`)
 
@@ -51,7 +90,11 @@ anything.
 
 A host therefore appears in the overview only after its UPS plugin page has been read
 at least once; after that the background cache manager re-reads it when the cached
-section is older than five minutes, so it stays current without another page visit.
+section is older than the configured refresh interval (five minutes by default), so it
+stays current without another page visit. `ATC_SECTION_REFRESH_INTERVAL` tunes that
+interval or disables it with `0`, and `ATC_SECTION_REFRESH_DISABLE` can include `ups`
+to opt the section out of background refresh; an explicit plugin-page read still
+refreshes it. See [plugin-system.md §5.1](plugin-system.md#51-background-section-refresh).
 
 Response:
 
@@ -96,7 +139,8 @@ reported; a host that has never cached UPS state simply does not appear.
 
 ## Planned follow-ups
 
-- Per-host NUT server settings (host/port/credentials for a remote `upsd`).
+- NUT server authentication for a protected remote `upsd` via `nutauth.conf`
+  (`upsc -A`).
 - Graceful shutdown wiring on low battery. That is destructive, so it needs an
   explicit approval gate and a separate increment.
 - Any UPS action or context-menu command (outlet switching, self-test, …).

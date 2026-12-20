@@ -35,21 +35,29 @@ const (
 // Numeric fields are always present (zero when the host did not report them);
 // the optional voltages/temperature are omitted when unknown.
 type Device struct {
-	Name           string   `json:"name"`
-	Manufacturer   string   `json:"manufacturer,omitempty"`
-	Model          string   `json:"model,omitempty"`
-	Serial         string   `json:"serial,omitempty"`
-	Status         []string `json:"status"` // ups.status words, e.g. ["OL","CHRG"]
-	OnBattery      bool     `json:"onBattery"`
-	LowBattery     bool     `json:"lowBattery"`
-	Overloaded     bool     `json:"overloaded"`
-	BatteryCharge  float64  `json:"batteryCharge"`  // battery.charge %
-	BatteryRuntime int      `json:"batteryRuntime"` // battery.runtime seconds
-	Load           float64  `json:"load"`           // ups.load %
-	InputVoltage   float64  `json:"inputVoltage,omitempty"`
-	OutputVoltage  float64  `json:"outputVoltage,omitempty"`
-	BatteryVoltage float64  `json:"batteryVoltage,omitempty"`
-	TemperatureC   float64  `json:"temperatureC,omitempty"`
+	Name           string    `json:"name"`
+	Manufacturer   string    `json:"manufacturer,omitempty"`
+	Model          string    `json:"model,omitempty"`
+	Serial         string    `json:"serial,omitempty"`
+	Status         []string  `json:"status"` // ups.status words, e.g. ["OL","CHRG"]
+	OnBattery      bool      `json:"onBattery"`
+	LowBattery     bool      `json:"lowBattery"`
+	Overloaded     bool      `json:"overloaded"`
+	BatteryCharge  float64   `json:"batteryCharge"`  // battery.charge %
+	BatteryRuntime int       `json:"batteryRuntime"` // battery.runtime seconds
+	Load           float64   `json:"load"`           // ups.load %
+	InputVoltage   float64   `json:"inputVoltage,omitempty"`
+	OutputVoltage  float64   `json:"outputVoltage,omitempty"`
+	BatteryVoltage float64   `json:"batteryVoltage,omitempty"`
+	TemperatureC   float64   `json:"temperatureC,omitempty"`
+	Commands       []Command `json:"commands,omitempty"` // instant-command inventory
+}
+
+// Command is one instant command a UPS supports. It is display-only inventory:
+// the aggregation API never executes a command.
+type Command struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
 }
 
 // Host is one host that has a cached UPS section.
@@ -334,6 +342,13 @@ type devicePayload struct {
 	OutputVoltage  json.RawMessage `json:"outputVoltage"`
 	BatteryVoltage json.RawMessage `json:"batteryVoltage"`
 	TemperatureC   json.RawMessage `json:"temperatureC"`
+	Commands       json.RawMessage `json:"commands"`
+}
+
+// commandPayload is the tolerant wire shape of one instant command.
+type commandPayload struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
 }
 
 func (d devicePayload) build() (Device, []string) {
@@ -358,6 +373,7 @@ func (d devicePayload) build() (Device, []string) {
 		OutputVoltage:  parseNumber(label, "outputVoltage", d.OutputVoltage, &warnings),
 		BatteryVoltage: parseNumber(label, "batteryVoltage", d.BatteryVoltage, &warnings),
 		TemperatureC:   parseNumber(label, "temperatureC", d.TemperatureC, &warnings),
+		Commands:       normalizeCommands(label, d.Commands, &warnings),
 	}
 	device.BatteryRuntime = int(parseNumber(label, "batteryRuntime", d.BatteryRuntime, &warnings))
 
@@ -374,6 +390,40 @@ func (d devicePayload) build() (Device, []string) {
 		}
 	}
 	return device, warnings
+}
+
+// normalizeCommands decodes the optional instant-command inventory of one
+// device. It never fails the device: a non-list value is ignored with a
+// warning, entries without a usable name are dropped, duplicates collapse and
+// the host's order is preserved.
+func normalizeCommands(device string, raw json.RawMessage, warnings *[]string) []Command {
+	text := strings.TrimSpace(string(raw))
+	if text == "" || text == "null" {
+		return nil
+	}
+	var entries []json.RawMessage
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		*warnings = append(*warnings, fmt.Sprintf("%s: ignoring commands: not a list", device))
+		return nil
+	}
+	commands := make([]Command, 0, len(entries))
+	seen := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		var item commandPayload
+		if err := json.Unmarshal(entry, &item); err != nil {
+			continue
+		}
+		name := strings.TrimSpace(item.Name)
+		if name == "" {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		commands = append(commands, Command{Name: name, Description: strings.TrimSpace(item.Description)})
+	}
+	return commands
 }
 
 // statusWords accepts a JSON array of strings or one whitespace/comma

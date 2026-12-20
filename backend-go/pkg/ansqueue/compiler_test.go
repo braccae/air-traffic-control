@@ -277,6 +277,24 @@ func TestStepMetadataJSONCompatibility(t *testing.T) {
 	if out.Register != in.Register || out.ChangedWhen != false || out.FailedWhen != "rc != 0" {
 		t.Fatalf("round-trip = %+v, want %+v", out, in)
 	}
+
+	// A false become override is a value: it must survive the wire round-trip
+	// instead of being omitted like a nil field.
+	no := false
+	raw, err = json.Marshal(Step{Name: "n", Module: "m", Parameters: map[string]any{}, Become: &no})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"become":false`) {
+		t.Fatalf("explicit become=false was omitted: %s", raw)
+	}
+	var roundTripped Step
+	if err := json.Unmarshal(raw, &roundTripped); err != nil {
+		t.Fatal(err)
+	}
+	if roundTripped.Become == nil || *roundTripped.Become {
+		t.Fatalf("become=false round-trip = %v", roundTripped.Become)
+	}
 }
 
 func TestCompileOnTheFlyPlaybookLocalAndProxy(t *testing.T) {
@@ -687,5 +705,129 @@ func TestRun0ElevationIsSkippedForRootLogins(t *testing.T) {
 	}
 	if !strings.Contains(userInv, "-tt") {
 		t.Fatalf("run0 requires -tt in the ssh args:\n%s", userInv)
+	}
+}
+
+// TestCompileOnTheFlyPlaybookTaskLevelBecome pins the become contract: the
+// step's escalation fields render as Ansible task keywords before the module
+// block, and the module receives only its own arguments.
+func TestCompileOnTheFlyPlaybookTaskLevelBecome(t *testing.T) {
+	become := true
+	task := Task{
+		Title:           "Restart smbd",
+		TargetHostRoute: "10.0.0.5",
+		TargetSSHUser:   "core",
+		Steps: []Step{{
+			Name:         "Restart smbd",
+			Module:       "ansible.builtin.systemd_service",
+			Become:       &become,
+			BecomeUser:   "apps",
+			BecomeMethod: "sudo",
+			Parameters:   map[string]any{"name": "smbd", "state": "restarted"},
+		}},
+	}
+
+	out := CompileOnTheFlyPlaybook(task)
+	for _, want := range []string{
+		"      become: true\n",
+		"      become_user: \"apps\"\n",
+		"      become_method: \"sudo\"\n",
+		"      ansible.builtin.systemd_service:\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("playbook missing %q:\n%s", want, out)
+		}
+	}
+
+	moduleBlock := out[strings.Index(out, "ansible.builtin.systemd_service:"):]
+	for _, unwanted := range []string{"become:", "become_user:", "become_method:"} {
+		if strings.Contains(moduleBlock, unwanted) {
+			t.Fatalf("%q leaked into the module arguments:\n%s", unwanted, out)
+		}
+	}
+	if strings.Index(out, "become: true") > strings.Index(out, "ansible.builtin.systemd_service:") {
+		t.Fatalf("become rendered as a module argument:\n%s", out)
+	}
+}
+
+// TestCompileOnTheFlyPlaybookHoistsLegacyBecomeParams covers task_json queued
+// before the fix: become keys still embedded in Parameters are moved to task
+// level instead of being sent to the module as unsupported arguments.
+func TestCompileOnTheFlyPlaybookHoistsLegacyBecomeParams(t *testing.T) {
+	task := Task{
+		Title:           "Legacy LVM task",
+		TargetHostRoute: "10.0.0.5",
+		TargetSSHUser:   "core",
+		Steps: []Step{{
+			Name:   "Create LV",
+			Module: "community.general.lvol",
+			Parameters: map[string]any{
+				"vg":            "atcvg",
+				"lv":            "atclv",
+				"size":          "1G",
+				"become":        true,
+				"become_user":   "root",
+				"become_method": "sudo",
+			},
+		}},
+	}
+
+	out := CompileOnTheFlyPlaybook(task)
+	for _, want := range []string{
+		"      become: true\n",
+		"      become_user: \"root\"\n",
+		"      become_method: \"sudo\"\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("playbook missing hoisted %q:\n%s", want, out)
+		}
+	}
+	moduleBlock := out[strings.Index(out, "community.general.lvol:"):]
+	for _, unwanted := range []string{"become:", "become_user:", "become_method:"} {
+		if strings.Contains(moduleBlock, unwanted) {
+			t.Fatalf("legacy %q reached the module arguments:\n%s", unwanted, out)
+		}
+	}
+}
+
+// TestStepBecomeDirectivesPrecedence verifies explicit fields win over legacy
+// parameter values and that a delegated step never escalates on localhost.
+func TestStepBecomeDirectivesPrecedence(t *testing.T) {
+	no := false
+	step := Step{
+		Become: &no,
+		Parameters: map[string]any{
+			"become": true, "become_user": "legacy", "become_method": "doas",
+		},
+	}
+	become, user, method := stepBecomeDirectives(step)
+	if become == nil || *become {
+		t.Fatalf("explicit become=false must win, got %v", become)
+	}
+	if user != "legacy" || method != "doas" {
+		t.Fatalf("legacy user/method not hoisted: user=%q method=%q", user, method)
+	}
+
+	run0 := true
+	playbook := CompileOnTheFlyPlaybook(Task{
+		Title: "Run0 step", TargetHostRoute: "10.0.0.5", TargetSSHUser: "core",
+		Steps: []Step{{
+			Name: "Elevated", Module: "ansible.builtin.command", Become: &run0,
+			BecomeMethod: "run0", Parameters: map[string]any{"cmd": "true"},
+		}},
+	})
+	if !strings.Contains(playbook, "      become_method: \"community.general.run0\"\n") {
+		t.Fatalf("step-level run0 method must be qualified:\n%s", playbook)
+	}
+
+	delegated := CompileOnTheFlyPlaybook(Task{
+		Title: "Delegated", TargetHostRoute: "10.0.0.5", TargetSSHUser: "core",
+		Steps: []Step{{
+			Name: "API call", Module: "ansible.builtin.uri", DelegateTo: "localhost",
+			Become: &no, Parameters: map[string]any{"url": "https://example.invalid"},
+		}},
+	})
+	if strings.Count(delegated, "\n      become:") != 1 || !strings.Contains(delegated, "      become: false\n") {
+		t.Fatalf("delegated step must render exactly the forced become: false:\n%s", delegated)
 	}
 }

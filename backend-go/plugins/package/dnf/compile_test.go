@@ -67,3 +67,18 @@ func TestDnfPlugin_CompileRemove(t *testing.T) {
 		t.Errorf("expected action and package in step/spec names, got %q / %q", step.Name, spec.Name)
 	}
 }
+
+func TestDnfPlugin_CompileMultipleNames(t *testing.T) {
+	p := dnf.New()
+	spec, err := p.Compile(plugin.HostFacts{NodeID: "node-1", OSFamily: "linux"}, "install", map[string]any{"names": []string{"cowsay", "sl"}})
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	names, ok := spec.Steps[0].Params["name"].([]string)
+	if !ok || len(names) != 2 || names[0] != "cowsay" || names[1] != "sl" {
+		t.Fatalf("name = %#v, want the full list in one transaction", spec.Steps[0].Params["name"])
+	}
+	if spec.Steps[0].Params["state"] != "present" {
+		t.Errorf("state = %v", spec.Steps[0].Params["state"])
+	}
+}

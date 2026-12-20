@@ -67,11 +67,12 @@ func TestProbeParserFallbacks(t *testing.T) {
 		t.Errorf("ParseMemInfo(no match) = %d, want 1", got)
 	}
 
-	// Empty board name falls back to the product name; empty BIOS version to UEFI.
+	// Empty board name falls back to the product name without repeating it;
+	// empty BIOS version falls back to UEFI.
 	raw := "Vendor\n---\n---\nProduct\n---\n---\n"
 	board, bios := ParseDmiInfo(raw)
-	if board != "Vendor Product (Product)" {
-		t.Errorf("ParseDmiInfo board = %q, want Vendor Product (Product)", board)
+	if board != "Vendor Product" {
+		t.Errorf("ParseDmiInfo board = %q, want Vendor Product", board)
 	}
 	if bios != "UEFI / SeaBIOS" {
 		t.Errorf("ParseDmiInfo bios = %q", bios)
@@ -101,9 +102,16 @@ func TestApplyProbeFillsMissingSpecs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseObject(specs): %v", err)
 	}
-	for _, field := range []string{"cpu", "motherboard", "bios", "secureBoot", "iommu", "ipmi", "ecc"} {
+	for _, field := range []string{"cpu", "motherboard", "bios", "secureBoot", "iommu"} {
 		if _, ok := specs.GetString(field); !ok {
 			t.Errorf("specs.%s missing", field)
+		}
+	}
+	// A probe that carries no IPMI/ECC evidence must not invent a DHCP
+	// address or an ECC state.
+	for _, field := range []string{"ipmi", "ecc"} {
+		if _, ok := specs.Get(field); ok {
+			t.Errorf("specs.%s must stay unknown when the probe has no evidence", field)
 		}
 	}
 	if raw, _ := specs.Get("vcpus"); parsePositiveInt(raw) != 1 {

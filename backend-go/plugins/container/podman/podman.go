@@ -381,9 +381,11 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 	}
 
 	user, _ := opts["user"].(string)
-	becomeUser := false
+	var become *bool
+	var becomeUser string
 	if user != "" && user != "root" {
-		becomeUser = true
+		become = plugin.BoolPtr(true)
+		becomeUser = user
 	}
 
 	switch norm {
@@ -397,17 +399,15 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 			"name":  name,
 			"state": stateMap[norm],
 		}
-		if becomeUser {
-			params["become"] = true
-			params["become_user"] = user
-		}
 		return plugin.TaskSpec{
 			Name: fmt.Sprintf("%s container %s", strings.Title(norm), name),
 			Steps: []plugin.TaskStep{
 				{
-					Name:   fmt.Sprintf("%s container %s", strings.Title(norm), name),
-					Module: "containers.podman.podman_container",
-					Params: params,
+					Name:       fmt.Sprintf("%s container %s", strings.Title(norm), name),
+					Module:     "containers.podman.podman_container",
+					Become:     become,
+					BecomeUser: becomeUser,
+					Params:     params,
 				},
 			},
 		}, nil
@@ -417,17 +417,15 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 			"name":  name,
 			"state": "absent",
 		}
-		if becomeUser {
-			params["become"] = true
-			params["become_user"] = user
-		}
 		return plugin.TaskSpec{
 			Name: fmt.Sprintf("Remove container %s", name),
 			Steps: []plugin.TaskStep{
 				{
-					Name:   fmt.Sprintf("Remove container %s", name),
-					Module: "containers.podman.podman_container",
-					Params: params,
+					Name:       fmt.Sprintf("Remove container %s", name),
+					Module:     "containers.podman.podman_container",
+					Become:     become,
+					BecomeUser: becomeUser,
+					Params:     params,
 				},
 			},
 		}, nil
@@ -437,17 +435,15 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 			"name":  name,
 			"state": "restarted",
 		}
-		if becomeUser {
-			params["become"] = true
-			params["become_user"] = user
-		}
 		return plugin.TaskSpec{
 			Name: fmt.Sprintf("Restart pod %s", name),
 			Steps: []plugin.TaskStep{
 				{
-					Name:   fmt.Sprintf("Restart pod %s", name),
-					Module: "containers.podman.podman_pod",
-					Params: params,
+					Name:       fmt.Sprintf("Restart pod %s", name),
+					Module:     "containers.podman.podman_pod",
+					Become:     become,
+					BecomeUser: becomeUser,
+					Params:     params,
 				},
 			},
 		}, nil

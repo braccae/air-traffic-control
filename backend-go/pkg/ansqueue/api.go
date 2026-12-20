@@ -132,10 +132,13 @@ func (a *API) handleTask(w http.ResponseWriter, r *http.Request) {
 				Become        *bool             `json:"become"`
 				SecretsMasked map[string]string `json:"secretsMasked"`
 				Steps         []struct {
-					Name       string         `json:"name"`
-					Module     string         `json:"module"`
-					Params     map[string]any `json:"params"`
-					Parameters map[string]any `json:"parameters"`
+					Name         string         `json:"name"`
+					Module       string         `json:"module"`
+					Params       map[string]any `json:"params"`
+					Parameters   map[string]any `json:"parameters"`
+					Become       *bool          `json:"become"`
+					BecomeUser   string         `json:"becomeUser"`
+					BecomeMethod string         `json:"becomeMethod"`
 				} `json:"steps"`
 			} `json:"task"`
 		}
@@ -151,9 +154,12 @@ func (a *API) handleTask(w http.ResponseWriter, r *http.Request) {
 					params = map[string]any{}
 				}
 				steps[i] = Step{
-					Name:       s.Name,
-					Module:     s.Module,
-					Parameters: params,
+					Name:         s.Name,
+					Module:       s.Module,
+					Parameters:   params,
+					Become:       s.Become,
+					BecomeUser:   s.BecomeUser,
+					BecomeMethod: s.BecomeMethod,
 				}
 			}
 			primaryMod := wrapped.Task.PrimaryModule

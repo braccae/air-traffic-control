@@ -593,3 +593,68 @@ func TestApplyHardwareProbeToNode(t *testing.T) {
 		}
 	})
 }
+
+// TestParseDmiInfoDoesNotRepeatProductName covers the QEMU shape where
+// board_name is empty and product_name is the only model string: the
+// motherboard must read "Standard PC (i440FX + PIIX, 1996)" once, not twice.
+func TestParseDmiInfoDoesNotRepeatProductName(t *testing.T) {
+	raw := "\n---\n\n---\nStandard PC (i440FX + PIIX, 1996)\n---\nSeaBIOS\n---\nrel-1.17.0\n---\n04/01/2014\n"
+	board, bios := ParseDmiInfo(raw)
+	if board != "Standard PC (i440FX + PIIX, 1996)" {
+		t.Errorf("board = %q, want the product name exactly once", board)
+	}
+	if !strings.Contains(bios, "SeaBIOS") {
+		t.Errorf("bios = %q", bios)
+	}
+}
+
+// TestParseHardwareProbeOutputIpmiAndEcc locks the honest defaults: a host
+// with no IPMI device and no EDAC memory controller reports None/Unknown
+// instead of an invented DHCP address or Active ECC.
+func TestParseHardwareProbeOutputIpmiAndEcc(t *testing.T) {
+	bare := ParseHardwareProbeOutput("===CPUINFO===\nprocessor : 0\nmodel name : Common KVM processor\n===IPMI===\n\n===ECC===\n")
+	if bare.IPMI != "None" || bare.ECC != "Unknown" {
+		t.Errorf("bare host IPMI/ECC = %q/%q, want None/Unknown", bare.IPMI, bare.ECC)
+	}
+
+	rich := ParseHardwareProbeOutput("===IPMI===\n/dev/ipmi0\n===ECC===\n0\n")
+	if rich.IPMI != "Detected" || rich.ECC != "Detected (EDAC)" {
+		t.Errorf("IPMI/ECC = %q/%q, want detected values", rich.IPMI, rich.ECC)
+	}
+
+	partial := ParseHardwareProbeOutput("===CPUINFO===\nprocessor : 0\n")
+	if partial.IPMI != "" || partial.ECC != "" {
+		t.Errorf("partial output IPMI/ECC = %q/%q, want no evidence", partial.IPMI, partial.ECC)
+	}
+}
+
+// TestApplyProbeOverwritesStaleFabricatedSpecs: a real probe replaces the
+// invented ECC/DHCP values a node carried from creation.
+func TestApplyProbeOverwritesStaleFabricatedSpecs(t *testing.T) {
+	nodeJSON := `{"id":"node-qemu","name":"QEMU VM","specs":{"cpu":"Old","vcpus":8,"ramGiB":16,"ipmi":"DHCP","ecc":"Active","secureBoot":"Enabled"}}`
+	node, err := ParseObject([]byte(nodeJSON))
+	if err != nil {
+		t.Fatalf("ParseObject: %v", err)
+	}
+
+	probed := ParseHardwareProbeOutput("===CPUINFO===\nprocessor : 0\nprocessor : 1\nmodel name : Common KVM processor\n===MEMINFO===\nMemTotal: 4194304 kB\n===DMI===\n\n---\n\n---\nStandard PC (i440FX + PIIX, 1996)\n---\nSeaBIOS\n---\nrel-1.17.0\n---\n04/01/2014\n===EFI===\nlegacy\n===IOMMU===\n\n===IPMI===\n\n===ECC===\n")
+	updated := ApplyProbe(node, probed)
+
+	specsRaw, _ := updated.Get("specs")
+	specs, err := ParseObject(specsRaw)
+	if err != nil {
+		t.Fatalf("ParseObject(specs): %v", err)
+	}
+	if ipmi, _ := specs.GetString("ipmi"); ipmi != "None" {
+		t.Errorf("ipmi = %q, want None from the probe", ipmi)
+	}
+	if ecc, _ := specs.GetString("ecc"); ecc != "Unknown" {
+		t.Errorf("ecc = %q, want Unknown from the probe", ecc)
+	}
+	if vcpus := parsePositiveInt(specs.vals["vcpus"]); vcpus != 2 {
+		t.Errorf("vcpus = %d, want 2", vcpus)
+	}
+	if board, _ := specs.GetString("motherboard"); board != "Standard PC (i440FX + PIIX, 1996)" {
+		t.Errorf("motherboard = %q", board)
+	}
+}

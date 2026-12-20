@@ -789,7 +789,6 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 			"destination_port": portSpec,
 			"jump":             jump,
 			"state":            state,
-			"become":           true,
 		}
 		if src, ok := opts["source"].(string); ok && strings.TrimSpace(src) != "" && !strings.EqualFold(strings.TrimSpace(src), "any") {
 			params["source"] = strings.TrimSpace(src)
@@ -809,6 +808,7 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   title,
 					Module: "ansible.builtin.iptables",
+					Become: plugin.BoolPtr(true),
 					Params: params,
 				},
 			},
@@ -840,9 +840,9 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   title,
 					Module: "ansible.builtin.shell",
+					Become: plugin.BoolPtr(true),
 					Params: map[string]any{
-						"cmd":    cmd,
-						"become": true,
+						"cmd": cmd,
 					},
 				},
 			},
@@ -891,9 +891,9 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				{
 					Name:   title,
 					Module: "ansible.builtin.shell",
+					Become: plugin.BoolPtr(true),
 					Params: map[string]any{
-						"cmd":    cmd,
-						"become": true,
+						"cmd": cmd,
 					},
 				},
 			},

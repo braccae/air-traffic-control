@@ -178,7 +178,7 @@ func TestHandleCreateFullPayload(t *testing.T) {
 
 func TestHandleCreateDerivesTailscaleIPFromCGNATAddress(t *testing.T) {
 	server, _, _, _ := setupTestServer(t, nil)
-	resp, err := http.Post(server.URL+"/api/nodes", "application/json", strings.NewReader(`{"id":"node-cgnat","ip":"100.70.5.6"}`))
+	resp, err := http.Post(server.URL+"/api/nodes", "application/json", strings.NewReader(`{"id":"node-cgnat","name":"CGNAT Host","ip":"100.70.5.6"}`))
 	if err != nil {
 		t.Fatalf("POST: %v", err)
 	}
@@ -203,7 +203,7 @@ func TestHandleCreateReportsStoreFailures(t *testing.T) {
 		now:   time.Now,
 	}
 	rec := httptest.NewRecorder()
-	api.HandleCreate(rec, httptest.NewRequest(http.MethodPost, "/api/nodes", strings.NewReader(`{"id":"node-fail"}`)))
+	api.HandleCreate(rec, httptest.NewRequest(http.MethodPost, "/api/nodes", strings.NewReader(`{"id":"node-fail","name":"Failing Host"}`)))
 	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "disk full") {
 		t.Fatalf("create with failing store = %d %s", rec.Code, rec.Body.String())
 	}

@@ -1,6 +1,7 @@
-// Coverage note (2026-12-19): this package is at 98.6% (409/415 statements).
-// The six remaining statements are unreachable through the public API, so this
-// is the documented ceiling rather than a gap to chase:
+// Coverage note (2026-12-19, updated 2026-12-20): this package is at 98.8%
+// (410/415 statements). Five of the six residual statements are unreachable
+// through the public API, so this is the documented ceiling rather than a gap
+// to chase:
 //
 //   - nftables.go:363-364: ParseNftRuleset's `chainName = "INPUT"` fallback.
 //     inChain is only set together with a non-empty currentChain (from a
@@ -12,9 +13,11 @@
 //   - nftables.go:917-918 and 960-961: Compile re-runs resolveMasqueradeEnabled
 //     and parseNATForwardOptions after ValidateAction already returned their
 //     errors for the same options.
-//   - nftables.go:1021: Compile's default branch. ValidateAction only accepts
-//     actions declared by ManagementActions, and Compile handles all of them
-//     (see TestCompileHandlesEveryManagementAction).
+//   - nftables.go:1021: Compile's default branch. Unlike the others this one is
+//     reachable: ValidateAction matches action names with strings.EqualFold,
+//     so a Unicode case-folded alias passes validation while Compile's exact
+//     switch misses it. Covered by TestCompileCaseFoldedActionHitsDefault in
+//     nftables_residual_test.go.
 package nftables_test
 
 import (

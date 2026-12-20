@@ -89,6 +89,8 @@ test('AlertsView is SSR-safe: it renders the loading shell without touching wind
   // The threshold panel sits above the overview and defaults to no query.
   assert.ok(html.includes('data-testid="alert-thresholds-panel"'));
   assert.ok(html.includes('defaults - no query parameters'));
+  // Support is unknown until the settings GET answers, so the host editor stays off.
+  assert.ok(html.includes('data-testid="alert-host-thresholds-unsupported"'));
   // The history panel sits below the overview and starts in its loading state.
   assert.ok(html.includes('data-testid="alert-history-panel"'));
   assert.ok(html.includes('data-testid="alert-history-loading"'));
@@ -101,6 +103,16 @@ test('AlertsView is SSR-safe: it renders the loading shell without touching wind
   assert.ok(html.includes('data-testid="alert-history-export-csv"'));
   assert.ok(html.includes('data-testid="alert-history-export-json"'));
   assert.equal(html.includes('data-testid="alert-history-filter-clear"'), false);
+});
+
+test('the digest preview is wired below the history panel with its default selectors', () => {
+  const html = text(renderToString(<AlertsView />));
+  assert.ok(html.includes('data-testid="digest-panel"'));
+  assert.ok(html.includes('data-testid="digest-loading"'));
+  assert.ok(html.includes('data-testid="digest-since"'));
+  assert.ok(html.includes('data-testid="digest-limit"'));
+  assert.ok(html.includes('data-testid="digest-refresh"'));
+  assert.ok(html.indexOf('data-testid="alert-history-panel"') < html.indexOf('data-testid="digest-panel"'));
 });
 
 test('renders the populated payload with summary cards, severity badges and per-host groups', () => {
@@ -355,7 +367,12 @@ test('loadAlertSettings GETs /api/alerts/settings and adopts the daemon threshol
       assert.deepEqual(calls.map(call => call.url), ['/api/alerts/settings']);
       assert.equal(calls[0].init?.method, undefined);
       assert.ok(result.ok);
-      if (result.ok) assert.deepEqual(result.thresholds, customThresholds);
+      if (result.ok) {
+        assert.deepEqual(result.thresholds, customThresholds);
+        // The payload has no hostThresholds: an older daemon, map unsupported.
+        assert.equal(result.supported, false);
+        assert.deepEqual(result.hostThresholds, {});
+      }
     }
   );
 });
@@ -402,7 +419,7 @@ test('saveAlertSettings PUTs the exact JSON body and adopts the daemon answer', 
         calls[0].init?.body,
         '{"disk_warn":80,"disk_crit":90,"pool_warn":85,"pool_crit":92,"cpu_warn":88,"cpu_crit":98}'
       );
-      assert.deepEqual(result, { ok: true, thresholds: customThresholds });
+      assert.deepEqual(result, { ok: true, thresholds: customThresholds, hostThresholds: {}, supported: false });
     }
   );
 });
@@ -449,4 +466,110 @@ test('persistAlertThresholds sends the defaults on Reset and adopts the daemon a
     }
   );
   assert.deepEqual(bodies, ['{"disk_warn":90,"disk_crit":95,"pool_warn":90,"pool_crit":95,"cpu_warn":85,"cpu_crit":95}']);
+});
+
+test('loadAlertSettings decodes hostThresholds and marks support only when the daemon sent it', async () => {
+  await withFetch(
+    (async () =>
+      jsonResponse({
+        success: true,
+        thresholds: serverThresholds,
+        hostThresholds: { 'host-1': { disk_warn: '80', cpu_crit: 120 } },
+      })) as unknown as typeof fetch,
+    async () => {
+      const result = await loadAlertSettings();
+      assert.ok(result.ok);
+      if (result.ok) {
+        assert.equal(result.supported, true);
+        assert.deepEqual(result.hostThresholds, { 'host-1': { diskWarn: 80, cpuCrit: 120 } });
+        assert.deepEqual(result.thresholds, customThresholds);
+      }
+    }
+  );
+});
+
+test('saveAlertSettings sends hostThresholds only when a map is passed', async () => {
+  const bodies: unknown[] = [];
+  await withFetch(
+    (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      bodies.push(init?.body);
+      return jsonResponse({ success: true, thresholds: serverThresholds, hostThresholds: {} });
+    }) as unknown as typeof fetch,
+    async () => {
+      await saveAlertSettings(customThresholds);
+      await saveAlertSettings(customThresholds, { ' host-1 ': { cpuCrit: 120, diskWarn: 80 } });
+    }
+  );
+  assert.equal(
+    bodies[0],
+    '{"disk_warn":80,"disk_crit":90,"pool_warn":85,"pool_crit":92,"cpu_warn":88,"cpu_crit":98}'
+  );
+  // The map is trimmed, wire-named and field-ordered; the global body is unchanged.
+  assert.equal(
+    bodies[1],
+    '{"disk_warn":80,"disk_crit":90,"pool_warn":85,"pool_crit":92,"cpu_warn":88,"cpu_crit":98,"hostThresholds":{"host-1":{"disk_warn":80,"cpu_crit":120}}}'
+  );
+});
+
+test('persistAlertThresholds never sends hostThresholds to an unsupported daemon', async () => {
+  const bodies: unknown[] = [];
+  await withFetch(
+    (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      bodies.push(init?.body);
+      return jsonResponse({ success: true, thresholds: serverThresholds });
+    }) as unknown as typeof fetch,
+    async () => {
+      const attempted = { 'host-1': { diskWarn: 80 } };
+      const outcome = await persistAlertThresholds(customThresholds, {
+        hostThresholds: attempted,
+        hostThresholdsSupported: false,
+      });
+      // The local map is kept, never cleared by sending `{}` to an old daemon.
+      assert.deepEqual(outcome, { thresholds: customThresholds, hostThresholds: attempted, error: '' });
+    }
+  );
+  const body = JSON.parse(String(bodies[0]));
+  assert.equal('hostThresholds' in body, false);
+  assert.deepEqual(Object.keys(body), ['disk_warn', 'disk_crit', 'pool_warn', 'pool_crit', 'cpu_warn', 'cpu_crit']);
+});
+
+test('persistAlertThresholds adopts the normalized host map the daemon returns', async () => {
+  await withFetch(
+    (async () =>
+      jsonResponse({
+        success: true,
+        thresholds: serverThresholds,
+        hostThresholds: { 'host-1': { disk_warn: 85 } },
+      })) as unknown as typeof fetch,
+    async () => {
+      const outcome = await persistAlertThresholds(customThresholds, {
+        hostThresholds: { ' host-1 ': { diskWarn: 80 } },
+        hostThresholdsSupported: true,
+      });
+      assert.deepEqual(outcome, {
+        thresholds: customThresholds,
+        hostThresholds: { 'host-1': { diskWarn: 85 } },
+        error: '',
+      });
+    }
+  );
+});
+
+test('persistAlertThresholds keeps the local host map when the PUT is rejected', async () => {
+  await withFetch(
+    (async () =>
+      jsonResponse({ success: false, error: 'hostThresholds: at most 200 hosts' }, { ok: false, status: 400 })) as unknown as typeof fetch,
+    async () => {
+      const attempted = { 'host-1': { diskWarn: 80 } };
+      const outcome = await persistAlertThresholds(customThresholds, {
+        hostThresholds: attempted,
+        hostThresholdsSupported: true,
+      });
+      assert.deepEqual(outcome, {
+        thresholds: customThresholds,
+        hostThresholds: attempted,
+        error: 'hostThresholds: at most 200 hosts',
+      });
+    }
+  );
 });

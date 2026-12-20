@@ -225,6 +225,15 @@ func TestRpmOstreePlugin_CompileAndCompileTask(t *testing.T) {
 		t.Errorf("unexpected cmd: %v", installSpec.Steps[0].Params["cmd"])
 	}
 
+	// Install a whole requested set in one transaction
+	multiSpec, err := p.Compile(facts, "install", map[string]any{"names": []string{"vim-enhanced", "tmux"}})
+	if err != nil {
+		t.Fatalf("Compile(install names) failed: %v", err)
+	}
+	if multiSpec.Steps[0].Params["cmd"] != "rpm-ostree install --idempotent vim-enhanced tmux" {
+		t.Errorf("unexpected multi install cmd: %v", multiSpec.Steps[0].Params["cmd"])
+	}
+
 	// Install missing name
 	if _, err := p.Compile(facts, "install", map[string]any{}); err == nil {
 		t.Error("expected error when package name is missing for install")
