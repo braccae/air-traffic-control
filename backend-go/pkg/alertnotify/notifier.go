@@ -298,6 +298,14 @@ func (n *Notifier) diffLocked(result alertsapi.Result) []alertsapi.HistoryEntry 
 	entries := []alertsapi.HistoryEntry{}
 	now := n.now()
 	for key, alert := range current {
+		if alert.Silenced {
+			// A silenced alert still counts as current (it is never reported
+			// as resolved), but it produces no transition: drop any queued one
+			// and queue nothing new. When the silence expires an unchanged
+			// alert is not re-sent until it changes or a reminder fires.
+			delete(n.pending, key)
+			continue
+		}
 		previous, seen := n.known[key]
 		switch {
 		case !seen:
@@ -324,6 +332,14 @@ func (n *Notifier) diffLocked(result alertsapi.Result) []alertsapi.HistoryEntry 
 	for key, previous := range n.known {
 		if _, ok := current[key]; ok {
 			continue
+		}
+		if previous.Silenced {
+			// It was muted while present: unless an earlier active was
+			// delivered, there is nothing for the consumer to resolve.
+			if _, sentBefore := n.lastSent[key]; !sentBefore {
+				delete(n.pending, key)
+				continue
+			}
 		}
 		if pending, ok := n.pending[key]; ok && !pending.resolved {
 			// The active transition was never delivered: do not announce a

@@ -107,6 +107,91 @@ delivered. Per-request query parameters still override it for
 set) evaluation uses the built-in defaults. The Alerts view applies the
 persisted set to its requests as well.
 
+## Silences
+
+A **silence** mutes one rule for one host, or for every host, until a deadline:
+the operator tool for planned maintenance and known noisy conditions. It is
+strictly read-only with respect to hosts - a silence never probes one, opens SSH
+or runs a command; it only changes how the already cached snapshot is marked and
+what the webhook notifier delivers.
+
+A silence is one JSON object:
+
+```json
+{
+  "id": "3f2a9c1b7d40",
+  "kind": "disk_usage",
+  "hostId": "host-1",
+  "until": "2026-01-02T05:04:05Z",
+  "created": "2026-01-02T03:04:05Z",
+  "reason": "planned maintenance"
+}
+```
+
+- `kind` is one of the rule kinds from the table above: `disk_usage`,
+  `pool_usage`, `ups_on_battery`, `ups_low_battery`, `ups_overloaded`,
+  `cpu_temperature`.
+- `hostId` is optional. Empty means every host; otherwise only alerts of that
+  host are muted.
+- `until` is the deadline (RFC 3339, UTC on the wire), `created` when the
+  silence was made, and `reason` an optional free-text note.
+- A silence **matches** an alert when its `kind` equals the alert's kind, its
+  `hostId` is empty or equals the alert's host, and `until` is after the
+  reference time. A matching alert is marked `"silenced": true` in the
+  `GET /api/alerts` payload (the field is omitted when false); totals and every
+  other field are unchanged.
+
+### Endpoints
+
+| Request | Behavior |
+| ------- | -------- |
+| `GET /api/alerts/silences` | `{"success":true,"silences":[...],"count":n}`, expired silences pruned, ordered by `until` ascending then `id`. |
+| `POST /api/alerts/silences` | Creates one silence, `200` with `{"success":true,"silence":{...}}`. |
+| `DELETE /api/alerts/silences?id=<id>` | Removes one silence, `200` when it existed. |
+
+The POST body is
+`{"kind":"disk_usage","hostId":"host-1","durationMinutes":60,"until":"2026-01-02T05:04:05Z","reason":"..."}`:
+
+- `durationMinutes` and `until` are mutually exclusive (`400` when both are
+  set). Neither means the default one hour, and `durationMinutes` must be
+  between 1 and 10080 (seven days).
+- `kind` is required and must be a known rule kind; `hostId`, when present, must
+  not be blank; `until` must be in the future and at most seven days away;
+  `reason` is capped at 200 characters. Any violation, or malformed JSON, is a
+  `400` naming the offending field. Unknown body fields are ignored.
+- Ids are deterministic: the first 12 hex characters of
+  `sha256(kind|hostId|until RFC3339Nano|reason)`. Re-creating an identical
+  silence returns the existing one instead of adding a duplicate.
+- At most 100 active silences are stored; creating one more is a `400`.
+
+`DELETE` answers `404` for an unknown id and `400` for a missing one. Without a
+settings store, `GET` answers an empty list and `POST`/`DELETE` answer `503`.
+Every other method is a `405`.
+
+### Persistence and limits
+
+Silences live next to the threshold overrides in the daemon's SQLite settings
+store (`global_settings`, page `alerts`, field `silences`) as a JSON array, so
+they survive restarts. Loading is tolerant: a missing field is an empty list, a
+malformed or wrongly typed stored value is logged once and read as an empty
+list, and an individual invalid entry is dropped instead of failing the whole
+list. Writes are read-modify-write of the page and only rewrite what they own,
+so a silence write keeps the stored thresholds and a threshold `PUT` keeps the
+stored silences; the HTTP API serializes those writes with one mutex.
+
+### Silences and the webhook notifier
+
+The notifier (`Snapshot` path) sees the same `silenced` flag. A silenced alert
+still counts as current, so it is **never reported as resolved**, but it
+produces no transition: a pending delivery for it is dropped and nothing new is
+queued. When the silence expires an unchanged alert is **not re-sent** until it
+changes (or a reminder fires, when reminders are enabled). A silence that starts
+after an alert was already delivered still lets its eventual disappearance be
+reported as resolved.
+
+The Alerts view does not expose silence controls yet - creating and deleting
+them is API-only in this increment.
+
 
 ## CPU temperature
 
@@ -318,17 +403,20 @@ active alerts above it.
 ## What it does not do
 
 This increment does not deliver email or Slack-native block formatting (the
-generic webhook above is the only delivery path), does not acknowledge or
-silence alerts, and the history panel is display-only (no delete or export). It
-adds no rule whose data source is not already cached by the daemon. The Alerts
-view only displays the snapshot and the persisted history; it adds no mutation.
+generic webhook above is the only delivery path), does not acknowledge alerts,
+and the Alerts view has no silence controls yet (the silence API exists but the
+view does not call it), and the history panel is display-only (no delete or
+export). It adds no rule whose data source is not already cached by the daemon.
+The Alerts view only displays the snapshot and the persisted history; it adds
+no mutation.
 
 ## Follow-ups
 
 - Email delivery, Slack block formatting and a datacenter settings page for
   delivery (the generic webhook exists).
-- Acknowledge/silence state, plus history filtering and export in the Alerts
-  view (the history is now displayed read-only).
+- Acknowledge state, silence controls in the Alerts view (the silence API is in
+  place), plus history filtering and export in the Alerts view (the history is
+  now displayed read-only).
 - Per-host threshold configuration (the global persisted set now applies to
   the webhook notifier too; CPU temperature thresholds ride the same set).
 - Disk usage from a dedicated source: the `disks` section would need usage

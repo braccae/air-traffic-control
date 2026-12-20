@@ -39,7 +39,13 @@ func (f *fakeSettings) Save(_ string, values map[string]any) error {
 	}
 	f.saves++
 	f.saved = values
-	f.values = values
+	// Merge like the real store's upsert: fields not in values stay stored.
+	if f.values == nil {
+		f.values = make(map[string]any, len(values))
+	}
+	for key, value := range values {
+		f.values[key] = value
+	}
 	return nil
 }
 

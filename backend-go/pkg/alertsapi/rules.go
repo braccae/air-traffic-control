@@ -138,6 +138,9 @@ type Alert struct {
 	Kind       string `json:"kind"`
 	Source     string `json:"source"`
 	Message    string `json:"message"`
+	// Silenced is set when an active silence mutes this alert. It is omitted
+	// from the wire payload when false.
+	Silenced bool `json:"silenced,omitempty"`
 }
 
 // hostMeta is the host identity copied into every alert it produces.

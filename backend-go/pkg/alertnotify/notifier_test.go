@@ -1289,3 +1289,137 @@ func TestHistoryEntriesAreDeterministic(t *testing.T) {
 		}
 	}
 }
+
+// ---------------------------------------------------------------------------
+// silences
+// ---------------------------------------------------------------------------
+
+// mute marks an alert silenced, as the alerts API does for a matching silence.
+func mute(a alertsapi.Alert) alertsapi.Alert {
+	a.Silenced = true
+	return a
+}
+
+func TestSilencedAlertIsMuted(t *testing.T) {
+	hook := newWebhook(t)
+	clk := newClock()
+	rec := &fakeRecorder{}
+	base := alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "full")
+	src := &fakeSource{result: resultOf(mute(base))}
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+	n.Now = clk.Now
+	n.History = rec
+
+	// First silenced tick: no payload, no pending transition, no history.
+	out := n.RunOnce(context.Background())
+	if out.Err != nil || out.Delivered || out.Active != 0 || out.Resolved != 0 || out.Pending != 0 {
+		t.Fatalf("first silenced tick = %+v, want nothing", out)
+	}
+	if hook.count() != 0 || len(rec.recorded()) != 0 {
+		t.Fatalf("delivered %d payloads and %d entries, want none", hook.count(), len(rec.recorded()))
+	}
+
+	// Second silenced tick: same alert, still no payload and no resolution.
+	clk.advance(time.Minute)
+	out = n.RunOnce(context.Background())
+	if out.Err != nil || out.Delivered || out.Resolved != 0 {
+		t.Fatalf("second silenced tick = %+v, want nothing", out)
+	}
+	if hook.count() != 0 || len(rec.recorded()) != 0 {
+		t.Fatalf("second tick delivered %d payloads and %d entries, want none", hook.count(), len(rec.recorded()))
+	}
+
+	// The silence expires with the alert unchanged: no duplicate active.
+	src.set(resultOf(base), nil)
+	clk.advance(time.Minute)
+	out = n.RunOnce(context.Background())
+	if out.Err != nil || out.Delivered || out.Active != 0 {
+		t.Fatalf("tick after expiry = %+v, want no re-send", out)
+	}
+
+	// A change after the expiry is delivered.
+	changed := base
+	changed.Severity = alertsapi.SeverityCritical
+	src.set(resultOf(changed), nil)
+	out = n.RunOnce(context.Background())
+	if out.Err != nil || !out.Delivered || out.Active != 1 {
+		t.Fatalf("changed tick = %+v, want one active delivery", out)
+	}
+}
+
+func TestSilencedAlertDropsPending(t *testing.T) {
+	hook := newWebhook(t)
+	hook.failNext(1)
+	base := alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "full")
+	src := &fakeSource{result: resultOf(base)}
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+
+	if out := n.RunOnce(context.Background()); out.Err == nil || out.Pending != 1 {
+		t.Fatalf("failed tick = %+v, want one pending", out)
+	}
+
+	// The alert is muted before its active transition went out: the pending
+	// entry is dropped, not delivered.
+	src.set(resultOf(mute(base)), nil)
+	out := n.RunOnce(context.Background())
+	if out.Err != nil || out.Delivered || out.Pending != 0 {
+		t.Fatalf("silenced tick = %+v, want the pending dropped", out)
+	}
+	if hook.count() != 1 {
+		t.Fatalf("webhook received %d requests, want only the failed one", hook.count())
+	}
+
+	// It stays mute: the unchanged alert is not sent after the expiry either.
+	src.set(resultOf(base), nil)
+	if out := n.RunOnce(context.Background()); out.Delivered {
+		t.Fatalf("tick after expiry = %+v, want no send", out)
+	}
+}
+
+func TestSilencedAlertNeverResolved(t *testing.T) {
+	hook := newWebhook(t)
+	base := alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "full")
+	src := &fakeSource{result: resultOf(mute(base))}
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+
+	if out := n.RunOnce(context.Background()); out.Delivered {
+		t.Fatalf("silenced tick = %+v, want nothing", out)
+	}
+
+	// It disappears without ever being delivered: no resolution payload.
+	src.set(resultOf(), nil)
+	out := n.RunOnce(context.Background())
+	if out.Err != nil || out.Delivered || out.Resolved != 0 {
+		t.Fatalf("disappearance tick = %+v, want no resolution", out)
+	}
+	if hook.count() != 0 {
+		t.Fatalf("webhook received %d requests, want 0", hook.count())
+	}
+}
+
+func TestDeliveredThenSilencedAlertResolves(t *testing.T) {
+	hook := newWebhook(t)
+	base := alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "full")
+	src := &fakeSource{result: resultOf(base)}
+	var logs bytes.Buffer
+	n := newNotifier(src, hook.url(), &logs)
+
+	if out := n.RunOnce(context.Background()); !out.Delivered || out.Active != 1 {
+		t.Fatalf("first tick = %+v", out)
+	}
+	src.set(resultOf(mute(base)), nil)
+	if out := n.RunOnce(context.Background()); out.Delivered {
+		t.Fatalf("silenced tick = %+v, want nothing", out)
+	}
+
+	// The consumer saw the active before the mute, so the disappearance is
+	// still reported as resolved.
+	src.set(resultOf(), nil)
+	out := n.RunOnce(context.Background())
+	if out.Err != nil || !out.Delivered || out.Resolved != 1 {
+		t.Fatalf("disappearance tick = %+v, want one resolution", out)
+	}
+}
