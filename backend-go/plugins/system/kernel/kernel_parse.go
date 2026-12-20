@@ -138,7 +138,10 @@ func parseCmdline(out string) (string, []string, []string) {
 
 // parseBootKernels keeps the version suffix of /boot/vmlinuz-* paths whose
 // suffix starts with a digit (so Arch's vmlinuz-linux is not a version),
-// dedupes preserving the command's version order, and caps the list.
+// dedupes preserving the command's version order, and caps the list at
+// maxBootKernels. The command lists versions in ascending sort -V order and
+// finalizeKernels treats the last entry as the newest, so the cap keeps the
+// newest entries (the tail) and drops the oldest from the front.
 func parseBootKernels(out string) []string {
 	kernels := make([]string, 0)
 	seen := make(map[string]bool)
@@ -153,8 +156,8 @@ func parseBootKernels(out string) []string {
 		}
 		seen[version] = true
 		kernels = append(kernels, version)
-		if len(kernels) == maxBootKernels {
-			break
+		if len(kernels) > maxBootKernels {
+			kernels = kernels[1:]
 		}
 	}
 	return kernels
