@@ -209,6 +209,17 @@ window pickers are shared with them:
   there is none). A "Min used %" number input filters the already loaded pairs
   client-side; it is not sent to the API.
 
+The history chart above the panels draws the same fit on its own grid: a
+dashed line from the last bucket to the right edge at `forecast.projected`
+(clamped into the plot and labelled `projected <value> (clipped)` when the
+value leaves the y domain), a circle at the projected value, and a vertical
+ETA marker with its relative label when `forecast.eta` falls inside
+`(now, now + horizon]`. A muted legend under the chart reports the horizon and
+whether the projection was clipped. The overlay is omitted for
+`insufficientData: true`, an empty window, a non-positive horizon or a
+non-finite projection/slope, and a chart without a forecast renders exactly as
+before (`buildForecastOverlay` is pure: `now` is a parameter, never the clock).
+
 Both panels have their own loading, error and empty states. Responses are
 decoded tolerantly (`parseForecastResponse`, `parseCapacityResponse`): a
 malformed payload renders an empty or error state, never a crash. Requests are
