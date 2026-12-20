@@ -759,3 +759,133 @@ func TestThresholdsValidate(t *testing.T) {
 		})
 	}
 }
+
+// mdraidSection wraps already-rendered array entries in the cached mdraid
+// payload shape emitted by the storage/mdraid plugin.
+func mdraidSection(arrays ...string) json.RawMessage {
+	return json.RawMessage(`{"source":"mdstat","arrays":[` + strings.Join(arrays, ",") + `],"summary":{}}`)
+}
+
+func TestEvaluateMDRAID(t *testing.T) {
+	cases := []struct {
+		name       string
+		raw        json.RawMessage
+		wantAlerts []string
+		wantWarn   int
+		wantMsg    string
+	}{
+		{
+			name:       "degraded mirror is a warning",
+			raw:        mdraidSection(`{"name":"md0","state":["active"],"raidDevices":2,"workingDevices":1,"failedDevices":0,"degraded":true,"devices":[{"device":"sda1","slot":0},{"device":"sdb1","slot":1}]}`),
+			wantAlerts: []string{"warning/mdraid_degraded/md0"},
+			wantMsg:    "1/2 devices working",
+		},
+		{
+			name:       "inactive array is critical",
+			raw:        mdraidSection(`{"name":"md0","state":["inactive"],"raidDevices":2,"workingDevices":1,"degraded":false}`),
+			wantAlerts: []string{"critical/mdraid_failed/md0"},
+			wantMsg:    "is inactive",
+		},
+		{
+			name:       "no working devices is critical",
+			raw:        mdraidSection(`{"name":"md0","state":["active"],"raidDevices":2,"workingDevices":0,"degraded":true}`),
+			wantAlerts: []string{"critical/mdraid_failed/md0"},
+			wantMsg:    "0/2 devices working",
+		},
+		{
+			name:       "failed member is in the message",
+			raw:        mdraidSection(`{"name":"md1","state":["active"],"raidDevices":2,"workingDevices":1,"failedDevices":0,"degraded":true,"devices":[{"device":"sda1","slot":0},{"device":"sdb1","slot":1,"failed":true}]}`),
+			wantAlerts: []string{"warning/mdraid_degraded/md1"},
+			wantMsg:    "1 failed member",
+		},
+		{
+			name:       "several failed members still yield one alert",
+			raw:        mdraidSection(`{"name":"md1","state":["active"],"raidDevices":3,"workingDevices":1,"failedDevices":0,"degraded":true,"devices":[{"failed":true},{"failed":true},{"failed":false}]}`),
+			wantAlerts: []string{"warning/mdraid_degraded/md1"},
+			wantMsg:    "2 failed members",
+		},
+		{
+			name: "several arrays are sorted by severity then name",
+			raw: mdraidSection(
+				`{"name":"md1","state":["active"],"raidDevices":2,"workingDevices":1,"degraded":true}`,
+				`{"name":"md2","state":["inactive"],"raidDevices":2,"workingDevices":0,"degraded":true}`,
+				`{"name":"md0","state":["active"],"raidDevices":2,"workingDevices":1,"degraded":true}`),
+			wantAlerts: []string{"critical/mdraid_failed/md2", "warning/mdraid_degraded/md0", "warning/mdraid_degraded/md1"},
+		},
+		{
+			name: "rebuild in progress is recovery",
+			raw:  mdraidSection(`{"name":"md0","state":["active"],"raidDevices":2,"workingDevices":1,"degraded":true,"rebuild":{"action":"recovery","percent":42.5}}`),
+		},
+		{
+			name:       "null rebuild is not a rebuild",
+			raw:        mdraidSection(`{"name":"md0","state":["active"],"raidDevices":2,"workingDevices":1,"degraded":true,"rebuild":null}`),
+			wantAlerts: []string{"warning/mdraid_degraded/md0"},
+		},
+		{
+			name: "healthy array with unknown fields is quiet",
+			raw:  mdraidSection(`{"name":"md0","state":["active"],"raidDevices":2,"workingDevices":2,"degraded":false,"futureField":true,"devices":[{"device":"sda1","slot":0,"failed":false,"future":1}]}`),
+		},
+		{
+			name:     "malformed array entry is skipped with a warning",
+			raw:      mdraidSection(`42`, `{"name":"md0","state":["active"],"raidDevices":2,"workingDevices":2}`),
+			wantWarn: 1,
+		},
+		{
+			name:     "missing name is skipped with a warning",
+			raw:      mdraidSection(`{"state":["active"],"raidDevices":2,"workingDevices":1,"degraded":true}`),
+			wantWarn: 1,
+		},
+		{
+			name:     "malformed section is a warning",
+			raw:      json.RawMessage(`{not json`),
+			wantWarn: 1,
+		},
+		{
+			name:     "arrays field is not a list",
+			raw:      json.RawMessage(`{"arrays":42}`),
+			wantWarn: 1,
+		},
+		{
+			name:     "not an object",
+			raw:      json.RawMessage(`42`),
+			wantWarn: 1,
+		},
+		{
+			name: "null section is quiet",
+			raw:  json.RawMessage(`null`),
+		},
+		{
+			name: "empty section is quiet",
+			raw:  json.RawMessage(``),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			alerts, warnings := Evaluate(testHost("node-a", "alpha", ""), map[string]json.RawMessage{sectionMDRAID: tc.raw})
+			if got := strings.Join(alertKeys(alerts), " "); got != strings.Join(tc.wantAlerts, " ") {
+				t.Fatalf("alerts = %q, want %q", got, strings.Join(tc.wantAlerts, " "))
+			}
+			if len(warnings) != tc.wantWarn {
+				t.Fatalf("warnings = %v, want %d", warnings, tc.wantWarn)
+			}
+			if tc.wantMsg != "" {
+				messages := make([]string, 0, len(alerts))
+				for _, alert := range alerts {
+					messages = append(messages, alert.Message)
+				}
+				if joined := strings.Join(messages, " | "); !strings.Contains(joined, tc.wantMsg) {
+					t.Fatalf("messages = %q, want %q", joined, tc.wantMsg)
+				}
+			}
+		})
+	}
+}
+
+func TestEvaluateMDRAIDAbsentSection(t *testing.T) {
+	alerts, warnings := Evaluate(testHost("node-a", "alpha", ""), map[string]json.RawMessage{
+		sectionStorage: storageJSON(t, "", ""),
+	})
+	if len(alerts) != 0 || len(warnings) != 0 {
+		t.Fatalf("alerts = %v warnings = %v, want nothing without an mdraid section", alerts, warnings)
+	}
+}
