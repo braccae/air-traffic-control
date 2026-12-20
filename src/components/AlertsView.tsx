@@ -32,6 +32,7 @@ import {
   type AlertHistoryEntry,
 } from '../utils/alertHistory.ts';
 import {
+  ALERT_ACKNOWLEDGMENT_DEFAULT_MINUTES,
   createAcknowledgment, createSilence, deleteAcknowledgment, deleteSilence, loadAcknowledgments, loadSilences,
   type AlertAcknowledgment, type AlertAcknowledgmentMutationResult, type AlertSilence, type AlertSilenceMutationResult,
 } from '../utils/alertSilences.ts';
@@ -62,6 +63,10 @@ export interface AlertEntry {
   kind: string;
   source: string;
   message: string;
+  /** An active silence mutes this alert; the daemon omits the flag when false. */
+  silenced: boolean;
+  /** An active acknowledgment mutes this alert; the daemon omits the flag when false. */
+  acknowledged: boolean;
 }
 
 /** Aggregate counts (backend `alertsapi.Totals`). */
@@ -141,6 +146,9 @@ export function parseAlert(raw: unknown): AlertEntry | null {
     kind: toText(obj.kind),
     source: toText(obj.source),
     message: toText(obj.message),
+    // Only a JSON boolean true mutes: missing, false, "true", 1 or null do not.
+    silenced: obj.silenced === true,
+    acknowledged: obj.acknowledged === true,
   };
 }
 
@@ -240,6 +248,14 @@ export function filterAlerts(alerts: AlertEntry[], filters: AlertFilters = {}): 
   });
 }
 
+/**
+ * Identity of one alert row for the in-flight acknowledgment. The daemon mutes
+ * on kind + host + source, so the same triple names the row and its request.
+ */
+export function alertRowKey(alert: Pick<AlertEntry, 'hostId' | 'kind' | 'source'>): string {
+  return [alert.hostId, alert.kind, alert.source].join('\u0000');
+}
+
 /** Outcome of one fetch, split so the view can show an honest error state. */
 export type AlertsLoadResult = { ok: true; data: AlertsData } | { ok: false; error: string };
 
@@ -255,6 +271,24 @@ export async function loadAlerts(query = ''): Promise<AlertsLoadResult> {
     return { ok: false, error: res.error || 'Failed to load alerts from the daemon' };
   }
   return { ok: true, data: parseAlertsResponse(res.data) };
+}
+
+/** Outcome of acknowledging one alert row. */
+export type AlertAcknowledgeResult = { ok: true } | { ok: false; error: string };
+
+/**
+ * Acknowledge one alert for the four-hour default straight from the list; the
+ * acknowledgments panel keeps the full duration/reason control. Exported so
+ * its success and failure paths are testable with a stubbed `fetch`.
+ */
+export async function acknowledgeAlert(alert: Pick<AlertEntry, 'kind' | 'hostId' | 'source'>): Promise<AlertAcknowledgeResult> {
+  const result = await createAcknowledgment({
+    kind: alert.kind,
+    hostId: alert.hostId,
+    source: alert.source,
+    durationMinutes: ALERT_ACKNOWLEDGMENT_DEFAULT_MINUTES,
+  });
+  return result.ok ? { ok: true } : { ok: false, error: result.error };
 }
 
 /**
@@ -383,11 +417,86 @@ const SEVERITY_FILTERS: Array<{ id: AlertSeverityFilter; label: string; activeCl
 const filterInputClass =
   'bg-[#0a0d1f] border border-[#26293c] rounded px-2 py-1.5 text-[#dfe1fa] text-[11px] font-mono placeholder-[#575a68] focus:border-[#b0c9ff] outline-none';
 
+const rowButtonClass =
+  'px-2 py-0.5 rounded text-[10px] font-mono border bg-[#1b2a38] text-[#8cd6cb] border-[#8cd6cb]/40 hover:bg-[#22364a] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer';
+
+export interface AlertRowProps {
+  alert: AlertEntry;
+  /** Acknowledges this row; without it the action renders disabled. */
+  onAcknowledge?: (alert: AlertEntry) => void;
+  /** True while this row's acknowledgment request is in flight. */
+  acknowledging?: boolean;
+}
+
+/**
+ * One alert line: severity, kind, source, message, the mute badges the daemon
+ * reported and the Acknowledge action. Presentational only - the overview owns
+ * the handler, the in-flight key and the error text - so every row state is
+ * assertable under react-dom/server.
+ */
+export const AlertRow: React.FC<AlertRowProps> = ({ alert, onAcknowledge, acknowledging = false }) => {
+  const muted = alert.silenced || alert.acknowledged;
+  const canAcknowledge = !muted && alert.kind !== '' && alert.hostId !== '';
+  return (
+    <div data-testid="alerts-row" data-severity={alert.severity} className="py-2 first:pt-0 last:pb-0 flex flex-col gap-1">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span
+          data-testid={`alerts-severity-${alert.severity}`}
+          className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold uppercase border ${SEVERITY_BADGE[alert.severity]}`}
+        >
+          {alert.severity}
+        </span>
+        <span className="px-1.5 py-0.5 rounded text-[9px] font-mono bg-[#121528] text-[#c3c6d2] border border-[#26293c]">
+          {alert.kind || 'unknown kind'}
+        </span>
+        <span className="text-[10px] font-mono text-[#b0c9ff] truncate" title={alert.source}>
+          {alert.source || '—'}
+        </span>
+        {alert.acknowledged && (
+          <span
+            data-testid="alerts-row-acknowledged"
+            className="px-1.5 py-0.5 rounded text-[9px] font-mono font-bold uppercase bg-[#1b2a38] text-[#8cd6cb] border border-[#8cd6cb]/30"
+          >
+            Acknowledged
+          </span>
+        )}
+        {alert.silenced && (
+          <span
+            data-testid="alerts-row-silenced"
+            className="px-1.5 py-0.5 rounded text-[9px] font-mono font-bold uppercase bg-[#2d281b] text-[#ffd580] border border-[#ffd580]/30"
+          >
+            Silenced
+          </span>
+        )}
+      </div>
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="text-[11px] font-mono text-[#c3c6d2] break-words flex-1">
+          {alert.message || 'No message reported for this alert.'}
+        </div>
+        {canAcknowledge && (
+          <button
+            type="button"
+            data-testid="alerts-row-acknowledge"
+            data-busy={acknowledging ? 'true' : 'false'}
+            disabled={acknowledging || !onAcknowledge}
+            onClick={() => onAcknowledge?.(alert)}
+            title={`Acknowledge for ${ALERT_ACKNOWLEDGMENT_DEFAULT_MINUTES / 60} hours`}
+            className={rowButtonClass}
+          >
+            {acknowledging ? 'Acknowledging…' : 'Acknowledge'}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+};
+
 /**
  * Presentational alerts overview. Takes already-parsed data plus the
  * loading/error flags so it renders (and is asserted) without a DOM, fetch or
  * effects. `initialSeverity`/`initialQuery` seed the filter state for deep
- * links and SSR tests.
+ * links and SSR tests; `onAcknowledge`/`acknowledgingKey`/`acknowledgeError`
+ * carry the row action's handler, in-flight row and last failure.
  */
 export const AlertsOverview: React.FC<{
   data: AlertsData;
@@ -395,7 +504,19 @@ export const AlertsOverview: React.FC<{
   error?: string;
   initialSeverity?: AlertSeverityFilter;
   initialQuery?: string;
-}> = ({ data, loading = false, error = '', initialSeverity = 'all', initialQuery = '' }) => {
+  onAcknowledge?: (alert: AlertEntry) => void;
+  acknowledgingKey?: string;
+  acknowledgeError?: string;
+}> = ({
+  data,
+  loading = false,
+  error = '',
+  initialSeverity = 'all',
+  initialQuery = '',
+  onAcknowledge,
+  acknowledgingKey = '',
+  acknowledgeError = '',
+}) => {
   const [severity, setSeverity] = useState<AlertSeverityFilter>(initialSeverity);
   const [query, setQuery] = useState(initialQuery);
 
@@ -523,6 +644,17 @@ export const AlertsOverview: React.FC<{
           </div>
         </div>
 
+        {acknowledgeError && (
+          <div
+            data-testid="alerts-acknowledge-error"
+            role="alert"
+            className="p-2 text-[11px] font-mono text-[#ffb4ab] bg-[#311c1c] rounded border border-[#ffb4ab]/30 flex items-center gap-2"
+          >
+            <span className="material-symbols-outlined text-[14px]">error</span>
+            <span>{acknowledgeError}</span>
+          </div>
+        )}
+
         {loading ? (
           <div
             data-testid="alerts-loading"
@@ -583,30 +715,12 @@ export const AlertsOverview: React.FC<{
 
                 <div className="flex flex-col divide-y divide-[#26293c]/60">
                   {group.alerts.map((alert, index) => (
-                    <div
-                      key={`${alert.kind}:${alert.source}:${index}`}
-                      data-testid="alerts-row"
-                      data-severity={alert.severity}
-                      className="py-2 first:pt-0 last:pb-0 flex flex-col gap-1"
-                    >
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span
-                          data-testid={`alerts-severity-${alert.severity}`}
-                          className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold uppercase border ${SEVERITY_BADGE[alert.severity]}`}
-                        >
-                          {alert.severity}
-                        </span>
-                        <span className="px-1.5 py-0.5 rounded text-[9px] font-mono bg-[#121528] text-[#c3c6d2] border border-[#26293c]">
-                          {alert.kind || 'unknown kind'}
-                        </span>
-                        <span className="text-[10px] font-mono text-[#b0c9ff] truncate" title={alert.source}>
-                          {alert.source || '—'}
-                        </span>
-                      </div>
-                      <div className="text-[11px] font-mono text-[#c3c6d2] break-words">
-                        {alert.message || 'No message reported for this alert.'}
-                      </div>
-                    </div>
+                    <AlertRow
+                      key={`${alertRowKey(alert)}:${index}`}
+                      alert={alert}
+                      onAcknowledge={onAcknowledge}
+                      acknowledging={acknowledgingKey !== '' && alertRowKey(alert) === acknowledgingKey}
+                    />
                   ))}
                 </div>
               </div>
@@ -619,7 +733,7 @@ export const AlertsOverview: React.FC<{
             Showing {visible.length} of {data.alerts.length} alert{data.alerts.length === 1 ? '' : 's'} on{' '}
             {data.totals.hosts} host{data.totals.hosts === 1 ? '' : 's'}
           </span>
-          <span>Read-only • no acknowledge, silence or delivery from this view</span>
+          <span>Acknowledge a row here • silence and delivery stay outside this list</span>
         </div>
       </div>
     </div>
@@ -667,6 +781,11 @@ export const AlertsView: React.FC = () => {
   const [acknowledgmentsBusy, setAcknowledgmentsBusy] = useState(false);
   const [acknowledgmentActionError, setAcknowledgmentActionError] = useState('');
   const [acknowledgmentsVersion, setAcknowledgmentsVersion] = useState(0);
+  // Active-alerts list: one acknowledgment at a time from a row, then refetch.
+  const [alertsVersion, setAlertsVersion] = useState(0);
+  const [acknowledgingKey, setAcknowledgingKey] = useState('');
+  const [acknowledgeError, setAcknowledgeError] = useState('');
+  const acknowledgingRef = useRef(false);
 
   const query = alertThresholdsQuery(thresholds);
 
@@ -688,7 +807,7 @@ export const AlertsView: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [query]);
+  }, [query, alertsVersion]);
 
   // Persisted history is independent of the active snapshot: its failure is
   // shown inside the history panel and never blanks the alert list above.
@@ -795,6 +914,26 @@ export const AlertsView: React.FC = () => {
     });
   };
 
+  // A row acknowledges for the four-hour default, then reloads the snapshot
+  // (so its badge appears) and the panel list. A failure clears the busy state
+  // so the row stays actionable, and shows the daemon's error above the list.
+  const acknowledgeRow = (alert: AlertEntry) => {
+    if (acknowledgingRef.current) return;
+    acknowledgingRef.current = true;
+    setAcknowledgingKey(alertRowKey(alert));
+    setAcknowledgeError('');
+    void acknowledgeAlert(alert).then(result => {
+      acknowledgingRef.current = false;
+      setAcknowledgingKey('');
+      if (result.ok) {
+        setAlertsVersion(version => version + 1);
+        setAcknowledgmentsVersion(version => version + 1);
+      } else {
+        setAcknowledgeError(result.error);
+      }
+    });
+  };
+
   // Adopt the daemon-persisted thresholds on mount; the browser cache is the
   // initial state and stays in place when the daemon is unreachable.
   useEffect(() => {
@@ -855,7 +994,14 @@ export const AlertsView: React.FC = () => {
         effectiveQuery={query}
         settingsError={settingsError}
       />
-      <AlertsOverview data={data} loading={loading} error={error} />
+      <AlertsOverview
+        data={data}
+        loading={loading}
+        error={error}
+        onAcknowledge={acknowledgeRow}
+        acknowledgingKey={acknowledgingKey}
+        acknowledgeError={acknowledgeError}
+      />
       <AlertSilencesPanel silences={silences} loading={silencesLoading} error={silencesError} createError={silenceActionError} busy={silencesBusy}
         onCreate={input => runSilenceAction(createSilence(input))} onDelete={id => runSilenceAction(deleteSilence(id))} />
       <AlertAcknowledgmentsPanel acknowledgments={acknowledgments} loading={acknowledgmentsLoading} error={acknowledgmentsError}

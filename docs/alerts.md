@@ -358,6 +358,13 @@ source, deadline, reason) with a delete action, and lets an operator create one
 the daemon's error text is shown in the panel; a failure never blanks the alert
 list.
 
+The active alerts list itself also carries the mute state: a row the daemon
+reported as `acknowledged` or `silenced` shows that badge instead of an action,
+and an unmuted row with a known kind and host has an **Acknowledge** button.
+That button creates a four-hour acknowledgment for the row and reloads the
+snapshot and the panel; the full duration/source/reason form stays in the panel
+below, and a failed request shows the daemon's error above the list.
+
 ## CPU temperature
 
 The `cpu_temperature` rule reads `cpuTempC` from the cached telemetry blob in

@@ -3,15 +3,19 @@ import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToString } from 'react-dom/server';
 import {
+  AlertRow,
   AlertsOverview,
   AlertsView,
   EMPTY_ALERTS_DATA,
+  acknowledgeAlert,
+  alertRowKey,
   computeAlertsTotals,
   filterAlerts,
   groupAlertsByHost,
   loadAlerts,
   loadAlertSettings,
   normalizeAlertSeverity,
+  parseAlert,
   parseAlertsResponse,
   persistAlertThresholds,
   saveAlertSettings,
@@ -78,8 +82,21 @@ const alert = (overrides: Partial<AlertEntry> = {}): AlertEntry => ({
   kind: 'disk_usage',
   source: '/',
   message: 'mount / is full',
+  silenced: false,
+  acknowledged: false,
   ...overrides,
 });
+
+/** Opening tag of the first element carrying data-testid="<id>". */
+const openingTag = (html: string, id: string): string => {
+  const marker = `data-testid="${id}"`;
+  const at = html.indexOf(marker);
+  assert.ok(at >= 0, `${id} must render`);
+  return html.slice(html.lastIndexOf('<', at), html.indexOf('>', at) + 1);
+};
+
+const renderRow = (props: Partial<React.ComponentProps<typeof AlertRow>> = {}): string =>
+  text(renderToString(<AlertRow alert={alert()} {...props} />));
 
 test('AlertsView is SSR-safe: it renders the loading shell without touching window or document', () => {
   const html = text(renderToString(<AlertsView />));
@@ -144,6 +161,72 @@ test('renders the populated payload with summary cards, severity badges and per-
   assert.ok(statText(html, 'alerts-stat-critical').includes('2'));
   assert.ok(statText(html, 'alerts-stat-warning').includes('1'));
   assert.ok(statText(html, 'alerts-stat-hosts').includes('2'));
+});
+
+test('AlertRow offers Acknowledge only on an unmuted row with a kind and host', () => {
+  const handler = () => {};
+  const unmuted = renderRow({ onAcknowledge: handler });
+  assert.ok(unmuted.includes('data-testid="alerts-row-acknowledge"'));
+  assert.ok(unmuted.includes('>Acknowledge<'));
+  assert.ok(!openingTag(unmuted, 'alerts-row-acknowledge').includes('disabled=""'));
+  assert.ok(!unmuted.includes('data-testid="alerts-row-acknowledged"'));
+  assert.ok(!unmuted.includes('data-testid="alerts-row-silenced"'));
+
+  // A row the daemon could not identify cannot be acknowledged.
+  for (const overrides of [{ kind: '' }, { hostId: '' }]) {
+    const html = renderRow({ alert: alert(overrides), onAcknowledge: handler });
+    assert.ok(!html.includes('data-testid="alerts-row-acknowledge"'), JSON.stringify(overrides));
+  }
+});
+
+test('AlertRow shows a distinct mute badge instead of the action', () => {
+  const cases = [
+    { flag: 'acknowledged', id: 'alerts-row-acknowledged', label: 'Acknowledged' },
+    { flag: 'silenced', id: 'alerts-row-silenced', label: 'Silenced' },
+  ] as const;
+  for (const { flag, id, label } of cases) {
+    const html = renderRow({ alert: alert({ [flag]: true }), onAcknowledge: () => {} });
+    assert.ok(html.includes(`data-testid="${id}"`), id);
+    assert.ok(html.includes(`>${label}<`), label);
+    assert.ok(!html.includes('data-testid="alerts-row-acknowledge"'), id);
+  }
+  // The daemon can report both mutes at once; both badges render.
+  const both = renderRow({ alert: alert({ acknowledged: true, silenced: true }), onAcknowledge: () => {} });
+  assert.ok(both.includes('data-testid="alerts-row-acknowledged"'));
+  assert.ok(both.includes('data-testid="alerts-row-silenced"'));
+});
+
+test('AlertRow disables the button and says it is working while its request is in flight', () => {
+  const html = renderRow({ onAcknowledge: () => {}, acknowledging: true });
+  const tag = openingTag(html, 'alerts-row-acknowledge');
+  assert.ok(tag.includes('disabled=""'));
+  assert.equal(tag.includes('data-busy="true"'), true);
+  assert.ok(html.includes('Acknowledging…'));
+  assert.ok(!html.includes('>Acknowledge<'));
+});
+
+test('AlertsOverview wires the row handler, busy key and last ack error', () => {
+  const data = { alerts: [alert()], totals: { critical: 0, warning: 1, hosts: 1 }, warnings: [] };
+  const html = text(
+    renderToString(
+      <AlertsOverview
+        data={data}
+        onAcknowledge={() => {}}
+        acknowledgingKey={alertRowKey(alert())}
+        acknowledgeError="hostId: required"
+      />
+    )
+  );
+  assert.ok(openingTag(html, 'alerts-row-acknowledge').includes('disabled=""'));
+  assert.ok(html.includes('Acknowledging…'));
+  assert.ok(html.includes('data-testid="alerts-acknowledge-error"'));
+  assert.ok(html.includes('hostId: required'));
+
+  // Another row in flight leaves this one actionable, and the footer is honest now.
+  const other = text(renderToString(<AlertsOverview data={data} onAcknowledge={() => {}} acknowledgingKey="another-row" />));
+  assert.ok(!openingTag(other, 'alerts-row-acknowledge').includes('disabled=""'));
+  assert.ok(other.includes('Acknowledge a row here'));
+  assert.ok(!other.includes('no acknowledge'));
 });
 
 test('renders the empty state when no alert is active', () => {
@@ -223,6 +306,22 @@ test('parseAlertsResponse tolerates malformed and partial payloads', () => {
   assert.equal(parsed.totals.warning, 0);
   assert.equal(parsed.totals.hosts, 1);
   assert.deepEqual(parsed.warnings, ['w1']);
+});
+
+test('parseAlert keeps a mute flag only for a boolean true', () => {
+  const base = { hostId: 'h1', hostname: 'alpha', severity: 'warning', kind: 'disk_usage', source: '/', message: 'full' };
+  const flags = (extra: Record<string, unknown>): Array<boolean | undefined> => {
+    const parsed = parseAlert({ ...base, ...extra });
+    return [parsed?.silenced, parsed?.acknowledged];
+  };
+
+  assert.deepEqual(flags({}), [false, false]);
+  assert.deepEqual(flags({ silenced: true, acknowledged: true }), [true, true]);
+  assert.deepEqual(flags({ silenced: false, acknowledged: false }), [false, false]);
+  // The daemon sends JSON booleans; anything else must not look muted.
+  for (const bad of ['true', 1, 0, null, {}, [], 'yes']) {
+    assert.deepEqual(flags({ silenced: bad, acknowledged: bad }), [false, false], String(bad));
+  }
 });
 
 test('groupAlertsByHost keeps API order and ranks the worst severity per host', () => {
@@ -328,6 +427,53 @@ test('loadAlerts surfaces HTTP and network failures honestly', async () => {
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('acknowledgeAlert POSTs the row identity with the four-hour default', async () => {
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  await withFetch(
+    (async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ url: String(input), init });
+      return jsonResponse({ success: true });
+    }) as unknown as typeof fetch,
+    async () => {
+      assert.deepEqual(await acknowledgeAlert({ kind: 'disk_usage', hostId: 'host-1', source: '/data' }), { ok: true });
+    }
+  );
+
+  assert.equal(calls[0].url, '/api/alerts/acknowledgments');
+  assert.equal(calls[0].init?.method, 'POST');
+  assert.equal((calls[0].init?.headers as Record<string, string>)['Content-Type'], 'application/json');
+  assert.deepEqual(JSON.parse(String(calls[0].init?.body)), {
+    kind: 'disk_usage',
+    hostId: 'host-1',
+    source: '/data',
+    durationMinutes: 240,
+  });
+});
+
+test('acknowledgeAlert returns the daemon error on HTTP 400 and never rejects on a network throw', async () => {
+  await withFetch(
+    (async () => jsonResponse({ success: false, error: 'hostId: required' }, { ok: false, status: 400 })) as unknown as typeof fetch,
+    async () => {
+      assert.deepEqual(await acknowledgeAlert({ kind: 'disk_usage', hostId: 'host-1', source: '' }), {
+        ok: false,
+        error: 'hostId: required',
+      });
+    }
+  );
+
+  await withFetch(
+    (async () => {
+      throw new Error('socket hang up');
+    }) as unknown as typeof fetch,
+    async () => {
+      assert.deepEqual(await acknowledgeAlert({ kind: 'disk_usage', hostId: 'host-1', source: '' }), {
+        ok: false,
+        error: 'socket hang up',
+      });
+    }
+  );
 });
 
 const serverThresholds = { disk_warn: 80, disk_crit: 90, pool_warn: 85, pool_crit: 92, cpu_warn: 88, cpu_crit: 98 };
