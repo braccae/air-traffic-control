@@ -376,6 +376,7 @@ export type DatacenterSettingPageId =
   | 'kubernetes'
   | 'proxmox'
   | 'hardware'
+  | 'os-updates'
   | 'alerts'
   | 'system/clock'
   | 'system/ups'
@@ -627,6 +628,14 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'memory',
         description: 'Read-only CPU, memory, GPU, disk and system identity aggregated from cached host sections',
         slug: 'hardware',
+      },
+      {
+        id: 'os-updates',
+        category: 'system',
+        title: 'OS Updates',
+        icon: 'system_update',
+        description: 'Read-only per-host drain, update, reboot and verify plan from cached package data',
+        slug: 'os-updates',
       },
       {
         id: 'alerts',
