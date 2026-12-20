@@ -29,6 +29,32 @@ export interface KubernetesWorkload {
   available: number;
 }
 
+/** One advisory step of the ordered upgrade plan (no drain, cordon or reboot command). */
+export interface KubernetesUpgradeStep {
+  order: number;
+  node: string;
+  role: string;
+  from: string;
+  to: string;
+  ready: boolean;
+}
+
+/**
+ * Read-only upgrade assessment of one host's cluster, computed by the daemon
+ * from the cached server and kubelet versions. It is advisory: the plan only
+ * orders the work.
+ */
+export interface KubernetesUpgradeState {
+  targetVersion?: string;
+  nodesTotal: number;
+  nodesCurrent: number;
+  nodesBehind: number;
+  nodesAhead: number;
+  nodesUnknown: number;
+  outdated: boolean;
+  plan: KubernetesUpgradeStep[];
+}
+
 export interface KubernetesHost {
   hostId: string;
   hostname: string;
@@ -37,6 +63,7 @@ export interface KubernetesHost {
   context?: string;
   nodes: KubernetesNode[];
   workloads: KubernetesWorkload[];
+  upgrade: KubernetesUpgradeState;
   warnings: string[];
 }
 
@@ -45,6 +72,7 @@ export interface KubernetesTotals {
   hostsWithCluster: number;
   nodes: number;
   nodesReady: number;
+  nodesOutdated: number;
   workloads: number;
   workloadsReady: number;
   workloadsUnavailable: number;
@@ -56,11 +84,22 @@ export interface KubernetesData {
   warnings: string[];
 }
 
+export const EMPTY_KUBERNETES_UPGRADE: KubernetesUpgradeState = {
+  nodesTotal: 0,
+  nodesCurrent: 0,
+  nodesBehind: 0,
+  nodesAhead: 0,
+  nodesUnknown: 0,
+  outdated: false,
+  plan: [],
+};
+
 export const EMPTY_KUBERNETES_TOTALS: KubernetesTotals = {
   hosts: 0,
   hostsWithCluster: 0,
   nodes: 0,
   nodesReady: 0,
+  nodesOutdated: 0,
   workloads: 0,
   workloadsReady: 0,
   workloadsUnavailable: 0,
@@ -140,6 +179,45 @@ export function parseKubernetesWorkload(raw: unknown): KubernetesWorkload | null
 }
 
 /**
+ * Tolerant parser for one host's upgrade assessment. Never throws: absent or
+ * malformed input collapses to {@link EMPTY_KUBERNETES_UPGRADE}. Plan entries
+ * without a node name are dropped and the rest are sorted by `order` then node;
+ * their order numbers are kept exactly as sent (never renumbered).
+ */
+export function parseKubernetesUpgrade(raw: unknown): KubernetesUpgradeState {
+  const obj = asRecord(raw);
+
+  const plan: KubernetesUpgradeStep[] = [];
+  if (Array.isArray(obj.plan)) {
+    for (const entry of obj.plan) {
+      const step = asRecord(entry);
+      const node = toText(step.node);
+      if (!node) continue;
+      plan.push({
+        order: toNumber(step.order),
+        node,
+        role: toText(step.role),
+        from: toText(step.from),
+        to: toText(step.to),
+        ready: toBoolean(step.ready),
+      });
+    }
+  }
+  plan.sort((a, b) => a.order - b.order || a.node.localeCompare(b.node));
+
+  return {
+    targetVersion: toText(obj.targetVersion) || undefined,
+    nodesTotal: toNumber(obj.nodesTotal),
+    nodesCurrent: toNumber(obj.nodesCurrent),
+    nodesBehind: toNumber(obj.nodesBehind),
+    nodesAhead: toNumber(obj.nodesAhead),
+    nodesUnknown: toNumber(obj.nodesUnknown),
+    outdated: toBoolean(obj.outdated),
+    plan,
+  };
+}
+
+/**
  * Tolerant parser for one host entry. Hosts without any identity are dropped;
  * a hostname falls back to the host id so a card is never nameless.
  */
@@ -169,6 +247,7 @@ export function parseKubernetesHost(raw: unknown): KubernetesHost | null {
     context: toText(obj.context) || undefined,
     nodes,
     workloads,
+    upgrade: parseKubernetesUpgrade(obj.upgrade),
     warnings: toStringList(obj.warnings),
   };
 }
@@ -184,6 +263,7 @@ export function computeKubernetesTotals(hosts: KubernetesHost[]): KubernetesTota
     for (const node of host.nodes) {
       if (node.ready) totals.nodesReady += 1;
     }
+    totals.nodesOutdated += host.upgrade.nodesBehind + host.upgrade.nodesAhead + host.upgrade.nodesUnknown;
     totals.workloads += host.workloads.length;
     for (const workload of host.workloads) {
       if (workload.ready >= workload.desired) totals.workloadsReady += 1;
@@ -220,6 +300,7 @@ export function parseKubernetesResponse(raw: unknown): KubernetesData {
     hostsWithCluster: toNumber(totalsRaw.hostsWithCluster) || computed.hostsWithCluster,
     nodes: toNumber(totalsRaw.nodes) || computed.nodes,
     nodesReady: toNumber(totalsRaw.nodesReady) || computed.nodesReady,
+    nodesOutdated: toNumber(totalsRaw.nodesOutdated) || computed.nodesOutdated,
     workloads: toNumber(totalsRaw.workloads) || computed.workloads,
     workloadsReady: toNumber(totalsRaw.workloadsReady) || computed.workloadsReady,
     workloadsUnavailable: toNumber(totalsRaw.workloadsUnavailable) || computed.workloadsUnavailable,
@@ -353,6 +434,12 @@ export const KubernetesOverview: React.FC<{
       value: summary.workloadsUnavailable,
       hint: '',
       color: summary.workloadsUnavailable > 0 ? 'text-[#ffb4ab]' : 'text-[#8cd6cb]',
+    },
+    {
+      label: 'Nodes outdated',
+      value: summary.nodesOutdated,
+      hint: 'behind, ahead or unknown',
+      color: summary.nodesOutdated > 0 ? 'text-[#ffd580]' : 'text-[#8cd6cb]',
     },
   ];
 
@@ -570,6 +657,97 @@ export const KubernetesOverview: React.FC<{
                           ))}
                         </tbody>
                       </table>
+                    </div>
+                  )}
+                </div>
+
+                {/* Upgrade assessment (read-only, computed by the daemon) */}
+                <div className="flex flex-col gap-1.5" data-testid="kubernetes-upgrade">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="text-[10px] font-mono text-[#8d909b] uppercase tracking-wider">Upgrade</div>
+                    {host.upgrade.outdated && (
+                      <span
+                        data-testid="kubernetes-upgrade-outdated"
+                        className={`px-1.5 py-0.5 rounded text-[9px] font-bold border uppercase ${warnBadge}`}
+                      >
+                        Outdated
+                      </span>
+                    )}
+                    {host.upgrade.targetVersion && (
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-[#121528] text-[#c3c6d2] border border-[#26293c]">
+                        target <span className="text-[#8cd6cb]">{host.upgrade.targetVersion}</span>
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {[
+                      { label: 'total', value: host.upgrade.nodesTotal },
+                      { label: 'current', value: host.upgrade.nodesCurrent },
+                      { label: 'behind', value: host.upgrade.nodesBehind },
+                      { label: 'ahead', value: host.upgrade.nodesAhead },
+                      { label: 'unknown', value: host.upgrade.nodesUnknown },
+                    ].map(counter => (
+                      <span
+                        key={counter.label}
+                        className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-[#121528] text-[#8d909b] border border-[#26293c]"
+                      >
+                        {counter.label} <span className="text-[#dfe1fa] font-bold">{counter.value}</span>
+                      </span>
+                    ))}
+                  </div>
+
+                  {!host.upgrade.targetVersion && host.upgrade.plan.length === 0 && (
+                    <div data-testid="kubernetes-upgrade-empty" className="text-[10px] font-mono text-[#575a68]">
+                      No upgrade assessment (no parseable version).
+                    </div>
+                  )}
+
+                  {host.upgrade.plan.length > 0 && (
+                    <div className="flex flex-col gap-1">
+                      <div className="text-[10px] font-mono text-[#8d909b]">
+                        Upgrade plan (advisory)
+                      </div>
+                      <div className="overflow-x-auto rounded border border-[#26293c]">
+                        <table className="w-full text-left border-collapse font-mono text-[11px]">
+                          <thead>
+                            <tr className="bg-[#121528] text-[#8d909b] text-[9px] uppercase border-b border-[#26293c]">
+                              <th className="py-1.5 px-2">Order</th>
+                              <th className="py-1.5 px-2">Node</th>
+                              <th className="py-1.5 px-2">Role</th>
+                              <th className="py-1.5 px-2">From</th>
+                              <th className="py-1.5 px-2">To</th>
+                              <th className="py-1.5 px-2">Ready</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[#26293c]/60">
+                            {host.upgrade.plan.map(step => (
+                              <tr
+                                key={`${step.order}:${step.node}`}
+                                data-testid="kubernetes-upgrade-plan-row"
+                                data-node-name={step.node}
+                              >
+                                <td className="py-1.5 px-2 text-[#8d909b]">{step.order}</td>
+                                <td className="py-1.5 px-2 text-[#dfe1fa] font-bold">{step.node}</td>
+                                <td className="py-1.5 px-2 text-[#c3c6d2]">{step.role || cellDash}</td>
+                                <td className="py-1.5 px-2 text-[#c3c6d2]">{step.from || cellDash}</td>
+                                <td className="py-1.5 px-2 text-[#8cd6cb]">{step.to || cellDash}</td>
+                                <td className="py-1.5 px-2">
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[9px] font-bold border uppercase ${step.ready ? readyBadge : notReadyBadge}`}
+                                  >
+                                    {step.ready ? 'Ready' : 'Not ready'}
+                                  </span>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                      <div className="text-[10px] font-mono text-[#575a68]">
+                        Advisory only: it orders the work (control plane first) and executes nothing - no
+                        drain, cordon, reboot or upgrade.
+                      </div>
                     </div>
                   )}
                 </div>

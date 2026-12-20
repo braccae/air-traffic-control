@@ -235,11 +235,13 @@ above, reachable from **Datacenter Settings → System & Clock → Kubernetes /
 K3s** (`#/datacenter/settings/system/kubernetes`).
 
 - **Summary cards:** hosts reporting (with the cached host count),
-  nodes, nodes ready, workloads, workloads ready and unavailable replicas.
+  nodes, nodes ready, nodes outdated, workloads, workloads ready and
+  unavailable replicas.
 - **Per-host cards:** server version and context, one row per node (name,
   ready badge, roles, kubelet version, internal IP, abnormal conditions) and one
   row per workload (kind, namespace, name, desired/ready/available with a
-  `Degraded` badge when `ready < desired`).
+  `Degraded` badge when `ready < desired`). An upgrade block sits between the
+  node and workload tables (see below).
 - **Filters:** free text across hosts, nodes, namespaces, workloads, versions
   and warnings, plus a "Not ready only" toggle (not-ready node, degraded
   workload or host warning).
@@ -250,6 +252,26 @@ K3s** (`#/datacenter/settings/system/kubernetes`).
   `computeKubernetesTotals` and `filterKubernetesHosts` helpers are exported for
   tests that render with `renderToString` and never touch `window`/`document`.
 
+### Upgrade state and plan
+
+Each host card renders the `upgrade` object from section 5; every field is
+normalized by the tolerant `parseKubernetesUpgrade` parser, so an older daemon
+or a malformed entry cannot break the view:
+
+- **Target.** `targetVersion` is the highest observed version in the cluster
+  (server and nodes). It is unset when nothing parsed, and then the card shows
+  "No upgrade assessment (no parseable version)." instead of numbers.
+- **Counters.** `nodesTotal`, `nodesCurrent` (equal to the target),
+  `nodesBehind`, `nodesAhead` and `nodesUnknown` are shown as small chips;
+  `outdated` (any behind, ahead or unknown node) drives the `Outdated` badge.
+- **Plan.** `Upgrade plan (advisory)` lists one row per step (`order`, node,
+  role, from, to, ready), ordered by the daemon: control plane first, then
+  workers, then unknown roles. The view only displays that order; it never
+  renumbers or reorders the entries beyond sorting by `order` for safety.
+
+The plan is advisory and read-only: it carries no drain, cordon, reboot or
+upgrade command, and the view offers no cluster action.
+
 The view is strictly read-only: it displays cached state and offers no cluster
 action.
 
@@ -257,8 +279,6 @@ action.
 
 ## 7. Planned follow-ups
 
-- Frontend display of the per-host upgrade state and ordered plan in the
-  Kubernetes view (this increment is backend-only).
 - Multi-cluster / kubeconfig selection (per-node overrides).
 - K3s upgrade plan based on `system-upgrade-controller` `Plan` resources.
 - Mutations (cordon, drain, scale) only behind an approval gate with the
