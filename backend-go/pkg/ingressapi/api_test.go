@@ -14,9 +14,10 @@ import (
 )
 
 type fakeCache struct {
-	hosts    []hostcache.NodeRecord
-	sections map[string]json.RawMessage
-	err      error
+	hosts      []hostcache.NodeRecord
+	sections   map[string]json.RawMessage
+	err        error
+	sectionErr error
 }
 
 func (f *fakeCache) GetAllHosts() ([]hostcache.NodeRecord, error) {
@@ -27,6 +28,9 @@ func (f *fakeCache) GetAllHosts() ([]hostcache.NodeRecord, error) {
 }
 
 func (f *fakeCache) GetHostSection(hostID, section string) (hostcache.SectionEntry, bool, error) {
+	if f.sectionErr != nil {
+		return hostcache.SectionEntry{}, false, f.sectionErr
+	}
 	raw, ok := f.sections[hostID+"/"+section]
 	if !ok {
 		return hostcache.SectionEntry{}, false, nil
@@ -150,6 +154,58 @@ func TestOverviewHandler(t *testing.T) {
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/ingress", nil))
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("POST /api/ingress = %d, want 405", rec.Code)
+	}
+}
+
+func TestSnapshotSectionReadError(t *testing.T) {
+	cache := &fakeCache{
+		hosts:      []hostcache.NodeRecord{{ID: "node-a", Name: "alpha"}},
+		sectionErr: errors.New("disk I/O error"),
+	}
+	_, err := NewAPI(Options{Cache: cache}).Snapshot()
+	if err == nil {
+		t.Fatal("Snapshot must surface a section read error")
+	}
+	if !strings.Contains(err.Error(), "read ingress section for node-a") || !strings.Contains(err.Error(), "disk I/O error") {
+		t.Fatalf("error = %q, want host id and cause", err)
+	}
+}
+
+func TestSnapshotSkipsHostsWithoutCachedSection(t *testing.T) {
+	cache := &fakeCache{
+		hosts: []hostcache.NodeRecord{
+			{ID: "node-missing", Name: "missing"},
+			{ID: "node-empty", Name: "empty"},
+			{ID: "node-ok", Name: "ok"},
+		},
+		sections: map[string]json.RawMessage{
+			"node-empty/ingress": {},
+			"node-ok/ingress":    mustJSON(t, ingress.Snapshot{Routes: []ingress.Route{{Proxy: "nginx"}}}),
+		},
+	}
+	overview, err := NewAPI(Options{Cache: cache}).Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if len(overview.Hosts) != 1 || overview.Hosts[0].Host != "ok" {
+		t.Fatalf("hosts = %+v, want only the host with cached data", overview.Hosts)
+	}
+	if len(overview.Warnings) != 0 {
+		t.Fatalf("warnings = %v, want none for skipped hosts", overview.Warnings)
+	}
+}
+
+func TestSnapshotUnknownHostNameFallback(t *testing.T) {
+	cache := &fakeCache{
+		hosts:    []hostcache.NodeRecord{{}},
+		sections: map[string]json.RawMessage{"/ingress": mustJSON(t, ingress.Snapshot{})},
+	}
+	overview, err := NewAPI(Options{Cache: cache}).Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if len(overview.Hosts) != 1 || overview.Hosts[0].Host != "unknown" {
+		t.Fatalf("hosts = %+v, want the unknown fallback", overview.Hosts)
 	}
 }
 
