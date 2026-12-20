@@ -33,6 +33,7 @@ import (
 	"air-traffic-control/backend/pkg/collections"
 	"air-traffic-control/backend/pkg/contextmenu"
 	"air-traffic-control/backend/pkg/cronapi"
+	"air-traffic-control/backend/pkg/digest"
 	"air-traffic-control/backend/pkg/forecast"
 	"air-traffic-control/backend/pkg/glances"
 	"air-traffic-control/backend/pkg/hardwareapi"
@@ -659,6 +660,15 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 			log.Printf("alerts API disabled: %v", err)
 		} else {
 			alAPI.Register(mux)
+		}
+
+		// Mount the read-only weekly digest preview. It only reads the cached
+		// hosts, the persisted alert history and the queue tasks: nothing is
+		// scheduled, delivered or mutated.
+		if digestAPI, err := digest.NewAPI(store, historyQuery); err != nil {
+			log.Printf("digest API disabled: %v", err)
+		} else {
+			digestAPI.Register(mux)
 		}
 
 		// Mount the node lifecycle and hardware probe API (CRUD, testSsh, probes).
