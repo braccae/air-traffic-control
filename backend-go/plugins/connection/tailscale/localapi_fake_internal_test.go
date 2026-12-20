@@ -21,7 +21,10 @@ import (
 // fakeLocalAPI serves the slice of the tailscaled LocalAPI the plugin reads.
 // It answers through an in-memory Transport, so nothing leaves the process.
 type fakeLocalAPI struct {
-	status    *ipnstate.Status
+	status *ipnstate.Status
+	// statusFn, when set, supersedes status for every status request so a test
+	// can change what the node reports while one operation is in flight.
+	statusFn  func() *ipnstate.Status
 	statusErr int
 	ping      *ipnstate.PingResult
 	pingErr   int
@@ -31,6 +34,9 @@ type fakeLocalAPI struct {
 	watch    []*ipn.Notify
 	watchErr int
 	debugErr int
+	// debugHook, when set, observes each debug action before it is answered
+	// (successful or not), so a test can react to a specific ladder step.
+	debugHook func(action string)
 }
 
 func (f *fakeLocalAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -40,7 +46,11 @@ func (f *fakeLocalAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "status unavailable", f.statusErr)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(f.status)
+		status := f.status
+		if f.statusFn != nil {
+			status = f.statusFn()
+		}
+		_ = json.NewEncoder(w).Encode(status)
 	case "/localapi/v0/ping":
 		if f.pingErr != 0 {
 			http.Error(w, "ping unavailable", f.pingErr)
@@ -63,6 +73,9 @@ func (f *fakeLocalAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	case "/localapi/v0/debug":
+		if f.debugHook != nil {
+			f.debugHook(r.URL.Query().Get("action"))
+		}
 		if f.debugErr != 0 {
 			http.Error(w, "debug unavailable", f.debugErr)
 			return
