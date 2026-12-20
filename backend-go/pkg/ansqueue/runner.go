@@ -68,6 +68,11 @@ type Options struct {
 	Broadcast func(event map[string]any)
 	// Timeout bounds one playbook run (default 10m).
 	Timeout time.Duration
+	// Actor is the authenticated username attributed to an execution, empty
+	// when the caller has no principal.
+	Actor string
+	// ActorRole is the actor's role, empty when the caller has no principal.
+	ActorRole string
 }
 
 // DefaultTimeout bounds a single playbook run.
@@ -722,6 +727,7 @@ func (s *Store) ExecuteNextTask(ctx context.Context, opts Options) (Outcome, err
 		opts.Broadcast(map[string]any{"type": "task_started", "task": bgTask})
 	}
 
+	startedAt := time.Now().UnixMilli()
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -818,6 +824,21 @@ func (s *Store) ExecuteNextTask(ctx context.Context, opts Options) (Outcome, err
 		}
 		outcome = Outcome{Result: &result, HaltedOnError: true}
 	}()
+
+	// Durable history: one row per executed task, best effort by contract - a
+	// history write failure must never alter the outcome of a real run.
+	finishedAt := time.Now().UnixMilli()
+	if result := outcome.Result; result != nil {
+		_, _ = s.RecordExecution(ExecutionRecord{
+			TaskID: task.ID, Title: task.Title, Category: task.Category,
+			TargetNode: firstNonEmpty(task.TargetNodeName, task.TargetHostRoute),
+			TargetHost: task.TargetHostRoute,
+			Actor:      opts.Actor, ActorRole: opts.ActorRole,
+			Success: result.Success, Changed: result.Changed, Failed: result.Failed,
+			Error: RedactSecrets(result.Error), DurationMs: result.DurationMs,
+			StartedAt: startedAt, FinishedAt: finishedAt,
+		})
+	}
 
 	outcome.RemainingCount = s.StagedCount()
 	return outcome, nil

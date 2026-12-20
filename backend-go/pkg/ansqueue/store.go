@@ -41,7 +41,40 @@ CREATE TABLE IF NOT EXISTS ansible_queue_tasks (
 );
 
 CREATE INDEX IF NOT EXISTS idx_ansible_queue_status ON ansible_queue_tasks(status, created_at ASC);
+
+-- ansible_queue_history is owned by ansqueue alone: it is deliberately not
+-- mirrored in hostcache's schema, and initialize applies it on every boot.
+CREATE TABLE IF NOT EXISTS ansible_queue_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  target_node TEXT NOT NULL,
+  target_host TEXT NOT NULL,
+  category TEXT NOT NULL,
+  actor TEXT NOT NULL DEFAULT '',
+  actor_role TEXT NOT NULL DEFAULT '',
+  success INTEGER NOT NULL DEFAULT 0,
+  changed INTEGER NOT NULL DEFAULT 0,
+  failed INTEGER NOT NULL DEFAULT 0,
+  error TEXT,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  started_at INTEGER NOT NULL,
+  finished_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ansible_queue_history_finished ON ansible_queue_history(finished_at DESC, id DESC);
 `
+
+// Execution-history bounds. MaxExecutionHistory is how many of the newest rows
+// survive pruning; the limit pair is the read API's page contract.
+const (
+	// MaxExecutionHistory is the number of newest execution records kept.
+	MaxExecutionHistory = 1000
+	// defaultExecutionHistoryLimit is the page size when no limit is given.
+	defaultExecutionHistoryLimit = 50
+	// maxExecutionHistoryLimit is the largest page ListExecutions serves.
+	maxExecutionHistoryLimit = 500
+)
 
 // Store is the SQLite-backed queue stage plus its in-memory mirror. It is safe
 // for concurrent use. The mutex is never held across an ansible-playbook run:
@@ -403,6 +436,92 @@ func (s *Store) UpdateStatus(id string, status Status, errMsg *string) (Task, bo
 	}
 	s.tasks[idx] = task
 	return task, true, nil
+}
+
+// RecordExecution appends one execution record and prunes the table to the
+// newest MaxExecutionHistory rows. It returns the stored record with its id.
+// Callers treat it as best effort: a history failure must never change the
+// outcome of the task that already ran.
+func (s *Store) RecordExecution(rec ExecutionRecord) (ExecutionRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.initErr != nil {
+		return ExecutionRecord{}, s.initErr
+	}
+
+	err := s.db.QueryRow(`
+		INSERT INTO ansible_queue_history (
+			task_id, title, target_node, target_host, category, actor, actor_role,
+			success, changed, failed, error, duration_ms, started_at, finished_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		RETURNING id`,
+		rec.TaskID, rec.Title, rec.TargetNode, rec.TargetHost, rec.Category,
+		rec.Actor, rec.ActorRole, boolToInt(rec.Success), boolToInt(rec.Changed),
+		boolToInt(rec.Failed), nullableString(rec.Error), rec.DurationMs,
+		rec.StartedAt, rec.FinishedAt,
+	).Scan(&rec.ID)
+	if err != nil {
+		return ExecutionRecord{}, fmt.Errorf("ansqueue: record execution: %w", err)
+	}
+
+	if _, err := s.db.Exec(`
+		DELETE FROM ansible_queue_history
+		 WHERE id NOT IN (
+			SELECT id FROM ansible_queue_history ORDER BY id DESC LIMIT ?
+		 )`, MaxExecutionHistory); err != nil {
+		return rec, fmt.Errorf("ansqueue: prune execution history: %w", err)
+	}
+	return rec, nil
+}
+
+// ListExecutions returns execution records newest first. A limit <= 0 means the
+// default page and anything above the maximum is clamped. The slice is never
+// nil on success.
+func (s *Store) ListExecutions(limit int) ([]ExecutionRecord, error) {
+	if limit <= 0 {
+		limit = defaultExecutionHistoryLimit
+	}
+	if limit > maxExecutionHistoryLimit {
+		limit = maxExecutionHistoryLimit
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.initErr != nil {
+		return nil, s.initErr
+	}
+
+	rows, err := s.db.Query(`
+		SELECT id, task_id, title, target_node, target_host, category, actor,
+		       actor_role, success, changed, failed, error, duration_ms,
+		       started_at, finished_at
+		  FROM ansible_queue_history
+		 ORDER BY finished_at DESC, id DESC
+		 LIMIT ?`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("ansqueue: list execution history: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]ExecutionRecord, 0)
+	for rows.Next() {
+		var rec ExecutionRecord
+		var errMsg sql.NullString
+		if err := rows.Scan(&rec.ID, &rec.TaskID, &rec.Title, &rec.TargetNode,
+			&rec.TargetHost, &rec.Category, &rec.Actor, &rec.ActorRole,
+			&rec.Success, &rec.Changed, &rec.Failed, &errMsg, &rec.DurationMs,
+			&rec.StartedAt, &rec.FinishedAt); err != nil {
+			return nil, fmt.Errorf("ansqueue: scan execution history: %w", err)
+		}
+		if errMsg.Valid {
+			rec.Error = errMsg.String
+		}
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("ansqueue: iterate execution history: %w", err)
+	}
+	return out, nil
 }
 
 // ---------------------------------------------------------------------------
