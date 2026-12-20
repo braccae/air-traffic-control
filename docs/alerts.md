@@ -22,6 +22,7 @@ Rules read only state the daemon has already cached. Most read
 | `service_failed` | `service` | per-unit `unit`, `active`, `scope` |
 | `certificate_expiry` | `ingress` | per-certificate `path`, `subjectCn`, `notAfter` |
 | `zfs_pool_degraded`, `zfs_pool_failed` | `zfs` | `zpoolStatus` text: per-pool `pool:`, `state:` and `errors:` lines |
+| `security_critical`, `security_warning` | `security` | per-host `summary` counts and `findings` titles |
 | `cpu_temperature` | `host_telemetry_cache` | the cached telemetry blob's `cpuTempC` (only while the row is fresh) |
 
 The `disks` section (written by `GET /api/nodes/:id/disks` and `disk/smart`)
@@ -61,6 +62,8 @@ if a section is absent, no alert is produced for it.
 | `certificate_expiry` | certificate expires in at most 7 days, or is expired | `critical` |
 | `zfs_pool_degraded` | pool state is `DEGRADED`, `OFFLINE` or unknown  | `warning`  |
 | `zfs_pool_failed` | pool state is `FAULTED`, `UNAVAIL`, `REMOVED` or `SUSPENDED`, or the pool reports data errors | `critical` |
+| `security_critical` | `summary.critical` > 0 | `critical` |
+| `security_warning` | `summary.warning` > 0 | `warning` |
 | `cpu_temperature` | CPU temperature >= 85°C (default)                  | `warning`  |
 | `cpu_temperature` | CPU temperature >= 95°C (default)                  | `critical` |
 
@@ -210,7 +213,8 @@ A silence is one JSON object:
 - `kind` is one of the rule kinds the engine can emit: `disk_usage`,
   `pool_usage`, `ups_on_battery`, `ups_low_battery`, `ups_overloaded`,
   `cpu_temperature`, `smart_health`, `service_failed`, `mdraid_degraded`,
-  `mdraid_failed`, `certificate_expiry`, `zfs_pool_degraded`, `zfs_pool_failed`.
+  `mdraid_failed`, `certificate_expiry`, `zfs_pool_degraded`, `zfs_pool_failed`,
+  `security_critical`, `security_warning`.
 - `hostId` is optional. Empty means every host; otherwise only alerts of that
   host are muted.
 - `until` is the deadline (RFC 3339, UTC on the wire), `created` when the
@@ -415,6 +419,39 @@ root), an empty or missing `zpoolStatus`, a wrong type, `null` and malformed
 JSON are each one per-host warning and never a fake alert. Unknown state words
 still warn, naming the pool and the raw state, rather than being assumed
 healthy.
+
+## Security posture
+
+The `security_critical` and `security_warning` rules read the cached `security`
+section (the `system/security` plugin's Read payload, refreshed by the
+background section sweep) and turn its severity-ranked findings into at most two
+alerts per host, with source `posture`:
+
+| Condition | Kind | Severity |
+| --------- | ---- | -------- |
+| `summary.critical > 0` | `security_critical` | `critical` |
+| `summary.warning > 0` | `security_warning` | `warning` |
+
+The message shape is
+`<n> <critical|warning> security finding[s]: <t1>; <t2>; <t3>[; and <m> more][ (list truncated)]`:
+
+- The counts come from `summary.critical` / `summary.warning` only, never from
+  the rows: the summary covers every finding before the plugin's 256-row cap.
+- The titles are the distinct, non-empty `findings[].title` values whose
+  severity matches, in payload order, at most three. `m` is the count minus the
+  number of shown titles and the `; and <m> more` suffix is omitted when it is
+  not positive.
+- A count with no matching rows drops the colon and the titles:
+  `1 critical security finding`. The noun is singular for one and plural
+  otherwise.
+- ` (list truncated)` is appended only when the payload's `truncated` flag is
+  set.
+
+Info findings never alert, zero counts never alert, an absent section produces
+nothing, and the plugin's own `warnings` list is not turned into alerts. The
+payload is decoded tolerantly: invalid JSON or anything that is not a JSON
+object is one per-host warning, `security: cannot decode cached payload`, and
+never an alert.
 
 ## CPU temperature
 

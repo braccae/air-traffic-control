@@ -285,7 +285,7 @@ const wireAcknowledgment = {
 
 test('acknowledgment constants mirror the daemon route, kinds, presets, default and cap', () => {
   assert.equal(ALERT_ACKNOWLEDGMENTS_ENDPOINT, '/api/alerts/acknowledgments');
-  // Same 13 kinds and order as alertKinds in backend-go/pkg/alertsapi/silences.go.
+  // Same 15 kinds and order as alertKinds in backend-go/pkg/alertsapi/silences.go.
   assert.deepEqual([...ALERT_ACKNOWLEDGMENT_KINDS], [
     'disk_usage',
     'pool_usage',
@@ -300,6 +300,8 @@ test('acknowledgment constants mirror the daemon route, kinds, presets, default 
     'certificate_expiry',
     'zfs_pool_degraded',
     'zfs_pool_failed',
+    'security_critical',
+    'security_warning',
   ]);
   assert.deepEqual([...ALERT_ACKNOWLEDGMENT_DURATION_PRESETS], [60, 240, 1440, 10080]);
   assert.equal(ALERT_ACKNOWLEDGMENT_DEFAULT_MINUTES, 240);
@@ -309,6 +311,8 @@ test('acknowledgment constants mirror the daemon route, kinds, presets, default 
   assert.equal(silenceKindLabel('certificate_expiry'), 'Certificate expiry');
   assert.equal(silenceKindLabel('zfs_pool_degraded'), 'ZFS pool degraded');
   assert.equal(silenceKindLabel('zfs_pool_failed'), 'ZFS pool failed');
+  assert.equal(silenceKindLabel('security_critical'), 'Security critical');
+  assert.equal(silenceKindLabel('security_warning'), 'Security warning');
 });
 
 test('parseAcknowledgment drops non-objects and entries without id or kind, and trims the rest', () => {

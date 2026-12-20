@@ -37,8 +37,14 @@ const requestTimeout = 5 * time.Second
 // loop below reads it for every host.
 const sectionZFS = "zfs"
 
+// sectionSecurity is the cached system/security Read payload (the plugin's
+// State: per-host summary counts, the severity-ranked findings and a truncated
+// flag). It is declared here because the snapshot loop below reads it for
+// every host.
+const sectionSecurity = "security"
+
 // evaluatedSections are the cached sections read for every host, in order.
-var evaluatedSections = []string{sectionStorage, sectionUPS, sectionDisks, sectionService, sectionMDRAID, sectionIngress, sectionZFS}
+var evaluatedSections = []string{sectionStorage, sectionUPS, sectionDisks, sectionService, sectionMDRAID, sectionIngress, sectionZFS, sectionSecurity}
 
 // Totals aggregates one snapshot. Critical and Warning count alerts; Hosts
 // counts the distinct hosts with at least one alert.

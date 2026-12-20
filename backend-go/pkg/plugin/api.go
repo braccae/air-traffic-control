@@ -1118,6 +1118,7 @@ var pluginSectionWriters = map[string]string{
 	"storage/zfs":     "zfs",
 	"system/ups":      "ups",
 	"system/service":  "service",
+	"system/security": "security",
 	"system/hardware": "hardware",
 }
 
