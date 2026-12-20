@@ -118,6 +118,18 @@ test('malformed task entries are dropped and negative timestamps clamp to 0', ()
   assert.ok(html.includes('not recorded'));
 });
 
+test('out-of-range timestamps render as not recorded instead of throwing', () => {
+  for (const createdAt of [1e30, Number.MAX_SAFE_INTEGER]) {
+    const queue = parseQueueState({ tasks: [{ id: 'x', targetNodeName: 'alpha', createdAt }] });
+    assert.equal(queue.tasks.length, 1);
+    // toCount saturates both inputs, which is outside the Date range (+/-8.64e15).
+    assert.equal(queue.tasks[0].createdAt, Number.MAX_SAFE_INTEGER);
+    const html = renderView({ queue });
+    assert.equal(occurrences(html, 'data-testid="os-queue-task"'), 1);
+    assert.ok(html.includes('not recorded'));
+  }
+});
+
 test('parseQueueTask trims text fields and defaults an empty status to unknown', () => {
   const task = parseQueueTask({
     id: '  x  ',

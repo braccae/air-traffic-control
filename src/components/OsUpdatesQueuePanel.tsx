@@ -123,8 +123,12 @@ const RISK_STYLES: Record<string, string> = {
 };
 const riskClass = (risk: string): string => RISK_STYLES[risk] ?? RISK_STYLES.low;
 
-/** UTC ISO time for a stored millisecond timestamp; 0 means the store left it empty. */
-const queueTime = (ms: number): string => (ms > 0 ? new Date(ms).toISOString() : 'not recorded');
+/** UTC ISO time for a stored millisecond timestamp; 0 or an out-of-range value means "not recorded". */
+const queueTime = (ms: number): string => {
+  if (ms <= 0) return 'not recorded';
+  const date = new Date(ms);
+  return Number.isNaN(date.getTime()) ? 'not recorded' : date.toISOString();
+};
 const shortId = (id: string): string => (id.length > 8 ? id.slice(0, 8) : id);
 
 /** One checklist row per hostname, first occurrence wins. */
