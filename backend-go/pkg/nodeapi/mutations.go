@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -2233,28 +2234,69 @@ func (a *API) handlePackagesCheck(w http.ResponseWriter, r *http.Request, nodeID
 	writeJSON(w, http.StatusOK, result)
 }
 
+// safePackageName matches a Debian/RPM/Alpine package token. Anything else is
+// rejected instead of being silently filtered or handed to a shell.
+var safePackageName = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.+:@~-]*$`)
+
+// normalizePackageManager maps the names the UI and operators use onto the
+// canonical manager ids. Empty or unknown input reports false.
+func normalizePackageManager(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "apt", "apt-get", "dpkg", "debian":
+		return "apt", true
+	case "dnf", "yum", "rpm":
+		return "dnf", true
+	case "apk", "alpine":
+		return "apk", true
+	case "bootc":
+		return "bootc", true
+	case "rpm-ostree", "rpmostree", "ostree":
+		return "rpm-ostree", true
+	}
+	return "", false
+}
+
+// packagePluginID returns the registered plugin id for a canonical manager.
+func packagePluginID(manager string) string {
+	if manager == "rpm-ostree" {
+		return "package/rpmostree"
+	}
+	return "package/" + manager
+}
+
+// handlePackagesApply stages package work in the Ansible mutation queue. It
+// never shells out: a requested package list becomes an install step for
+// exactly those packages, an empty list becomes a full update step, and the
+// queue owns execution.
 func (a *API) handlePackagesApply(w http.ResponseWriter, r *http.Request, nodeID string) {
 	targetNode, err := a.findNode(nodeID)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"success": false, "error": "Host not found"})
 		return
 	}
-	targetID, _ := targetNode.GetString("id")
 	nodeName, _ := targetNode.GetString("name")
-	sshUser, _ := targetNode.GetString("sshUser")
-	if sshUser == "" {
-		sshUser = "core"
-	}
 
 	var req struct {
 		Manager  string   `json:"manager"`
 		Packages []string `json:"packages"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid json payload"})
+		return
+	}
 
-	mgr := strings.TrimSpace(req.Manager)
-	if mgr == "" {
-		out, _ := a.runCommand(r.Context(), targetNode, "which bootc 2>/dev/null || which rpm-ostree 2>/dev/null || which dnf 2>/dev/null || which apt-get 2>/dev/null || which apk 2>/dev/null || echo 'dnf'", 8*time.Second)
+	mgr, ok := normalizePackageManager(req.Manager)
+	if !ok {
+		if strings.TrimSpace(req.Manager) != "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"success": false,
+				"error":   fmt.Sprintf("unsupported package manager %q", req.Manager),
+			})
+			return
+		}
+		// Read-only detection when the caller names no manager. This never
+		// mutates the host; the mutation itself still goes through the queue.
+		out, _ := a.runCommand(r.Context(), targetNode, "which bootc 2>/dev/null || which rpm-ostree 2>/dev/null || which dnf 2>/dev/null || which apt-get 2>/dev/null || which apk 2>/dev/null", 8*time.Second)
 		trimmed := strings.TrimSpace(out)
 		switch {
 		case strings.Contains(trimmed, "bootc"):
@@ -2265,91 +2307,104 @@ func (a *API) handlePackagesApply(w http.ResponseWriter, r *http.Request, nodeID
 			mgr = "apt"
 		case strings.Contains(trimmed, "apk"):
 			mgr = "apk"
-		default:
+		case strings.Contains(trimmed, "dnf"):
 			mgr = "dnf"
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"success": false,
+				"error":   fmt.Sprintf("Could not determine package manager for %s", nodeName),
+			})
+			return
 		}
 	}
 
-	var applyCmd string
-	switch mgr {
-	case "bootc":
-		applyCmd = "sudo bootc upgrade"
-	case "rpm-ostree":
-		applyCmd = "sudo rpm-ostree upgrade"
-	case "apt":
-		applyCmd = "sudo DEBIAN_FRONTEND=noninteractive apt-get upgrade -y"
-	case "apk":
-		applyCmd = "sudo apk upgrade"
-	default:
-		applyCmd = "sudo dnf upgrade -y"
-	}
-
-	taskID := fmt.Sprintf("task-pkg-%d", time.Now().UnixMilli())
-	initLog := fmt.Sprintf("[packageManager] Starting updates via %s on %s: %s", mgr, nodeName, applyCmd)
-	pkgTask := hostcache.Task{
-		ID:          taskID,
-		StartTime:   time.Now().Format("2006-01-02 15:04:05"),
-		NodeTarget:  nodeName,
-		User:        fmt.Sprintf("%s@ssh-agent", sshUser),
-		Description: fmt.Sprintf("apply package updates on %s (%s)", nodeName, mgr),
-		Progress:    20,
-		ProgressEta: fmt.Sprintf("Executing %s...", applyCmd),
-		Status:      "RUNNING",
-		Category:    "active",
-		Logs:        json.RawMessage(fmt.Sprintf("[%q]", initLog)),
-	}
-
-	if a.store != nil {
-		_ = a.store.SaveTask(pkgTask)
-		if targetID != "" {
-			_ = a.store.InvalidateHostSections(targetID)
+	packages := make([]string, 0, len(req.Packages))
+	seen := make(map[string]bool, len(req.Packages))
+	for _, raw := range req.Packages {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		if !safePackageName.MatchString(name) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"success": false,
+				"error":   fmt.Sprintf("invalid package name %q", name),
+			})
+			return
+		}
+		if !seen[name] {
+			seen[name] = true
+			packages = append(packages, name)
 		}
 	}
-	a.emit(map[string]any{"type": "task_started", "task": pkgTask})
 
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
-		out, runErr := a.runCommand(ctx, targetNode, applyCmd, 5*time.Minute)
+	action := "update"
+	opts := map[string]any{}
+	title := fmt.Sprintf("Update packages on %s (%s)", nodeName, mgr)
+	fallbackModule := "ansible.builtin.package"
+	fallbackParams := map[string]any{"name": "*", "state": "latest"}
 
-		taskUpdate := pkgTask
-		taskUpdate.Progress = 100
-		logLines := []string{initLog}
-		if trimmedOut := strings.TrimSpace(out); trimmedOut != "" {
-			for _, line := range strings.Split(trimmedOut, "\n") {
-				if strings.TrimSpace(line) != "" {
-					logLines = append(logLines, line)
-				}
-			}
+	if len(packages) > 0 {
+		if mgr == "bootc" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"success": false,
+				"error":   "bootc manages the whole OS image and cannot install individual packages",
+			})
+			return
 		}
+		action = "install"
+		opts["names"] = packages
+		opts["name"] = packages[0]
+		if mgr == "rpm-ostree" {
+			// rpm-ostree compiles a command line, so hand it the whole set.
+			opts["name"] = strings.Join(packages, " ")
+		}
+		title = fmt.Sprintf("Install packages on %s (%s): %s", nodeName, mgr, strings.Join(packages, ", "))
+		fallbackParams = map[string]any{"name": packages, "state": "present"}
+	}
 
-		if runErr != nil {
-			errMsg := strings.TrimSpace(out)
-			if errMsg == "" {
-				errMsg = runErr.Error()
-			}
-			taskUpdate.Status = "FAILED"
-			taskUpdate.ProgressEta = fmt.Sprintf("Failed: %s", errMsg)
-			logLines = append(logLines, fmt.Sprintf("[error] Package upgrade failed: %s", errMsg))
-		} else {
-			taskUpdate.Status = "OK"
-			taskUpdate.ProgressEta = "Updates complete"
-			logLines = append(logLines, "[packageManager] Package upgrade finished successfully.")
+	taskID, stageErr := a.stagePluginTaskID(
+		targetNode,
+		"package",
+		packagePluginID(mgr),
+		action,
+		opts,
+		title,
+		fallbackModule,
+		[]ansqueue.Step{{
+			Name:       title,
+			Module:     fallbackModule,
+			Parameters: fallbackParams,
+		}},
+		true,
+		nil,
+	)
+	if stageErr != nil {
+		status := http.StatusInternalServerError
+		if a.queueStore == nil {
+			status = http.StatusServiceUnavailable
 		}
-		if b, err := json.Marshal(logLines); err == nil {
-			taskUpdate.Logs = json.RawMessage(b)
-		}
-		if a.store != nil {
-			_ = a.store.SaveTask(taskUpdate)
-		}
-		a.emit(map[string]any{"type": "task_updated", "task": taskUpdate})
-	}()
+		writeJSON(w, status, map[string]any{"success": false, "error": stageErr.Error()})
+		return
+	}
 
+	var queued ansqueue.Task
+	for _, task := range a.queueStore.Snapshot().Tasks {
+		if task.ID == taskID {
+			queued = task
+			break
+		}
+	}
+
+	message := fmt.Sprintf("Staged package update on %s via %s", nodeName, mgr)
+	if len(packages) > 0 {
+		message = fmt.Sprintf("Staged install of %s on %s via %s", strings.Join(packages, ", "), nodeName, mgr)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"success": true,
 		"taskId":  taskID,
-		"task":    pkgTask,
-		"message": fmt.Sprintf("Applying updates on %s via %s", nodeName, mgr),
+		"task":    queued,
+		"message": message,
 	})
 }
 

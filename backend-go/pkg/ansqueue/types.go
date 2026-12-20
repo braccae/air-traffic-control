@@ -193,6 +193,9 @@ type ExecutionResult struct {
 	JSONOutput any    `json:"jsonOutput"`
 	Error      string `json:"error,omitempty"`
 	DurationMs int64  `json:"durationMs,omitempty"`
+	// Status is the terminal queue status of the executed task ("completed" or
+	// "failed"). Consumers used to read a null status off the result envelope.
+	Status Status `json:"status,omitempty"`
 }
 
 // ExecutionRecord is one durable entry of the queue execution history. The

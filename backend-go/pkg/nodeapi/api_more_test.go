@@ -46,7 +46,7 @@ func TestHandleNodesSubtreeEmptySubtree(t *testing.T) {
 	}
 
 	rec := httptest.NewRecorder()
-	api.handleNodesSubtree(rec, httptest.NewRequest(http.MethodPost, "/api/nodes/", strings.NewReader(`{"id":"node-subtree"}`)))
+	api.handleNodesSubtree(rec, httptest.NewRequest(http.MethodPost, "/api/nodes/", strings.NewReader(`{"id":"node-subtree","name":"Subtree Host"}`)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /api/nodes/ = %d: %s", rec.Code, rec.Body.String())
 	}

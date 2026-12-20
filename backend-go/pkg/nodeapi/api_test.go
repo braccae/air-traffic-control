@@ -114,7 +114,7 @@ func TestAPICreate(t *testing.T) {
 		t.Fatalf("parse node json: %v", err)
 	}
 
-	// 1. Verify defaults and coerced values
+	// 1. Verify coerced values and that nothing unprobed is invented
 	if s, _ := nodeObj.GetString("id"); s != "node-custom-01" {
 		t.Errorf("expected id node-custom-01, got %q", s)
 	}
@@ -124,34 +124,31 @@ func TestAPICreate(t *testing.T) {
 	if s, _ := nodeObj.GetString("shortName"); s != "Custom" {
 		t.Errorf("expected shortName Custom, got %q", s)
 	}
-	if s, _ := nodeObj.GetString("group"); s != "tag:host" {
-		t.Errorf("expected default group tag:host, got %q", s)
-	}
-	if s, _ := nodeObj.GetString("datacenter"); s != "leo-banjo.ts.net" {
-		t.Errorf("expected datacenter leo-banjo.ts.net, got %q", s)
+	for _, field := range []string{"group", "datacenter", "ip", "sshUser", "authMethod", "osDescription", "rttMs", "uptime"} {
+		if s, _ := nodeObj.GetString(field); s != "" {
+			t.Errorf("expected %s to stay empty, got %q", field, s)
+		}
 	}
 	if s, _ := nodeObj.GetString("nodeType"); s != "linux" {
 		t.Errorf("expected nodeType linux, got %q", s)
 	}
-	if s, _ := nodeObj.GetString("ip"); s != "192.168.8.200" {
-		t.Errorf("expected default ip 192.168.8.200, got %q", s)
+	if s, _ := nodeObj.GetString("status"); s != "unmonitored" {
+		t.Errorf("expected status unmonitored, got %q", s)
 	}
-	if s, _ := nodeObj.GetString("sshUser"); s != "core" {
-		t.Errorf("expected default sshUser core, got %q", s)
-	}
-	if s, _ := nodeObj.GetString("authMethod"); s != "ssh-ed25519 (ssh-agent)" {
-		t.Errorf("expected default authMethod, got %q", s)
+	if string(nodeObj.vals["sshConnected"]) != "false" {
+		t.Errorf("expected sshConnected false before any connection, got %s", string(nodeObj.vals["sshConnected"]))
 	}
 	if n := parsePositiveInt(nodeObj.vals["port"]); n != 22 {
 		t.Errorf("expected port coerced to 22, got %d", n)
 	}
 
-	// 2. Explicit false on hasGlances preserved; other flags default to true
+	// 2. Explicit false on hasGlances preserved; the other capabilities stay
+	// false because nothing probed them.
 	if string(nodeObj.vals["hasGlances"]) != "false" {
 		t.Errorf("expected explicit false on hasGlances, got %s", string(nodeObj.vals["hasGlances"]))
 	}
-	if string(nodeObj.vals["hasCockpit"]) != "true" || string(nodeObj.vals["hasPodman"]) != "true" || string(nodeObj.vals["hasRestic"]) != "true" {
-		t.Errorf("expected true defaults on cockpit/podman/restic")
+	if string(nodeObj.vals["hasCockpit"]) != "false" || string(nodeObj.vals["hasPodman"]) != "false" || string(nodeObj.vals["hasRestic"]) != "false" {
+		t.Errorf("expected false defaults on cockpit/podman/restic")
 	}
 
 	// 3. Body specs honoured verbatim
@@ -798,35 +795,80 @@ func TestAPICreatePreservesWhitespace(t *testing.T) {
 	}
 }
 
-// TestAPICreateEmptyStringFallsBack covers the falsy half of `||`: an empty
-// string falls back to the default, and shortName derives from 'node'.
-func TestAPICreateEmptyStringFallsBack(t *testing.T) {
+// TestAPICreateRejectsEmptyPayload: a node needs a name, and an empty body is
+// not silently turned into a placeholder full of invented hardware facts.
+func TestAPICreateRejectsEmptyPayload(t *testing.T) {
+	server, store, _, _ := setupTestServer(t, nil)
+
+	for _, payload := range []string{`{}`, `{"name":""}`, `{"name":"   "}`, `{"name":"","ip":""}`} {
+		resp, err := http.Post(server.URL+"/api/nodes", "application/json", strings.NewReader(payload))
+		if err != nil {
+			t.Fatalf("POST /api/nodes failed: %v", err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("POST %s = %d (%s), want 400", payload, resp.StatusCode, body)
+		}
+	}
+
+	hosts, err := store.GetAllHosts()
+	if err != nil {
+		t.Fatalf("GetAllHosts: %v", err)
+	}
+	if len(hosts) != 0 {
+		t.Errorf("expected no persisted hosts, got %d", len(hosts))
+	}
+}
+
+// TestAPICreateKeepsUnknownFieldsEmpty locks the zero-mock contract: an
+// unprobed node carries no hardware, capability or reachability claims.
+func TestAPICreateKeepsUnknownFieldsEmpty(t *testing.T) {
 	server, _, _, _ := setupTestServer(t, nil)
 
-	resp, err := http.Post(server.URL+"/api/nodes", "application/json", strings.NewReader(`{"name":"","ip":""}`))
+	resp, err := http.Post(server.URL+"/api/nodes", "application/json", strings.NewReader(`{"name":"Bare Host"}`))
 	if err != nil {
 		t.Fatalf("POST /api/nodes failed: %v", err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
 
 	var out struct {
-		Node struct {
-			Name      string `json:"name"`
-			ShortName string `json:"shortName"`
-			IP        string `json:"ip"`
-		} `json:"node"`
+		Node map[string]any `json:"node"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if out.Node.Name != "New Node" {
-		t.Errorf("expected default name New Node, got %q", out.Node.Name)
+	node := out.Node
+	for _, field := range []string{"ip", "sshUser", "authMethod", "osDescription", "rttMs", "uptime", "group", "datacenter"} {
+		if node[field] != "" {
+			t.Errorf("%s = %v, want empty", field, node[field])
+		}
 	}
-	if out.Node.ShortName != "node" {
-		t.Errorf("expected shortName node, got %q", out.Node.ShortName)
+	if node["sshConnected"] != false {
+		t.Errorf("sshConnected = %v, want false", node["sshConnected"])
 	}
-	if out.Node.IP != "192.168.8.200" {
-		t.Errorf("expected default ip, got %q", out.Node.IP)
+	if node["status"] != "unmonitored" {
+		t.Errorf("status = %v, want unmonitored", node["status"])
+	}
+	for _, flag := range []string{"hasGlances", "hasCockpit", "hasPodman", "hasRestic"} {
+		if node[flag] != false {
+			t.Errorf("%s = %v, want false", flag, node[flag])
+		}
+	}
+	specs, ok := node["specs"].(map[string]any)
+	if !ok {
+		t.Fatalf("specs = %#v", node["specs"])
+	}
+	for _, field := range []string{"cpu", "motherboard", "bios", "ipmi", "ecc", "secureBoot", "iommu"} {
+		if specs[field] != "" {
+			t.Errorf("specs.%s = %v, want empty", field, specs[field])
+		}
+	}
+	if specs["vcpus"] != float64(0) || specs["ramGiB"] != float64(0) {
+		t.Errorf("specs = %#v, want zero vcpus/ramGiB", specs)
 	}
 }
 

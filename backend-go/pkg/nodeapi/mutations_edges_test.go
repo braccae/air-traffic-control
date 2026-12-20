@@ -30,26 +30,6 @@ func TestPackagesCheckReaderTimeoutMarksOffline(t *testing.T) {
 	}
 }
 
-// TestPackagesApplyDefaultsSSHUser covers the "core" fallback for a node that
-// carries no sshUser.
-func TestPackagesApplyDefaultsSSHUser(t *testing.T) {
-	api, store := newMutationHandlerAPI(t, &stubRunner{})
-	node := NewObject()
-	node.SetString("id", "node-pkg")
-	node.SetString("name", "pkg-host")
-	node.SetString("ip", "192.168.1.80")
-	seedNodeObject(t, store, node)
-
-	rec := httptest.NewRecorder()
-	api.handlePackagesApply(rec, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"manager":"dnf"}`)), "node-pkg")
-	payload := decodeMutationResponse(t, rec)
-	task, _ := payload["task"].(map[string]any)
-	if task["user"] != "core@ssh-agent" {
-		t.Errorf("task user = %v, want the core default", task["user"])
-	}
-	waitForBackgroundTasks(t, store)
-}
-
 // TestVmCreateFallsBackToNameAndCoreUser covers the node target and ssh user
 // defaults used when the node has no tailscaleHost/sshUser.
 func TestVmCreateFallsBackToNameAndCoreUser(t *testing.T) {

@@ -50,4 +50,19 @@ func TestAptPlugin_CompileBranches(t *testing.T) {
 			t.Error("expected an error for an unsupported action")
 		}
 	})
+
+	t.Run("multiple names become one transaction", func(t *testing.T) {
+		spec, err := p.Compile(facts, "install", map[string]any{"names": []string{"cowsay", "sl"}})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		params := spec.Steps[0].Params
+		names, ok := params["name"].([]string)
+		if !ok || len(names) != 2 || names[0] != "cowsay" || names[1] != "sl" {
+			t.Errorf("name = %#v, want the full list in one step", params["name"])
+		}
+		if params["state"] != "present" {
+			t.Errorf("state = %v", params["state"])
+		}
+	})
 }
