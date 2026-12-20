@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,8 +32,33 @@ func (f *fakeSSHRunner) RunCommand(ctx context.Context, cmd string) (string, err
 	return f.output, nil
 }
 
+// mockSSHServer is a controllable in-memory SSH server for connection tests.
+type mockSSHServer struct {
+	listener  net.Listener
+	stopCh    chan struct{}
+	closeOnce sync.Once
+
+	mu    sync.Mutex
+	conns []net.Conn
+	gate  *connGate
+}
+
+// connGate holds one accepted connection before its SSH handshake starts.
+type connGate struct {
+	held    chan struct{}
+	release chan struct{}
+}
+
 // startMockSSHServer starts an in-memory SSH server for testing connection plugin.
 func startMockSSHServer(t *testing.T, noClientAuth bool) (string, func()) {
+	t.Helper()
+	srv := startMockSSHServerControlled(t, noClientAuth)
+	return srv.Addr(), srv.Close
+}
+
+// startMockSSHServerControlled starts a mock SSH server whose accepted
+// connections can be held or closed from the test.
+func startMockSSHServerControlled(t *testing.T, noClientAuth bool) *mockSSHServer {
 	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -61,61 +87,114 @@ func startMockSSHServer(t *testing.T, noClientAuth bool) (string, func()) {
 		t.Fatalf("failed to listen: %v", err)
 	}
 
-	stopCh := make(chan struct{})
+	srv := &mockSSHServer{
+		listener: listener,
+		stopCh:   make(chan struct{}),
+	}
 	go func() {
 		for {
 			c, err := listener.Accept()
 			if err != nil {
-				select {
-				case <-stopCh:
-					return
-				default:
-					return
-				}
+				return
 			}
-			go func(conn net.Conn) {
-				defer conn.Close()
-				sConn, chans, reqs, err := ssh.NewServerConn(conn, srvConfig)
-				if err != nil {
-					return
-				}
-				defer sConn.Close()
-				go ssh.DiscardRequests(reqs)
-				for ch := range chans {
-					channel, reqs, err := ch.Accept()
-					if err != nil {
-						continue
-					}
-					go func() {
-						for r := range reqs {
-							if r.Type == "exec" {
-								cmd := string(r.Payload[4:]) // 4 bytes uint32 length prefix
-								r.Reply(true, nil)
-								if strings.Contains(cmd, "echo") {
-									channel.Write([]byte("echo-output\n"))
-								} else if strings.Contains(cmd, "ssh -V") {
-									channel.Write([]byte("OpenSSH_9.6p1, OpenSSL 3.2.1\n"))
-								} else {
-									channel.Write([]byte("mock-output\n"))
-								}
-								channel.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
-								channel.Close()
-								return
-							}
-							r.Reply(false, nil)
-						}
-					}()
-				}
-			}(c)
+			srv.mu.Lock()
+			srv.conns = append(srv.conns, c)
+			srv.mu.Unlock()
+			go srv.serve(c, srvConfig)
 		}
 	}()
+	return srv
+}
 
-	addr := listener.Addr().String()
-	cleanup := func() {
-		close(stopCh)
-		listener.Close()
+// Addr returns the listener address of the mock server.
+func (s *mockSSHServer) Addr() string {
+	return s.listener.Addr().String()
+}
+
+// Close stops the listener and closes every accepted connection.
+func (s *mockSSHServer) Close() {
+	s.closeOnce.Do(func() {
+		close(s.stopCh)
+		_ = s.listener.Close()
+		s.CloseConnections()
+	})
+}
+
+// CloseConnections closes every accepted server-side connection, simulating a
+// peer that drops the link. The client's mux loop then observes EOF.
+func (s *mockSSHServer) CloseConnections() {
+	s.mu.Lock()
+	conns := append([]net.Conn(nil), s.conns...)
+	s.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
 	}
-	return addr, cleanup
+}
+
+// HoldNextConnection makes the server accept exactly one more connection and
+// hold it before the SSH handshake until release is called. held is closed once
+// that connection is being held.
+func (s *mockSSHServer) HoldNextConnection() (held <-chan struct{}, release func()) {
+	gate := &connGate{held: make(chan struct{}), release: make(chan struct{})}
+	s.mu.Lock()
+	s.gate = gate
+	s.mu.Unlock()
+
+	var once sync.Once
+	return gate.held, func() {
+		once.Do(func() {
+			close(gate.release)
+		})
+	}
+}
+
+// takeGate returns and clears the pending connection gate, if any.
+func (s *mockSSHServer) takeGate() *connGate {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	gate := s.gate
+	s.gate = nil
+	return gate
+}
+
+// serve handles one accepted connection.
+func (s *mockSSHServer) serve(conn net.Conn, srvConfig *ssh.ServerConfig) {
+	defer conn.Close()
+	if gate := s.takeGate(); gate != nil {
+		close(gate.held)
+		<-gate.release
+	}
+	sConn, chans, reqs, err := ssh.NewServerConn(conn, srvConfig)
+	if err != nil {
+		return
+	}
+	defer sConn.Close()
+	go ssh.DiscardRequests(reqs)
+	for ch := range chans {
+		channel, reqs, err := ch.Accept()
+		if err != nil {
+			continue
+		}
+		go func() {
+			for r := range reqs {
+				if r.Type == "exec" {
+					cmd := string(r.Payload[4:]) // 4 bytes uint32 length prefix
+					r.Reply(true, nil)
+					if strings.Contains(cmd, "echo") {
+						channel.Write([]byte("echo-output\n"))
+					} else if strings.Contains(cmd, "ssh -V") {
+						channel.Write([]byte("OpenSSH_9.6p1, OpenSSL 3.2.1\n"))
+					} else {
+						channel.Write([]byte("mock-output\n"))
+					}
+					channel.SendRequest("exit-status", false, []byte{0, 0, 0, 0})
+					channel.Close()
+					return
+				}
+				r.Reply(false, nil)
+			}
+		}()
+	}
 }
 
 func TestSSHPlugin_MetaAndCompatibility(t *testing.T) {
