@@ -10,8 +10,14 @@ NUT splits into a driver that talks to the UPS (USB or serial), a server (`upsd`
 exposes device state, and clients such as `upsc` that query the server. ATC runs the
 `upsc` client over the host connection:
 
-- `upsc -l` lists the UPS names known to the local (or configured remote) `upsd`.
-- `upsc <name>` prints that device's variables as `key: value` lines.
+- `upsc -l [hostname[:port]]` lists the UPS names known to the local (or configured
+  remote) `upsd`.
+- `upsc <name>[@hostname[:port]]` prints that device's variables as `key: value` lines.
+
+The server is addressed positionally, and `hostname` defaults to `localhost` while
+`port` defaults to `3493`. `upsc` has no option for choosing the server: `-h` prints
+its help text, not a host. Read-only NUT access needs no credentials (`upsc` accepts
+none); a protected server is configured with `nutauth.conf`, passed with `-A`.
 
 The client comes from the NUT client package (`nut-client` on apt/dnf, `nut` on apk).
 The plugin needs no controller-side Ansible collections.
@@ -29,7 +35,7 @@ For each device (at most 8, sorted by name for deterministic output) it parses:
 Unknown variables are ignored, and a malformed numeric value is skipped with a warning
 naming the device and variable instead of failing the whole collection. Device names are
 validated against `^[A-Za-z0-9._-]+$` before they are used in a command, because the
-runner executes a command string. If `upsc -l` reports nothing but plain `upsc` works,
+runner executes a command string. If `upsc -l` reports nothing but `upsc ups` works,
 the default device name `ups` is used. Command failures become warnings; only context
 cancellation or deadline expiry is returned as an error.
 
@@ -44,14 +50,19 @@ The values are stored as `pluginOverrides` keys on the node:
   local server.
 - `nut_port` - its TCP port, default `3493`.
 
-Every `upsc` call in a UPS collection uses them (`upsc -h <host> -p <port> ...`),
-including `upsc -l` and the plain `upsc` fallback. The host must match
+Every `upsc` call in a UPS collection addresses that server positionally:
+`upsc -l <host>[:<port>]` to list devices and `upsc <name>@<host>[:<port>]` to query
+one, including the `ups ups` fallback when listing returns nothing. With no override
+the commands stay local (`upsc -l`, `upsc <name>`). A port without a host targets
+`localhost:<port>`, matching `upsc`'s default host. The host must match
 `^[A-Za-z0-9._:-]+$` (hostnames, IPv4 and bare IPv6; no zone IDs or shell
 metacharacters) and the port must be an integer in `1..65535`. A configured value
 that fails validation is ignored with a warning in the collection result, and
-collection continues against the local default. These are not credentials: `upsc`
-authenticates nothing, and a protected `upsd` that requires a username/password is
-not supported yet.
+collection continues against the local default. An IPv6 host with a port is
+written as the host alone: `host:port` would be ambiguous and `upsc` documents no
+bracket syntax, so the port is dropped with a warning. These are not credentials:
+read-only `upsc` needs none, and a protected `upsd` is handled through
+`nutauth.conf` (`-A`) instead, which is not wired up yet.
 
 ## Read-only by design
 
@@ -121,7 +132,8 @@ reported; a host that has never cached UPS state simply does not appear.
 
 ## Planned follow-ups
 
-- NUT server authentication (username/password for a protected remote `upsd`).
+- NUT server authentication for a protected remote `upsd` via `nutauth.conf`
+  (`upsc -A`).
 - Graceful shutdown wiring on low battery. That is destructive, so it needs an
   explicit approval gate and a separate increment.
 - Any UPS action or context-menu command (outlet switching, self-test, …).

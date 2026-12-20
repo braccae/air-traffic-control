@@ -143,19 +143,20 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 		return state, nil
 	}
 
-	nutPrefix := nutServerArgs(h, &state.Warnings)
-	names := listDevices(ctx, r, nutPrefix, &state.Warnings)
+	target := nutServerTarget(h, &state.Warnings)
+	names := listDevices(ctx, r, target, &state.Warnings)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
 	for _, name := range names {
-		out, err := r.RunCommand(ctx, "upsc "+nutPrefix+name+" 2>/dev/null")
+		query := name + nutServerSuffix(target)
+		out, err := r.RunCommand(ctx, "upsc "+query+" 2>/dev/null")
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
 		if err != nil {
-			state.Warnings = append(state.Warnings, fmt.Sprintf("upsc %s failed: %v", name, err))
+			state.Warnings = append(state.Warnings, fmt.Sprintf("upsc %s failed: %v", query, err))
 			continue
 		}
 		state.Devices = append(state.Devices, parseDevice(name, out, &state.Warnings))
@@ -167,41 +168,72 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 	return state, nil
 }
 
-// nutServerArgs validates the per-host NUT server overrides - nut_host, the
+// nutServerTarget validates the per-host NUT server overrides - nut_host, the
 // hostname or IP of the remote upsd, and nut_port, its TCP port - and returns
-// the upsc -h/-p prefix (trailing space included) or "" for the local default.
-// Rejected values are recorded as warnings and ignored; an override is never
-// interpolated raw.
-func nutServerArgs(h plugin.HostFacts, warnings *[]string) string {
+// the positional upsc target host[:port], or "" for the local default.
+// upsc has no -h/-p options: it addresses the server positionally as
+// [hostname[:port]] after -l, or as upsname[@hostname[:port]]. Rejected values
+// are recorded as warnings and ignored; an override is never interpolated raw.
+func nutServerTarget(h plugin.HostFacts, warnings *[]string) string {
 	host := strings.TrimSpace(h.Overrides["nut_host"])
 	port := strings.TrimSpace(h.Overrides["nut_port"])
-	var args []string
+
+	validHost := ""
 	if host != "" {
 		if nutHostPattern.MatchString(host) {
-			args = append(args, "-h", host)
+			validHost = host
 		} else {
 			*warnings = append(*warnings, fmt.Sprintf("ignoring NUT server host %q: contains unsupported characters", host))
 		}
 	}
+
+	validPort := 0
 	if port != "" {
 		if n, err := strconv.Atoi(port); err == nil && n >= 1 && n <= 65535 {
-			args = append(args, "-p", strconv.Itoa(n))
+			validPort = n
 		} else {
 			*warnings = append(*warnings, fmt.Sprintf("ignoring NUT server port %q: must be an integer in 1..65535", port))
 		}
 	}
-	if len(args) == 0 {
+
+	if validHost == "" {
+		// upsc's default host is localhost; a port on its own keeps that host.
+		if validPort != 0 {
+			return "localhost:" + strconv.Itoa(validPort)
+		}
 		return ""
 	}
-	return strings.Join(args, " ") + " "
+	if validPort == 0 {
+		return validHost
+	}
+	if strings.Contains(validHost, ":") {
+		// host:port is ambiguous for IPv6, and upsc has no documented
+		// bracket syntax, so the host is kept and the port dropped.
+		*warnings = append(*warnings, fmt.Sprintf("ignoring NUT server port %q for IPv6 host %q: host:port is ambiguous", port, validHost))
+		return validHost
+	}
+	return validHost + ":" + strconv.Itoa(validPort)
+}
+
+// nutServerSuffix renders a validated target as the @host[:port] suffix used by
+// the device query form, or "" for the local default.
+func nutServerSuffix(target string) string {
+	if target == "" {
+		return ""
+	}
+	return "@" + target
 }
 
 // listDevices resolves the UPS names to query: upsc -l output, falling back to
-// the default device when plain upsc works. nutPrefix carries any validated NUT
+// the default device when that query works. target carries any validated NUT
 // server override. Names are validated, deduplicated, sorted and capped for
 // deterministic output.
-func listDevices(ctx context.Context, r plugin.Runner, nutPrefix string, warnings *[]string) []string {
-	out, err := r.RunCommand(ctx, "upsc "+nutPrefix+"-l 2>/dev/null")
+func listDevices(ctx context.Context, r plugin.Runner, target string, warnings *[]string) []string {
+	listCommand := "upsc -l"
+	if target != "" {
+		listCommand += " " + target
+	}
+	out, err := r.RunCommand(ctx, listCommand+" 2>/dev/null")
 	seen := make(map[string]struct{})
 	var names []string
 	if err == nil {
@@ -225,7 +257,9 @@ func listDevices(ctx context.Context, r plugin.Runner, nutPrefix string, warning
 	}
 
 	if len(names) == 0 {
-		if defOut, defErr := r.RunCommand(ctx, "upsc "+nutPrefix+"2>/dev/null"); defErr == nil && strings.TrimSpace(defOut) != "" {
+		// Bare upsc is not a valid invocation; name the default device.
+		fallback := defaultDeviceName + nutServerSuffix(target)
+		if defOut, defErr := r.RunCommand(ctx, "upsc "+fallback+" 2>/dev/null"); defErr == nil && strings.TrimSpace(defOut) != "" {
 			names = append(names, defaultDeviceName)
 		} else {
 			*warnings = append(*warnings, "no UPS devices found: upsc -l and upsc default query both failed")
