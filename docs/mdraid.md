@@ -100,6 +100,10 @@ while a progress line is reported.
 - `Personalities :`, `Events :`, `bitmap :` and `unused devices:` stanzas are
   ignored.
 
+## Caching and alerting
+
+A successful `Read` is cached as the `mdraid` host section (the background section sweep refreshes it when enabled), so the payload stays available to aggregation APIs without re-reading the host. The `alertsapi` rule consumes that section: a degraded array raises a `mdraid_degraded` warning naming the `<workingDevices>/<raidDevices>` devices, while an array that is inactive or has no working devices raises a `mdraid_failed` critical. A rebuild in progress is treated as recovery, not an alert.
+
 ## Discovery and compatibility
 
 `Probe` reports `ONLINE` with details `/proc/mdstat` when the file is
@@ -112,5 +116,3 @@ except `windows` and `router_switch`, matching the other storage plugins.
 - Any mutation (`mdadm --create/--stop/--fail/--remove/--add/--grow`).
 - mdadm detail enrichment (device models, UUIDs, bitmap, rebuild speed in
   bytes) - a possible follow-up once an elevated path is justified.
-- Alert rules for degraded arrays: the payload exposes `degraded` and
-  `summary.degraded` for the alerting layer to consume.

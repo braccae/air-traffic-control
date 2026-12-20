@@ -29,6 +29,8 @@ const (
 	KindCPUTemperature = "cpu_temperature"
 	KindSMARTHealth    = "smart_health"
 	KindServiceFailed  = "service_failed"
+	KindMDRAIDDegraded = "mdraid_degraded"
+	KindMDRAIDFailed   = "mdraid_failed"
 )
 
 // Default usage thresholds shared by the disk and pool rules: a resource at or
@@ -125,6 +127,7 @@ const (
 	sectionUPS     = "ups"
 	sectionDisks   = "disks"
 	sectionService = "service"
+	sectionMDRAID  = "mdraid"
 )
 
 // sectionTelemetry is a pseudo-section key, not a host_section_cache row: the
@@ -208,6 +211,11 @@ func EvaluateWithThresholds(host hostcache.NodeRecord, sections map[string]json.
 	}
 	if raw, ok := sections[sectionService]; ok {
 		a, w := evaluateService(meta, raw)
+		alerts = append(alerts, a...)
+		warnings = append(warnings, w...)
+	}
+	if raw, ok := sections[sectionMDRAID]; ok {
+		a, w := evaluateMDRAID(meta, raw)
 		alerts = append(alerts, a...)
 		warnings = append(warnings, w...)
 	}
@@ -1117,6 +1125,139 @@ func decodeDiskEntry(index int, raw json.RawMessage) (diskEntry, string) {
 		}
 	}
 	return entry, ""
+}
+
+// ---------------------------------------------------------------------------
+// mdraid section
+// ---------------------------------------------------------------------------
+
+// mdraidArray is the subset of one cached md array the rule needs. Rebuild
+// stays raw: any non-null value means a rebuild is in progress.
+type mdraidArray struct {
+	Name           string          `json:"name"`
+	State          []string        `json:"state"`
+	RaidDevices    int             `json:"raidDevices"`
+	WorkingDevices int             `json:"workingDevices"`
+	FailedDevices  int             `json:"failedDevices"`
+	Degraded       bool            `json:"degraded"`
+	Rebuild        json.RawMessage `json:"rebuild"`
+	Devices        []struct {
+		Failed bool `json:"failed"`
+	} `json:"devices"`
+}
+
+// rebuilding reports whether the array has a rebuild in progress. A rebuild is
+// recovery: the array may be degraded while it runs, but redundancy is coming
+// back, so it is not an alert.
+func (a mdraidArray) rebuilding() bool {
+	trimmed := bytes.TrimSpace(a.Rebuild)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
+// inactive reports whether a kernel state word marks the array inactive.
+func (a mdraidArray) inactive() bool {
+	for _, word := range a.State {
+		if strings.EqualFold(strings.TrimSpace(word), "inactive") {
+			return true
+		}
+	}
+	return false
+}
+
+// failedMembers counts failed members, never trusting a smaller failedDevices
+// field: the device flags are the ground truth.
+func (a mdraidArray) failedMembers() int {
+	failed := a.FailedDevices
+	counted := 0
+	for _, member := range a.Devices {
+		if member.Failed {
+			counted++
+		}
+	}
+	if counted > failed {
+		return counted
+	}
+	return failed
+}
+
+// evaluateMDRAID judges one cached mdraid section: a degraded array is a
+// warning, an inactive or device-less array a critical, and a rebuild in
+// progress is recovery. At most one alert is emitted per array, so a mirror
+// with several failed members cannot storm the notifier.
+func evaluateMDRAID(meta hostMeta, raw json.RawMessage) ([]Alert, []string) {
+	arrays, warnings := decodeMDRAIDArrays(raw)
+
+	alerts := []Alert{}
+	for _, arr := range arrays {
+		failed := arr.failedMembers()
+		inactive := arr.inactive()
+		switch {
+		case inactive || arr.WorkingDevices == 0:
+			reason := "is not running"
+			if inactive {
+				reason = "is inactive"
+			}
+			alerts = append(alerts, meta.alert(SeverityCritical, KindMDRAIDFailed, arr.Name,
+				mdraidMessage(arr, reason, failed)))
+		case arr.rebuilding():
+			// Recovery, not an alert.
+		case arr.Degraded:
+			alerts = append(alerts, meta.alert(SeverityWarning, KindMDRAIDDegraded, arr.Name,
+				mdraidMessage(arr, "is degraded", failed)))
+		}
+	}
+	return alerts, warnings
+}
+
+// mdraidMessage renders one array alert: the reason, the redundancy pair and
+// the failed member count when there is one.
+func mdraidMessage(arr mdraidArray, reason string, failed int) string {
+	message := fmt.Sprintf("md array %s %s: %d/%d devices working", arr.Name, reason, arr.WorkingDevices, arr.RaidDevices)
+	switch failed {
+	case 0:
+	case 1:
+		message += ", 1 failed member"
+	default:
+		message += fmt.Sprintf(", %d failed members", failed)
+	}
+	return message
+}
+
+// decodeMDRAIDArrays tolerantly decodes the cached mdraid payload
+// {"source","arrays":[...],"summary":{...},"warnings":[...]}. Unknown fields
+// are ignored, a malformed array entry is skipped with a warning, and a
+// malformed section is a warning, never an error. Null or empty is quiet.
+func decodeMDRAIDArrays(raw json.RawMessage) ([]mdraidArray, []string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	if trimmed[0] != '{' {
+		return nil, []string{"mdraid section is not a JSON object"}
+	}
+	var payload struct {
+		Arrays []json.RawMessage `json:"arrays"`
+	}
+	if err := json.Unmarshal(trimmed, &payload); err != nil {
+		return nil, []string{fmt.Sprintf("mdraid section: %v", err)}
+	}
+
+	arrays := []mdraidArray{}
+	warnings := []string{}
+	for i, entryRaw := range payload.Arrays {
+		var arr mdraidArray
+		if err := json.Unmarshal(entryRaw, &arr); err != nil {
+			warnings = append(warnings, fmt.Sprintf("mdraid array %d: %v", i, err))
+			continue
+		}
+		arr.Name = strings.TrimSpace(arr.Name)
+		if arr.Name == "" {
+			warnings = append(warnings, fmt.Sprintf("mdraid array %d: missing name, skipped", i))
+			continue
+		}
+		arrays = append(arrays, arr)
+	}
+	return arrays, warnings
 }
 
 // ---------------------------------------------------------------------------

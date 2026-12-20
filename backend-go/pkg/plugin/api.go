@@ -1112,6 +1112,7 @@ func (a *API) handleNodeModules(w http.ResponseWriter, r *http.Request, nodeID s
 // RootKey collides with a section a specialized handler already writes with a
 // different shape (e.g. the readonlyapi "interfaces" handler).
 var pluginSectionWriters = map[string]string{
+	"storage/mdraid":  "mdraid",
 	"system/ups":      "ups",
 	"system/service":  "service",
 	"system/hardware": "hardware",
