@@ -13,11 +13,13 @@ import {
 } from '../utils/alertThresholds.ts';
 import { AlertThresholdsPanel } from './AlertThresholdsPanel.tsx';
 import { AlertHistoryPanel } from './AlertHistoryPanel.tsx';
+import { AlertSilencesPanel } from './AlertSilencesPanel.tsx';
 import {
   DEFAULT_ALERT_HISTORY_LIMIT,
   loadAlertHistory,
   type AlertHistoryEntry,
 } from '../utils/alertHistory.ts';
+import { createSilence, deleteSilence, loadSilences, type AlertSilence, type AlertSilenceMutationResult } from '../utils/alertSilences.ts';
 
 /**
  * Read-only active-alerts overview as returned by `GET /api/alerts`.
@@ -584,6 +586,12 @@ export const AlertsView: React.FC = () => {
   const [historyEntries, setHistoryEntries] = useState<AlertHistoryEntry[]>([]);
   const [historyLoading, setHistoryLoading] = useState(true);
   const [historyError, setHistoryError] = useState('');
+  const [silences, setSilences] = useState<AlertSilence[]>([]);
+  const [silencesLoading, setSilencesLoading] = useState(true);
+  const [silencesError, setSilencesError] = useState('');
+  const [silencesBusy, setSilencesBusy] = useState(false);
+  const [silenceActionError, setSilenceActionError] = useState('');
+  const [silencesVersion, setSilencesVersion] = useState(0);
 
   const query = alertThresholdsQuery(thresholds);
 
@@ -629,6 +637,34 @@ export const AlertsView: React.FC = () => {
     };
   }, [historyLimit]);
 
+  // Silences are independent of the snapshot: a failure lands inside the panel
+  // and never blanks the alert list. A mutation bumps the version to refetch.
+  useEffect(() => {
+    let cancelled = false;
+    setSilencesLoading(true);
+    loadSilences().then(result => {
+      if (cancelled) return;
+      if (result.ok) {
+        setSilences(result.silences);
+        setSilencesError('');
+      } else {
+        setSilencesError(result.error);
+      }
+      setSilencesLoading(false);
+    });
+    return () => { cancelled = true; };
+  }, [silencesVersion]);
+
+  const runSilenceAction = (action: Promise<AlertSilenceMutationResult>) => {
+    setSilencesBusy(true);
+    setSilenceActionError('');
+    void action.then(result => {
+      setSilencesBusy(false);
+      if (result.ok) setSilencesVersion(version => version + 1);
+      else setSilenceActionError(result.error);
+    });
+  };
+
   // Adopt the daemon-persisted thresholds on mount; the browser cache is the
   // initial state and stays in place when the daemon is unreachable.
   useEffect(() => {
@@ -670,6 +706,8 @@ export const AlertsView: React.FC = () => {
         settingsError={settingsError}
       />
       <AlertsOverview data={data} loading={loading} error={error} />
+      <AlertSilencesPanel silences={silences} loading={silencesLoading} error={silencesError} createError={silenceActionError} busy={silencesBusy}
+        onCreate={input => runSilenceAction(createSilence(input))} onDelete={id => runSilenceAction(deleteSilence(id))} />
       <AlertHistoryPanel
         entries={historyEntries}
         loading={historyLoading}

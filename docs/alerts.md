@@ -189,9 +189,16 @@ changes (or a reminder fires, when reminders are enabled). A silence that starts
 after an alert was already delivered still lets its eventual disappearance be
 reported as resolved.
 
-The Alerts view does not expose silence controls yet - creating and deleting
-them is API-only in this increment.
+### Silences in the Alerts view
 
+The Alerts view (`src/components/AlertsView.tsx`) renders an **Alert silences**
+panel between the active alerts and the history. It lists the active silences
+(kind, host or `all hosts`, the deadline, the reason) and lets an operator
+create one - kind, optional host, a duration preset or an explicit `until`, an
+optional reason - and delete any row. The form mirrors the daemon validation
+above and refuses an invalid input before sending it; the daemon still
+validates every request and its error text is shown in the panel. A silence
+failure is shown inside the panel and never blanks the alert list.
 
 ## CPU temperature
 
@@ -267,9 +274,10 @@ filtered by severity (all / critical / warning) or free text over hostname,
 kind, source and message. When the API returns `warnings[]` they are shown in a
 collapsible block.
 
-The view is strictly read-only: it does not acknowledge or silence alerts, does
-not configure delivery, and never probes a host. It is a thin renderer of the
-same daemon snapshot described above.
+The view is read-only for the alert snapshot itself: it does not acknowledge
+alerts, does not configure delivery, and never probes a host. It is a thin
+renderer of the same daemon snapshot described above; the only mutations it
+offers are the silence create/delete calls.
 
 ## Threshold overrides in the UI
 
@@ -404,19 +412,17 @@ active alerts above it.
 
 This increment does not deliver email or Slack-native block formatting (the
 generic webhook above is the only delivery path), does not acknowledge alerts,
-and the Alerts view has no silence controls yet (the silence API exists but the
-view does not call it), and the history panel is display-only (no delete or
-export). It adds no rule whose data source is not already cached by the daemon.
-The Alerts view only displays the snapshot and the persisted history; it adds
-no mutation.
+and the history panel is display-only (no delete or export). It adds no rule
+whose data source is not already cached by the daemon. The Alerts view displays
+the snapshot and the persisted history and creates or deletes silences; it adds
+no other mutation.
 
 ## Follow-ups
 
 - Email delivery, Slack block formatting and a datacenter settings page for
   delivery (the generic webhook exists).
-- Acknowledge state, silence controls in the Alerts view (the silence API is in
-  place), plus history filtering and export in the Alerts view (the history is
-  now displayed read-only).
+- Acknowledge state plus history filtering and export in the Alerts view (the
+  history is now displayed read-only).
 - Per-host threshold configuration (the global persisted set now applies to
   the webhook notifier too; CPU temperature thresholds ride the same set).
 - Disk usage from a dedicated source: the `disks` section would need usage
