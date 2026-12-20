@@ -37,6 +37,7 @@ import { BmcView } from './BmcView.tsx';
 import { OsUpdatesView } from './OsUpdatesView.tsx';
 import { AlertsView } from './AlertsView.tsx';
 import { UpsView } from './UpsView.tsx';
+import { MdraidView } from './MdraidView.tsx';
 import { MetricsView } from './MetricsView.tsx';
 
 interface VaultVariable {
@@ -2132,6 +2133,15 @@ export const DatacenterSettingsView: React.FC<DatacenterSettingsViewProps> = ({
     return (
       <SettingsPageFrame page={meta.id}>
         <DatacenterVarsPage showHeader={false} />
+      </SettingsPageFrame>
+    );
+  }
+  // storage/mdraid has its own cross-host overview; every other storage page
+  // is the rclone remote manager below, so this id-specific branch comes first.
+  if (meta.id === 'storage/mdraid') {
+    return (
+      <SettingsPageFrame page={meta.id}>
+        <MdraidView />
       </SettingsPageFrame>
     );
   }

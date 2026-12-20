@@ -104,6 +104,86 @@ while a progress line is reported.
 
 A successful `Read` is cached as the `mdraid` host section (the background section sweep refreshes it when enabled), so the payload stays available to aggregation APIs without re-reading the host. The `alertsapi` rule consumes that section: a degraded array raises a `mdraid_degraded` warning naming the `<workingDevices>/<raidDevices>` devices, while an array that is inactive or has no working devices raises a `mdraid_failed` critical. A rebuild in progress is treated as recovery, not an alert.
 
+## Cross-host aggregation API (`GET /api/mdraid`)
+
+The daemon mounts a read-only aggregation route next to the other read-only
+APIs (UPS, hardware, BMC). It gathers input only from state it already has: the
+cached `mdraid` section of every host, written when a mdraid read succeeds
+through the node plugin API (`GET /api/nodes/:id/plugins/storage/mdraid`) and
+refreshed by the background section sweep. The API never probes a host, opens
+SSH, runs `mdadm` or `cat /proc/mdstat`, and never mutates an array.
+
+A host therefore appears only after its mdraid plugin page has been read at
+least once (or the sweep has refreshed it); a host with no cached section is
+skipped silently, while a host with an empty array list is still listed.
+
+Response:
+
+```json
+{
+  "success": true,
+  "hosts": [
+    {
+      "hostId": "host-1",
+      "hostname": "pve-1",
+      "datacenter": "dc-1",
+      "arrays": [
+        {
+          "name": "md0",
+          "level": "raid1",
+          "state": ["active"],
+          "raidDevices": 2,
+          "workingDevices": 2,
+          "failedDevices": 0,
+          "spareDevices": 0,
+          "degraded": false,
+          "sizeBlocks": 976630464,
+          "rebuild": { "action": "resync", "percent": 7.9 },
+          "devices": [ { "device": "sda1", "slot": 0 }, { "device": "sdb1", "slot": 1 } ]
+        }
+      ],
+      "warnings": []
+    }
+  ],
+  "totals": { "hosts": 1, "hostsWithArrays": 1, "arrays": 1, "degraded": 0, "rebuilding": 0, "failedDevices": 0, "healthy": 1 },
+  "warnings": []
+}
+```
+
+- Every slice is always present as `[]`, never `null`, and output is
+  deterministic: hosts sort by hostname then host id, arrays by name, members by
+  slot then device, and per-host warnings are sorted.
+- Decoding is tolerant: a non-object section, a wrong `arrays` container or a
+  malformed array entry never fails the request. Only what cannot be decoded is
+  dropped, with one warning per host naming the reason; unknown fields are
+  ignored and missing numeric fields decode as zero. Malformed sections still
+  count as hosts.
+- `degraded` is honest: it is true when the cached payload says so **or** when
+  `workingDevices < raidDevices`, so a stale flag cannot hide a missing member.
+- `totals` are recomputed from the decoded arrays, never copied from the cached
+  `summary`: `arrays` counts every array, `degraded` the degraded ones,
+  `rebuilding` the arrays with a rebuild block, `failedDevices` the sum of the
+  array `failedDevices`, and `healthy` is `arrays - degraded`.
+- A store read failure is a JSON 500; a request timeout or context cancellation
+  is an error from the snapshot.
+
+## Datacenter view
+
+Datacenter Settings → Storage & Remotes → **Software RAID**
+(`#/datacenter/settings/storage/mdraid`) renders the aggregation API:
+
+- a totals strip for arrays, degraded arrays, rebuilding arrays, failed devices
+  and hosts reporting;
+- one card per host listing each array with its level, state words,
+  `[working/raid]` redundancy, degraded badge, human-readable size, rebuild
+  progress (action, percent, speed, remaining minutes) and its member devices
+  (failed and spare members highlighted);
+- per-host warnings and the aggregated warning list;
+- distinct loading, error, empty states, with a Retry button.
+
+The page is strictly read-only, like the API behind it: it shows what the hosts
+last reported and offers no array action.
+
 ## Discovery and compatibility
 
 `Probe` reports `ONLINE` with details `/proc/mdstat` when the file is
