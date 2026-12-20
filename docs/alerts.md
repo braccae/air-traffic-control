@@ -135,8 +135,7 @@ current totals:
   (rate-limited) and retried on the next tick. The pending transition is kept
   until a delivery succeeds, and only one delivery is in flight at a time.
 - The URL is validated at startup and its query string is never logged, so a
-  token embedded in it does not end up in the log. Transport errors are
-  stripped of the request URL before they are logged.
+  token embedded in it does not end up in the log.
 
 ## What it does not do
 

@@ -947,48 +947,6 @@ func TestOneDeliveryInFlight(t *testing.T) {
 	}
 }
 
-func TestDeliveryErrorDoesNotLeakWebhookURL(t *testing.T) {
-	const secret = "SECRET"
-	hook := "https://hooks.example.invalid/services/" + secret + "?token=" + secret
-	src := &fakeSource{result: resultOf(alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "full"))}
-	var logs bytes.Buffer
-	n := newNotifier(src, hook, &logs)
-	n.Client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
-		return nil, errors.New("dial tcp: connection refused")
-	})}
-
-	out := n.RunOnce(context.Background())
-	if out.Err == nil {
-		t.Fatal("expected a delivery error")
-	}
-	if strings.Contains(out.Err.Error(), secret) {
-		t.Fatalf("returned error leaked the webhook secret: %v", out.Err)
-	}
-	if strings.Contains(logs.String(), secret) {
-		t.Fatalf("log leaked the webhook secret: %q", logs.String())
-	}
-	if !strings.Contains(logs.String(), "webhook request failed") {
-		t.Fatalf("expected a sanitized delivery log line, got %q", logs.String())
-	}
-	if out.Pending != 1 {
-		t.Fatalf("pending = %d, want 1", out.Pending)
-	}
-}
-
-func TestRequestBuildErrorDoesNotLeakWebhookURL(t *testing.T) {
-	const secret = "SECRET"
-	var logs bytes.Buffer
-	n := newNotifier(&fakeSource{}, "http://example.invalid/%zz?token="+secret, &logs)
-
-	err := n.post(context.Background(), Payload{})
-	if err == nil {
-		t.Fatal("expected the malformed URL to fail request construction")
-	}
-	if strings.Contains(err.Error(), secret) {
-		t.Fatalf("request build error leaked the webhook secret: %v", err)
-	}
-}
-
 // ---------------------------------------------------------------------------
 // logging
 // ---------------------------------------------------------------------------

@@ -208,6 +208,49 @@ func TestBuildDeduplicatesPeersReportedFromBothSides(t *testing.T) {
 	}
 }
 
+func TestBuildCloudflareMeshPeers(t *testing.T) {
+	result := Build(Input{
+		Hosts: []HostRecord{
+			{ID: "node-a", Name: "alpha"},
+			{ID: "node-b", Name: "beta"},
+			{ID: "node-c", Name: "shared"},
+			{ID: "node-d", Name: "shared"},
+		},
+		Peers: []PeerRecord{
+			// Mesh peers carry a name only; it resolves against host names.
+			{NodeID: "node-a", Source: SourceCloudflareMesh, Name: "beta"},
+			// The same link reported from the other side collapses into one edge.
+			{NodeID: "node-b", Source: SourceCloudflareMesh, Name: "alpha"},
+			{NodeID: "node-a", Source: SourceCloudflareMesh, Name: "shared"}, // ambiguous
+			{NodeID: "node-a", Source: SourceCloudflareMesh, Name: "ghost"},  // unknown
+			{NodeID: "node-a", Source: SourceCloudflareMesh, Name: "alpha"},  // self
+			{NodeID: "node-a", Source: "smoke", Name: "beta"},                // invalid source
+		},
+	})
+
+	links := networkLinks(result.Edges)
+	if len(links) != 1 {
+		t.Fatalf("network links = %+v, want one cloudflare-mesh edge", links)
+	}
+	edge := links[0]
+	if edge.From != HostNodeID("node-a") || edge.To != HostNodeID("node-b") || edge.Label != "cloudflare-mesh" {
+		t.Fatalf("edge = %+v", edge)
+	}
+
+	want := map[string]int{
+		SkipDuplicate:     1,
+		SkipAmbiguousPeer: 1,
+		SkipUnknownPeer:   1,
+		SkipSelfPeer:      1,
+		SkipInvalidSource: 1,
+	}
+	for reason, count := range want {
+		if got := skipCount(result.Summary, reason); got != count {
+			t.Errorf("skip %s = %d, want %d (all: %+v)", reason, got, count, result.Summary.SkippedByReason)
+		}
+	}
+}
+
 func TestBuildNeverInventsAddresses(t *testing.T) {
 	result := Build(Input{
 		Hosts: []HostRecord{{ID: "node-a", Name: "alpha"}},

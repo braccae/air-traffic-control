@@ -265,6 +265,279 @@ export function groupTopologyNodes(nodes: TopologyNode[], edges: TopologyEdge[] 
   });
 }
 
+export interface TopologyLayoutNode {
+  id: string;
+  x: number;
+  y: number;
+  kind: string;
+  label: string;
+}
+
+export interface TopologyLayoutEdge {
+  key: string;
+  from: string;
+  to: string;
+  kind: string;
+  label?: string;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+export interface TopologyLayout {
+  nodes: TopologyLayoutNode[];
+  edges: TopologyLayoutEdge[];
+  width: number;
+  height: number;
+  truncated: boolean;
+  droppedEdges: number;
+}
+
+export interface TopologyLayoutOptions {
+  maxNodes?: number;
+  maxEdges?: number;
+  width?: number;
+  height?: number;
+}
+
+/** Defaults for the deterministic canvas layout. */
+export const TOPOLOGY_LAYOUT_LIMITS = {
+  maxNodes: 150,
+  maxEdges: 300,
+  width: 1200,
+  height: 800,
+} as const;
+
+const TOPOLOGY_LAYOUT_PADDING = 60;
+const TOPOLOGY_LABEL_MAX_LENGTH = 24;
+const CHILDREN_PER_RING = 8;
+
+function finitePositive(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function finiteCount(value: number | undefined, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(0, Math.floor(value));
+}
+
+function roundCoordinate(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+/** Keep a coordinate finite and inside `[0, max]`. */
+function clampCoordinate(value: number, max: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return roundCoordinate(Math.min(Math.max(value, 0), max));
+}
+
+/** Fixed-length node label used by the canvas, with an ellipsis when it is cut. */
+export function truncateTopologyLabel(label: string, maxLength = TOPOLOGY_LABEL_MAX_LENGTH): string {
+  const text = label || '';
+  const limit = Math.max(1, Math.floor(maxLength));
+  return text.length <= limit ? text : `${text.slice(0, limit - 1)}…`;
+}
+
+/** Marker radius by node kind; a host is the biggest marker. */
+export function topologyNodeRadius(kind: string): number {
+  if (kind === 'host') return 18;
+  if (kind === 'vm') return 13;
+  return 11;
+}
+
+/**
+ * Deterministic node-link layout for the topology canvas.
+ *
+ * Hosts come first, in the order {@link groupTopologyNodes} produces, on a
+ * `ceil(sqrt(n))`-column grid. Each host's VMs/containers sit on a small ring
+ * around it, and any node without a group gets its own cell afterwards.
+ * Coordinates are always finite and inside the `width x height` viewBox, even
+ * for an empty graph. Stable sorts and fixed radii only: the same input returns
+ * a deep-equal layout, with no randomness, clock or locale-dependent compare.
+ */
+export function layoutTopologyGraph(
+  data: TopologyData,
+  options: TopologyLayoutOptions = {}
+): TopologyLayout {
+  const width = finitePositive(options.width, TOPOLOGY_LAYOUT_LIMITS.width);
+  const height = finitePositive(options.height, TOPOLOGY_LAYOUT_LIMITS.height);
+  const maxNodes = finiteCount(options.maxNodes, TOPOLOGY_LAYOUT_LIMITS.maxNodes);
+  const maxEdges = finiteCount(options.maxEdges, TOPOLOGY_LAYOUT_LIMITS.maxEdges);
+
+  const groups = groupTopologyNodes(data.nodes, data.edges);
+
+  // Stable priority order: hosts, then their children, then anything left.
+  const ordered: TopologyNode[] = [];
+  const orderedIds = new Set<string>();
+  const pushOrdered = (node: TopologyNode) => {
+    if (orderedIds.has(node.id)) return;
+    orderedIds.add(node.id);
+    ordered.push(node);
+  };
+  for (const group of groups) pushOrdered(group.host);
+  for (const group of groups) for (const child of group.children) pushOrdered(child);
+  for (const node of data.nodes) pushOrdered(node);
+
+  const capped = ordered.slice(0, maxNodes);
+  const cappedIds = new Set(capped.map(node => node.id));
+  const truncatedNodes = ordered.length > capped.length;
+
+  // Hosts keep the group order; children cluster under their own host.
+  const hostIds: string[] = [];
+  const hostSeen = new Set<string>();
+  for (const group of groups) {
+    if (cappedIds.has(group.host.id) && !hostSeen.has(group.host.id)) {
+      hostSeen.add(group.host.id);
+      hostIds.push(group.host.id);
+    }
+  }
+  const childrenByHost = new Map<string, TopologyNode[]>();
+  const childIds = new Set<string>();
+  for (const group of groups) {
+    const list = childrenByHost.get(group.host.id) || [];
+    for (const child of group.children) {
+      if (cappedIds.has(child.id) && !childIds.has(child.id) && child.id !== group.host.id) {
+        childIds.add(child.id);
+        list.push(child);
+      }
+    }
+    childrenByHost.set(group.host.id, list);
+  }
+  const extras = capped.filter(node => !hostSeen.has(node.id) && !childIds.has(node.id));
+
+  const positions = new Map<string, { x: number; y: number }>();
+  const totalCells = hostIds.length + extras.length;
+  const columns = Math.max(1, Math.ceil(Math.sqrt(Math.max(1, hostIds.length || totalCells))));
+  const rows = Math.max(1, Math.ceil(totalCells / columns));
+  const cellWidth = Math.max(0, width - TOPOLOGY_LAYOUT_PADDING * 2) / columns;
+  const cellHeight = Math.max(0, height - TOPOLOGY_LAYOUT_PADDING * 2) / rows;
+
+  const cellCenter = (index: number) => {
+    const column = index % columns;
+    const row = Math.floor(index / columns);
+    return {
+      x: clampCoordinate(TOPOLOGY_LAYOUT_PADDING + (column + 0.5) * cellWidth, width),
+      y: clampCoordinate(TOPOLOGY_LAYOUT_PADDING + (row + 0.5) * cellHeight, height),
+    };
+  };
+
+  hostIds.forEach((hostId, hostIndex) => {
+    const center = cellCenter(hostIndex);
+    positions.set(hostId, center);
+
+    const children = childrenByHost.get(hostId) || [];
+    children.forEach((child, childIndex) => {
+      const ring = Math.floor(childIndex / CHILDREN_PER_RING);
+      const slot = childIndex % CHILDREN_PER_RING;
+      const inRing = Math.min(CHILDREN_PER_RING, children.length - ring * CHILDREN_PER_RING);
+      const angle = -Math.PI / 2 + (2 * Math.PI * slot) / Math.max(1, inRing);
+      const radius = 44 + ring * 26;
+      positions.set(child.id, {
+        x: clampCoordinate(center.x + Math.cos(angle) * radius, width),
+        y: clampCoordinate(center.y + Math.sin(angle) * radius, height),
+      });
+    });
+  });
+
+  extras.forEach((node, extraIndex) => {
+    positions.set(node.id, cellCenter(hostIds.length + extraIndex));
+  });
+
+  const nodes: TopologyLayoutNode[] = capped.map(node => {
+    const position = positions.get(node.id) || { x: 0, y: 0 };
+    return {
+      id: node.id,
+      x: position.x,
+      y: position.y,
+      kind: node.kind,
+      label: truncateTopologyLabel(node.name),
+    };
+  });
+  const nodeById = new Map(nodes.map(node => [node.id, node]));
+
+  // Edges are still taken in a stable priority order: edges between early
+  // nodes first, then by input order.
+  const rank = new Map<string, number>();
+  ordered.forEach((node, index) => {
+    if (!rank.has(node.id)) rank.set(node.id, index);
+  });
+  const prioritized = data.edges
+    .map((edge, index) => {
+      const fromRank = rank.get(edge.from);
+      const toRank = rank.get(edge.to);
+      const priority =
+        fromRank === undefined || toRank === undefined ? Number.MAX_SAFE_INTEGER : Math.max(fromRank, toRank);
+      return { edge, index, priority };
+    })
+    .sort((a, b) => a.priority - b.priority || a.index - b.index);
+
+  const edges: TopologyLayoutEdge[] = [];
+  const seenEdges = new Set<string>();
+  let droppedEdges = 0;
+  let truncatedEdges = false;
+
+  for (const { edge } of prioritized) {
+    const from = nodeById.get(edge.from);
+    const to = nodeById.get(edge.to);
+    if (!from || !to) {
+      droppedEdges += 1;
+      continue;
+    }
+    const key = `${edge.from}|${edge.to}|${edge.kind}|${edge.label || ''}`;
+    if (seenEdges.has(key)) continue;
+    seenEdges.add(key);
+    if (edges.length >= maxEdges) {
+      truncatedEdges = true;
+      continue;
+    }
+
+    if (from.id === to.id) {
+      // Self-loop: a tiny diagonal loop beside the node instead of a segment.
+      edges.push({
+        key,
+        from: edge.from,
+        to: edge.to,
+        kind: edge.kind,
+        label: edge.label,
+        x1: clampCoordinate(from.x - 9, width),
+        y1: clampCoordinate(from.y - 9, height),
+        x2: clampCoordinate(from.x + 9, width),
+        y2: clampCoordinate(from.y + 9, height),
+      });
+      continue;
+    }
+
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const length = Math.hypot(dx, dy) || 1;
+    const ux = dx / length;
+    const uy = dy / length;
+    const startRadius = topologyNodeRadius(from.kind);
+    const endRadius = topologyNodeRadius(to.kind) + 3;
+    edges.push({
+      key,
+      from: edge.from,
+      to: edge.to,
+      kind: edge.kind,
+      label: edge.label,
+      x1: clampCoordinate(from.x + ux * startRadius, width),
+      y1: clampCoordinate(from.y + uy * startRadius, height),
+      x2: clampCoordinate(to.x - ux * endRadius, width),
+      y2: clampCoordinate(to.y - uy * endRadius, height),
+    });
+  }
+
+  return {
+    nodes,
+    edges,
+    width,
+    height,
+    truncated: truncatedNodes || truncatedEdges,
+    droppedEdges,
+  };
+}
+
 export interface TopologyFilters {
   query?: string;
   /** Exact datacenter match; empty or `all` keeps every datacenter. */
@@ -363,6 +636,7 @@ export function topologyKindTone(kind: string): string {
 const LINK_TONES: Record<string, string> = {
   tailscale: 'bg-[#291e3b] text-[#d9b9ff] border-[#d9b9ff]/30',
   wireguard: 'bg-[#1b2a38] text-[#8cd6cb] border-[#8cd6cb]/30',
+  'cloudflare-mesh': 'bg-[#2d2118] text-[#ffb37a] border-[#ffb37a]/30',
 };
 
 /** Badge tone for a network-link label; unknown labels stay neutral. */
@@ -381,6 +655,148 @@ const cellDash = <span className="text-[#575a68]">—</span>;
 const filterInputClass =
   'bg-[#0a0d1f] border border-[#26293c] rounded px-2 py-1.5 text-[#dfe1fa] text-[11px] font-mono placeholder-[#575a68] focus:border-[#b0c9ff] outline-none';
 
+const toggleButtonClass = (active: boolean): string =>
+  `px-2 py-1 rounded text-[10px] font-mono font-bold uppercase tracking-wider border ${
+    active
+      ? 'bg-[#1b2a38] text-[#8cd6cb] border-[#8cd6cb]/30'
+      : 'text-[#8d909b] border-transparent hover:text-[#dfe1fa]'
+  }`;
+
+/** Deterministic SVG node-link diagram for a {@link TopologyLayout}. */
+export const TopologyCanvas: React.FC<{ layout: TopologyLayout }> = ({ layout }) => {
+  const nodeKinds = Array.from(new Set(layout.nodes.map(node => node.kind))).sort((a, b) => {
+    const rank = kindRank(a) - kindRank(b);
+    return rank !== 0 ? rank : a < b ? -1 : a > b ? 1 : 0;
+  });
+  const linkKinds = Array.from(new Set(layout.edges.map(edge => edge.label || edge.kind)));
+
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="rounded bg-[#0a0d1f] border border-[#26293c] p-1 overflow-auto">
+        <svg
+          viewBox={`0 0 ${layout.width} ${layout.height}`}
+          role="img"
+          aria-label="Topology graph"
+          data-testid="topology-canvas"
+          className="w-full h-auto min-h-[320px]"
+        >
+          <title>Topology graph</title>
+          <desc>
+            {`${layout.nodes.length} node${layout.nodes.length === 1 ? '' : 's'} and ${
+              layout.edges.length
+            } link${layout.edges.length === 1 ? '' : 's'} drawn as a node-link diagram.`}
+          </desc>
+          <defs>
+            <marker
+              id="topology-arrow"
+              viewBox="0 0 10 10"
+              refX="9"
+              refY="5"
+              markerWidth="6"
+              markerHeight="6"
+              orient="auto-start-reverse"
+            >
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="#8d909b" />
+            </marker>
+          </defs>
+
+          <g data-testid="topology-canvas-edges">
+            {layout.edges.map(edge => (
+              <g key={edge.key} className={topologyLinkTone(edge.label || edge.kind)} stroke="currentColor">
+                <line
+                  data-testid="topology-canvas-edge"
+                  data-edge-key={edge.key}
+                  x1={edge.x1}
+                  y1={edge.y1}
+                  x2={edge.x2}
+                  y2={edge.y2}
+                  strokeWidth={edge.kind === 'network-link' ? 1.5 : 1.25}
+                  strokeDasharray={edge.kind === 'network-link' ? '5 3' : undefined}
+                  markerEnd={edge.kind === 'network-link' ? undefined : 'url(#topology-arrow)'}
+                >
+                  <title>
+                    {edge.label
+                      ? `${edge.from} → ${edge.to} (${edge.label})`
+                      : `${edge.from} → ${edge.to} (${edge.kind})`}
+                  </title>
+                </line>
+              </g>
+            ))}
+          </g>
+
+          <g data-testid="topology-canvas-nodes">
+            {layout.nodes.map(node => {
+              const radius = topologyNodeRadius(node.kind);
+              return (
+                <g
+                  key={node.id}
+                  data-testid="topology-canvas-node"
+                  data-node-id={node.id}
+                  className={topologyKindTone(node.kind)}
+                >
+                  <circle
+                    cx={node.x}
+                    cy={node.y}
+                    r={radius}
+                    fill="#121528"
+                    stroke="currentColor"
+                    strokeWidth={1.5}
+                  />
+                  <text
+                    x={node.x}
+                    y={node.y + 4}
+                    textAnchor="middle"
+                    className="material-symbols-outlined"
+                    fontSize={radius}
+                    fill="currentColor"
+                  >
+                    {KIND_ICONS[node.kind] || 'help'}
+                  </text>
+                  <text
+                    x={node.x}
+                    y={node.y + radius + 12}
+                    textAnchor="middle"
+                    fontSize={9}
+                    fontFamily="monospace"
+                    fill="#c3c6d2"
+                  >
+                    {node.label}
+                  </text>
+                </g>
+              );
+            })}
+          </g>
+        </svg>
+      </div>
+
+      <div
+        data-testid="topology-canvas-legend"
+        className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono text-[#8d909b]"
+      >
+        <span className="uppercase tracking-wider">Legend</span>
+        {nodeKinds.map(kind => (
+          <span
+            key={`node-${kind}`}
+            data-testid={`topology-legend-node-${kind}`}
+            className={`px-1.5 py-0.5 rounded border font-bold ${topologyKindTone(kind)}`}
+          >
+            {formatTopologyKind(kind)}
+          </span>
+        ))}
+        {linkKinds.map(link => (
+          <span
+            key={`link-${link}`}
+            data-testid={`topology-legend-link-${link}`}
+            className={`px-1.5 py-0.5 rounded border font-bold ${topologyLinkTone(link)}`}
+          >
+            {link}
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+};
+
 /**
  * Presentational topology map. Takes already-parsed data plus the
  * loading/error flags so it renders (and is asserted) without a DOM, fetch or
@@ -392,10 +808,13 @@ export const TopologyMap: React.FC<{
   error?: string;
   /** Optional starting filters; production uses the defaults (everything). */
   initialFilters?: TopologyFilters;
-}> = ({ data, loading = false, error = '', initialFilters }) => {
+  /** Optional starting view; production opens on the map. */
+  initialView?: 'map' | 'list';
+}> = ({ data, loading = false, error = '', initialFilters, initialView = 'map' }) => {
   const [query, setQuery] = useState(initialFilters?.query || '');
   const [datacenter, setDatacenter] = useState(initialFilters?.datacenter || 'all');
   const [kind, setKind] = useState(initialFilters?.kind || 'all');
+  const [view, setView] = useState<'map' | 'list'>(initialView);
 
   const datacenters = useMemo(() => listTopologyDatacenters(data.nodes), [data.nodes]);
   const kinds = useMemo(() => listTopologyKinds(data.nodes), [data.nodes]);
@@ -404,6 +823,31 @@ export const TopologyMap: React.FC<{
     () => filterTopologyGroups(groups, { query, datacenter, kind }),
     [groups, query, datacenter, kind]
   );
+
+  // The canvas draws the filtered graph only: visible hosts and children, and
+  // edges whose two endpoints survived the filters.
+  const mapData = useMemo<TopologyData>(() => {
+    const nodes: TopologyNode[] = [];
+    const ids = new Set<string>();
+    for (const group of visible) {
+      if (!ids.has(group.host.id)) {
+        ids.add(group.host.id);
+        nodes.push(group.host);
+      }
+      for (const child of group.children) {
+        if (!ids.has(child.id)) {
+          ids.add(child.id);
+          nodes.push(child);
+        }
+      }
+    }
+    return {
+      nodes,
+      edges: data.edges.filter(edge => ids.has(edge.from) && ids.has(edge.to)),
+      summary: data.summary,
+    };
+  }, [visible, data.edges, data.summary]);
+  const layout = useMemo(() => layoutTopologyGraph(mapData), [mapData]);
 
   const hosts = data.summary.nodesByKind.host || 0;
   const vms = data.summary.nodesByKind.vm || 0;
@@ -513,6 +957,25 @@ export const TopologyMap: React.FC<{
               </option>
             ))}
           </select>
+
+          <div
+            role="group"
+            aria-label="Topology view mode"
+            className="flex items-center gap-1 rounded border border-[#26293c] bg-[#0a0d1f] p-0.5"
+          >
+            {(['map', 'list'] as const).map(mode => (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => setView(mode)}
+                aria-pressed={view === mode}
+                data-testid={`topology-view-mode-${mode}`}
+                className={toggleButtonClass(view === mode)}
+              >
+                {mode === 'map' ? 'Map' : 'List'}
+              </button>
+            ))}
+          </div>
         </div>
 
         {loading ? (
@@ -544,6 +1007,38 @@ export const TopologyMap: React.FC<{
             className="p-6 text-center text-xs font-mono text-[#8d909b] bg-[#171a2d] rounded border border-[#26293c]"
           >
             No nodes match the current filters.
+          </div>
+        ) : view === 'map' ? (
+          <div className="flex flex-col gap-2" data-testid="topology-map-panel">
+            <TopologyCanvas layout={layout} />
+
+            {layout.truncated && (
+              <div
+                data-testid="topology-truncation"
+                className="px-3 py-2 rounded bg-[#2d281b] border border-[#ffd580]/30 text-[10px] font-mono text-[#ffd580] flex items-center gap-2"
+              >
+                <span className="material-symbols-outlined text-[14px]">filter_alt</span>
+                <span>
+                  Map capped at {TOPOLOGY_LAYOUT_LIMITS.maxNodes} nodes and {TOPOLOGY_LAYOUT_LIMITS.maxEdges}{' '}
+                  links (hosts first). Showing {layout.nodes.length} node{layout.nodes.length === 1 ? '' : 's'} and{' '}
+                  {layout.edges.length} link{layout.edges.length === 1 ? '' : 's'}.
+                </span>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-[#8d909b]">
+              <span>
+                Canvas: {layout.nodes.length} of {mapData.nodes.length} node
+                {mapData.nodes.length === 1 ? '' : 's'} • {layout.edges.length} link
+                {layout.edges.length === 1 ? '' : 's'}
+                {layout.droppedEdges > 0
+                  ? ` • ${layout.droppedEdges} link${layout.droppedEdges === 1 ? '' : 's'} dropped without a known endpoint`
+                  : ''}
+              </span>
+              <span>
+                Caps: {TOPOLOGY_LAYOUT_LIMITS.maxNodes} nodes / {TOPOLOGY_LAYOUT_LIMITS.maxEdges} links
+              </span>
+            </div>
           </div>
         ) : (
           <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">

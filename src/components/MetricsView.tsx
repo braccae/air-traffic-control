@@ -41,6 +41,40 @@ export interface MetricSeries {
   buckets: MetricBucket[];
 }
 
+/** One least-squares fit (`forecast.Forecast` + the insufficient-data flag). */
+export interface ForecastSummary {
+  samples: number;
+  from: number;
+  to: number;
+  current: number;
+  slopePerHour: number;
+  rSquared: number;
+  projected: number;
+  eta: number | null;
+  insufficientData: boolean;
+}
+
+/** Decoded `GET /api/forecast` payload (window fields plus the fit). */
+export interface ForecastResult {
+  host: string;
+  metric: string;
+  from: number;
+  to: number;
+  step: number;
+  horizon: number;
+  forecast: ForecastSummary;
+}
+
+/** One decoded `GET /api/forecast/capacity` pair. */
+export interface CapacityPair {
+  metric: string;
+  totalMetric: string;
+  used: number;
+  total: number;
+  usedPct: number;
+  forecast: ForecastSummary;
+}
+
 /* ------------------------------------------------------------------ *
  * Window presets: from/to are unix seconds and step a Go duration, so
  * each window keeps the bucket count between ~48 and ~84.
@@ -165,6 +199,103 @@ export function parseSeries(raw: unknown): MetricSeries {
   };
 }
 
+/** The API's default projection distance when `horizon` is absent. */
+export const DEFAULT_FORECAST_HORIZON = 86_400;
+
+function clamp01(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.min(1, Math.max(0, value));
+}
+
+function toNonNegative(value: unknown): number {
+  const n = toFiniteNumber(value);
+  return n !== undefined && n > 0 ? n : 0;
+}
+
+const FORECAST_FIELDS = [
+  'samples',
+  'current',
+  'slopePerHour',
+  'rSquared',
+  'projected',
+  'eta',
+  'insufficientData',
+] as const;
+
+/**
+ * Decodes one forecast object. `current`, `slopePerHour` and `projected` may
+ * legitimately be negative (temperature, deltas), so only the counters and
+ * timestamps are clamped. `eta` stays null unless it is a finite positive
+ * timestamp and R² is clamped to its documented 0..1.
+ */
+export function parseForecastSummary(raw: unknown): ForecastSummary {
+  const obj = asRecord(raw);
+  const current = toFiniteNumber(obj.current) ?? 0;
+  const projected = toFiniteNumber(obj.projected);
+  const eta = toFiniteNumber(obj.eta);
+  return {
+    samples: toCount(obj.samples),
+    from: toNonNegative(obj.from),
+    to: toNonNegative(obj.to),
+    current,
+    slopePerHour: toFiniteNumber(obj.slopePerHour) ?? 0,
+    rSquared: clamp01(toFiniteNumber(obj.rSquared) ?? 0),
+    projected: projected !== undefined ? projected : current,
+    eta: eta !== undefined && eta > 0 ? eta : null,
+    insufficientData: obj.insufficientData === true,
+  };
+}
+
+/**
+ * Accepts the `{success:true,...}` envelope or a bare forecast payload and
+ * returns null when nothing forecast-shaped is present. Never throws.
+ */
+export function parseForecastResponse(raw: unknown): ForecastResult | null {
+  const obj = asRecord(raw);
+  if (obj.success === false) return null;
+  const nested = asRecord(obj.forecast);
+  const summary = Object.keys(nested).length > 0 ? nested : obj;
+  if (!FORECAST_FIELDS.some(field => field in summary)) return null;
+  const horizon = toNonNegative(obj.horizon);
+  return {
+    host: toText(obj.host),
+    metric: toText(obj.metric),
+    from: toNonNegative(obj.from),
+    to: toNonNegative(obj.to),
+    step: toNonNegative(obj.step),
+    horizon: horizon > 0 ? horizon : DEFAULT_FORECAST_HORIZON,
+    forecast: parseForecastSummary(summary),
+  };
+}
+
+/**
+ * Decodes the capacity envelope (or a bare pair array). A pair is dropped only
+ * when used/total is missing or non-finite, or total is not positive. `usedPct`
+ * is kept unclamped: a host over capacity is honestly reported above 100.
+ */
+export function parseCapacityResponse(raw: unknown): CapacityPair[] {
+  const obj = asRecord(raw);
+  if (obj.success === false) return [];
+  const list = Array.isArray(raw) ? raw : Array.isArray(obj.pairs) ? obj.pairs : [];
+  const out: CapacityPair[] = [];
+  for (const entry of list) {
+    const pair = asRecord(entry);
+    const used = toFiniteNumber(pair.used);
+    const total = toFiniteNumber(pair.total);
+    if (used === undefined || total === undefined || total <= 0) continue;
+    const usedPct = toFiniteNumber(pair.usedPct);
+    out.push({
+      metric: toText(pair.metric),
+      totalMetric: toText(pair.totalMetric),
+      used,
+      total,
+      usedPct: usedPct !== undefined ? usedPct : (used / total) * 100,
+      forecast: parseForecastSummary(pair.forecast),
+    });
+  }
+  return out;
+}
+
 /* ------------------------------------------------------------------ *
  * Loaders: one place that builds the real query strings and turns
  * safeFetchJson's result into a discriminated union.
@@ -208,6 +339,29 @@ export async function loadMetricSeries(
   return res.ok ? { ok: true, data: parseSeries(res.data) } : res;
 }
 
+export async function loadMetricForecast(
+  host: string,
+  metric: string,
+  range: MetricsWindowRange
+): Promise<MetricsLoadResult<ForecastResult>> {
+  const url = `/api/forecast?host=${encodeURIComponent(host)}&metric=${encodeURIComponent(
+    metric
+  )}&from=${range.from}&to=${range.to}`;
+  const res = await loadJson(url);
+  if (!res.ok) return res;
+  const parsed = parseForecastResponse(res.data);
+  return parsed ? { ok: true, data: parsed } : { ok: false, error: 'Invalid forecast response from server' };
+}
+
+export async function loadMetricCapacity(
+  host: string,
+  range: MetricsWindowRange
+): Promise<MetricsLoadResult<CapacityPair[]>> {
+  const url = `/api/forecast/capacity?host=${encodeURIComponent(host)}&from=${range.from}&to=${range.to}`;
+  const res = await loadJson(url);
+  return res.ok ? { ok: true, data: parseCapacityResponse(res.data) } : res;
+}
+
 /* ------------------------------------------------------------------ *
  * Formatting helpers
  * ------------------------------------------------------------------ */
@@ -241,6 +395,52 @@ export function formatBucketTime(ts: number): string {
   if (Number.isNaN(time)) return '—';
   const iso = date.toISOString();
   return `${iso.slice(5, 10)} ${iso.slice(11, 16)}`;
+}
+
+/** Signed per-hour slope: `+0.05/h`, `-2/h`, and `flat` at exactly zero. */
+export function formatSlopePerHour(slope: number): string {
+  if (!Number.isFinite(slope)) return 'flat';
+  if (slope === 0) return 'flat';
+  const sign = slope > 0 ? '+' : '-';
+  return `${sign}${formatMetricValue(Math.abs(slope))}/h`;
+}
+
+/**
+ * Relative ETA from a fixed `nowSeconds` (never `Date.now()`), so it is
+ * deterministic in tests. A missing ETA is `-`, a past one is `now`.
+ */
+export function formatEtaRelative(eta: number | null, nowSeconds: number): string {
+  if (eta === null || !Number.isFinite(eta) || eta <= 0) return '-';
+  if (!Number.isFinite(nowSeconds)) return 'unknown';
+  const seconds = Math.floor(eta - nowSeconds);
+  if (seconds <= 0) return 'now';
+  if (seconds < 60) return `in ${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `in ${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 48) return `in ${hours}h`;
+  return `in ${Math.floor(hours / 24)}d`;
+}
+
+/** Used percentage with the same compact number rules as other values. */
+export function formatUsedPct(usedPct: number): string {
+  if (!Number.isFinite(usedPct)) return '—';
+  return `${formatMetricValue(usedPct)}%`;
+}
+
+/** `+24h`, `+7d` style label for a horizon in seconds. */
+export function formatHorizon(seconds: number): string {
+  const s = Math.floor(Number.isFinite(seconds) && seconds > 0 ? seconds : DEFAULT_FORECAST_HORIZON);
+  if (s % 3_600 === 0) return `+${s / 3_600}h`;
+  if (s % 60 === 0) return `+${s / 60}m`;
+  return `+${s}s`;
+}
+
+/** Client-side capacity filter: pairs at or above `minUsedPct`, never mutating. */
+export function filterCapacityPairs(pairs: CapacityPair[], minUsedPct: number): CapacityPair[] {
+  const threshold = Number.isFinite(minUsedPct) ? Math.max(0, minUsedPct) : 0;
+  if (threshold <= 0) return pairs.slice();
+  return pairs.filter(pair => pair.usedPct >= threshold);
 }
 
 /* ------------------------------------------------------------------ *
@@ -491,6 +691,14 @@ export interface MetricsOverviewProps {
   series: MetricSeries | null;
   seriesLoading?: boolean;
   seriesError?: string;
+  forecast?: ForecastResult | null;
+  forecastLoading?: boolean;
+  forecastError?: string;
+  capacity?: CapacityPair[];
+  capacityLoading?: boolean;
+  capacityError?: string;
+  minUsedPct?: number;
+  onMinUsedPctChange?: (value: number) => void;
   nowSeconds?: number;
 }
 
@@ -515,11 +723,35 @@ export const MetricsOverview: React.FC<MetricsOverviewProps> = ({
   series,
   seriesLoading = false,
   seriesError = '',
+  forecast = null,
+  forecastLoading = false,
+  forecastError = '',
+  capacity = [],
+  capacityLoading = false,
+  capacityError = '',
+  minUsedPct = 0,
+  onMinUsedPctChange,
   nowSeconds,
 }) => {
   const now = nowSeconds ?? Math.floor(Date.now() / 1000);
   const stats = summarizeSeries(series?.buckets ?? []);
   const hasSeries = Boolean(series && series.buckets.length > 0);
+  const forecastSummary = forecast?.forecast ?? null;
+  const visibleCapacity = filterCapacityPairs(capacity, minUsedPct);
+
+  const forecastTiles = forecastSummary
+    ? [
+        { id: 'current', label: 'Current', value: formatMetricValue(forecastSummary.current) },
+        { id: 'slope', label: 'Slope / hour', value: formatSlopePerHour(forecastSummary.slopePerHour) },
+        { id: 'r2', label: 'R²', value: formatMetricValue(forecastSummary.rSquared) },
+        {
+          id: 'projected',
+          label: `Projected ${formatHorizon(forecast?.horizon ?? DEFAULT_FORECAST_HORIZON)}`,
+          value: formatMetricValue(forecastSummary.projected),
+        },
+        { id: 'eta', label: 'ETA', value: formatEtaRelative(forecastSummary.eta, now) },
+      ]
+    : [];
 
   const statCards = [
     { id: 'min', label: 'Window min', value: hasSeries ? formatMetricValue(stats.min) : '—' },
@@ -692,6 +924,148 @@ export const MetricsOverview: React.FC<MetricsOverviewProps> = ({
         </div>
       </div>
 
+      <div className={cardClass} data-testid="metrics-forecast-panel">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-[11px] font-mono font-bold text-[#8d909b] uppercase tracking-wider">
+            {selectedMetric ? `Forecast · ${selectedMetric}` : 'Forecast'}
+          </h3>
+          <span className={mutedClass}>
+            {forecast
+              ? `horizon ${formatHorizon(forecast.horizon)} · least-squares fit`
+              : 'least-squares fit over the selected window'}
+          </span>
+        </div>
+
+        {forecastLoading ? (
+          <div data-testid="metrics-forecast-loading" className={loadingClass}>
+            Fitting the selected window…
+          </div>
+        ) : forecastError ? (
+          <div data-testid="metrics-forecast-error" role="alert" className={errorClass}>
+            <span className="material-symbols-outlined text-[16px]">error</span>
+            <span>{forecastError}</span>
+          </div>
+        ) : !forecast || !forecastSummary ? (
+          <div data-testid="metrics-forecast-empty" className={emptyClass}>
+            {selectedMetric
+              ? 'No forecast available for this metric in the selected window.'
+              : 'Select a host and a metric to forecast its growth.'}
+          </div>
+        ) : forecastSummary.insufficientData ? (
+          <div data-testid="metrics-forecast-insufficient" className={emptyClass}>
+            not enough samples for a forecast ({forecastSummary.samples} sample
+            {forecastSummary.samples === 1 ? '' : 's'}) · current{' '}
+            {formatMetricValue(forecastSummary.current)}
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-2">
+            {forecastTiles.map(tile => (
+              <div
+                key={tile.id}
+                data-testid={`metrics-forecast-${tile.id}`}
+                className="bg-[#171a2d] px-3 py-2 rounded border border-[#26293c] flex flex-col gap-0.5"
+              >
+                <span className={mutedClass}>{tile.label}</span>
+                <span className="text-sm font-mono font-bold text-[#8cd6cb]">{tile.value}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className={cardClass} data-testid="metrics-capacity-panel">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-[11px] font-mono font-bold text-[#8d909b] uppercase tracking-wider">
+            {hostId ? `Capacity · ${hostId}` : 'Capacity'}
+          </h3>
+          <label className="flex items-center gap-2">
+            <span className={mutedClass}>Min used %</span>
+            <input
+              type="number"
+              min={0}
+              max={100}
+              step={1}
+              data-testid="metrics-capacity-filter"
+              aria-label="Minimum used percentage"
+              value={Number.isFinite(minUsedPct) ? minUsedPct : 0}
+              onChange={event => {
+                const parsed = Number(event.target.value);
+                onMinUsedPctChange?.(Number.isFinite(parsed) ? Math.min(100, Math.max(0, parsed)) : 0);
+              }}
+              className={`${selectClass} w-20 cursor-text`}
+            />
+          </label>
+        </div>
+
+        {capacityLoading ? (
+          <div data-testid="metrics-capacity-loading" className={loadingClass}>
+            Pairing used and total metrics…
+          </div>
+        ) : capacityError ? (
+          <div data-testid="metrics-capacity-error" role="alert" className={errorClass}>
+            <span className="material-symbols-outlined text-[16px]">error</span>
+            <span>{capacityError}</span>
+          </div>
+        ) : capacity.length === 0 ? (
+          <div data-testid="metrics-capacity-empty" className={emptyClass}>
+            No used/total metric pairs reported for this host.
+          </div>
+        ) : visibleCapacity.length === 0 ? (
+          <div data-testid="metrics-capacity-filtered-empty" className={emptyClass}>
+            No pair is at or above {formatMetricValue(minUsedPct)}% used.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-[11px] font-mono border-collapse">
+              <thead>
+                <tr className="text-[#8d909b] text-left">
+                  <th className="py-1 pr-2 font-normal">metric</th>
+                  <th className="py-1 pr-2 font-normal">used / total</th>
+                  <th className="py-1 pr-2 font-normal">used %</th>
+                  <th className="py-1 pr-2 font-normal">slope</th>
+                  <th className="py-1 font-normal">ETA</th>
+                </tr>
+              </thead>
+              <tbody>
+                {visibleCapacity.map((pair, index) => {
+                  const over = pair.usedPct > 100;
+                  const barWidth = Math.min(100, Math.max(0, pair.usedPct));
+                  return (
+                    <tr
+                      key={`${pair.metric}-${index}`}
+                      data-testid="metrics-capacity-row"
+                      className="border-t border-[#26293c]/60 text-[#c3c6d2]"
+                    >
+                      <td className="py-1.5 pr-2 max-w-[220px] truncate" title={pair.metric}>
+                        {pair.metric || 'unnamed'}
+                      </td>
+                      <td className="py-1.5 pr-2 whitespace-nowrap">
+                        {formatMetricValue(pair.used)} / {formatMetricValue(pair.total)}
+                      </td>
+                      <td className="py-1.5 pr-2">
+                        <div className="flex items-center gap-2">
+                          <div className="h-1.5 w-16 bg-[#26293c] rounded overflow-hidden shrink-0">
+                            <div
+                              className={`h-full ${over ? 'bg-[#ffb4ab]' : 'bg-[#8cd6cb]'}`}
+                              style={{ width: `${barWidth}%` }}
+                            />
+                          </div>
+                          <span className={over ? 'text-[#ffb4ab] font-bold' : 'text-[#dfe1fa]'}>
+                            {formatUsedPct(pair.usedPct)}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="py-1.5 pr-2 whitespace-nowrap">{formatSlopePerHour(pair.forecast.slopePerHour)}</td>
+                      <td className="py-1.5 whitespace-nowrap">{formatEtaRelative(pair.forecast.eta, now)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
       <div className={cardClass}>
         <div className="flex items-center justify-between gap-2">
           <h3 className="text-[11px] font-mono font-bold text-[#8d909b] uppercase tracking-wider">Latest values</h3>
@@ -739,8 +1113,17 @@ export const MetricsView: React.FC = () => {
   const [series, setSeries] = useState<MetricSeries | null>(null);
   const [seriesLoading, setSeriesLoading] = useState(false);
   const [seriesError, setSeriesError] = useState('');
+  const [forecast, setForecast] = useState<ForecastResult | null>(null);
+  const [forecastLoading, setForecastLoading] = useState(false);
+  const [forecastError, setForecastError] = useState('');
+  const [capacity, setCapacity] = useState<CapacityPair[]>([]);
+  const [capacityLoading, setCapacityLoading] = useState(false);
+  const [capacityError, setCapacityError] = useState('');
+  const [minUsedPct, setMinUsedPct] = useState(0);
   const summaryGeneration = useRef(0);
   const seriesGeneration = useRef(0);
+  const forecastGeneration = useRef(0);
+  const capacityGeneration = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -806,6 +1189,63 @@ export const MetricsView: React.FC = () => {
     });
   }, [hostId, selectedMetric, windowId]);
 
+  useEffect(() => {
+    let cancelled = false;
+    const host = hostId.trim();
+    const metric = selectedMetric.trim();
+    const generation = ++forecastGeneration.current;
+    setForecast(null);
+    setForecastError('');
+    if (!host || !metric) {
+      setForecastLoading(false);
+      return () => {
+        cancelled = true;
+      };
+    }
+    setForecastLoading(true);
+    const range = metricsWindowRange(windowId, Math.floor(Date.now() / 1000));
+    loadMetricForecast(host, metric, range).then(result => {
+      if (cancelled || generation !== forecastGeneration.current) return;
+      if (result.ok) {
+        setForecast(result.data);
+      } else {
+        setForecastError(result.error);
+      }
+      setForecastLoading(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [hostId, selectedMetric, windowId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const host = hostId.trim();
+    const generation = ++capacityGeneration.current;
+    setCapacity([]);
+    setCapacityError('');
+    if (!host) {
+      setCapacityLoading(false);
+      return () => {
+        cancelled = true;
+      };
+    }
+    setCapacityLoading(true);
+    const range = metricsWindowRange(windowId, Math.floor(Date.now() / 1000));
+    loadMetricCapacity(host, range).then(result => {
+      if (cancelled || generation !== capacityGeneration.current) return;
+      if (result.ok) {
+        setCapacity(result.data);
+      } else {
+        setCapacityError(result.error);
+      }
+      setCapacityLoading(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [hostId, windowId]);
+
   return (
     <MetricsOverview
       hosts={hosts}
@@ -823,6 +1263,14 @@ export const MetricsView: React.FC = () => {
       series={series}
       seriesLoading={seriesLoading}
       seriesError={seriesError}
+      forecast={forecast}
+      forecastLoading={forecastLoading}
+      forecastError={forecastError}
+      capacity={capacity}
+      capacityLoading={capacityLoading}
+      capacityError={capacityError}
+      minUsedPct={minUsedPct}
+      onMinUsedPctChange={setMinUsedPct}
       nowSeconds={Math.floor(Date.now() / 1000)}
     />
   );

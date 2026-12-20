@@ -5,8 +5,9 @@ already samples. The endpoint fits a straight line through one host metric and
 reports the current value, the growth rate per hour, the fit quality and - when
 a threshold is given - an estimate of when that threshold will be reached.
 
-The feature is backend only in this increment: no UI, no settings page, no
-alerting and no mutation path.
+The Metrics History view (`src/components/MetricsView.tsx`) surfaces the
+endpoints: a fit summary for the selected host and metric and a capacity table
+for the host. There is no settings page, no alerting and no mutation path.
 
 The package lives in `backend-go/pkg/forecast`. It is pure math (`forecast.go`)
 plus read-only HTTP routes (`api.go`, `capacity.go`).
@@ -190,6 +191,31 @@ Field order is fixed (a struct, not a map).
   `insufficientData: true`, the honest sample counts, zero slope,
   `projected == current` and `eta: null`.
 
+## Metrics view
+
+The read-only Metrics History view (`/metrics`, `src/components/MetricsView.tsx`)
+adds two panels below the existing chart and summary cards; the host, metric and
+window pickers are shared with them:
+
+- **Forecast** - for the selected host and metric it calls `GET /api/forecast`
+  over the same `from`/`to` window as the chart and shows the current value, the
+  slope per hour (`+0.05/h`, `-2/h`, or `flat` at zero), R², the projected value
+  at the returned horizon (default `+24h`) and the ETA as a relative time. A fit
+  with `insufficientData: true` renders "not enough samples for a forecast"
+  with the honest sample count and current value instead of a fake projection.
+- **Capacity** - for the selected host it calls `GET /api/forecast/capacity`
+  and lists metric, used/total, used percentage (a bar plus text; values above
+  100% stay visible and are highlighted), slope per hour and ETA (or `-` when
+  there is none). A "Min used %" number input filters the already loaded pairs
+  client-side; it is not sent to the API.
+
+Both panels have their own loading, error and empty states. Responses are
+decoded tolerantly (`parseForecastResponse`, `parseCapacityResponse`): a
+malformed payload renders an empty or error state, never a crash. Requests are
+made from `useEffect` with a cancelled flag and a generation counter, so a stale
+response cannot overwrite a newer selection, and the view stays SSR-safe (no
+browser API during render).
+
 ## Math
 
 Points are `(x = timestamp in seconds, y = value)`. Non-finite values and
@@ -217,7 +243,7 @@ rejects non-positive horizons and applies the 30 day cap.
 
 ## What this does not do
 
-- No UI graphs or views yet.
-- No alerting, notifications or actions of any kind.
+- No alerting, notifications or actions of any kind (follow-up).
+- No retention or forecast settings (follow-up).
 - No host probing: it only reads the metrics SQLite store.
 - No writes, settings or schema changes.

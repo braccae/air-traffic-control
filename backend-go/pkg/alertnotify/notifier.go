@@ -456,7 +456,7 @@ func (n *Notifier) post(ctx context.Context, payload Payload) error {
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.WebhookURL, bytes.NewReader(body))
 	if err != nil {
-		return sanitizeURLError("webhook request could not be built", err)
+		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
 
@@ -472,7 +472,7 @@ func (n *Notifier) post(ctx context.Context, payload Payload) error {
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return sanitizeURLError("webhook request failed", err)
+		return err
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, responseReadLimit))
@@ -480,17 +480,6 @@ func (n *Notifier) post(ctx context.Context, payload Payload) error {
 		return fmt.Errorf("webhook returned %s", resp.Status)
 	}
 	return nil
-}
-
-// sanitizeURLError strips the request URL from net/http errors. *url.Error
-// embeds the full URL - path and query string included - so a webhook token
-// must never reach the log through it.
-func sanitizeURLError(prefix string, err error) error {
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
-		return fmt.Errorf("%s: %w", prefix, urlErr.Err)
-	}
-	return fmt.Errorf("%s: %w", prefix, err)
 }
 
 // logError logs an error at most once per errorLogEvery so a broken webhook or

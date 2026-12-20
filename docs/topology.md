@@ -2,12 +2,12 @@
 
 Read-only host/VM/container graph for the datacenter. `GET /api/topology` joins
 state the daemon already knows about into nodes and edges, and the **Topology
-Map** page under *Datacenter Settings → Network & Addressing* renders it as
-grouped host cards.
+Map** page under *Datacenter Settings → Network & Addressing* renders it as a
+deterministic SVG canvas or as grouped host cards, toggled with **Map | List**
+(Map is the default).
 
-This is visibility only: no canvas layout and no link management. Neighbor
-discovery comes from cached plugin reads; the topology endpoint itself never
-probes a host.
+This is visibility only: no link management. Neighbor discovery comes from
+cached plugin reads; the topology endpoint itself never probes a host.
 
 ## Data sources
 
@@ -23,6 +23,7 @@ command.
 | `container` | `host_containers_cache` (`root_containers_json`, `docker_containers_json`) | container inventory (`id`, `name`, optional `ip`/`mac`)                    |
 | `tailscale` | `host_section_cache` section `tailscale` (when cached)                     | peers (`HostName`, `DNSName`, `TailscaleIPs`)                              |
 | `wireguard` | `host_section_cache` section `wireguard` (when cached)                     | peers (`allowedIps`, `endpoint`, `publicKey`)                              |
+| `cloudflaremesh` | `host_section_cache` section `cloudflaremesh` (when cached)          | Cloudflare Mesh peers (`api.peers[].name`) from the `connection/cloudflaremesh` read payload |
 | `neighbors` | `host_section_cache` section `neighbors` (when cached)                     | ARP/NDP rows (`ip`, `mac`) and LLDP rows (`chassisId`, `mgmtIps`)           |
 
 Section and container blobs are opaque to the storage layer, so they are
@@ -36,12 +37,20 @@ network link is produced.
   the host that runs them). Node ids are stable across rebuilds:
   `host:<host id>`, `vm:<host id>:<vmid>`, `container:<host id>:<container id>`.
 - **Edges**: `host-vm`, `host-container`, and `network-link` between two hosts
-  when a cached peer section explicitly reports them as Tailscale/WireGuard
-  peers or a cached neighbor section shows one host seeing the other. The
-  network-link label is the source (`tailscale`, `wireguard`, `arp`, `lldp`).
+  when a cached peer section explicitly reports them as Tailscale, WireGuard or
+  Cloudflare Mesh peers or a cached neighbor section shows one host seeing the
+  other. The network-link label is the source (`tailscale`, `wireguard`,
+  `cloudflare-mesh`, `arp`, `lldp`).
 - **Summary**: node counts by kind, edge counts by kind, and skipped entries by
   reason.
 - Filters: free text, datacenter, node kind.
+
+Peer resolution uses the addresses and names a source actually reports. A
+Cloudflare Mesh peer carries no addresses at all: it resolves by Mesh node name
+only, where a host's Mesh node name defaults to its short hostname (a per-host
+`mesh_node_name` override wins). The same exactly-one-match rule applies, so a
+name matching no host is `unknown-peer` and one matching several hosts is
+`ambiguous-peer` - an IP is never guessed for a Mesh peer.
 
 Entries without a usable identity are skipped and counted, never invented:
 
@@ -55,7 +64,8 @@ Entries without a usable identity are skipped and counted, never invented:
   link is guessed.
 - `self-peer`: a peer or neighbor that resolves to the reporting host itself.
 - `invalid-source`: a peer from a source that is not
-  `tailscale`/`wireguard`, or a neighbor that is not `arp`/`lldp`.
+  `tailscale`/`wireguard`/`cloudflare-mesh`, or a neighbor that is not
+  `arp`/`lldp`.
 - `duplicate`: an identical node or edge already exists.
 
 Addresses and MACs are only shown when a real source provides them; invalid
@@ -101,10 +111,53 @@ Edges are undirected and canonicalized, so a sighting from both sides (or a
 repeated row) collapses into one edge. Discovery happens in the normal plugin
 collection cycle; the topology endpoint only reads the cache.
 
+## Canvas layout
+
+The map is a pure function plus a presentational SVG, both exported from
+`src/components/TopologyView.tsx`:
+
+```ts
+layoutTopologyGraph(data: TopologyData, options?: {
+  maxNodes?: number; maxEdges?: number; width?: number; height?: number;
+}): TopologyLayout
+```
+
+`TopologyLayout` carries `nodes` (`id`, `x`, `y`, `kind`, `label`), `edges`
+(`key`, `from`, `to`, `kind`, `label`, `x1`, `y1`, `x2`, `y2`), `width`,
+`height`, `truncated` and `droppedEdges`.
+
+- **Deterministic:** stable sorts only - no randomness, clock or
+  locale-dependent compare - so the same input returns a deep-equal layout.
+- **Hosts first:** hosts in the order `groupTopologyNodes` produces, on a
+  `ceil(sqrt(n))`-column grid (at least one column). Each host's VMs and
+  containers sit on a small ring around it, offset by child index so they never
+  overlap the host marker. A node without a group gets its own cell after the
+  hosts.
+- **Always finite:** every coordinate is a finite number inside
+  `[0, width] x [0, height]`; the default viewBox is `1200 x 800` with a 60px pad.
+  An empty graph returns empty arrays, never `NaN`.
+- **Edges:** only edges whose two endpoints are in the layout are drawn. An edge
+  with a missing/unknown endpoint is dropped and counted in `droppedEdges`.
+  Duplicate `(from, to, kind, label)` edges collapse to one and a self-loop is
+  kept as a small offset loop.
+- **Caps:** `maxNodes` 150 and `maxEdges` 300 by default. Beyond them the first
+  nodes/edges in stable priority order are kept (hosts, then their children, then
+  the rest) and `truncated` becomes true.
+- **Labels:** cut to 24 characters with an ellipsis.
+
+The **Map** view renders `<svg role="img" aria-label="Topology graph">` with a
+`<title>`/`<desc>`, edges first (dashed for `network-link`, an arrow marker for
+directed workload edges) and then nodes (kind tone, the kind glyph and the
+truncated label). A compact legend lists the node and link kinds present, and a
+truncation notice appears only when the caps were hit. The search, datacenter
+and node-kind filters apply to both views; the **List** view is the original
+grouped host cards, unchanged. Zoom is not implemented.
+
 ## Out of scope (follow-ups)
 
-- A force-directed or graphical canvas; the page is grouped cards only.
 - Live refresh (the page fetches once when opened).
 - Mutation or link management of any kind.
 - Interface-level nodes: interfaces enrich their host address/MAC today; they
   do not become graph nodes.
+- A force-directed layout or interactive zoom/pan; the canvas is a fixed
+  deterministic grid.
