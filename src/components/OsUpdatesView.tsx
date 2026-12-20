@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { safeFetchJson } from '../utils/apiDefensive.ts';
+import { OsUpdatesQueuePanel } from './OsUpdatesQueuePanel.tsx';
 
 /**
  * Cross-host OS update plan as returned by `GET /api/updates/plan`.
@@ -413,6 +414,8 @@ export const OsUpdatesOverview: React.FC<{
           <span>Read-only plan • built from cached package data • no host is probed or changed</span>
         </div>
       </div>
+
+      <OsUpdatesQueuePanel planHosts={data.hosts} />
     </div>
   );
 };
