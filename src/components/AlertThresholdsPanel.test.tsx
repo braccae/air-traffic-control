@@ -128,3 +128,19 @@ test('apply handler rejects invalid drafts (errors rendered, onApply not called)
   );
   assert.deepEqual(applied, [{ diskWarn: 80, diskCrit: 90.5, poolWarn: 85, poolCrit: 92 }]);
 });
+
+test('panel renders one settings error line only when the daemon error is non-empty', () => {
+  const failed = renderToString(body({ settingsError: 'settings store unavailable' }));
+  assert.equal(occurrences(failed, 'data-testid="alert-thresholds-settings-error"'), 1);
+  assert.ok(failed.includes('settings store unavailable'));
+
+  const clean = renderToString(body());
+  assert.equal(clean.includes('data-testid="alert-thresholds-settings-error"'), false);
+
+  // The stateful wrapper forwards its optional prop to the body.
+  const wrapper = renderToString(
+    <AlertThresholdsPanel value={DEFAULT_ALERT_THRESHOLDS} onApply={() => {}} onReset={() => {}} settingsError="disk full" />
+  );
+  assert.ok(wrapper.includes('data-testid="alert-thresholds-settings-error"'));
+  assert.ok(wrapper.includes('disk full'));
+});

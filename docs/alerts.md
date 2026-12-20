@@ -69,6 +69,23 @@ warning at or above its critical threshold returns `400` with the usual
 `{"success": false, "error": "..."}` envelope. The query is validated before the
 host cache is read. The background webhook notifier always uses the defaults.
 
+## Persisted threshold settings
+
+`GET /api/alerts/settings` returns the global threshold set and `PUT` updates
+it. Both answer
+`{"success": true, "thresholds": {"disk_warn": 90, "disk_crit": 95, "pool_warn": 90, "pool_crit": 95}, "defaults": {...}}`.
+
+The four values live in the daemon's SQLite settings store (`global_settings`,
+page `alerts`) through `SettingsStore`, so they survive restarts and are shared
+by every browser. `GET` merges them over the defaults; a missing, malformed or
+invalid stored set falls back to the defaults (only a store error is a `500`).
+`PUT` takes a partial body, merges it over the stored values, validates the
+result with the query-parameter rules and saves all four; an invalid or
+malformed body is a `400` and persists nothing. Without a settings store, `GET`
+serves the defaults and `PUT` returns `503`. The background notifier keeps using
+the defaults; the Alerts view applies the persisted set to its requests.
+
+
 ## Endpoint
 
 `GET /api/alerts` returns `200` with:
@@ -127,12 +144,14 @@ disk critical, pool warning and pool critical. It enforces the same rules as the
 API - every value greater than 0 and at most 100, each warning strictly below its
 critical value - and shows violations inline instead of sending the request.
 
-The defaults are 90% warning / 95% critical for both disk and pool. Applied
-values persist in the browser (`localStorage`, key `atc-alert-thresholds`) and are
-sent as query parameters only when they differ from the defaults, in the fixed
-order `disk_warn`, `disk_crit`, `pool_warn`, `pool_crit` (defaults request exactly
-`/api/alerts`; malformed stored values fall back). **Reset to defaults** clears
-the overrides.
+The defaults are 90% warning / 95% critical for both disk and pool. The view
+loads the daemon-persisted values on mount and sends them as query parameters
+only when they differ from the defaults, in the fixed order `disk_warn`,
+`disk_crit`, `pool_warn`, `pool_crit` (defaults request exactly `/api/alerts`).
+Apply and Reset save all four values with `PUT /api/alerts/settings`;
+`localStorage` (key `atc-alert-thresholds`) is only the cache and offline
+fallback, so a failed save keeps the values in effect locally and shows an
+inline error instead. **Reset to defaults** restores 90/95 and saves that too.
 
 ## Webhook delivery
 
@@ -182,8 +201,7 @@ current totals:
 
 This increment does not deliver email or Slack-native block formatting (the
 generic webhook above is the only delivery path), does not persist history,
-does not acknowledge or silence alerts, and has no server-side threshold
-settings: the Alerts view panel keeps overrides in the browser only. It adds no
+does not acknowledge or silence alerts. It adds no
 rule whose data source is not a cached section. The Alerts view only displays the
 snapshot; it adds no mutation.
 
@@ -192,9 +210,8 @@ snapshot; it adds no mutation.
 - Email delivery, Slack block formatting and a datacenter settings page for
   delivery (the generic webhook exists).
 - Alert history and acknowledge/silence state (the Alerts view is read-only).
-- A settings page (or per-host configuration) for thresholds on the daemon;
-  today they are per-request query parameters and the UI panel stores overrides
-  in the browser only.
+- Apply the persisted thresholds to the background webhook notifier (it still
+  uses the defaults) and add per-host threshold configuration.
 - Disk usage from a dedicated source: the `disks` section would need usage
   columns (or a filesystem-usage section) before a rule can read it.
 - Rules over live host state (for example systemd unit state) once that state is

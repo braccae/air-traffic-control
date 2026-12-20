@@ -10,11 +10,14 @@ import {
   filterAlerts,
   groupAlertsByHost,
   loadAlerts,
+  loadAlertSettings,
   normalizeAlertSeverity,
   parseAlertsResponse,
+  persistAlertThresholds,
+  saveAlertSettings,
   type AlertEntry,
 } from './AlertsView.tsx';
-import { alertThresholdsQuery } from '../utils/alertThresholds.ts';
+import { alertThresholdsQuery, type AlertThresholds } from '../utils/alertThresholds.ts';
 
 /** React inserts `<!-- -->` between adjacent text nodes; strip it before matching prose. */
 const text = (html: string): string => html.replace(/<!--.*?-->/g, '');
@@ -241,6 +244,7 @@ const jsonResponse = (body: unknown, init: { ok?: boolean; status?: number } = {
   statusText: '',
   headers: { get: () => 'application/json' },
   text: async () => JSON.stringify(body),
+  json: async () => body,
 });
 
 test('loadAlerts fetches /api/alerts and decodes a real payload', async () => {
@@ -300,4 +304,114 @@ test('loadAlerts surfaces HTTP and network failures honestly', async () => {
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+const serverThresholds = { disk_warn: 80, disk_crit: 90, pool_warn: 85, pool_crit: 92 };
+const customThresholds: AlertThresholds = { diskWarn: 80, diskCrit: 90, poolWarn: 85, poolCrit: 92 };
+
+/** Run fn with global fetch replaced by mock, restoring the original afterwards. */
+async function withFetch<T>(mock: typeof fetch, fn: () => Promise<T>): Promise<T> {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = mock;
+  try {
+    return await fn();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+test('loadAlertSettings GETs /api/alerts/settings and adopts the daemon thresholds', async () => {
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  await withFetch(
+    (async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ url: String(input), init });
+      return jsonResponse({
+        success: true,
+        thresholds: serverThresholds,
+        defaults: { disk_warn: 90, disk_crit: 95, pool_warn: 90, pool_crit: 95 },
+      });
+    }) as unknown as typeof fetch,
+    async () => {
+      const result = await loadAlertSettings();
+      assert.deepEqual(calls.map(call => call.url), ['/api/alerts/settings']);
+      assert.equal(calls[0].init?.method, undefined);
+      assert.ok(result.ok);
+      if (result.ok) assert.deepEqual(result.thresholds, customThresholds);
+    }
+  );
+});
+
+test('loadAlertSettings reports HTTP, network and malformed failures without throwing', async () => {
+  await withFetch(
+    (async () => jsonResponse({ success: false, error: 'store unavailable' }, { ok: false, status: 500 })) as unknown as typeof fetch,
+    async () => {
+      const result = await loadAlertSettings();
+      assert.deepEqual(result, { ok: false, error: 'store unavailable' });
+    }
+  );
+
+  await withFetch(
+    (async () => {
+      throw new Error('socket hang up');
+    }) as unknown as typeof fetch,
+    async () => {
+      assert.deepEqual(await loadAlertSettings(), { ok: false, error: 'socket hang up' });
+    }
+  );
+
+  await withFetch(
+    (async () => jsonResponse({ success: true, thresholds: { disk_warn: 0 } })) as unknown as typeof fetch,
+    async () => {
+      assert.deepEqual(await loadAlertSettings(), { ok: false, error: 'Invalid alert settings response' });
+    }
+  );
+});
+
+test('saveAlertSettings PUTs the exact JSON body and adopts the daemon answer', async () => {
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  await withFetch(
+    (async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ url: String(input), init });
+      return jsonResponse({ success: true, thresholds: serverThresholds });
+    }) as unknown as typeof fetch,
+    async () => {
+      const result = await saveAlertSettings(customThresholds);
+      assert.equal(calls[0].url, '/api/alerts/settings');
+      assert.equal(calls[0].init?.method, 'PUT');
+      assert.equal((calls[0].init?.headers as Record<string, string>)['Content-Type'], 'application/json');
+      assert.equal(calls[0].init?.body, '{"disk_warn":80,"disk_crit":90,"pool_warn":85,"pool_crit":92}');
+      assert.deepEqual(result, { ok: true, thresholds: customThresholds });
+    }
+  );
+});
+
+test('persistAlertThresholds applies locally even when the PUT fails', async () => {
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  await withFetch(
+    (async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ url: String(input), init });
+      return jsonResponse({ success: false, error: 'disk full' }, { ok: false, status: 500 });
+    }) as unknown as typeof fetch,
+    async () => {
+      const outcome = await persistAlertThresholds(customThresholds);
+      // The attempted set is returned for display even though the daemon rejected it.
+      assert.deepEqual(outcome, { thresholds: customThresholds, error: 'disk full' });
+      assert.equal(calls.length, 1);
+    }
+  );
+});
+
+test('persistAlertThresholds sends the defaults on Reset and adopts the daemon answer', async () => {
+  const bodies: unknown[] = [];
+  await withFetch(
+    (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      bodies.push(init?.body);
+      return jsonResponse({ success: true, thresholds: { disk_warn: 90, disk_crit: 95, pool_warn: 90, pool_crit: 95 } });
+    }) as unknown as typeof fetch,
+    async () => {
+      const outcome = await persistAlertThresholds({ diskWarn: 90, diskCrit: 95, poolWarn: 90, poolCrit: 95 });
+      assert.deepEqual(outcome, { thresholds: { diskWarn: 90, diskCrit: 95, poolWarn: 90, poolCrit: 95 }, error: '' });
+    }
+  );
+  assert.deepEqual(bodies, ['{"disk_warn":90,"disk_crit":95,"pool_warn":90,"pool_crit":95}']);
 });

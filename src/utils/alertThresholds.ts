@@ -25,6 +25,9 @@ export const DEFAULT_ALERT_THRESHOLDS: AlertThresholds = {
 /** localStorage key holding the operator's overrides as JSON. */
 export const ALERT_THRESHOLDS_STORAGE_KEY = 'atc-alert-thresholds';
 
+/** Daemon endpoint that persists the global threshold overrides. */
+export const ALERT_SETTINGS_ENDPOINT = '/api/alerts/settings';
+
 /** Field order shared by parsing, validation and the query builder. */
 export const ALERT_THRESHOLD_FIELDS = ['diskWarn', 'diskCrit', 'poolWarn', 'poolCrit'] as const;
 
@@ -52,15 +55,14 @@ function toThreshold(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 }
 
-/** Tolerant parse of stored JSON or query values; never clamps - validation does that. */
+/** Tolerant parse of stored JSON, wire values or query values; never clamps - validation does that. */
 export function parseAlertThresholds(raw: unknown): AlertThresholds {
   const obj = isRecord(raw) ? raw : {};
-  return {
-    diskWarn: toThreshold(obj.diskWarn, DEFAULT_ALERT_THRESHOLDS.diskWarn),
-    diskCrit: toThreshold(obj.diskCrit, DEFAULT_ALERT_THRESHOLDS.diskCrit),
-    poolWarn: toThreshold(obj.poolWarn, DEFAULT_ALERT_THRESHOLDS.poolWarn),
-    poolCrit: toThreshold(obj.poolCrit, DEFAULT_ALERT_THRESHOLDS.poolCrit),
-  };
+  // Values may arrive under the UI field names (localStorage) or the daemon's
+  // query parameter names (disk_warn, ...): read either, preferring the former.
+  const read = (field: (typeof ALERT_THRESHOLD_FIELDS)[number]): number =>
+    toThreshold(obj[field] ?? obj[THRESHOLD_FIELDS[field].param], DEFAULT_ALERT_THRESHOLDS[field]);
+  return { diskWarn: read('diskWarn'), diskCrit: read('diskCrit'), poolWarn: read('poolWarn'), poolCrit: read('poolCrit') };
 }
 
 /**
@@ -109,6 +111,29 @@ export function alertThresholdsQuery(thresholds: AlertThresholds): string {
 /** localStorage when a browser document exists; undefined under SSR/tests. */
 function browserStorage(): Storage | undefined {
   return typeof window !== 'undefined' ? window.localStorage : undefined;
+}
+
+/**
+ * JSON body for `PUT /api/alerts/settings`: all four fields under their query
+ * parameter names, in the fixed `ALERT_THRESHOLD_FIELDS` order.
+ */
+export function alertSettingsBody(thresholds: AlertThresholds): string {
+  const body: Record<string, number> = {};
+  for (const field of ALERT_THRESHOLD_FIELDS) {
+    body[THRESHOLD_FIELDS[field].param] = thresholds[field];
+  }
+  return JSON.stringify(body);
+}
+
+/**
+ * Tolerant decode of the `GET/PUT /api/alerts/settings` payload. Only a
+ * `success: true` envelope with a `thresholds` record yields values, and an
+ * invalid set is rejected wholesale. Never throws.
+ */
+export function parseAlertSettingsResponse(raw: unknown): AlertThresholds | null {
+  if (!isRecord(raw) || raw.success !== true || !isRecord(raw.thresholds)) return null;
+  const thresholds = parseAlertThresholds(raw.thresholds);
+  return validateAlertThresholds(thresholds).length > 0 ? null : thresholds;
 }
 
 /**

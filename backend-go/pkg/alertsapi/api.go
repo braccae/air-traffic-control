@@ -51,25 +51,31 @@ type Result struct {
 type Options struct {
 	// Store is the shared hosts-cache.sqlite store.
 	Store *hostcache.Store
+	// Settings optionally persists the global threshold overrides. Nil serves
+	// the defaults and rejects writes (unit tests, embedders without storage).
+	Settings Settings
 }
 
 // API serves the read-only alerts endpoint.
 type API struct {
-	store *hostcache.Store
+	store    *hostcache.Store
+	settings Settings
 }
 
 // NewAPI builds the alerts API. A nil store is a configuration error so the
-// daemon fails loudly at startup instead of serving an empty alert list.
+// daemon fails loudly at startup instead of serving an empty alert list; a nil
+// settings store is accepted and only disables persistence.
 func NewAPI(opts Options) (*API, error) {
 	if opts.Store == nil {
 		return nil, fmt.Errorf("alertsapi: store is required")
 	}
-	return &API{store: opts.Store}, nil
+	return &API{store: opts.Store, settings: opts.Settings}, nil
 }
 
-// Register mounts the alerts route on mux.
+// Register mounts the alerts routes on mux.
 func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/api/alerts", a.handleAlerts)
+	mux.HandleFunc("/api/alerts/settings", a.handleAlertSettings)
 }
 
 // Snapshot evaluates every host's cached sections with the default

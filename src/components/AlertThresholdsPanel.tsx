@@ -22,6 +22,7 @@ export interface AlertThresholdsPanelProps {
   onApply: (next: AlertThresholds) => void;
   onReset: () => void;
   effectiveQuery?: string; // exact query the view will send, shown for transparency
+  settingsError?: string; // daemon persistence error, shown when non-empty
 }
 
 export interface AlertThresholdsPanelBodyProps {
@@ -29,6 +30,7 @@ export interface AlertThresholdsPanelBodyProps {
   draft: AlertThresholdsDraft;
   errors: string[];
   effectiveQuery?: string; // exact query the view will send, shown for transparency
+  settingsError?: string; // daemon persistence error, shown when non-empty
   onDraftChange: (field: keyof AlertThresholds, raw: string) => void;
   onApplyDraft: () => void;
   onResetDraft: () => void;
@@ -43,6 +45,7 @@ export function AlertThresholdsPanelBody({
   draft,
   errors,
   effectiveQuery = '',
+  settingsError = '',
   onDraftChange,
   onApplyDraft,
   onResetDraft,
@@ -101,6 +104,12 @@ export function AlertThresholdsPanelBody({
           </ul>
         )}
 
+        {settingsError && (
+          <p data-testid="alert-thresholds-settings-error" className="text-[10px] font-mono text-[#ffb4ab]">
+            {settingsError}
+          </p>
+        )}
+
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button" onClick={onApplyDraft} data-testid="alert-thresholds-apply"
@@ -129,7 +138,7 @@ export function AlertThresholdsPanelBody({
  * both when the parent applies or resets a threshold set.
  */
 export const AlertThresholdsPanel: React.FC<AlertThresholdsPanelProps> = props => {
-  const { value, onApply, onReset, effectiveQuery } = props;
+  const { value, onApply, onReset, effectiveQuery, settingsError } = props;
   const [draft, setDraft] = useState<AlertThresholdsDraft>(() => draftFromThresholds(value));
   const [errors, setErrors] = useState<string[]>(() => validateAlertThresholds(value));
 
@@ -142,6 +151,7 @@ export const AlertThresholdsPanel: React.FC<AlertThresholdsPanelProps> = props =
     <AlertThresholdsPanelBody
       value={value}
       effectiveQuery={effectiveQuery}
+      settingsError={settingsError}
       draft={draft}
       errors={errors}
       onDraftChange={(field, raw) => setDraft(prev => ({ ...prev, [field]: raw }))}
