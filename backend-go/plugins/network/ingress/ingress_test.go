@@ -50,13 +50,15 @@ func makeTestCert() ([]byte, []byte) {
 var testNow = time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 
 type fakeRunner struct {
-	files    map[string]string
-	failRead map[string]bool
-	links    map[string]string // readlink -f result; an empty value fails the lookup
-	hidden   map[string]bool   // existing paths that find(1) does not list
-	dirs     map[string]bool
-	bins     map[string]bool
-	commands []string
+	files     map[string]string
+	failRead  map[string]bool
+	links     map[string]string // readlink -f result; an empty value fails the lookup
+	hidden    map[string]bool   // existing paths that find(1) does not list
+	dirs      map[string]bool
+	bins      map[string]bool
+	quietBins map[string]bool // command -v succeeds with empty output
+	findFail  map[string]bool // find(1) exits non-zero but still prints files
+	commands  []string
 }
 
 func (f *fakeRunner) RunCommand(_ context.Context, cmd string) (string, error) {
@@ -69,6 +71,9 @@ func (f *fakeRunner) RunCommand(_ context.Context, cmd string) (string, error) {
 		return "", fmt.Errorf("exit status 1")
 	case strings.HasPrefix(cmd, "command -v "):
 		bin := strings.TrimPrefix(cmd, "command -v ")
+		if f.quietBins[bin] {
+			return "  \n", nil
+		}
 		if f.bins[bin] {
 			return "/usr/bin/" + bin, nil
 		}
@@ -92,7 +97,11 @@ func (f *fakeRunner) RunCommand(_ context.Context, cmd string) (string, error) {
 		if len(lines) == 0 {
 			return "", fmt.Errorf("find: no such file or directory")
 		}
-		return strings.Join(lines, "\n"), nil
+		out := strings.Join(lines, "\n")
+		if f.findFail[root] {
+			return out, fmt.Errorf("find: permission denied")
+		}
+		return out, nil
 	case strings.HasPrefix(cmd, "readlink -f -- "):
 		marker := " -- '"
 		start := strings.Index(cmd, marker)
