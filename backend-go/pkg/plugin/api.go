@@ -1113,6 +1113,66 @@ var pluginSectionWriters = map[string]string{
 	"system/service": "service",
 }
 
+// SectionRefreshInterval is the minimum age of a cached section before the
+// background cache manager re-reads it.
+const SectionRefreshInterval = 5 * time.Minute
+
+// sectionReadTimeout bounds one background section read so a wedged host
+// command cannot stall the cache sweep.
+const sectionReadTimeout = 30 * time.Second
+
+// storeSection caches a section-writer plugin's Read payload in
+// host_section_cache under the canonical host ID. Plugins that do not feed a
+// section, or an API without a store, are a no-op.
+func (a *API) storeSection(pluginID, nodeID string, data any) error {
+	section, ok := pluginSectionWriters[pluginID]
+	if !ok || a.store == nil {
+		return nil
+	}
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return fmt.Errorf("marshal: %w", err)
+	}
+	return a.store.UpsertHostSection(nodeID, section, raw)
+}
+
+// CacheSectionRead refreshes the host_section_cache section fed by pluginID
+// when the cached copy is older than SectionRefreshInterval. It returns
+// whether a read was stored. A plugin that is not a section writer, or a
+// nil store, is a no-op.
+func (a *API) CacheSectionRead(ctx context.Context, facts HostFacts, runner Runner, pluginID string) (bool, error) {
+	section, ok := pluginSectionWriters[pluginID]
+	if !ok || a == nil || a.store == nil {
+		return false, nil
+	}
+
+	p, ok := a.registry.Get(pluginID)
+	if !ok {
+		return false, nil
+	}
+	reader, ok := p.(Reader)
+	if !ok {
+		return false, nil
+	}
+
+	entry, found, err := a.store.GetHostSection(facts.NodeID, section)
+	if err != nil {
+		return false, err
+	}
+	if found && time.Since(time.UnixMilli(entry.UpdatedAt)) < SectionRefreshInterval {
+		return false, nil
+	}
+
+	readCtx, cancel := context.WithTimeout(ctx, sectionReadTimeout)
+	defer cancel()
+	data, err := reader.Read(readCtx, runner, facts)
+	if err != nil {
+		return false, err
+	}
+
+	return true, a.storeSection(pluginID, facts.NodeID, data)
+}
+
 // handlePluginRead implements GET /api/nodes/:id/plugins/:kind/:name
 func (a *API) handlePluginRead(w http.ResponseWriter, r *http.Request, nodeID string, kind Kind, name string) {
 	ctx := r.Context()
@@ -1144,12 +1204,8 @@ func (a *API) handlePluginRead(w http.ResponseWriter, r *http.Request, nodeID st
 
 	// Cache the payload for the aggregation APIs that read host sections. A
 	// cache failure must never turn a successful read into an error response.
-	if section, ok := pluginSectionWriters[pluginID]; ok && a.store != nil {
-		if raw, marshalErr := json.Marshal(data); marshalErr != nil {
-			log.Printf("plugin: cache %s read for %s: marshal: %v", pluginID, facts.NodeID, marshalErr)
-		} else if upsertErr := a.store.UpsertHostSection(facts.NodeID, section, raw); upsertErr != nil {
-			log.Printf("plugin: cache %s read for %s: %v", pluginID, facts.NodeID, upsertErr)
-		}
+	if err := a.storeSection(pluginID, facts.NodeID, data); err != nil {
+		log.Printf("plugin: cache %s read for %s: %v", pluginID, facts.NodeID, err)
 	}
 
 	w.Header().Set("Content-Type", "application/json")

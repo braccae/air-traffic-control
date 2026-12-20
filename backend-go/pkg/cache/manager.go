@@ -23,6 +23,9 @@ const (
 	probeTimeout = 5 * time.Second
 )
 
+// SectionReader refreshes a section-writer plugin's cached payload for one host.
+type SectionReader func(ctx context.Context, facts plugin.HostFacts, runner plugin.Runner, pluginID string) (bool, error)
+
 // CacheManager handles background caching of all host data
 type CacheManager struct {
 	store          *hostcache.Store
@@ -30,6 +33,9 @@ type CacheManager struct {
 	runnerResolver plugin.RunnerResolver
 	cache          *plugin.ProbeCache
 	interval       time.Duration
+	// sectionReader optionally refreshes the payloads of section-writer
+	// plugins after they are detected. nil disables the refresh.
+	sectionReader SectionReader
 
 	// ctx is the manager lifecycle context; every probe derives from it so
 	// Stop cancels in-flight probes instead of waiting for them to finish.
@@ -69,6 +75,12 @@ func NewCacheManager(store *hostcache.Store, nodeResolver plugin.NodeResolver, r
 		listPlugins:    plugin.List,
 		now:            time.Now,
 	}
+}
+
+// SetSectionReader installs the optional section refresh hook. It must be
+// called before Start.
+func (cm *CacheManager) SetSectionReader(r SectionReader) {
+	cm.sectionReader = r
 }
 
 // Start begins background caching
@@ -226,34 +238,44 @@ func (cm *CacheManager) cachePlugins(ctx context.Context, nodeID string) error {
 			continue
 		}
 
-		// Respect cache TTLs instead of re-probing fresh entries on every tick
-		if _, ok := cm.cache.Get(nodeID, meta.ID); ok {
-			continue
+		// Respect cache TTLs instead of re-probing fresh entries on every
+		// tick. A cached detection still feeds the section refresh below.
+		det, cached := cm.cache.Get(nodeID, meta.ID)
+		if !cached {
+			// Probe the plugin with a bounded timeout derived from the manager
+			// lifecycle context so Stop aborts it promptly.
+			probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+			var probeFailure error
+			det, probeFailure = p.Probe(probeCtx, runner, facts)
+			cancel()
+			if probeFailure != nil {
+				det = plugin.Detection{
+					Detected: false,
+					Status:   "ERROR",
+					Error:    probeFailure.Error(),
+				}
+				if probeErr == nil {
+					probeErr = probeFailure
+				}
+			}
+
+			// Cache the detection result
+			cm.cache.Set(nodeID, meta.ID, meta.Kind, det)
+
+			// A capability found on the host may need controller-side Ansible
+			// modules; install them now so the next playbook run just works.
+			if det.Detected {
+				plugin.EnsureCollectionsForDetection(p, det, facts)
+			}
 		}
 
-		// Probe the plugin with a bounded timeout derived from the manager
-		// lifecycle context so Stop aborts it promptly.
-		probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
-		det, probeFailure := p.Probe(probeCtx, runner, facts)
-		cancel()
-		if probeFailure != nil {
-			det = plugin.Detection{
-				Detected: false,
-				Status:   "ERROR",
-				Error:    probeFailure.Error(),
+		// Refresh the payload of section-writer plugins whether the detection
+		// was fresh or cached. A refresh failure is not a host failure: it is
+		// logged and must never park the host in backoff.
+		if det.Detected && cm.sectionReader != nil {
+			if _, err := cm.sectionReader(ctx, facts, runner, meta.ID); err != nil {
+				log.Printf("cache: section refresh for %s on %s: %v", meta.ID, nodeID, err)
 			}
-			if probeErr == nil {
-				probeErr = probeFailure
-			}
-		}
-
-		// Cache the detection result
-		cm.cache.Set(nodeID, meta.ID, meta.Kind, det)
-
-		// A capability found on the host may need controller-side Ansible
-		// modules; install them now so the next playbook run just works.
-		if det.Detected {
-			plugin.EnsureCollectionsForDetection(p, det, facts)
 		}
 	}
 

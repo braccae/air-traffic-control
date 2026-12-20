@@ -8,7 +8,9 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"air-traffic-control/backend/pkg/hostcache"
 	"air-traffic-control/backend/pkg/plugin"
@@ -292,5 +294,287 @@ func TestAPI_PluginReadWithoutStoreDoesNotPanic(t *testing.T) {
 	}
 	if len(state.Devices) != 1 || state.Devices[0].Name != "myups" {
 		t.Fatalf("unexpected UPS read response: %s", rec.Body.String())
+	}
+}
+
+// newSectionWriterPlugin registers a fake "system/ups" reader and counts its
+// reads, so a test can tell a refresh from a freshness-gate skip.
+func newSectionWriterPlugin(t *testing.T, reg *plugin.Registry, reads *atomic.Int64, readFn func(ctx context.Context, r plugin.Runner, h plugin.HostFacts) (any, error)) {
+	t.Helper()
+	mustRegisterPlugin(t, reg, &fakeReaderPlugin{
+		fakePlugin: fakePlugin{meta: plugin.Meta{ID: "system/ups", Kind: plugin.KindSystem, Name: "ups"}},
+		readFn: func(ctx context.Context, r plugin.Runner, h plugin.HostFacts) (any, error) {
+			reads.Add(1)
+			return readFn(ctx, r, h)
+		},
+	})
+}
+
+func sectionHostFacts(hostID string) plugin.HostFacts {
+	return plugin.HostFacts{NodeID: hostID, OSFamily: "linux", HostRoute: "127.0.0.1"}
+}
+
+func TestAPI_CacheSectionReadStoresAbsentSection(t *testing.T) {
+	store := newSectionCacheStore(t)
+	const hostID = "host-refresh-1"
+	seedSectionHost(t, store, hostID)
+
+	var reads atomic.Int64
+	reg := plugin.NewRegistry()
+	newSectionWriterPlugin(t, reg, &reads, func(context.Context, plugin.Runner, plugin.HostFacts) (any, error) {
+		return map[string]string{"state": "fresh"}, nil
+	})
+	api := newSectionCacheAPI(t, reg, newMemoryNodeResolver(), upsCommandRunner{}, store)
+
+	stored, err := api.CacheSectionRead(context.Background(), sectionHostFacts(hostID), upsCommandRunner{}, "system/ups")
+	if err != nil {
+		t.Fatalf("CacheSectionRead: %v", err)
+	}
+	if !stored {
+		t.Fatal("CacheSectionRead = false, want true for an absent section")
+	}
+	if got := reads.Load(); got != 1 {
+		t.Fatalf("reads = %d, want 1", got)
+	}
+
+	entry, ok, err := store.GetHostSection(hostID, "ups")
+	if err != nil {
+		t.Fatalf("GetHostSection: %v", err)
+	}
+	if !ok {
+		t.Fatal("ups section was not cached under the canonical host ID")
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(entry.DataJSON, &payload); err != nil {
+		t.Fatalf("decode cached ups section: %v", err)
+	}
+	if payload["state"] != "fresh" {
+		t.Fatalf("cached payload = %s, want state fresh", entry.DataJSON)
+	}
+}
+
+func TestAPI_CacheSectionReadSkipsFreshSection(t *testing.T) {
+	store := newSectionCacheStore(t)
+	const hostID = "host-refresh-2"
+	seedSectionHost(t, store, hostID)
+	if err := store.UpsertHostSection(hostID, "ups", json.RawMessage(`{"state":"cached"}`)); err != nil {
+		t.Fatalf("UpsertHostSection: %v", err)
+	}
+
+	var reads atomic.Int64
+	reg := plugin.NewRegistry()
+	newSectionWriterPlugin(t, reg, &reads, func(context.Context, plugin.Runner, plugin.HostFacts) (any, error) {
+		return map[string]string{"state": "fresh"}, nil
+	})
+	api := newSectionCacheAPI(t, reg, newMemoryNodeResolver(), upsCommandRunner{}, store)
+
+	stored, err := api.CacheSectionRead(context.Background(), sectionHostFacts(hostID), upsCommandRunner{}, "system/ups")
+	if err != nil {
+		t.Fatalf("CacheSectionRead: %v", err)
+	}
+	if stored {
+		t.Fatal("CacheSectionRead = true, want false for a just-written section")
+	}
+	if got := reads.Load(); got != 0 {
+		t.Fatalf("reads = %d, want 0 inside the freshness window", got)
+	}
+
+	entry, ok, err := store.GetHostSection(hostID, "ups")
+	if err != nil || !ok {
+		t.Fatalf("GetHostSection: ok=%v err=%v", ok, err)
+	}
+	if string(entry.DataJSON) != `{"state":"cached"}` {
+		t.Fatalf("fresh section was overwritten: %s", entry.DataJSON)
+	}
+}
+
+func TestAPI_CacheSectionReadIgnoresUnmappedPlugin(t *testing.T) {
+	store := newSectionCacheStore(t)
+	const hostID = "host-refresh-3"
+	seedSectionHost(t, store, hostID)
+
+	var reads atomic.Int64
+	reg := plugin.NewRegistry()
+	mustRegisterPlugin(t, reg, &fakeReaderPlugin{
+		fakePlugin: fakePlugin{meta: plugin.Meta{ID: "demo/plain-read", Kind: "demo", Name: "plain-read"}},
+		readFn: func(context.Context, plugin.Runner, plugin.HostFacts) (any, error) {
+			reads.Add(1)
+			return map[string]string{"state": "unexpected"}, nil
+		},
+	})
+	api := newSectionCacheAPI(t, reg, newMemoryNodeResolver(), upsCommandRunner{}, store)
+
+	stored, err := api.CacheSectionRead(context.Background(), sectionHostFacts(hostID), upsCommandRunner{}, "demo/plain-read")
+	if err != nil {
+		t.Fatalf("CacheSectionRead: %v", err)
+	}
+	if stored {
+		t.Fatal("CacheSectionRead = true for a plugin that is not a section writer")
+	}
+	if got := reads.Load(); got != 0 {
+		t.Fatalf("reads = %d, want 0 for a plugin that is not a section writer", got)
+	}
+	if n := hostSectionCount(t, store); n != 0 {
+		t.Fatalf("host_section_cache rows = %d, want 0", n)
+	}
+}
+
+func TestAPI_CacheSectionReadErrorWritesNothing(t *testing.T) {
+	store := newSectionCacheStore(t)
+	const hostID = "host-refresh-4"
+	seedSectionHost(t, store, hostID)
+
+	var reads atomic.Int64
+	reg := plugin.NewRegistry()
+	newSectionWriterPlugin(t, reg, &reads, func(context.Context, plugin.Runner, plugin.HostFacts) (any, error) {
+		return map[string]string{"state": "partial"}, errors.New("read boom")
+	})
+	api := newSectionCacheAPI(t, reg, newMemoryNodeResolver(), upsCommandRunner{}, store)
+
+	stored, err := api.CacheSectionRead(context.Background(), sectionHostFacts(hostID), upsCommandRunner{}, "system/ups")
+	if stored {
+		t.Fatal("CacheSectionRead = true after a read error")
+	}
+	if err == nil || !strings.Contains(err.Error(), "read boom") {
+		t.Fatalf("CacheSectionRead error = %v, want read boom", err)
+	}
+	if n := hostSectionCount(t, store); n != 0 {
+		t.Fatalf("host_section_cache rows = %d, want 0 after a failed read", n)
+	}
+}
+
+func TestAPI_CacheSectionReadNilStoreIsNoOp(t *testing.T) {
+	var reads atomic.Int64
+	reg := plugin.NewRegistry()
+	newSectionWriterPlugin(t, reg, &reads, func(context.Context, plugin.Runner, plugin.HostFacts) (any, error) {
+		return map[string]string{"state": "fresh"}, nil
+	})
+	api := newSectionCacheAPI(t, reg, newMemoryNodeResolver(), upsCommandRunner{}, nil)
+
+	stored, err := api.CacheSectionRead(context.Background(), sectionHostFacts("host-refresh-5"), upsCommandRunner{}, "system/ups")
+	if err != nil {
+		t.Fatalf("CacheSectionRead: %v", err)
+	}
+	if stored {
+		t.Fatal("CacheSectionRead = true without a store")
+	}
+	if got := reads.Load(); got != 0 {
+		t.Fatalf("reads = %d, want 0 without a store", got)
+	}
+}
+
+func TestAPI_CacheSectionReadDerivesTimeoutFromCallerContext(t *testing.T) {
+	store := newSectionCacheStore(t)
+	const hostID = "host-refresh-6"
+	seedSectionHost(t, store, hostID)
+
+	var reads atomic.Int64
+	reg := plugin.NewRegistry()
+	newSectionWriterPlugin(t, reg, &reads, func(ctx context.Context, _ plugin.Runner, _ plugin.HostFacts) (any, error) {
+		// Block until the context that CacheSectionRead derived from the
+		// caller is done; with the 30s cap this test would hang, so a short
+		// caller deadline proves the derivation.
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	api := newSectionCacheAPI(t, reg, newMemoryNodeResolver(), upsCommandRunner{}, store)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	stored, err := api.CacheSectionRead(ctx, sectionHostFacts(hostID), upsCommandRunner{}, "system/ups")
+	if stored {
+		t.Fatal("CacheSectionRead = true after a context deadline")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("CacheSectionRead error = %v, want context.DeadlineExceeded", err)
+	}
+	if n := hostSectionCount(t, store); n != 0 {
+		t.Fatalf("host_section_cache rows = %d, want 0 after a timed-out read", n)
+	}
+}
+
+func TestAPI_CacheSectionReadUnknownPluginIsNoOp(t *testing.T) {
+	store := newSectionCacheStore(t)
+	api := newSectionCacheAPI(t, plugin.NewRegistry(), newMemoryNodeResolver(), upsCommandRunner{}, store)
+
+	stored, err := api.CacheSectionRead(context.Background(), sectionHostFacts("host-refresh-7"), upsCommandRunner{}, "system/ups")
+	if err != nil {
+		t.Fatalf("CacheSectionRead: %v", err)
+	}
+	if stored {
+		t.Fatal("CacheSectionRead = true for a plugin the registry does not know")
+	}
+	if n := hostSectionCount(t, store); n != 0 {
+		t.Fatalf("host_section_cache rows = %d, want 0", n)
+	}
+}
+
+func TestAPI_CacheSectionReadNonReaderIsNoOp(t *testing.T) {
+	store := newSectionCacheStore(t)
+	reg := plugin.NewRegistry()
+	mustRegisterPlugin(t, reg, &fakePlugin{meta: plugin.Meta{ID: "system/ups", Kind: plugin.KindSystem, Name: "ups"}})
+	api := newSectionCacheAPI(t, reg, newMemoryNodeResolver(), upsCommandRunner{}, store)
+
+	stored, err := api.CacheSectionRead(context.Background(), sectionHostFacts("host-refresh-8"), upsCommandRunner{}, "system/ups")
+	if err != nil {
+		t.Fatalf("CacheSectionRead: %v", err)
+	}
+	if stored {
+		t.Fatal("CacheSectionRead = true for a plugin that does not implement Reader")
+	}
+	if n := hostSectionCount(t, store); n != 0 {
+		t.Fatalf("host_section_cache rows = %d, want 0", n)
+	}
+}
+
+func TestAPI_CacheSectionReadStoreLookupError(t *testing.T) {
+	store := newSectionCacheStore(t)
+	const hostID = "host-refresh-9"
+	seedSectionHost(t, store, hostID)
+	if _, err := store.SQLDB().Exec(`DROP TABLE host_section_cache`); err != nil {
+		t.Fatalf("drop host_section_cache: %v", err)
+	}
+
+	var reads atomic.Int64
+	reg := plugin.NewRegistry()
+	newSectionWriterPlugin(t, reg, &reads, func(context.Context, plugin.Runner, plugin.HostFacts) (any, error) {
+		return map[string]string{"state": "fresh"}, nil
+	})
+	api := newSectionCacheAPI(t, reg, newMemoryNodeResolver(), upsCommandRunner{}, store)
+
+	stored, err := api.CacheSectionRead(context.Background(), sectionHostFacts(hostID), upsCommandRunner{}, "system/ups")
+	if stored {
+		t.Fatal("CacheSectionRead = true after a section store lookup error")
+	}
+	if err == nil {
+		t.Fatal("CacheSectionRead error = nil, want the store lookup error")
+	}
+	if got := reads.Load(); got != 0 {
+		t.Fatalf("reads = %d, want 0 when the cache lookup fails", got)
+	}
+}
+
+func TestAPI_CacheSectionReadMarshalErrorReportsStored(t *testing.T) {
+	store := newSectionCacheStore(t)
+	const hostID = "host-refresh-10"
+	seedSectionHost(t, store, hostID)
+
+	var reads atomic.Int64
+	reg := plugin.NewRegistry()
+	newSectionWriterPlugin(t, reg, &reads, func(context.Context, plugin.Runner, plugin.HostFacts) (any, error) {
+		return make(chan int), nil // json.Marshal cannot encode a channel
+	})
+	api := newSectionCacheAPI(t, reg, newMemoryNodeResolver(), upsCommandRunner{}, store)
+
+	stored, err := api.CacheSectionRead(context.Background(), sectionHostFacts(hostID), upsCommandRunner{}, "system/ups")
+	if !stored {
+		t.Fatal("CacheSectionRead = false, want true: the read succeeded and only the write failed")
+	}
+	if err == nil || !strings.Contains(err.Error(), "marshal") {
+		t.Fatalf("CacheSectionRead error = %v, want a marshal error", err)
+	}
+	if n := hostSectionCount(t, store); n != 0 {
+		t.Fatalf("host_section_cache rows = %d, want 0 after a marshal failure", n)
 	}
 }

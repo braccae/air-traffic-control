@@ -380,3 +380,124 @@ func TestConcurrentSweepAndStopAreRaceFree(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// fakeSectionReader records section refreshes and can fail them.
+type fakeSectionReader struct {
+	calls atomic.Int64
+	err   error
+}
+
+func (r *fakeSectionReader) read(context.Context, plugin.HostFacts, plugin.Runner, string) (bool, error) {
+	r.calls.Add(1)
+	if r.err != nil {
+		return false, r.err
+	}
+	return true, nil
+}
+
+func TestSectionReaderRunsForDetectedPluginEvenWhenDetectionIsCached(t *testing.T) {
+	store := newTestStore(t, "node-1")
+	nr := &fakeNodeResolver{ok: true, facts: plugin.HostFacts{NodeID: "node-1"}}
+	rr := &fakeRunnerResolver{}
+	p := newFakePlugin("refresh", nil)
+	cm := newTestManager(t, store, nr, rr, p)
+	sr := &fakeSectionReader{}
+	cm.SetSectionReader(sr.read)
+
+	if err := cm.cachePlugins(cm.ctx, "node-1"); err != nil {
+		t.Fatalf("first sweep: %v", err)
+	}
+	if got := p.probes.Load(); got != 1 {
+		t.Fatalf("probes after first sweep = %d, want 1", got)
+	}
+	if got := sr.calls.Load(); got != 1 {
+		t.Fatalf("section reads after first sweep = %d, want 1", got)
+	}
+
+	// The probe cache entry is still fresh: only the probe is skipped, the
+	// section refresh still runs.
+	if err := cm.cachePlugins(cm.ctx, "node-1"); err != nil {
+		t.Fatalf("second sweep: %v", err)
+	}
+	if got := p.probes.Load(); got != 1 {
+		t.Fatalf("probes after cached sweep = %d, want 1", got)
+	}
+	if got := sr.calls.Load(); got != 2 {
+		t.Fatalf("section reads after cached sweep = %d, want 2", got)
+	}
+}
+
+func TestSectionReaderSkippedForUndetectedPlugin(t *testing.T) {
+	store := newTestStore(t, "node-1")
+	nr := &fakeNodeResolver{ok: true, facts: plugin.HostFacts{NodeID: "node-1"}}
+	rr := &fakeRunnerResolver{}
+	p := newFakePlugin("absent", func(context.Context, plugin.Runner, plugin.HostFacts) (plugin.Detection, error) {
+		return plugin.Detection{Detected: false, Status: "UNAVAILABLE"}, nil
+	})
+	cm := newTestManager(t, store, nr, rr, p)
+	sr := &fakeSectionReader{}
+	cm.SetSectionReader(sr.read)
+
+	if err := cm.cachePlugins(cm.ctx, "node-1"); err != nil {
+		t.Fatalf("sweep: %v", err)
+	}
+	if got := sr.calls.Load(); got != 0 {
+		t.Fatalf("section reads for an undetected plugin = %d, want 0", got)
+	}
+}
+
+func TestSectionReaderErrorDoesNotBackOffHost(t *testing.T) {
+	store := newTestStore(t, "node-1")
+	nr := &fakeNodeResolver{ok: true, facts: plugin.HostFacts{NodeID: "node-1"}}
+	rr := &fakeRunnerResolver{}
+	p := newFakePlugin("refresh-error", nil)
+	cm := newTestManager(t, store, nr, rr, p)
+	sr := &fakeSectionReader{err: errors.New("section boom")}
+	cm.SetSectionReader(sr.read)
+
+	now := time.Unix(1_700_000_000, 0)
+	cm.now = func() time.Time { return now }
+
+	cm.cacheAllHosts(cm.ctx)
+	if got := nr.calls.Load(); got != 1 {
+		t.Fatalf("resolution calls after first sweep = %d, want 1", got)
+	}
+	if got := sr.calls.Load(); got != 1 {
+		t.Fatalf("section reads after first sweep = %d, want 1", got)
+	}
+
+	// Still inside the ordinary fresh window: the host is skipped.
+	cm.cacheAllHosts(cm.ctx)
+	if got := nr.calls.Load(); got != 1 {
+		t.Fatalf("resolution calls inside fresh window = %d, want 1", got)
+	}
+
+	// Past freshWindow but well inside hostBackoff: a section read failure must
+	// not park the host, so it resolves again.
+	now = now.Add(freshWindow + time.Second)
+	cm.cacheAllHosts(cm.ctx)
+	if got := nr.calls.Load(); got != 2 {
+		t.Fatalf("resolution calls after fresh window = %d, want 2 (section error must not back off)", got)
+	}
+}
+
+func TestSweepWithoutSectionReaderStillWorks(t *testing.T) {
+	store := newTestStore(t, "node-1")
+	nr := &fakeNodeResolver{ok: true, facts: plugin.HostFacts{NodeID: "node-1"}}
+	rr := &fakeRunnerResolver{}
+	p := newFakePlugin("plain", nil)
+	cm := newTestManager(t, store, nr, rr, p)
+
+	// No SetSectionReader: the sweep must keep probing and scheduling.
+	cm.cacheAllHosts(cm.ctx)
+
+	if got := p.probes.Load(); got != 1 {
+		t.Fatalf("probes without a section reader = %d, want 1", got)
+	}
+	cm.mu.Lock()
+	_, scheduled := cm.lastUpdate["node-1"]
+	cm.mu.Unlock()
+	if !scheduled {
+		t.Fatal("host was not scheduled by a sweep without a section reader")
+	}
+}

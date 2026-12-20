@@ -533,7 +533,19 @@ All plugin system routes are mounted on the Go daemon (`backend-go/main.go`):
 | `GET` | `/api/task-types/:type` | Get a specific `TaskTypeSpec` (`?pluginId=...`). |
 | `POST` | `/api/task-types/execute` | Validate and compile/execute a typed `TaskParams` / `TaskRequest`, returning `TaskResult`. |
 
-### 5.1 Unified Database Driver Pattern (`database/unified`)
+### 5.1 Background Section Refresh
+
+Two plugins feed cached host sections consumed by aggregation APIs and alert
+rules: `system/ups` writes the `ups` section and `system/service` writes the
+`service` section. `pluginSectionWriters` in `pkg/plugin/api.go` is the single
+source of truth for that mapping. The background cache manager refreshes a
+writer's payload after the plugin is detected on a host, even when the
+detection itself came from the probe cache: a section younger than five minutes
+(`plugin.SectionRefreshInterval`) is left alone, and each read is bounded to 30
+seconds derived from the manager context. A read failure is logged and never
+backs off the host; only probe failures do.
+
+### 5.2 Unified Database Driver Pattern (`database/unified`)
 
 The `database/unified` plugin provides a single query API across PostgreSQL,
 MySQL/MariaDB, MSSQL, Redis and MongoDB without requiring the vendor CLI to be
