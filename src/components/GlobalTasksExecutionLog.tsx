@@ -5,6 +5,7 @@ import { getConsoleWindowPillClasses, formatTaskQueueTabLabel, type ConsoleDrawe
 import { TaskQueueTab } from './TaskQueueTab.tsx';
 import { ClusterSyslogTab } from './ClusterSyslogTab.tsx';
 import { VaultAuditPanel } from './VaultAuditPanel.tsx';
+import { QueueHistoryTab } from './QueueHistoryPanel.tsx';
 import { TaskStdoutModal } from './modals/TaskStdoutModal.tsx';
 import { useAuth } from '../hooks/useAuth.tsx';
 
@@ -346,6 +347,17 @@ export const GlobalTasksExecutionLog: React.FC<GlobalTasksExecutionLogProps> = (
             >
               Vault Audit
             </button>
+            <button
+              type="button"
+              onClick={() => handleSelectTab('queue_history')}
+              className={`px-2 h-full font-mono text-xs transition-colors cursor-pointer shrink-0 ${
+                activeTab === 'queue_history'
+                  ? 'text-[#b0c9ff] bg-[#313447]'
+                  : 'text-[#c3c6d2] hover:text-[#dfe1fa]'
+              }`}
+            >
+              Queue History
+            </button>
           </div>
         </div>
 
@@ -600,6 +612,8 @@ export const GlobalTasksExecutionLog: React.FC<GlobalTasksExecutionLogProps> = (
           {activeTab === 'syslog' && <ClusterSyslogTab nodes={nodes} />}
 
           {activeTab === 'vault' && <VaultAuditPanel />}
+
+          {activeTab === 'queue_history' && <QueueHistoryTab />}
         </div>
       )}
 

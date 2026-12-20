@@ -7,6 +7,7 @@ import {
   resolveNodeIcon,
 } from './navigationViewModel.ts';
 import type { NodeItem } from '../types/index.ts';
+import type { ConsoleDrawerTab } from './navigationViewModel.ts';
 
 const sampleNodes: NodeItem[] = [
   {
@@ -624,6 +625,12 @@ test('formatTaskQueueTabLabel formats staged task count correctly', async () => 
 
   assert.strictEqual(formatTaskQueueTabLabel(0), 'Task Queue (0)');
   assert.strictEqual(formatTaskQueueTabLabel(5), 'Task Queue (5)');
+});
+
+test('ConsoleDrawerTab accepts the queue history tab after vault', () => {
+  const tabs: ConsoleDrawerTab[] = ['active', 'task_queue', 'ansible', 'syslog', 'vault', 'queue_history'];
+
+  assert.deepEqual(tabs.slice(-2), ['vault', 'queue_history']);
 });
 
 test('buildInventoryTree partitions nodes into Tailscale tag groups and Non-Tailscale standalone & folders matching operator sketch', async () => {

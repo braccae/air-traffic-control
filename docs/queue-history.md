@@ -52,3 +52,22 @@ omitted when empty.
 role into `Options.Actor`/`Options.ActorRole` before running the task. Without
 a principal (auth not configured) both stay empty. This is the only place
 `pkg/ansqueue` imports `pkg/auth`; the dependency stays one-way.
+
+## UI
+
+The console drawer has a read-only **Queue History** tab next to Vault Audit
+(`src/components/QueueHistoryPanel.tsx`):
+
+- `QueueHistoryTab` loads `GET /api/queue/history` on mount and when the limit
+  changes, and polls every 5 seconds by default (`pollIntervalMs=0` disables
+  polling). A generation counter drops late responses after unmount or a limit
+  change.
+- The limit selector offers 25/50/100/250/500 entries (default 50), already
+  inside the daemon's accepted range.
+- Outcome chips (All, Succeeded, Changed, Failed) and a free-text filter narrow
+  the rows locally. A row shows the finished time, outcome badge, title, target
+  host (falling back to the target node), category, actor and role (`system`
+  when the actor is empty), duration and the redacted error text.
+- The tab never executes, re-runs, deletes or approves anything; it only reads
+  the durable audit trail.
+
