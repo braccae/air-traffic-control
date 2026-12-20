@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"air-traffic-control/backend/pkg/ansqueue"
 )
 
 // PlaybookOptions tunes playbook rendering. The zero value is valid.
@@ -88,8 +90,8 @@ func buildPlay(host HostPlan, opts PlaybookOptions) playbookPlay {
 			Hosts:       "localhost",
 			Connection:  "local",
 			GatherFacts: false,
-			Tasks: []playbookTask{debugTask("Unsafe inventory name", fmt.Sprintf(
-				"Host %q was skipped: its inventory name is unsafe for an Ansible hosts pattern.", host.HostID))},
+			Tasks: []playbookTask{toPlaybookTask(debugStep("Unsafe inventory name", fmt.Sprintf(
+				"Host %q was skipped: its inventory name is unsafe for an Ansible hosts pattern.", host.HostID)))},
 		}
 	}
 	return playbookPlay{
@@ -119,123 +121,151 @@ func needsBecome(host HostPlan) bool {
 // one debug task listing its blockers and no mutation tasks.
 func buildTasks(host HostPlan) []playbookTask {
 	if len(host.Blockers) > 0 {
-		return []playbookTask{debugTask("Host cannot be updated", "Blocked: "+strings.Join(host.Blockers, "; "))}
+		return toPlaybookTasks(blockedSteps(host))
 	}
 	manager := normalizeManager(host.Manager)
 	tasks := make([]playbookTask, 0, len(host.Steps))
 	for _, step := range host.Steps {
 		switch step.Kind {
 		case StepDrain:
-			// There is no generic drain across docker, podman and k8s, so the
-			// playbook only says what a human must do.
-			tasks = append(tasks, debugTask(step.Title,
-				"Draining is manual (ATC does not stop workloads): "+step.Detail))
+			tasks = append(tasks, toPlaybookTasks(drainSteps(step))...)
 		case StepUpdate:
-			tasks = append(tasks, updateTasks(manager, step)...)
+			tasks = append(tasks, toPlaybookTasks(updateSteps(manager, step))...)
 		case StepReboot:
-			tasks = append(tasks, rebootTask(step))
+			tasks = append(tasks, toPlaybookTasks(rebootSteps(step))...)
 		case StepVerify:
-			tasks = append(tasks, verifyTasks(manager, host.Hostname, step)...)
+			for _, mapped := range verifySteps(manager, host.Hostname, step) {
+				task := toPlaybookTask(mapped)
+				// Verify commands are read-only: a constant register name and
+				// no failure on drift (the assertion reports it instead).
+				if mapped.Module == "ansible.builtin.command" {
+					task.Register = verifyRegister
+					task.ChangedWhen = false
+					task.FailedWhen = false
+				}
+				tasks = append(tasks, task)
+			}
 		}
 	}
 	return tasks
 }
 
-// updateTasks returns the fixed update task for a normalized manager. Only
+// toPlaybookTask converts one queue step to its playbook form. The module
+// table itself lives in the shared step helpers below, which the queue
+// compiler uses too, so the two formats cannot drift.
+func toPlaybookTask(step ansqueue.Step) playbookTask {
+	return playbookTask{Name: step.Name, Module: map[string]any{step.Module: step.Parameters}}
+}
+
+// toPlaybookTasks converts a slice of queue steps.
+func toPlaybookTasks(steps []ansqueue.Step) []playbookTask {
+	tasks := make([]playbookTask, 0, len(steps))
+	for _, step := range steps {
+		tasks = append(tasks, toPlaybookTask(step))
+	}
+	return tasks
+}
+
+// blockedSteps renders the read-only explanation for a host with blockers.
+func blockedSteps(host HostPlan) []ansqueue.Step {
+	return []ansqueue.Step{debugStep("Host cannot be updated", "Blocked: "+strings.Join(host.Blockers, "; "))}
+}
+
+// drainSteps renders the manual drain reminder. There is no generic drain
+// across docker, podman and k8s, so ATC only says what a human must do.
+func drainSteps(step Step) []ansqueue.Step {
+	return []ansqueue.Step{debugStep(step.Title,
+		"Draining is manual (ATC does not stop workloads): "+step.Detail)}
+}
+
+// updateSteps returns the fixed update steps for a normalized manager. Only
 // constants from this table reach a command; cached strings never do.
-func updateTasks(manager string, step Step) []playbookTask {
+func updateSteps(manager string, step Step) []ansqueue.Step {
 	switch manager {
 	case "apt":
-		return []playbookTask{moduleTask(step.Title, "ansible.builtin.apt", map[string]any{
+		return []ansqueue.Step{moduleStep(step.Title, "ansible.builtin.apt", map[string]any{
 			"upgrade": "dist", "update_cache": true})}
 	case "dnf", "yum":
-		return []playbookTask{moduleTask(step.Title, "ansible.builtin.dnf", map[string]any{
+		return []ansqueue.Step{moduleStep(step.Title, "ansible.builtin.dnf", map[string]any{
 			"name": "*", "state": "latest"})}
 	case "apk":
-		return []playbookTask{commandTask(step.Title, []string{"apk", "upgrade", "--no-cache"}, false)}
+		return []ansqueue.Step{commandStep(step.Title, []string{"apk", "upgrade", "--no-cache"})}
 	case "bootc":
-		return []playbookTask{commandTask(step.Title, []string{"bootc", "upgrade"}, false)}
+		return []ansqueue.Step{commandStep(step.Title, []string{"bootc", "upgrade"})}
 	case "rpm-ostree", "rpm_ostree", "ostree":
-		return []playbookTask{commandTask(step.Title, []string{"rpm-ostree", "upgrade"}, false)}
+		return []ansqueue.Step{commandStep(step.Title, []string{"rpm-ostree", "upgrade"})}
 	default:
-		return []playbookTask{debugTask(step.Title, fmt.Sprintf(
+		return []ansqueue.Step{debugStep(step.Title, fmt.Sprintf(
 			"No package manager is known for this host (reported: %q); update it manually.", manager))}
 	}
 }
 
-// verifyTasks returns the read-only post-condition checks for a manager.
-func verifyTasks(manager, hostname string, step Step) []playbookTask {
+// verifySteps returns the read-only post-condition checks for a manager.
+func verifySteps(manager, hostname string, step Step) []ansqueue.Step {
 	assertion := step.Title + " assertion"
 	switch manager {
 	case "apt":
-		return []playbookTask{
-			commandTask(step.Title, []string{"apt-get", "-s", "-o", "Debug::NoLocking=1", "upgrade"}, true),
-			assertTask(assertion, "atc_verify.stdout_lines | select('match', '^Inst') | list | length == 0",
+		return []ansqueue.Step{
+			commandStep(step.Title, []string{"apt-get", "-s", "-o", "Debug::NoLocking=1", "upgrade"}),
+			assertStep(assertion, "atc_verify.stdout_lines | select('match', '^Inst') | list | length == 0",
 				fmt.Sprintf("%s still has pending apt upgrades after the update run.", hostname),
 				fmt.Sprintf("%s has no pending apt upgrades.", hostname)),
 		}
 	case "dnf", "yum":
-		return []playbookTask{
-			commandTask(step.Title, []string{"dnf", "-q", "check-update"}, true),
-			assertTask(assertion, "atc_verify.rc == 0",
+		return []ansqueue.Step{
+			commandStep(step.Title, []string{"dnf", "-q", "check-update"}),
+			assertStep(assertion, "atc_verify.rc == 0",
 				fmt.Sprintf("%s still has pending dnf updates: rc 100 means updates remain.", hostname),
 				fmt.Sprintf("%s has no pending dnf updates.", hostname)),
 		}
 	case "apk":
-		return []playbookTask{
-			commandTask(step.Title, []string{"apk", "version", "-l", "<"}, true),
-			assertTask(assertion, "atc_verify.stdout | trim | length == 0",
+		return []ansqueue.Step{
+			commandStep(step.Title, []string{"apk", "version", "-l", "<"}),
+			assertStep(assertion, "atc_verify.stdout | trim | length == 0",
 				fmt.Sprintf("%s still has packages older than the repository.", hostname),
 				fmt.Sprintf("%s has no outdated packages.", hostname)),
 		}
 	case "bootc":
-		return []playbookTask{
-			commandTask(step.Title, []string{"bootc", "status"}, true),
-			debugTask(step.Title+" result", fmt.Sprintf(
+		return []ansqueue.Step{
+			commandStep(step.Title, []string{"bootc", "status"}),
+			debugStep(step.Title+" result", fmt.Sprintf(
 				"bootc status: {{ atc_verify.stdout | trim }}. Expected: %s", step.Detail)),
 		}
 	case "rpm-ostree", "rpm_ostree", "ostree":
-		return []playbookTask{
-			commandTask(step.Title, []string{"rpm-ostree", "status"}, true),
-			debugTask(step.Title+" result", fmt.Sprintf(
+		return []ansqueue.Step{
+			commandStep(step.Title, []string{"rpm-ostree", "status"}),
+			debugStep(step.Title+" result", fmt.Sprintf(
 				"rpm-ostree status: {{ atc_verify.stdout | trim }}. Expected: %s", step.Detail)),
 		}
 	default:
-		return []playbookTask{debugTask(step.Title, "Post-conditions: "+step.Detail)}
+		return []ansqueue.Step{debugStep(step.Title, "Post-conditions: "+step.Detail)}
 	}
 }
 
-// rebootTask renders the fixed reboot task.
-func rebootTask(step Step) playbookTask {
-	return moduleTask(step.Title, "ansible.builtin.reboot", map[string]any{
+// rebootSteps renders the fixed reboot step.
+func rebootSteps(step Step) []ansqueue.Step {
+	return []ansqueue.Step{moduleStep(step.Title, "ansible.builtin.reboot", map[string]any{
 		"reboot_timeout": 600, "connect_timeout": 30,
-		"msg": "ATC: rebooting after OS updates"})
+		"msg": "ATC: rebooting after OS updates"})}
 }
 
-// commandTask renders a fixed-argv command. verify adds the read-only fields:
-// a constant register name and no failure on drift (the assertion reports it).
-func commandTask(name string, argv []string, verify bool) playbookTask {
-	task := moduleTask(name, "ansible.builtin.command", map[string]any{"argv": argv})
-	if verify {
-		task.Register = verifyRegister
-		task.ChangedWhen = false
-		task.FailedWhen = false
-	}
-	return task
+// commandStep renders a fixed-argv command.
+func commandStep(name string, argv []string) ansqueue.Step {
+	return moduleStep(name, "ansible.builtin.command", map[string]any{"argv": argv})
 }
 
-// assertTask renders a read-only assertion; the messages are plain YAML data.
-func assertTask(name, that, failMsg, successMsg string) playbookTask {
-	return moduleTask(name, "ansible.builtin.assert", map[string]any{
+// assertStep renders a read-only assertion; the messages are plain data.
+func assertStep(name, that, failMsg, successMsg string) ansqueue.Step {
+	return moduleStep(name, "ansible.builtin.assert", map[string]any{
 		"that": []string{that}, "fail_msg": failMsg, "success_msg": successMsg})
 }
 
-// debugTask renders a debug task.
-func debugTask(name, msg string) playbookTask {
-	return moduleTask(name, "ansible.builtin.debug", map[string]any{"msg": msg})
+// debugStep renders a debug step.
+func debugStep(name, msg string) ansqueue.Step {
+	return moduleStep(name, "ansible.builtin.debug", map[string]any{"msg": msg})
 }
 
-// moduleTask renders a named task calling one Ansible module.
-func moduleTask(name, module string, args map[string]any) playbookTask {
-	return playbookTask{Name: name, Module: map[string]any{module: args}}
+// moduleStep renders a named step calling one Ansible module.
+func moduleStep(name, module string, args map[string]any) ansqueue.Step {
+	return ansqueue.Step{Name: name, Module: module, Parameters: args}
 }
