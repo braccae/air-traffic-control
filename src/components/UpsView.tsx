@@ -9,6 +9,12 @@ import { safeFetchJson } from '../utils/apiDefensive.ts';
  * optional on the wire because an older daemon may omit newer fields;
  * {@link parseUpsResponse} normalizes them and never throws.
  */
+/** One instant command a UPS supports, as inventoried by `upscmd -l`. */
+export interface UpsCommand {
+  name: string;
+  description?: string;
+}
+
 export interface UpsDevice {
   name: string;
   manufacturer?: string;
@@ -25,6 +31,7 @@ export interface UpsDevice {
   outputVoltage?: number;
   batteryVoltage?: number;
   temperatureC?: number;
+  commands: UpsCommand[];
 }
 
 export interface UpsHost {
@@ -109,6 +116,26 @@ function toTextList(value: unknown): string[] {
   return [];
 }
 
+/**
+ * Tolerant normalizer for a device's instant-command inventory: only objects
+ * with a non-empty string name survive, duplicates collapse, and strings-only
+ * input is ignored rather than thrown on.
+ */
+function toCommandList(value: unknown): UpsCommand[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const commands: UpsCommand[] = [];
+  for (const entry of value) {
+    const obj = asRecord(entry);
+    const name = typeof obj.name === 'string' ? obj.name.trim() : '';
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    const description = typeof obj.description === 'string' ? obj.description.trim() : '';
+    commands.push(description ? { name, description } : { name });
+  }
+  return commands;
+}
+
 /** Derive the battery/overload flags from status words the same way the plugin does. */
 function deriveFlags(status: string[], flags: { onBattery: boolean; lowBattery: boolean; overloaded: boolean }) {
   const out = { ...flags };
@@ -155,6 +182,7 @@ export function parseUpsDevice(raw: unknown): UpsDevice | null {
     outputVoltage: toPositiveNumber(obj.outputVoltage),
     batteryVoltage: toPositiveNumber(obj.batteryVoltage),
     temperatureC: toPositiveNumber(obj.temperatureC),
+    commands: toCommandList(obj.commands),
   };
 }
 
@@ -543,6 +571,31 @@ export const UpsPowerOverview: React.FC<{
                               <Metric label="batt" value={formatUpsMetric(device.batteryVoltage ?? 0, 'V')} />
                               <Metric label="temp" value={formatUpsMetric(device.temperatureC ?? 0, '°C')} />
                             </div>
+
+                            {device.commands.length > 0 && (
+                              <div data-testid="ups-device-commands" className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-[9px] font-mono uppercase text-[#8d909b]">commands</span>
+                                {device.commands.map(command => {
+                                  const shutdown = command.name.startsWith('shutdown.');
+                                  return (
+                                    <span
+                                      key={command.name}
+                                      data-testid="ups-command"
+                                      data-command-name={command.name}
+                                      data-shutdown={shutdown ? 'true' : undefined}
+                                      title={command.description || command.name}
+                                      className={`px-1.5 py-0.5 rounded text-[9px] font-mono border ${
+                                        shutdown
+                                          ? 'bg-[#3a1618] text-[#ffb4ab] border-[#ffb4ab]/30'
+                                          : 'bg-[#171a2d] text-[#8d909b] border-[#26293c]'
+                                      }`}
+                                    >
+                                      {command.name}
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                            )}
                           </div>
                         );
                       })}

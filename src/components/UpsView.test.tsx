@@ -32,6 +32,7 @@ const device = (overrides: Partial<UpsDevice> & Pick<UpsDevice, 'name'>): UpsDev
   batteryCharge: 100,
   batteryRuntime: 3600,
   load: 20,
+  commands: [],
   ...overrides,
 });
 
@@ -210,6 +211,58 @@ test('parseUpsResponse tolerates garbage and normalizes a real payload', () => {
   // Missing totals are recomputed from the hosts.
   assert.equal(parsed.totals.hosts, 2);
   assert.equal(parsed.totals.devices, 1);
+});
+
+test('normalizes instant commands and marks shutdown commands when rendering', () => {
+  const parsed = parseUpsResponse({
+    hosts: [
+      {
+        hostId: 'node-a',
+        hostname: 'alpha',
+        devices: [
+          {
+            name: 'ups-a',
+            commands: [
+              { name: 'load.off', description: 'Turn off the load' },
+              { name: 'shutdown.return' },
+              { name: '  ' },
+              { name: 42 },
+              'beeper.disable',
+              { name: 'load.off', description: 'duplicate' },
+            ],
+          },
+        ],
+      },
+    ],
+  });
+
+  assert.deepEqual(parsed.hosts[0].devices[0].commands, [
+    { name: 'load.off', description: 'Turn off the load' },
+    { name: 'shutdown.return' },
+  ]);
+
+  const html = text(renderToString(<UpsPowerOverview data={parsed} />));
+  assert.equal(count(html, 'data-testid="ups-command"'), 2);
+  assert.ok(html.includes('data-command-name="load.off"'));
+  assert.ok(html.includes('title="Turn off the load"'));
+  assert.equal(count(html, 'data-shutdown="true"'), 1);
+});
+
+test('ignores strings-only or malformed command inventories', () => {
+  const parsed = parseUpsResponse({
+    hosts: [
+      {
+        hostId: 'n1',
+        hostname: 'n1',
+        devices: [
+          { name: 'ups-a', commands: ['load.off', 7, null] },
+          { name: 'ups-b', commands: 'load.off' },
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(parsed.hosts[0].devices[0].commands, []);
+  assert.deepEqual(parsed.hosts[0].devices[1].commands, []);
 });
 
 test('deriveFlags-style parsing marks battery and overload status words', () => {

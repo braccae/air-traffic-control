@@ -19,6 +19,8 @@ const (
 	defaultDeviceName = "ups"
 	// maxDevices bounds the number of UPS devices queried per collection cycle.
 	maxDevices = 8
+	// maxCommands bounds the instant-command inventory kept per device.
+	maxCommands = 32
 )
 
 var (
@@ -29,6 +31,10 @@ var (
 	// deviceNamePattern is the allowlist guarding device names interpolated
 	// into upsc command strings.
 	deviceNamePattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+	// commandNamePattern is the allowlist guarding instant-command names: a
+	// command name reaches a shell string when a command is executed later.
+	commandNamePattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
 	// nutHostPattern is the allowlist for a per-host NUT server host:
 	// hostnames, IPv4 and bare IPv6 only. Zone IDs, spaces and shell
@@ -42,21 +48,29 @@ func init() {
 
 // Device is one UPS as reported by upsc, with the variables ATC understands.
 type Device struct {
-	Name           string   `json:"name"`
-	Manufacturer   string   `json:"manufacturer,omitempty"`
-	Model          string   `json:"model,omitempty"`
-	Serial         string   `json:"serial,omitempty"`
-	Status         []string `json:"status"` // ups.status split, e.g. ["OL","CHRG"]
-	OnBattery      bool     `json:"onBattery"`
-	LowBattery     bool     `json:"lowBattery"`
-	Overloaded     bool     `json:"overloaded"`
-	BatteryCharge  float64  `json:"batteryCharge"`  // battery.charge %
-	BatteryRuntime int      `json:"batteryRuntime"` // battery.runtime seconds
-	Load           float64  `json:"load"`           // ups.load %
-	InputVoltage   float64  `json:"inputVoltage,omitempty"`
-	OutputVoltage  float64  `json:"outputVoltage,omitempty"`
-	BatteryVoltage float64  `json:"batteryVoltage,omitempty"`
-	TemperatureC   float64  `json:"temperatureC,omitempty"`
+	Name           string    `json:"name"`
+	Manufacturer   string    `json:"manufacturer,omitempty"`
+	Model          string    `json:"model,omitempty"`
+	Serial         string    `json:"serial,omitempty"`
+	Status         []string  `json:"status"` // ups.status split, e.g. ["OL","CHRG"]
+	OnBattery      bool      `json:"onBattery"`
+	LowBattery     bool      `json:"lowBattery"`
+	Overloaded     bool      `json:"overloaded"`
+	BatteryCharge  float64   `json:"batteryCharge"`  // battery.charge %
+	BatteryRuntime int       `json:"batteryRuntime"` // battery.runtime seconds
+	Load           float64   `json:"load"`           // ups.load %
+	InputVoltage   float64   `json:"inputVoltage,omitempty"`
+	OutputVoltage  float64   `json:"outputVoltage,omitempty"`
+	BatteryVoltage float64   `json:"batteryVoltage,omitempty"`
+	TemperatureC   float64   `json:"temperatureC,omitempty"`
+	Commands       []Command `json:"commands,omitempty"` // upscmd -l inventory
+}
+
+// Command is one instant command a UPS supports. The inventory is read-only
+// metadata: ATC never executes a command from it.
+type Command struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
 }
 
 // State is the structured payload returned by Read.
@@ -159,7 +173,13 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 			state.Warnings = append(state.Warnings, fmt.Sprintf("upsc %s failed: %v", query, err))
 			continue
 		}
-		state.Devices = append(state.Devices, parseDevice(name, out, &state.Warnings))
+		device := parseDevice(name, out, &state.Warnings)
+		commands, err := listCommands(ctx, r, query, &state.Warnings)
+		if err != nil {
+			return nil, err
+		}
+		device.Commands = commands
+		state.Devices = append(state.Devices, device)
 	}
 
 	if len(state.Devices) == 0 && len(state.Warnings) == 0 {
@@ -272,6 +292,50 @@ func listDevices(ctx context.Context, r plugin.Runner, target string, warnings *
 		*warnings = append(*warnings, fmt.Sprintf("UPS device list truncated to %d entries", maxDevices))
 	}
 	return names
+}
+
+// listCommands inventories the instant commands a device supports with
+// `upscmd -l`. It is strictly read-only: no other upscmd form is ever run and
+// no credentials are passed. The target is the same validated positional
+// device[@host[:port]] query as upsc. A failed query is a warning, never a
+// device failure; only context cancellation or deadline expiry is an error.
+func listCommands(ctx context.Context, r plugin.Runner, query string, warnings *[]string) ([]Command, error) {
+	out, err := r.RunCommand(ctx, "upscmd -l "+query+" 2>/dev/null")
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	if err != nil {
+		*warnings = append(*warnings, fmt.Sprintf("upscmd -l %s failed: %v", query, err))
+		return nil, nil
+	}
+
+	seen := make(map[string]struct{})
+	commands := make([]Command, 0, maxCommands)
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "Instant commands supported on UPS") {
+			continue
+		}
+		name, description, _ := strings.Cut(line, " - ")
+		name = strings.TrimSpace(name)
+		description = strings.TrimSpace(description)
+		if !commandNamePattern.MatchString(name) {
+			*warnings = append(*warnings, fmt.Sprintf("skipping UPS command %q: name contains unsupported characters", name))
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		commands = append(commands, Command{Name: name, Description: description})
+	}
+
+	sort.Slice(commands, func(i, j int) bool { return commands[i].Name < commands[j].Name })
+	if len(commands) > maxCommands {
+		commands = commands[:maxCommands]
+		*warnings = append(*warnings, fmt.Sprintf("UPS command list for %s truncated to %d entries", query, maxCommands))
+	}
+	return commands, nil
 }
 
 // parseDevice turns one upsc <name> output into a Device, tolerating unknown

@@ -39,6 +39,13 @@ runner executes a command string. If `upsc -l` reports nothing but `upsc ups` wo
 the default device name `ups` is used. Command failures become warnings; only context
 cancellation or deadline expiry is returned as an error.
 
+After a device's `upsc` query succeeds, the plugin also inventories its instant commands
+with `upscmd -l <name>[@hostname[:port]]`, addressed positionally exactly like `upsc`.
+Each `name - description` line (or a bare `name` when the description query fails) is
+kept, with the name validated against `^[A-Za-z0-9._-]+$`, deduplicated, sorted and
+capped at 32 per device. This is listing only: no `upscmd` form without `-l` is ever run
+and no credentials are passed. A failed listing is a warning, not a device failure.
+
 ## Per-host NUT server settings
 
 By default `upsc` talks to the local `upsd`. When the UPS is attached to another
