@@ -569,6 +569,3 @@ func TestListUserContainers_UsesLoginShellOrMachinectlWhenHomeDirRestricted(t *t
 		t.Errorf("expected full container metadata from podman ps json, got: %+v", users[0].Containers[0])
 	}
 }
-
-
-
