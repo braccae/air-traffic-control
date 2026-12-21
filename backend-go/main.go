@@ -688,7 +688,7 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 		// Mount the read-only alert evaluation engine. It evaluates only the
 		// cached storage/ups sections of every host: no host is probed, no
 		// command runs and nothing is mutated or delivered.
-		if alAPI, err := alertsapi.NewAPI(alertsapi.Options{Store: store, Settings: pluginAPI.SettingsStore(), History: historyQuery}); err != nil {
+		if alAPI, err := alertsapi.NewAPI(alertsapi.Options{Store: store, Settings: pluginAPI.SettingsStore(), History: historyQuery, Maintenance: pluginAPI.SettingsStore()}); err != nil {
 			log.Printf("alerts API disabled: %v", err)
 		} else {
 			alAPI.Register(mux)
@@ -1067,7 +1067,7 @@ func startAlertNotifier(ctx context.Context, store *hostcache.Store, settings al
 	// The notifier reads the same persisted threshold settings as the HTTP
 	// alerts API, so a threshold saved in the Alerts view changes what is
 	// delivered. A nil store keeps the defaults.
-	alertAPI, err := alertsapi.NewAPI(alertsapi.Options{Store: store, Settings: settings})
+	alertAPI, err := alertsapi.NewAPI(alertsapi.Options{Store: store, Settings: settings, Maintenance: settings})
 	if err != nil {
 		log.Printf("alert delivery disabled: %v", err)
 		return

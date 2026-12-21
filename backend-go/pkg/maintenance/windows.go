@@ -46,6 +46,23 @@ func Active(windows []Window, hostID string, at time.Time) bool {
 	return false
 }
 
+// ActiveHosts returns the distinct host IDs with an active window at at, sorted.
+func ActiveHosts(windows []Window, at time.Time) []string {
+	hosts := []string{}
+	seen := make(map[string]struct{}, len(windows))
+	for _, window := range windows {
+		if _, ok := seen[window.HostID]; ok {
+			continue
+		}
+		if Active(windows, window.HostID, at) {
+			seen[window.HostID] = struct{}{}
+			hosts = append(hosts, window.HostID)
+		}
+	}
+	sort.Strings(hosts)
+	return hosts
+}
+
 // windowID is sha256(hostId|endsAt RFC3339Nano|reason) truncated to 12 hex chars.
 func windowID(hostID string, endsAt time.Time, reason string) string {
 	sum := sha256.Sum256([]byte(hostID + "|" + endsAt.UTC().Format(time.RFC3339Nano) + "|" + reason))
@@ -144,6 +161,19 @@ func decodeWindows(raw any) []Window {
 		}
 	}
 	return windows
+}
+
+// LoadWindows reads every stored window. Nil settings returns an empty list;
+// a malformed stored value decodes to no windows (tolerant, like the API's GET).
+func LoadWindows(settings Settings) ([]Window, error) {
+	if settings == nil {
+		return []Window{}, nil
+	}
+	values, err := settings.Load(maintenanceSettingsPage)
+	if err != nil {
+		return nil, err
+	}
+	return decodeWindows(values[windowsSettingsKey]), nil
 }
 
 // normalizeWindow trims and re-derives one stored entry, reporting false for an

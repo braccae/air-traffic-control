@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"air-traffic-control/backend/pkg/hostcache"
+	"air-traffic-control/backend/pkg/maintenance"
 )
 
 // requestTimeout bounds one snapshot request. hostcache does not accept a
@@ -72,6 +73,7 @@ type Result struct {
 	Alerts   []Alert  `json:"alerts"`
 	Totals   Totals   `json:"totals"`
 	Warnings []string `json:"warnings"`
+	Drained  []string `json:"drained"` // sorted host IDs under maintenance; always []
 }
 
 // Options configures the alerts API.
@@ -84,6 +86,9 @@ type Options struct {
 	// History optionally serves the persisted alert transitions. Nil disables
 	// the history route with a 503 and changes nothing else.
 	History HistoryQuery
+	// Maintenance optionally reads the maintenance windows from the shared
+	// settings store. Nil disables suppression.
+	Maintenance maintenance.Settings
 }
 
 // API serves the read-only alerts endpoint.
@@ -92,6 +97,7 @@ type API struct {
 	settings    Settings
 	settingsLog settingsFallbackLog
 	history     HistoryQuery
+	maintenance maintenance.Settings
 	// settingsMu serializes every settings read-modify-write (threshold PUT
 	// and the silence writes) so concurrent requests cannot clobber each
 	// other's page fields.
@@ -107,7 +113,7 @@ func NewAPI(opts Options) (*API, error) {
 	if opts.Store == nil {
 		return nil, fmt.Errorf("alertsapi: store is required")
 	}
-	return &API{store: opts.Store, settings: opts.Settings, history: opts.History}, nil
+	return &API{store: opts.Store, settings: opts.Settings, history: opts.History, maintenance: opts.Maintenance}, nil
 }
 
 // Register mounts the alerts routes on mux.
@@ -143,10 +149,18 @@ func (a *API) SnapshotWithThresholds(ctx context.Context, thresholds Thresholds)
 // one host, so the stored per-host overrides, the request query and a single
 // explicit set all go through the same code.
 func (a *API) snapshot(ctx context.Context, thresholdsFor func(hostID string) Thresholds) (Result, error) {
-	result := Result{Alerts: []Alert{}, Warnings: []string{}}
+	result := Result{Alerts: []Alert{}, Warnings: []string{}, Drained: []string{}}
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
+
+	// The clock is resolved once so every window, silence and acknowledgment
+	// is judged at the same instant.
+	now := a.clock()
+	// Maintenance windows are loaded once too: a host inside one keeps its
+	// alerts visible and counted but mutes them. A load error degrades to none
+	// and never fails the snapshot, like the silences below.
+	windows := a.activeMaintenanceWindows()
 
 	hosts, err := a.store.GetAllHosts()
 	if err != nil {
@@ -189,6 +203,11 @@ func (a *API) snapshot(ctx context.Context, thresholdsFor func(hostID string) Th
 		}
 
 		alerts, warnings := EvaluateWithThresholds(host, sections, thresholdsFor(host.ID))
+		if maintenance.Active(windows, host.ID, now) {
+			for i := range alerts {
+				alerts[i].Maintained = true
+			}
+		}
 		hostname := hostDisplayName(host)
 		for _, warning := range warnings {
 			result.Warnings = append(result.Warnings, hostname+": "+warning)
@@ -207,7 +226,6 @@ func (a *API) snapshot(ctx context.Context, thresholdsFor func(hostID string) Th
 	// Silences and acknowledgments are loaded once and mark the alerts they
 	// mute. A load error or malformed stored value degrades to none and never
 	// fails the snapshot, so a broken settings store cannot stop delivery.
-	now := a.clock()
 	silences := a.activeSilences(now)
 	acknowledgments := a.activeAcknowledgments(now)
 	for i := range result.Alerts {
@@ -228,7 +246,23 @@ func (a *API) snapshot(ctx context.Context, thresholdsFor func(hostID string) Th
 	sortAlerts(result.Alerts)
 	sort.Strings(result.Warnings)
 	result.Totals.Hosts = len(hostsWithAlerts)
+	result.Drained = maintenance.ActiveHosts(windows, now)
 	return result, nil
+}
+
+// activeMaintenanceWindows returns the stored maintenance windows for
+// evaluation. It never fails: a load error is logged once per reason and
+// behaves as none, so a broken settings store cannot stop the snapshot.
+func (a *API) activeMaintenanceWindows() []maintenance.Window {
+	if a.maintenance == nil {
+		return nil
+	}
+	windows, err := maintenance.LoadWindows(a.maintenance)
+	if err != nil {
+		a.logSettingsFallback("load maintenance windows failed: " + err.Error())
+		return nil
+	}
+	return windows
 }
 
 // alertsResponse is the wire payload. A struct keeps the key order fixed and
@@ -238,6 +272,7 @@ type alertsResponse struct {
 	Alerts   []Alert  `json:"alerts"`
 	Totals   Totals   `json:"totals"`
 	Warnings []string `json:"warnings"`
+	Drained  []string `json:"drained"`
 }
 
 func (a *API) handleAlerts(w http.ResponseWriter, r *http.Request) {
@@ -268,6 +303,7 @@ func (a *API) handleAlerts(w http.ResponseWriter, r *http.Request) {
 		Alerts:   result.Alerts,
 		Totals:   result.Totals,
 		Warnings: result.Warnings,
+		Drained:  result.Drained,
 	})
 }
 

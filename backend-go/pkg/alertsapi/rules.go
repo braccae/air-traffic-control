@@ -175,11 +175,14 @@ type Alert struct {
 	// Acknowledged is set when an active acknowledgment mutes this alert. It
 	// is omitted from the wire payload when false.
 	Acknowledged bool `json:"acknowledged,omitempty"`
+	// Maintained is set when a maintenance window covers the host. It is
+	// omitted from the wire payload when false.
+	Maintained bool `json:"maintained,omitempty"`
 }
 
-// Muted reports whether a silence or an acknowledgment mutes this alert: it
-// stays visible and counted, but the notifier does not deliver it.
-func (a Alert) Muted() bool { return a.Silenced || a.Acknowledged }
+// Muted reports whether a silence, an acknowledgment or maintenance mutes this
+// alert: it stays visible and counted, but the notifier does not deliver it.
+func (a Alert) Muted() bool { return a.Silenced || a.Acknowledged || a.Maintained }
 
 // hostMeta is the host identity copied into every alert it produces.
 type hostMeta struct {
