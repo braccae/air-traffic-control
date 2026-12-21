@@ -105,21 +105,38 @@ type NeighborRecord struct {
 	State  string `json:"state,omitempty"`
 }
 
+// LLDPRecord is one decoded LLDP remote-neighbor row from the cached
+// neighbors section. NodeID is the host that reported the row.
+type LLDPRecord struct {
+	NodeID     string   `json:"-"` // the host that reported the row
+	LocalPort  string   `json:"localPort,omitempty"`
+	SystemName string   `json:"systemName,omitempty"`
+	ChassisID  string   `json:"chassisId,omitempty"`
+	PortID     string   `json:"portId,omitempty"`
+	MgmtIPs    []string `json:"mgmtIps,omitempty"`
+}
+
 // DiscoveredDevice is one neighbor row that nothing in the address map claims.
-// SeenBy lists the reporting hosts by display name.
+// SeenBy lists the reporting hosts by display name. SystemName and Port come
+// from LLDP rows and are empty for devices only seen by ARP/NDP.
 type DiscoveredDevice struct {
-	IP     string   `json:"ip"`
-	MAC    string   `json:"mac,omitempty"`
-	SeenBy []string `json:"seenBy"` // reporting host display names, sorted and unique
-	State  string   `json:"state,omitempty"`
+	IP         string   `json:"ip"`
+	MAC        string   `json:"mac,omitempty"`
+	SystemName string   `json:"systemName,omitempty"`
+	Port       string   `json:"port,omitempty"`
+	SeenBy     []string `json:"seenBy"` // reporting host display names, sorted and unique
+	State      string   `json:"state,omitempty"`
 }
 
 // DiscoverySummary is a small aggregate of the neighbor reconciliation.
 type DiscoverySummary struct {
-	NeighborCount   int            `json:"neighborCount"` // valid rows considered
-	KnownCount      int            `json:"knownCount"`    // rows matching the map
-	UnknownCount    int            `json:"unknownCount"`  // unique unknown devices (before the cap)
-	Truncated       int            `json:"truncated"`     // unknown devices dropped by the cap
+	NeighborCount   int            `json:"neighborCount"`   // valid ARP/NDP rows considered
+	KnownCount      int            `json:"knownCount"`      // ARP/NDP rows matching the map
+	LLDPCount       int            `json:"lldpCount"`       // usable LLDP rows considered
+	LLDPKnownCount  int            `json:"lldpKnownCount"`  // LLDP rows whose peer is already in the map
+	LLDPMergedCount int            `json:"lldpMergedCount"` // LLDP rows merged into an already discovered device
+	UnknownCount    int            `json:"unknownCount"`    // unique unknown devices (before the cap)
+	Truncated       int            `json:"truncated"`       // unknown devices dropped by the cap
 	Skipped         int            `json:"skipped"`
 	SkippedByReason []SkippedCount `json:"skippedByReason"`
 }
@@ -138,6 +155,7 @@ type Input struct {
 	Containers []ContainerRecord
 	Leases     []LeaseRecord
 	Neighbors  []NeighborRecord
+	LLDP       []LLDPRecord
 	// Now filters expired leases; the zero value keeps every lease because
 	// the pure core never calls time.Now itself.
 	Now time.Time
@@ -184,6 +202,7 @@ const (
 	SkipSameDevice        = "same-device"
 	SkipLinkLocal         = "link-local"
 	SkipNoHardwareAddress = "no-hardware-address"
+	SkipNoLLDPIdentity    = "no-lldp-identity"
 )
 
 // maxUnknownDevices caps the discovered-device list so one busy LAN cannot
@@ -358,7 +377,7 @@ func Build(in Input) Result {
 			SubnetCount:      len(subnets),
 			TruncatedSubnets: truncated,
 		},
-		Discovery: reconcileNeighbors(in.Neighbors, nodes, addresses),
+		Discovery: reconcileNeighbors(in.Neighbors, in.LLDP, nodes, addresses),
 	}
 }
 
@@ -654,11 +673,20 @@ func compareIP(a, b string) int {
 	return bytes.Compare(ia.To16(), ib.To16())
 }
 
-// reconcileNeighbors classifies ARP/NDP rows against the finished address map
-// and returns the devices nothing in the map claims. Rows without a usable
-// address or hardware address are skipped by reason. It is a reconciliation of
-// what hosts already reported, never a scan.
-func reconcileNeighbors(rows []NeighborRecord, nodes map[string]NodeRecord, addresses []Address) Discovery {
+// mergedDevice is one unknown device accumulated from ARP/NDP and LLDP rows.
+// seen tracks the reporting hosts before they are sorted into SeenBy.
+type mergedDevice struct {
+	device DiscoveredDevice
+	seen   map[string]bool
+	key    string
+}
+
+// reconcileNeighbors classifies ARP/NDP rows against the finished address map,
+// then enriches the same merged set with LLDP identity rows, and returns the
+// devices nothing in the map claims. Rows without a usable identity are skipped
+// by reason. It is a reconciliation of what hosts already reported, never a
+// scan.
+func reconcileNeighbors(rows []NeighborRecord, lldp []LLDPRecord, nodes map[string]NodeRecord, addresses []Address) Discovery {
 	knownIPs := make(map[string]bool, len(addresses))
 	knownMACs := make(map[string]bool, len(addresses))
 	for _, a := range addresses {
@@ -668,11 +696,6 @@ func reconcileNeighbors(rows []NeighborRecord, nodes map[string]NodeRecord, addr
 		}
 	}
 
-	type mergedDevice struct {
-		device DiscoveredDevice
-		seen   map[string]bool
-		key    string
-	}
 	merged := map[string]*mergedDevice{}
 	skips := map[string]int{}
 	summary := DiscoverySummary{}
@@ -724,14 +747,12 @@ func reconcileNeighbors(rows []NeighborRecord, nodes map[string]NodeRecord, addr
 		if state := strings.TrimSpace(row.State); state != "" && (device.device.State == "" || state < device.device.State) {
 			device.device.State = state
 		}
-		name := nodeDisplayName(nodes[row.NodeID])
-		if name == "" {
-			name = strings.TrimSpace(row.NodeID)
-		}
-		if name != "" {
+		if name := reportingName(nodes, row.NodeID); name != "" {
 			device.seen[name] = true
 		}
 	}
+
+	mergeLLDP(lldp, nodes, knownIPs, knownMACs, merged, &summary, skips)
 
 	entries := make([]*mergedDevice, 0, len(merged))
 	for _, device := range merged {
@@ -758,6 +779,153 @@ func reconcileNeighbors(rows []NeighborRecord, nodes map[string]NodeRecord, addr
 	}
 	summary.SkippedByReason, summary.Skipped = summarizeSkips(skips)
 	return Discovery{UnknownDevices: unknown, Summary: summary}
+}
+
+// mergeLLDP folds LLDP remote-neighbor rows into the unknown-device set built
+// from ARP/NDP rows. A row is usable when it carries a usable management IP or
+// a real chassis MAC that already identifies something. Known peers are only
+// counted; unknown peers merge into an existing device by IP and then by MAC,
+// or create one new device. Identity fields merge deterministically so the
+// result does not depend on host iteration order.
+func mergeLLDP(records []LLDPRecord, nodes map[string]NodeRecord, knownIPs, knownMACs map[string]bool, merged map[string]*mergedDevice, summary *DiscoverySummary, skips map[string]int) {
+	byIP := make(map[string]*mergedDevice, len(merged))
+	byMAC := make(map[string]*mergedDevice, len(merged))
+	for _, device := range merged {
+		byIP[device.device.IP] = device
+		if device.device.MAC != "" {
+			byMAC[device.device.MAC] = device
+		}
+	}
+
+	for _, row := range records {
+		ips := usableManagementIPs(row.MgmtIPs)
+		mac := normalizeMAC(row.ChassisID)
+		if mac == placeholderMAC {
+			mac = ""
+		}
+
+		attributableMAC := mac != "" && (knownMACs[mac] || byMAC[mac] != nil)
+		if len(ips) == 0 && !attributableMAC {
+			skips[SkipNoLLDPIdentity]++
+			continue
+		}
+		summary.LLDPCount++
+
+		if knownMACs[mac] || anyKnownIP(ips, knownIPs) {
+			summary.LLDPKnownCount++
+			continue
+		}
+
+		target := firstByIP(ips, byIP)
+		if target == nil && mac != "" {
+			target = byMAC[mac]
+		}
+		if target != nil {
+			mergeLLDPIdentity(&target.device, row)
+			if name := reportingName(nodes, row.NodeID); name != "" {
+				target.seen[name] = true
+			}
+			summary.LLDPMergedCount++
+			continue
+		}
+
+		device := &mergedDevice{
+			device: DiscoveredDevice{
+				IP:         preferredIP(ips),
+				MAC:        mac,
+				SystemName: strings.TrimSpace(row.SystemName),
+				Port:       strings.TrimSpace(row.PortID),
+			},
+			seen: map[string]bool{},
+		}
+		if name := reportingName(nodes, row.NodeID); name != "" {
+			device.seen[name] = true
+		}
+		merged[device.device.IP+"\x00"+device.device.MAC] = device
+		byIP[device.device.IP] = device
+		if device.device.MAC != "" {
+			byMAC[device.device.MAC] = device
+		}
+	}
+}
+
+// usableManagementIPs keeps the canonical, non-loopback, non-link-local,
+// non-unspecified and non-multicast management addresses in their row order.
+func usableManagementIPs(values []string) []string {
+	out := make([]string, 0, len(values))
+	seen := map[string]bool{}
+	for _, value := range values {
+		ip, status := parseAddress(value)
+		if status != ipOK {
+			continue
+		}
+		parsed := net.ParseIP(ip)
+		if parsed == nil || parsed.IsUnspecified() || parsed.IsMulticast() || parsed.IsLinkLocalUnicast() {
+			continue
+		}
+		if seen[ip] {
+			continue
+		}
+		seen[ip] = true
+		out = append(out, ip)
+	}
+	return out
+}
+
+// preferredIP returns the first IPv4 address, falling back to the first entry
+// when the row only lists IPv6. It is only called with a non-empty list.
+func preferredIP(ips []string) string {
+	for _, ip := range ips {
+		if parsed := net.ParseIP(ip); parsed != nil && parsed.To4() != nil {
+			return ip
+		}
+	}
+	return ips[0]
+}
+
+func anyKnownIP(ips []string, known map[string]bool) bool {
+	for _, ip := range ips {
+		if known[ip] {
+			return true
+		}
+	}
+	return false
+}
+
+func firstByIP(ips []string, byIP map[string]*mergedDevice) *mergedDevice {
+	for _, ip := range ips {
+		if device := byIP[ip]; device != nil {
+			return device
+		}
+	}
+	return nil
+}
+
+// mergeLLDPIdentity keeps the lexicographically lower non-empty system name and
+// remote port, so merging is independent of the order rows arrive in.
+func mergeLLDPIdentity(device *DiscoveredDevice, row LLDPRecord) {
+	device.SystemName = lowerNonEmpty(device.SystemName, row.SystemName)
+	device.Port = lowerNonEmpty(device.Port, row.PortID)
+}
+
+func lowerNonEmpty(current, incoming string) string {
+	incoming = strings.TrimSpace(incoming)
+	if incoming == "" {
+		return current
+	}
+	if current == "" || incoming < current {
+		return incoming
+	}
+	return current
+}
+
+// reportingName is the reporting host's display name, falling back to its raw
+// node id.
+func reportingName(nodes map[string]NodeRecord, nodeID string) string {
+	if name := nodeDisplayName(nodes[nodeID]); name != "" {
+		return name
+	}
+	return strings.TrimSpace(nodeID)
 }
 
 // deviceSortKey orders devices deterministically: IPv4 before IPv6, then by
