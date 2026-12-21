@@ -4,6 +4,7 @@ import React from 'react';
 import { renderToString } from 'react-dom/server';
 import {
   EMPTY_IPAM_DATA,
+  EMPTY_IPAM_DISCOVERY,
   IpamAddressMap,
   IpamView,
   addressKey,
@@ -11,11 +12,14 @@ import {
   formatIpamSource,
   listIpamDatacenters,
   listIpamSources,
+  parseIpamDiscovery,
   parseIpamResponse,
   parseIpamSubnet,
   sourceTone,
   type IpamAddress,
   type IpamConflict,
+  type IpamDiscoveredDevice,
+  type IpamDiscoverySummary,
   type IpamMapData,
   type IpamSubnet,
 } from './IpamView.tsx';
@@ -38,6 +42,17 @@ const subnet = (overrides: Partial<IpamSubnet> & Pick<IpamSubnet, 'cidr'>): Ipam
   observedUsed: 0,
   utilizationPct: 0,
   ...overrides,
+});
+
+const discoveryOf = (
+  summary: Partial<IpamDiscoverySummary> = {},
+  unknownDevices: IpamDiscoveredDevice[] = [],
+): IpamMapData => ({
+  ...EMPTY_IPAM_DATA,
+  discovery: {
+    unknownDevices,
+    summary: { ...EMPTY_IPAM_DISCOVERY.summary, neighborCount: 3, knownCount: 2, unknownCount: 1, ...summary },
+  },
 });
 
 const fullData: IpamMapData = {
@@ -329,4 +344,107 @@ test('renders the lease source badge and filters leases by source', () => {
   const leasesOnly = filterIpamAddresses(addresses, { source: 'lease' });
   assert.deepEqual(leasesOnly.map(a => a.ip), ['192.168.1.50']);
   assert.ok(!filterIpamAddresses(addresses, { source: 'host' }).some(a => a.source === 'lease'));
+});
+
+test('parseIpamDiscovery tolerates garbage and normalizes a real payload', () => {
+  for (const garbage of [undefined, 'not-json', 42, [], { unknownDevices: 'nope', summary: 7 }]) {
+    assert.deepEqual(parseIpamDiscovery(garbage), EMPTY_IPAM_DISCOVERY);
+  }
+  assert.deepEqual(parseIpamResponse({ discovery: 'garbage' }).discovery, EMPTY_IPAM_DISCOVERY);
+
+  const parsed = parseIpamDiscovery({
+    unknownDevices: [
+      { ip: ' 10.0.0.7 ', mac: ' aa:bb:cc:dd:ee:07 ', seenBy: ['host-b', '', 'host-a', 'host-b', 7], state: ' reachable ' },
+      { mac: 'aa:bb:cc:dd:ee:08' }, // no ip -> dropped
+      'nope',
+    ],
+    summary: {
+      neighborCount: '3',
+      knownCount: 1,
+      unknownCount: -2,
+      truncated: 'x',
+      skipped: 2.9,
+      skippedByReason: [{ reason: 'link-local', count: '2' }, { reason: '', count: 5 }],
+    },
+  });
+  assert.equal(parsed.unknownDevices.length, 1);
+  assert.deepEqual(parsed.unknownDevices[0], {
+    ip: '10.0.0.7',
+    mac: 'aa:bb:cc:dd:ee:07',
+    seenBy: ['host-a', 'host-b'],
+    state: 'reachable',
+  });
+  assert.deepEqual(parsed.summary, {
+    neighborCount: 3,
+    knownCount: 1,
+    unknownCount: 0,
+    truncated: 0,
+    skipped: 2,
+    skippedByReason: [{ reason: 'link-local', count: 2 }],
+  });
+});
+
+test('renders discovered devices with IP, MAC, Seen by and State', () => {
+  const data = discoveryOf({ neighborCount: 5, knownCount: 3, unknownCount: 2 }, [
+    { ip: '10.0.0.7', mac: 'aa:bb:cc:dd:ee:07', seenBy: ['alpha', 'beta'], state: 'reachable' },
+    { ip: '2001:db8::7', seenBy: ['alpha'] },
+  ]);
+  const html = text(renderToString(<IpamAddressMap data={data} />));
+
+  assert.ok(html.includes('data-testid="ipam-discovery"'));
+  assert.ok(html.includes('Discovered Devices (2)'));
+  assert.equal((html.match(/data-testid="ipam-discovery-row"/g) || []).length, 2);
+  assert.ok(html.includes('10.0.0.7'));
+  assert.ok(html.includes('aa:bb:cc:dd:ee:07'));
+  assert.ok(html.includes('alpha, beta'));
+  assert.ok(html.includes('reachable'));
+  // The IPv6 row has no MAC or state -> em dash, never "undefined".
+  assert.ok(html.includes('2001:db8::7'));
+  assert.ok(html.includes('>—<'));
+  assert.ok(!html.includes('undefined'));
+});
+
+test('shows the cap note when discovery is truncated', () => {
+  const html = text(renderToString(<IpamAddressMap data={discoveryOf({ truncated: 4 })} />));
+
+  assert.ok(html.includes('data-testid="ipam-discovery-summary"'));
+  assert.ok(html.includes('3 neighbor rows'));
+  assert.ok(html.includes('2 known'));
+  assert.ok(html.includes('1 unknown'));
+  assert.ok(html.includes('4 not shown'));
+});
+
+test('renders the honest empty state when every neighbor is known', () => {
+  const html = text(
+    renderToString(<IpamAddressMap data={discoveryOf({ neighborCount: 4, knownCount: 4, unknownCount: 0 })} />),
+  );
+
+  assert.ok(html.includes('data-testid="ipam-discovery-empty"'));
+  assert.ok(html.includes('No unknown devices - every observed neighbor matches a known address.'));
+  assert.ok(!html.includes('data-testid="ipam-discovery-row"'));
+});
+
+test('does not render the discovery card without neighbor data', () => {
+  for (const data of [EMPTY_IPAM_DATA, { ...EMPTY_IPAM_DATA, discovery: undefined }]) {
+    const html = text(renderToString(<IpamAddressMap data={data} />));
+    assert.ok(!html.includes('data-testid="ipam-discovery"'));
+  }
+});
+
+test('renders skipped reasons when present', () => {
+  const data = discoveryOf({
+    neighborCount: 2,
+    knownCount: 0,
+    unknownCount: 0,
+    skipped: 5,
+    skippedByReason: [
+      { reason: 'link-local', count: 3 },
+      { reason: 'no-hardware-address', count: 2 },
+    ],
+  });
+  const html = text(renderToString(<IpamAddressMap data={data} />));
+
+  assert.ok(html.includes('5 skipped'));
+  assert.ok(html.includes('link-local: 3'));
+  assert.ok(html.includes('no-hardware-address: 2'));
 });
