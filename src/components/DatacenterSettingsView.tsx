@@ -29,6 +29,7 @@ import { DatacenterAuthPage } from './DatacenterAuthPage.tsx';
 import { AssistantProviderSettings } from './AssistantProviderSettings.tsx';
 import { IpamView } from './IpamView.tsx';
 import { IngressView } from './IngressView.tsx';
+import { SecurityView } from './SecurityView.tsx';
 import { TopologyView } from './TopologyView.tsx';
 import { KubernetesView } from './KubernetesView.tsx';
 import { ProxmoxClustersView } from './ProxmoxClustersView.tsx';
@@ -2218,6 +2219,13 @@ export const DatacenterSettingsView: React.FC<DatacenterSettingsViewProps> = ({
     return (
       <SettingsPageFrame page={meta.id}>
         <IngressView />
+      </SettingsPageFrame>
+    );
+  }
+  if (meta.id === 'security-posture') {
+    return (
+      <SettingsPageFrame page={meta.id}>
+        <SecurityView />
       </SettingsPageFrame>
     );
   }

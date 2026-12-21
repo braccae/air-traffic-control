@@ -384,6 +384,7 @@ export type DatacenterSettingPageId =
   | 'system/ups'
   | 'system/metrics'
   | 'auth/oidc'
+  | 'security-posture'
   | 'assistant-provider'
   | 'ssh-vault';
 
@@ -694,6 +695,14 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'admin_panel_settings',
         description: 'OIDC single sign-on, local fallback login and role mapping',
         slug: 'auth',
+      },
+      {
+        id: 'security-posture',
+        category: 'security',
+        title: 'Security Posture',
+        icon: 'security',
+        description: 'Read-only cross-host SSH hardening, MAC state, sysctl and file-mode findings from cached host sections',
+        slug: 'security-posture',
       },
     ],
   },
