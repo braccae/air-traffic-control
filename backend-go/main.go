@@ -44,6 +44,7 @@ import (
 	"air-traffic-control/backend/pkg/ipamapi"
 	"air-traffic-control/backend/pkg/kubernetesapi"
 	"air-traffic-control/backend/pkg/listenersapi"
+	"air-traffic-control/backend/pkg/maintenance"
 	"air-traffic-control/backend/pkg/mdraidapi"
 	"air-traffic-control/backend/pkg/metrics"
 	"air-traffic-control/backend/pkg/nodeapi"
@@ -692,6 +693,11 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 		} else {
 			alAPI.Register(mux)
 		}
+
+		// Mount the maintenance windows. They are persisted on the shared
+		// settings store and never probe a host; later increments consume
+		// maintenance.Active to skip drained hosts.
+		maintenance.NewAPI(maintenance.Options{Settings: pluginAPI.SettingsStore()}).Register(mux)
 
 		// Mount the read-only weekly digest preview. It only reads the cached
 		// hosts, the persisted alert history and the queue tasks: nothing is
