@@ -8,9 +8,9 @@ snapshot inventory described below. A successful read is now cached as the
 refresh is enabled, so the pool status text stays available to the aggregation
 APIs without re-reading the host.
 
-The collection schema is `v4`: `v3` added the snapshot inventory and `v4` adds
-the advisory snapshot retention plan, compared to `v2`, which had only the four
-raw sections.
+The collection schema is `v5`: `v3` added the snapshot inventory, `v4` added
+the advisory snapshot retention plan and `v5` adds the typed pool status,
+compared to `v2`, which had only the four raw sections.
 
 ## Pool health rules
 
@@ -54,6 +54,42 @@ A pool alert and one vdev alert per unhealthy leaf can therefore fire together
 for the same pool - a `DEGRADED` pool with a `FAULTED` disk yields both `tank`
 and `tank/mirror-0/sdb` - and a silence or acknowledgment matches by kind and
 host, not by source, so it mutes every alert of that kind on the host.
+
+## Typed pool status
+
+The raw `zpoolStatus` text stays in the payload unchanged - the alerting rules
+above still read it - and the read also parses it into two derived keys:
+
+- `poolStatus`: one record per pool block, in file order. Each record carries
+  the pool name and state; the last scan (`ScanKind` is `scrub`, `resilver` or
+  `none`, with `ScanInProgress`, `ScanCanceled`, `PercentDone` - `-1` when the
+  text has no percentage - `LastScan`, `ScanErrors` from the `with N errors`
+  clause and `RepairedBytes` from `repaired`/`resilvered`); the pool's own
+  READ/WRITE/CKSUM counters from its config row; and the errors line
+  (`DataErrors` plus `KnownDataErrors`, which is true when the line reports
+  data errors or is unrecognized, and false for the clean
+  `No known data errors` sentinel).
+- `poolStatusSummary`: pool count, per-state counts (sorted by state), the
+  number of pools scrubbing or resilvering right now, the number of pools with
+  any error signal, the sorted names of pools without a finished scrub, the
+  newest scan time and the malformed count.
+
+`RepairedBytes` is an upper bound, never an exact accounting: zpool prints
+abbreviated binary sizes (`0B`, `1.2T`) and the parser parses the number as a
+float, multiplies by the matching 1024 power and truncates.
+
+A pool block starts at `pool:` and owns everything until the next one, so
+config tables and `status:`/`action:` text never start a pool. Only the pool's
+own config row (the first non-header row named like the pool) contributes
+counters; group rows (`logs`, `spares`), the `NAME STATE ...` header and rows
+with non-integer columns are skipped, not malformed. A scan date that does not
+parse leaves `LastScan` zero and counts as malformed without dropping the pool,
+while a truncated block with no `state:` line is skipped and counted.
+`NO_ZPOOL` (the unprivileged-host fallback), `no pools available` and empty
+text parse to an empty record list.
+
+This is read-only: parsing changes nothing on the host and no action is
+compiled from it.
 
 ## Snapshot inventory
 

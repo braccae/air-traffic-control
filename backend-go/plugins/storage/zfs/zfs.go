@@ -92,11 +92,11 @@ func (p *Plugin) CollectionSchedule() newapi.CollectionSchedule {
 }
 
 // CollectionSchema documents the payload structure returned by Read.
-// v4 adds the advisory snapshot retention plan (snapshotRetention) on top of
-// the v3 snapshot inventory (snapshots, snapshotSummary).
+// v5 adds the typed pool status (poolStatus, poolStatusSummary) parsed from
+// the raw zpool status text, on top of the v4 snapshot retention plan.
 func (p *Plugin) CollectionSchema() newapi.CollectionSchema {
 	return newapi.CollectionSchema{
-		Version:     "v4",
+		Version:     "v5",
 		RootKey:     "zfsList",
 		Description: p.Meta().Description,
 	}
@@ -294,6 +294,8 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 	summary := SummarizeSnapshots(snaps, now)
 	summary.Malformed = malformed
 
+	pools, poolMalformed := ParseZpoolStatus(sections["zpoolStatus"])
+
 	return map[string]any{
 		"findmnt":         sections["findmnt"],
 		"zfsList":         sections["zfsList"],
@@ -303,6 +305,9 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 		"snapshotSummary": summary,
 		// The plan covers every parsed snapshot, never only the capped list.
 		"snapshotRetention": PlanRetention(snaps, RetentionPolicyFromSettings(), now),
+		// Typed view of the raw zpoolStatus text; the raw key above is unchanged.
+		"poolStatus":        pools,
+		"poolStatusSummary": SummarizePoolStatus(pools, poolMalformed),
 	}, nil
 }
 
