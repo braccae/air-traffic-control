@@ -161,6 +161,18 @@ export interface PodmanPrunePlan {
   planHash: string;
 }
 
+export interface PodmanPruneRemoval {
+  id: string; user: string; uid: number; rootless: boolean; size: number;
+}
+
+export interface PodmanPruneFailure {
+  id: string; user: string; uid: number; rootless: boolean; error: string;
+}
+
+export interface PodmanPruneReport {
+  planHash: string; removed: PodmanPruneRemoval[]; failed: PodmanPruneFailure[]; freedBytes: number;
+}
+
 export interface PodItem {
   id: string;
   name: string;

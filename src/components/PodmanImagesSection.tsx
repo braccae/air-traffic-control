@@ -18,10 +18,100 @@ export interface PodmanImagesSectionProps {
   plan?: PodmanPrunePlan | null;
   error?: string | null;
   loading?: boolean;
+  /** Runs the confirmed prune; the dialog only closes when it resolves. */
+  onPrune?: (planHash: string) => Promise<void> | void;
 }
 
 /** Candidate rows shown before the "+N more" line. */
 const PRUNE_CANDIDATE_LIMIT = 10;
+
+export interface PruneConfirmationResult {
+  ok: boolean;
+  error?: string;
+}
+
+/** Runs one confirmed prune and reports whether it succeeded, never throwing. */
+export async function runPruneConfirmation(
+  planHash: string,
+  onPrune: (planHash: string) => Promise<void> | void
+): Promise<PruneConfirmationResult> {
+  try {
+    await onPrune(planHash);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Prune failed' };
+  }
+}
+
+export interface PruneConfirmDialogProps {
+  plan: PodmanPrunePlan;
+  error?: string | null;
+  busy?: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}
+
+/**
+ * Confirmation for one prune: the count, the bytes and the full plan hash.
+ * Presentational only - it never runs anything unless its confirm button is
+ * clicked, and the caller owns the request and its error.
+ */
+export const PruneConfirmDialog = ({
+  plan,
+  error = null,
+  busy = false,
+  onCancel,
+  onConfirm,
+}: PruneConfirmDialogProps): React.ReactElement => (
+  <div
+    data-testid="podman-prune-confirm"
+    role="dialog"
+    aria-modal="true"
+    className="mt-2 rounded border border-[#ffb4ab]/40 bg-[#311c1c]/60 p-2.5 space-y-2"
+  >
+    <div className="flex items-center gap-2 text-[#ffb4ab]">
+      <span className="material-symbols-outlined text-[18px]">warning</span>
+      <span className="font-bold text-xs tracking-wider">
+        Remove {plan.candidates.length} dangling image(s)?
+      </span>
+    </div>
+    <p className="text-[11px] text-[#dfe1fa]">
+      This permanently removes the listed images ({formatImageBytes(plan.candidateBytes)}). Tagged images are never touched.
+    </p>
+    <div className="text-[10px] font-mono text-[#8d909b]">
+      Plan hash: <code data-testid="podman-prune-confirm-hash">{plan.planHash}</code>
+    </div>
+    {error && (
+      <div
+        data-testid="podman-prune-confirm-error"
+        role="alert"
+        className="rounded border border-[#ffb4ab]/30 bg-[#311c1c] p-1.5 text-[11px] text-[#ffb4ab] break-words"
+      >
+        {error}
+      </div>
+    )}
+    <div className="flex items-center justify-end gap-2">
+      <button
+        type="button"
+        data-testid="podman-prune-cancel"
+        onClick={onCancel}
+        disabled={busy}
+        className="px-2 py-0.5 rounded border border-[#434750]/40 bg-[#26293c] text-[#dfe1fa] text-[10px] font-bold uppercase tracking-wider hover:bg-[#35384c] disabled:opacity-40"
+      >
+        Cancel
+      </button>
+      <button
+        type="button"
+        data-testid="podman-prune-confirm-button"
+        onClick={onConfirm}
+        disabled={busy || plan.candidates.length === 0}
+        className="px-2 py-0.5 rounded border border-[#ffb4ab]/40 bg-[#ffb4ab]/15 text-[#ffb4ab] text-[10px] font-bold uppercase tracking-wider hover:bg-[#ffb4ab]/25 disabled:opacity-40 disabled:cursor-not-allowed"
+      >
+        {busy ? 'Pruning...' : 'Prune images'}
+      </button>
+    </div>
+  </div>
+);
 
 const CHIP_TONES: Record<string, string> = {
   Total: 'bg-[#26293c] text-[#dfe1fa] border-[#434750]/40',
@@ -38,8 +128,9 @@ const badgeTone = (badge: string): string =>
     : 'bg-[#8cd6cb]/15 text-[#8cd6cb] border-[#8cd6cb]/30';
 
 /**
- * Presentational read-only image inventory. It renders no prune, remove, pull
- * or tag action: this increment only surfaces what the plugin already read.
+ * Image inventory with one explicit, confirmed prune action. The prune is
+ * never automatic: it runs only from the dialog's confirm button, which echoes
+ * the plan hash back to the daemon.
  */
 export const PodmanImagesSection: React.FC<PodmanImagesSectionProps> = ({
   images,
@@ -49,7 +140,25 @@ export const PodmanImagesSection: React.FC<PodmanImagesSectionProps> = ({
   plan = null,
   error = null,
   loading = false,
+  onPrune,
 }) => {
+  const [confirmOpen, setConfirmOpen] = React.useState(false);
+  const [pruneBusy, setPruneBusy] = React.useState(false);
+  const [pruneError, setPruneError] = React.useState<string | null>(null);
+
+  const confirmPrune = async () => {
+    if (!plan || !onPrune || pruneBusy) return;
+    setPruneBusy(true);
+    setPruneError(null);
+    const result = await runPruneConfirmation(plan.planHash, onPrune);
+    if (result.ok) {
+      setConfirmOpen(false);
+    } else {
+      setPruneError(result.error ?? 'Prune failed');
+    }
+    setPruneBusy(false);
+  };
+
   const usageById = new Map(usages.map(usage => [usage.image.id, usage]));
   const groups = groupImagesByStore(images);
   const registryGroups = groupImagesByRegistry(images);
@@ -123,7 +232,18 @@ export const PodmanImagesSection: React.FC<PodmanImagesSectionProps> = ({
               <span className="material-symbols-outlined text-[#ffb4ab] text-[18px]">cleaning_services</span>
               <span className="text-[#dfe1fa] font-bold text-xs tracking-wider">Prune plan ({plan.policy})</span>
             </div>
-            <span className="text-[10px] text-[#8d909b] font-mono">read-only plan · nothing is removed</span>
+            <span className="flex items-center gap-2 text-[10px] text-[#8d909b] font-mono">
+              nothing is removed without confirmation
+              <button
+                type="button"
+                data-testid="podman-prune-button"
+                onClick={() => { setPruneError(null); setConfirmOpen(true); }}
+                disabled={plan.candidates.length === 0 || !onPrune}
+                className="px-2 py-0.5 rounded border border-[#ffb4ab]/40 bg-[#ffb4ab]/15 text-[#ffb4ab] text-[10px] font-bold uppercase tracking-wider hover:bg-[#ffb4ab]/25 disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                Prune images
+              </button>
+            </span>
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono pt-1.5">
@@ -164,6 +284,16 @@ export const PodmanImagesSection: React.FC<PodmanImagesSectionProps> = ({
                 <div className="text-[10px] text-[#8d909b] font-mono">+{plan.candidates.length - PRUNE_CANDIDATE_LIMIT} more</div>
               )}
             </div>
+          )}
+
+          {confirmOpen && (
+            <PruneConfirmDialog
+              plan={plan}
+              error={pruneError}
+              busy={pruneBusy}
+              onCancel={() => { if (!pruneBusy) setConfirmOpen(false); }}
+              onConfirm={() => { void confirmPrune(); }}
+            />
           )}
         </div>
       )}

@@ -3,8 +3,9 @@
 The `container/podman` plugin's `Read` payload gained a read-only image
 inventory next to the container and pod lists. It answers "which images exist
 on this host, which ones does a container still use, and how much could
-removing the unused ones free". Nothing here mutates a host: no image is
-pulled, tagged, or pruned.
+removing the unused ones free". The `Read` path mutates nothing: no image is
+pulled or tagged by it. A separate, explicitly confirmed action can remove the
+images a prune plan names (see [Executing a prune](#executing-a-prune)).
 
 ## What is collected
 
@@ -109,9 +110,9 @@ through the tolerant parsers in `src/utils/podmanImages.ts`.
   and the image cell shows the short digest with the full value in its title.
 - **Reclaimable is an upper bound**, labelled as such in the chip, for the
   layer-sharing reason above.
-- The view is strictly read-only: there is no prune, remove, pull or tag
-  action yet, and a failed image read shows an error without hiding the
-  container list.
+- The inventory itself has no pull or tag action: the only mutation is the
+  confirmed prune of the plan card (below), and a failed image read shows an
+  error without hiding the container list.
 
 ## Layer history
 
@@ -132,8 +133,9 @@ to that image's history entries (`id`, `created`, `createdBy`, `size`,
 - **Sizes are history sizes.** Each entry's size is what Podman reports for
   that history step, not a reclaim estimate: layers are shared between images,
   so summing them is not the space a prune would free.
-- **Nothing is pruned.** Layer browsing is read-only. No image is removed,
-  pruned, pulled or tagged from this view.
+- **Layer browsing is read-only.** No image is removed, pruned, pulled or
+  tagged from the layer card; pruning happens only through the confirmed plan
+  action below.
 
 ## Prune planning
 
@@ -158,10 +160,10 @@ description of what a conservative prune policy would remove on this host.
   saw is the plan being confirmed. It is **not a secret and does not
   authenticate anything**: anyone can recompute it from the same plan, so it
   proves agreement, not identity or permission.
-- **Nothing is removed in this build.** There is no prune button and no
-  removal action: the plan is informational only.
+- **The plan removes nothing by itself.** The plan card's prune button only
+  opens a confirmation; no removal runs until it is confirmed.
 
-Until an owner-approved action exists, an owner can prune manually on the host:
+An owner who prefers the shell can still prune manually on the host:
 
 ```bash
 podman image prune      # only dangling images (the dangling-only policy)
@@ -172,8 +174,39 @@ podman image prune -a   # every image no container uses - also drops tagged imag
 to be pulled again. Prefer the plain `podman image prune` unless you really
 mean it.
 
+## Executing a prune
+
+The plan card has a danger-styled **Prune images** button, disabled when the
+plan has no candidates. It opens a confirmation that shows the candidate
+count, the total bytes and the full plan hash, and states that the listed
+images are removed permanently while tagged images are never touched. Nothing
+runs before the confirm button: there is no auto-prune, no schedule and no
+background job.
+
+On confirm the browser POSTs `{host, planHash}` to `POST /api/podman/prune`:
+
+- **Hash echo.** The daemon re-reads every image store and container, rebuilds
+  the plan and compares its hash with the one confirmed. A mismatch (or a
+  malformed hash) is refused with `409` and the *current* hash, and no command
+  runs: the UI shows "prune plan changed since preview" so the operator
+  reviews the fresh plan.
+- **Per-image removal, no force.** Each planned image is removed with
+  `podman rmi <id>` only, through the escalation chain `run0` -> `sudo -n` ->
+  `doas -n` -> direct (the owning user's chain for rootless stores). There is
+  no `--force`, so an image a container started using meanwhile survives and
+  is reported as failed instead.
+- **Exactly the plan.** Removal is per image ID from the confirmed plan, never
+  `podman image prune -a`: tagged images are never candidates and are never
+  removed.
+- **Failures are reported, not fatal.** One refused image does not stop the
+  rest; the response report lists `removed`, `failed` and the `freedBytes`
+  actually booked.
+- **Owner-gated.** This action is gated for the owner in this loop: no
+  automatic prune ever runs, and the PR that adds it is classified High Risk.
+
 ## Not implemented yet
 
-Pruning is a write action and is deliberately absent from this increment.
-There is no `podman image prune`, no image removal action, and no registry
-browsing. Those belong to later increments of item 305.
+Registry browsing (searching, inspecting and pulling from a registry) is not
+implemented. There is also no scheduled or automatic prune, and `podman image
+prune -a` is deliberately not offered: the only removal is the confirmed,
+per-ID execution of the dangling-only plan.

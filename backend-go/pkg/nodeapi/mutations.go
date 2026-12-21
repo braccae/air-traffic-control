@@ -15,6 +15,8 @@ import (
 	"air-traffic-control/backend/pkg/ansqueue"
 	"air-traffic-control/backend/pkg/hostcache"
 	"air-traffic-control/backend/pkg/plugin"
+	pkgpodman "air-traffic-control/backend/pkg/podman"
+	"air-traffic-control/backend/pkg/ssh"
 )
 
 // findNode resolves a target node matching query from persistence.
@@ -1920,6 +1922,83 @@ func (a *API) HandlePodmanAction(w http.ResponseWriter, r *http.Request) {
 		"success": true,
 		"output":  out,
 	})
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/podman/prune
+// ---------------------------------------------------------------------------
+
+// pruneRequestBodyLimit caps the prune request: it carries only a host name
+// and a 16-character plan hash.
+const pruneRequestBodyLimit = 4 << 10
+
+// pruneOverallTimeout bounds one confirmed prune: reading both stores plus one
+// `podman rmi` per planned image. Per-command timeouts come from the runner.
+const pruneOverallTimeout = 2 * time.Minute
+
+// podmanCommandRunner adapts the node command runner to pkg/podman's
+// CommandRunner (mirrors readonlyapi's podmanRunnerAdapter).
+type podmanCommandRunner struct {
+	api  *API
+	node *Object
+	ctx  context.Context
+}
+
+func (p *podmanCommandRunner) RunCommand(_ ssh.Config, command string) (string, error) {
+	return p.api.runCommand(p.ctx, p.node, command, 0)
+}
+
+// HandlePodmanPrune serves POST /api/podman/prune with
+// {"host": "<node>", "planHash": "<16 hex>"}: an explicit, hash-confirmed
+// removal of exactly the images in the host's current dangling-only plan.
+func (a *API) HandlePodmanPrune(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		a.notFound(w, r)
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, pruneRequestBodyLimit)
+	var body struct {
+		Host     string `json:"host"`
+		PlanHash string `json:"planHash"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid prune request body"})
+		return
+	}
+	host := strings.TrimSpace(body.Host)
+	if host == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "host is required"})
+		return
+	}
+	planHash := strings.TrimSpace(body.PlanHash)
+	if !pkgpodman.IsValidPruneHash(planHash) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "planHash must be 16 lowercase hex characters"})
+		return
+	}
+
+	targetNode, err := a.findNode(host)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), pruneOverallTimeout)
+	defer cancel()
+	mgr := pkgpodman.NewManager(&podmanCommandRunner{api: a, node: targetNode, ctx: ctx}, ssh.Config{})
+	report, err := mgr.PruneImages(ctx, planHash)
+	if err != nil {
+		if errors.Is(err, pkgpodman.ErrPrunePlanChanged) {
+			// The host's plan no longer matches what the user reviewed: refuse
+			// and hand back the current hash so the UI can ask for a re-review.
+			writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": err.Error(), "planHash": report.PlanHash})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+	// A failed `podman rmi` is not an HTTP error: it is in report.Failed.
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "report": report})
 }
 
 // ---------------------------------------------------------------------------
