@@ -244,13 +244,22 @@ K3s** (`#/datacenter/settings/system/kubernetes`).
   node and workload tables (see below).
 - **Filters:** free text across hosts, nodes, namespaces, workloads, versions
   and warnings, plus a "Not ready only" toggle (not-ready node, degraded
-  workload or host warning).
+  workload or host warning) and - when the overview has more than one cluster -
+  a multi-select strip with one chip per cluster (host count) and an "All"
+  action. Chips toggle one cluster, every cluster is selected by default, and
+  the summary cards follow the selected set while the footer still reports the
+  full host count. When the selection and query hide everything, a button
+  clears both.
+- **Cluster identity:** `clusterKey(host)` groups hosts by kubeconfig context,
+  falling back to hostname and then host id, so hosts that share a context are
+  treated as one cluster.
 - **States:** loading, error, empty (no cached cluster) and no-match are
   distinct.
 - **SSR-safe:** the fetch happens in an effect and the presentational
   `KubernetesOverview` plus the pure `parseKubernetesResponse`,
-  `computeKubernetesTotals` and `filterKubernetesHosts` helpers are exported for
-  tests that render with `renderToString` and never touch `window`/`document`.
+  `computeKubernetesTotals`, `clusterKey` and `filterKubernetesHosts` helpers
+  are exported for tests that render with `renderToString` and never touch
+  `window`/`document`.
 
 ### Upgrade state and plan
 
@@ -279,7 +288,8 @@ action.
 
 ## 7. Planned follow-ups
 
-- Multi-cluster / kubeconfig selection (per-node overrides).
+- Per-node kubeconfig overrides (the cluster selector groups by the active
+  context, it does not switch contexts per host).
 - K3s upgrade plan based on `system-upgrade-controller` `Plan` resources.
 - Mutations (cordon, drain, scale) only behind an approval gate with the
   Ansible mutation queue.
