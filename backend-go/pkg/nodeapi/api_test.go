@@ -1085,8 +1085,8 @@ func TestGETNodesRepairsMissingSpecsOnCustomNode(t *testing.T) {
 	}
 	defer store.Close()
 
-	// Insert legacy record without specs
-	legacyJSON := `{"id":"node-custom-legacy","name":"custom-server","ip":"192.168.1.90"}`
+	// Insert legacy record without specs; the stored cpu must survive verbatim.
+	legacyJSON := `{"id":"node-custom-legacy","name":"custom-server","ip":"192.168.1.90","specs":{"cpu":"AMD Ryzen 3 PRO 3200G"}}`
 	err = store.UpsertHost(hostcache.NodeRecord{
 		ID:       "node-custom-legacy",
 		Name:     "custom-server",
@@ -1128,19 +1128,27 @@ func TestGETNodesRepairsMissingSpecsOnCustomNode(t *testing.T) {
 	}
 
 	n := nodes[0]
+	if ip, _ := n["ip"].(string); ip != "192.168.1.90" {
+		t.Errorf("stored ip = %q, want 192.168.1.90", ip)
+	}
 	specs, ok := n["specs"].(map[string]any)
 	if !ok || specs == nil {
 		t.Fatalf("expected specs to be populated on legacy node, got %+v", n)
 	}
 
-	if mb, _ := specs["motherboard"].(string); mb == "" {
-		t.Errorf("expected non-empty motherboard, got %q", mb)
+	// All nine keys exist with honest placeholders; nothing is invented.
+	for _, field := range []string{"motherboard", "bios", "ipmi", "ecc", "secureBoot", "iommu"} {
+		if val, ok := specs[field]; !ok || val != "" {
+			t.Errorf("specs.%s = %v (present %v), want empty placeholder", field, val, ok)
+		}
 	}
-	if cpu, _ := specs["cpu"].(string); cpu == "" {
-		t.Errorf("expected non-empty cpu, got %q", cpu)
+	for _, field := range []string{"vcpus", "ramGiB"} {
+		if val, ok := specs[field]; !ok || val != float64(0) {
+			t.Errorf("specs.%s = %v (present %v), want 0 placeholder", field, val, ok)
+		}
 	}
-	if bios, _ := specs["bios"].(string); bios == "" {
-		t.Errorf("expected non-empty bios, got %q", bios)
+	if cpu, _ := specs["cpu"].(string); cpu != "AMD Ryzen 3 PRO 3200G" {
+		t.Errorf("stored cpu = %q, want AMD Ryzen 3 PRO 3200G", cpu)
 	}
 }
 
