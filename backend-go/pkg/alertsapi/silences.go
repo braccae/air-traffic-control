@@ -40,7 +40,7 @@ const (
 // rules.go.
 var alertKinds = []string{
 	KindDiskUsage, KindPoolUsage, KindUPSOnBattery, KindUPSLowBattery,
-	KindUPSOverloaded, KindCPUTemperature, KindSMARTHealth, KindServiceFailed,
+	KindUPSOverloaded, KindCPUTemperature, KindMemoryUsage, KindSMARTHealth, KindServiceFailed,
 	KindMDRAIDDegraded, KindMDRAIDFailed, KindCertificateExpiry,
 	KindZFSPoolDegraded, KindZFSPoolFailed, KindSecurityCritical,
 	KindSecurityWarning,

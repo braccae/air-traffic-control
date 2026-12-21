@@ -58,6 +58,7 @@ test('constants mirror the daemon route, kinds, presets, cap and reason limit', 
     'ups_low_battery',
     'ups_overloaded',
     'cpu_temperature',
+    'memory_usage',
   ]);
   assert.deepEqual([...ALERT_SILENCE_DURATION_PRESETS], [60, 240, 1440, 10080]);
   assert.equal(MAX_ALERT_SILENCES, 100);
@@ -67,6 +68,7 @@ test('constants mirror the daemon route, kinds, presets, cap and reason limit', 
 test('silenceKindLabel names known kinds and keeps unknown ones visible', () => {
   assert.equal(silenceKindLabel('disk_usage'), 'Disk usage');
   assert.equal(silenceKindLabel('cpu_temperature'), 'CPU temperature');
+  assert.equal(silenceKindLabel('memory_usage'), 'Memory usage');
   assert.equal(silenceKindLabel('custom_kind'), 'custom_kind');
 });
 
@@ -285,7 +287,7 @@ const wireAcknowledgment = {
 
 test('acknowledgment constants mirror the daemon route, kinds, presets, default and cap', () => {
   assert.equal(ALERT_ACKNOWLEDGMENTS_ENDPOINT, '/api/alerts/acknowledgments');
-  // Same 15 kinds and order as alertKinds in backend-go/pkg/alertsapi/silences.go.
+  // Same 16 kinds and order as alertKinds in backend-go/pkg/alertsapi/silences.go.
   assert.deepEqual([...ALERT_ACKNOWLEDGMENT_KINDS], [
     'disk_usage',
     'pool_usage',
@@ -293,6 +295,7 @@ test('acknowledgment constants mirror the daemon route, kinds, presets, default 
     'ups_low_battery',
     'ups_overloaded',
     'cpu_temperature',
+    'memory_usage',
     'smart_health',
     'service_failed',
     'mdraid_degraded',

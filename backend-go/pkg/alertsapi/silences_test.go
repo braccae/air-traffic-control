@@ -145,9 +145,9 @@ func TestSilenceValidate(t *testing.T) {
 func everyRuleKind() []string {
 	return []string{
 		KindDiskUsage, KindPoolUsage, KindUPSOnBattery, KindUPSLowBattery,
-		KindUPSOverloaded, KindCPUTemperature, KindSMARTHealth,
+		KindUPSOverloaded, KindCPUTemperature, KindMemoryUsage, KindSMARTHealth,
 		KindServiceFailed, KindMDRAIDDegraded, KindMDRAIDFailed, KindCertificateExpiry,
-		KindZFSPoolDegraded, KindZFSPoolFailed,
+		KindZFSPoolDegraded, KindZFSPoolFailed, KindSecurityCritical, KindSecurityWarning,
 	}
 }
 
