@@ -24,6 +24,7 @@ Rules read only state the daemon has already cached. Most read
 | `zfs_pool_degraded`, `zfs_pool_failed` | `zfs` | `zpoolStatus` text: per-pool `pool:`, `state:` and `errors:` lines |
 | `security_critical`, `security_warning` | `security` | per-host `summary` counts and `findings` titles |
 | `sensor_critical`, `sensor_warning` | `sensors` | per-chip `name`, per-sensor `label`, `path`, `value`, `unit`, `status`, and the `summary` severity counts / `truncated` flag |
+| `clock_unsynchronized` | `clock` | `ntpEnabled`, `ntpSynchronized`, `ntpClient` |
 | `cpu_temperature` | `host_telemetry_cache` | the cached telemetry blob's `cpuTempC` (only while the row is fresh) |
 | `memory_usage` | `host_telemetry_cache` | the cached telemetry blob's `memoryUsedGiB` / `memoryTotalGiB` (only while the row is fresh) |
 
@@ -71,6 +72,7 @@ if a section is absent, no alert is produced for it.
 | `security_warning` | `summary.warning` > 0 | `warning` |
 | `sensor_critical` | a sensor's `status` is `critical` | `critical` |
 | `sensor_warning` | a sensor's `status` is `warning` | `warning` |
+| `clock_unsynchronized` | NTP is enabled but the clock is not synchronized | `warning` |
 | `cpu_temperature` | CPU temperature >= 85°C (default)                  | `warning`  |
 | `cpu_temperature` | CPU temperature >= 95°C (default)                  | `critical` |
 | `memory_usage`    | memory used / total >= 90% (fixed)                 | `warning`  |
@@ -225,7 +227,7 @@ A silence is one JSON object:
   `cpu_temperature`, `memory_usage`, `smart_health`, `service_failed`,
   `mdraid_degraded`, `mdraid_failed`, `certificate_expiry`, `zfs_pool_degraded`,
   `zfs_pool_failed`, `security_critical`, `security_warning`, `sensor_critical`,
-  `sensor_warning`.
+  `sensor_warning`, `clock_unsynchronized`.
 - `hostId` is optional. Empty means every host; otherwise only alerts of that
   host are muted.
 - `until` is the deadline (RFC 3339, UTC on the wire), `created` when the
@@ -503,6 +505,26 @@ warning, `null` is quiet, and anything that is not a JSON object is one warning
 is unwrapped; a non-list `chips`, a chip that is not an object, and a sensor
 with a wrong-typed field are each skipped with a deterministic warning naming
 the chip (and sensor) index, while the other sensors are still judged.
+
+## Clock synchronization
+
+The `clock_unsynchronized` rule reads the cached `clock` section (the
+`system/clock` plugin's Read payload, refreshed by the background section
+sweep) and emits at most one `warning` per host, with source `clock`:
+
+| Condition | Alert |
+| --------- | ----- |
+| `ntpEnabled` is `true` and `ntpSynchronized` is `false` | `Clock not synchronized (NTP enabled[, client <ntpClient>])` |
+| `ntpSynchronized` is `true` | none |
+| `ntpEnabled` is `false` | none (NTP is intentionally off: there is no reference to judge drift against) |
+
+The message names the detected NTP client in parentheses only when
+`ntpClient` is non-empty: `Clock not synchronized (NTP enabled, client
+chrony)`. An absent, `null` or empty section is quiet. The payload is decoded
+tolerantly: the direct object and one-level `{"clock":{...}}` / `{"data":{...}}`
+envelopes are accepted, unknown fields are ignored, and a wrong-typed field or
+an undecodable section is one per-host warning (`clock: undecodable section`)
+with no alert.
 
 ## CPU temperature
 
