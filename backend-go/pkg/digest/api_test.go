@@ -21,8 +21,8 @@ type fakeHistory struct {
 	limits  []int
 }
 
-func (f *fakeHistory) List(limit int) ([]alertsapi.HistoryEntry, error) {
-	f.limits = append(f.limits, limit)
+func (f *fakeHistory) List(filter alertsapi.HistoryFilter) ([]alertsapi.HistoryEntry, error) {
+	f.limits = append(f.limits, filter.Limit)
 	if f.err != nil {
 		return nil, f.err
 	}

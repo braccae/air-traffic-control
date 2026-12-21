@@ -1,9 +1,12 @@
 package alertsapi
 
 import (
+	"database/sql"
 	"encoding/json"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func openTestHistory(t *testing.T) *HistoryStore {
@@ -34,7 +37,7 @@ func TestHistoryStoreRoundTripNewestFirst(t *testing.T) {
 	store := openTestHistory(t)
 
 	// An empty table lists nothing, but never a nil slice.
-	empty, err := store.List(10)
+	empty, err := store.List(HistoryFilter{Limit: 10})
 	if err != nil {
 		t.Fatalf("List empty: %v", err)
 	}
@@ -51,7 +54,7 @@ func TestHistoryStoreRoundTripNewestFirst(t *testing.T) {
 		t.Fatalf("Record: %v", err)
 	}
 
-	got, err := store.List(10)
+	got, err := store.List(HistoryFilter{Limit: 10})
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
@@ -90,7 +93,7 @@ func TestHistoryStoreListLimit(t *testing.T) {
 		}
 	}
 
-	got, err := store.List(2)
+	got, err := store.List(HistoryFilter{Limit: 2})
 	if err != nil {
 		t.Fatalf("List(2): %v", err)
 	}
@@ -98,7 +101,7 @@ func TestHistoryStoreListLimit(t *testing.T) {
 		t.Fatalf("List(2) = %+v, want the two newest", got)
 	}
 
-	zero, err := store.List(0)
+	zero, err := store.List(HistoryFilter{})
 	if err != nil || zero == nil || len(zero) != 0 {
 		t.Fatalf("List(0) = %#v, %v; want a non-nil empty slice", zero, err)
 	}
@@ -118,7 +121,7 @@ func TestHistoryStorePrunesToRetention(t *testing.T) {
 		}
 	}
 
-	got, err := store.List(historyRetention + 10)
+	got, err := store.List(HistoryFilter{Limit: historyRetention + 10})
 	if err != nil {
 		t.Fatalf("List: %v", err)
 	}
@@ -157,7 +160,7 @@ func TestHistoryStoreClosedDatabaseErrors(t *testing.T) {
 	if err := store.Record([]HistoryEntry{testHistoryEntry(TransitionFired, "h", "warning", "x")}); err == nil {
 		t.Fatal("Record on a closed store succeeded, want an error")
 	}
-	if _, err := store.List(10); err == nil {
+	if _, err := store.List(HistoryFilter{Limit: 10}); err == nil {
 		t.Fatal("List on a closed store succeeded, want an error")
 	}
 
@@ -165,7 +168,7 @@ func TestHistoryStoreClosedDatabaseErrors(t *testing.T) {
 	if err := nilStore.Close(); err != nil {
 		t.Fatalf("nil Close = %v, want nil", err)
 	}
-	if _, err := nilStore.List(10); err == nil {
+	if _, err := nilStore.List(HistoryFilter{Limit: 10}); err == nil {
 		t.Fatal("List on a nil store succeeded, want an error")
 	}
 	if err := nilStore.Record([]HistoryEntry{{}}); err == nil {
@@ -218,5 +221,121 @@ func TestHistoryEntryJSONFields(t *testing.T) {
 	}
 	if len(fields) != 10 {
 		t.Fatalf("entry JSON has %d fields, want 10: %s", len(fields), raw)
+	}
+}
+
+// recordFilterFixture seeds three entries across two hosts, two kinds, two
+// severities, both transitions and three distinct recorded_at values.
+func recordFilterFixture(t *testing.T, store *HistoryStore) {
+	t.Helper()
+	entries := []HistoryEntry{
+		{RecordedAt: "2026-01-02T03:04:05Z", Transition: TransitionFired, HostID: "h1", Hostname: "host-1", Datacenter: "dc-1", Severity: "critical", Kind: "disk_usage", Source: "/", Message: "old critical fired"},
+		{RecordedAt: "2026-01-02T04:04:05Z", Transition: TransitionResolved, HostID: "h1", Hostname: "host-1", Datacenter: "dc-1", Severity: "warning", Kind: "pool_usage", Source: "tank", Message: "middle warning resolved"},
+		{RecordedAt: "2026-01-02T05:04:05Z", Transition: TransitionFired, HostID: "h2", Hostname: "host-2", Datacenter: "dc-2", Severity: "critical", Kind: "pool_usage", Source: "tank", Message: "new critical fired"},
+	}
+	if err := store.Record(entries); err != nil {
+		t.Fatalf("Record fixture: %v", err)
+	}
+}
+
+func historyTestTime(t *testing.T, value string) time.Time {
+	t.Helper()
+	parsed, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		t.Fatalf("parse %q: %v", value, err)
+	}
+	return parsed
+}
+
+func TestHistoryStoreListFilters(t *testing.T) {
+	store := openTestHistory(t)
+	recordFilterFixture(t, store)
+
+	cases := []struct {
+		name   string
+		filter HistoryFilter
+		want   []string
+	}{
+		{"no filter", HistoryFilter{Limit: 10}, []string{"new critical fired", "middle warning resolved", "old critical fired"}},
+		{"limit", HistoryFilter{Limit: 2}, []string{"new critical fired", "middle warning resolved"}},
+		{"host", HistoryFilter{Limit: 10, HostID: "h1"}, []string{"middle warning resolved", "old critical fired"}},
+		{"kind", HistoryFilter{Limit: 10, Kind: "pool_usage"}, []string{"new critical fired", "middle warning resolved"}},
+		{"severity", HistoryFilter{Limit: 10, Severity: "critical"}, []string{"new critical fired", "old critical fired"}},
+		{"transition", HistoryFilter{Limit: 10, Transition: TransitionResolved}, []string{"middle warning resolved"}},
+		{"since is inclusive", HistoryFilter{Limit: 10, Since: historyTestTime(t, "2026-01-02T04:04:05Z")}, []string{"new critical fired", "middle warning resolved"}},
+		{"until is inclusive", HistoryFilter{Limit: 10, Until: historyTestTime(t, "2026-01-02T04:04:05Z")}, []string{"middle warning resolved", "old critical fired"}},
+		{"same instant bounds", HistoryFilter{Limit: 10, Since: historyTestTime(t, "2026-01-02T04:04:05Z"), Until: historyTestTime(t, "2026-01-02T04:04:05Z")}, []string{"middle warning resolved"}},
+		{"non-UTC is normalized", HistoryFilter{Limit: 10, Since: historyTestTime(t, "2026-01-02T06:04:05+02:00")}, []string{"new critical fired", "middle warning resolved"}},
+		{
+			name:   "all combined",
+			filter: HistoryFilter{Limit: 10, HostID: "h2", Kind: "pool_usage", Severity: "critical", Transition: TransitionFired, Since: historyTestTime(t, "2026-01-02T05:00:00Z")},
+			want:   []string{"new critical fired"},
+		},
+		{"since after until matches nothing", HistoryFilter{Limit: 10, Since: historyTestTime(t, "2026-01-02T05:04:05Z"), Until: historyTestTime(t, "2026-01-02T03:04:05Z")}, nil},
+		{"unknown host matches nothing", HistoryFilter{Limit: 10, HostID: "nope"}, nil},
+		{"unknown kind matches nothing", HistoryFilter{Limit: 10, Kind: "no_such_kind"}, nil},
+		{"unknown severity matches nothing", HistoryFilter{Limit: 10, Severity: "info"}, nil},
+		{"unknown transition matches nothing", HistoryFilter{Limit: 10, Transition: "acknowledged"}, nil},
+		{"zero limit lists nothing", HistoryFilter{}, nil},
+		{"negative limit lists nothing", HistoryFilter{Limit: -1}, nil},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := store.List(tc.filter)
+			if err != nil {
+				t.Fatalf("List(%+v): %v", tc.filter, err)
+			}
+			if got == nil {
+				t.Fatalf("List(%+v) = nil, want a non-nil slice", tc.filter)
+			}
+			messages := make([]string, len(got))
+			for i := range got {
+				messages[i] = got[i].Message
+			}
+			if strings.Join(messages, "|") != strings.Join(tc.want, "|") {
+				t.Fatalf("List(%+v) = %v, want %v", tc.filter, messages, tc.want)
+			}
+		})
+	}
+}
+
+// TestHistoryStoreListScanError forces a row whose id cannot scan into int64.
+// SQLite rejects a non-integer rowid on an INTEGER PRIMARY KEY table with
+// "datatype mismatch", so instead of the INSERT into the migrated table the
+// table is pre-created with a TEXT id; List still fails while scanning, which
+// is the path under test. rows.Err is not forced: it needs a driver-level
+// iteration failure that SQLite does not expose from a normal query.
+func TestHistoryStoreListScanError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hosts-cache.sqlite")
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open raw db: %v", err)
+	}
+	if _, err := raw.Exec(`CREATE TABLE alert_history (
+		id TEXT PRIMARY KEY, recorded_at TEXT NOT NULL, transition TEXT NOT NULL,
+		host_id TEXT NOT NULL, hostname TEXT NOT NULL, datacenter TEXT NOT NULL,
+		severity TEXT NOT NULL, kind TEXT NOT NULL, source TEXT NOT NULL, message TEXT NOT NULL)`); err != nil {
+		_ = raw.Close()
+		t.Fatalf("create table: %v", err)
+	}
+	if _, err := raw.Exec(`INSERT INTO alert_history
+		(id, recorded_at, transition, host_id, hostname, datacenter, severity, kind, source, message)
+		VALUES ('not-an-int', '2026-01-02T03:04:05Z', 'fired', 'h', 'n', 'd', 'warning', 'k', 's', 'm')`); err != nil {
+		_ = raw.Close()
+		t.Fatalf("insert: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close raw db: %v", err)
+	}
+
+	store, err := OpenHistoryStore(path)
+	if err != nil {
+		t.Fatalf("OpenHistoryStore: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	if _, err := store.List(HistoryFilter{Limit: 10}); err == nil || !strings.Contains(err.Error(), "scan alert history") {
+		t.Fatalf("List = %v, want a scan error", err)
 	}
 }
