@@ -27,6 +27,10 @@ const (
 	FieldDefaultPool                  = "defaultPool"
 	FieldScrubIntervalDays            = "scrubIntervalDays"
 	FieldAutoSnapshot                 = "autoSnapshot"
+	FieldSnapshotKeepLast             = "snapshotKeepLast"
+	FieldSnapshotKeepDaily            = "snapshotKeepDaily"
+	FieldSnapshotKeepWeekly           = "snapshotKeepWeekly"
+	FieldSnapshotKeepMonthly          = "snapshotKeepMonthly"
 	FieldEncryptionPassphraseVaultVar = "encryptionPassphraseVaultVar"
 )
 
@@ -88,9 +92,11 @@ func (p *Plugin) CollectionSchedule() newapi.CollectionSchedule {
 }
 
 // CollectionSchema documents the payload structure returned by Read.
+// v4 adds the advisory snapshot retention plan (snapshotRetention) on top of
+// the v3 snapshot inventory (snapshots, snapshotSummary).
 func (p *Plugin) CollectionSchema() newapi.CollectionSchema {
 	return newapi.CollectionSchema{
-		Version:     "v3",
+		Version:     "v4",
 		RootKey:     "zfsList",
 		Description: p.Meta().Description,
 	}
@@ -98,6 +104,7 @@ func (p *Plugin) CollectionSchema() newapi.CollectionSchema {
 
 // CategorizedSettingsPage declares the datacenter-scoped settings schema for ZFS defaults.
 func (p *Plugin) CategorizedSettingsPage() newapi.CategorizedSettingsPage {
+	retention := DefaultRetentionPolicy()
 	return settingsframework.NewPageBuilder(SettingsPageID, "ZFS Storage Defaults").
 		WithIcon(p.Meta().Icon).
 		WithCategory(string(p.Meta().Kind)).
@@ -123,6 +130,34 @@ func (p *Plugin) CategorizedSettingsPage() newapi.CategorizedSettingsPage {
 			"Enable Automatic Snapshots",
 			true,
 			settingsframework.WithDescription("Enable periodic automatic ZFS snapshots across managed pools."),
+		).
+		IntField(
+			FieldSnapshotKeepLast,
+			"Keep Last Snapshots",
+			retention.KeepLast,
+			settingsframework.WithMinMax(0, maxRetentionWindow),
+			settingsframework.WithDescription("Always keep the N newest snapshots of each dataset (0 disables)."),
+		).
+		IntField(
+			FieldSnapshotKeepDaily,
+			"Keep Daily Snapshots",
+			retention.KeepDaily,
+			settingsframework.WithMinMax(0, maxRetentionWindow),
+			settingsframework.WithDescription("Keep the newest snapshot of each of the last N UTC days (0 disables)."),
+		).
+		IntField(
+			FieldSnapshotKeepWeekly,
+			"Keep Weekly Snapshots",
+			retention.KeepWeekly,
+			settingsframework.WithMinMax(0, maxRetentionWindow),
+			settingsframework.WithDescription("Keep the newest snapshot of each of the last N ISO weeks (0 disables)."),
+		).
+		IntField(
+			FieldSnapshotKeepMonthly,
+			"Keep Monthly Snapshots",
+			retention.KeepMonthly,
+			settingsframework.WithMinMax(0, maxRetentionWindow),
+			settingsframework.WithDescription("Keep the newest snapshot of each of the last N calendar months (0 disables)."),
 		).
 		SecretField(
 			FieldEncryptionPassphraseVaultVar,
@@ -151,6 +186,19 @@ func ScrubIntervalDays() int {
 // AutoSnapshotEnabled returns the persisted automatic snapshot toggle or true by default.
 func AutoSnapshotEnabled() bool {
 	return settingsframework.NewStoreAdapter(nil).BoolOrDefault(SettingsPageID, FieldAutoSnapshot, true)
+}
+
+// RetentionPolicyFromSettings returns the persisted snapshot retention windows,
+// normalized, with DefaultRetentionPolicy as the per-field fallback.
+func RetentionPolicyFromSettings() RetentionPolicy {
+	defaults := DefaultRetentionPolicy()
+	store := settingsframework.NewStoreAdapter(nil)
+	return NormalizeRetentionPolicy(RetentionPolicy{
+		KeepLast:    store.IntOrDefault(SettingsPageID, FieldSnapshotKeepLast, defaults.KeepLast),
+		KeepDaily:   store.IntOrDefault(SettingsPageID, FieldSnapshotKeepDaily, defaults.KeepDaily),
+		KeepWeekly:  store.IntOrDefault(SettingsPageID, FieldSnapshotKeepWeekly, defaults.KeepWeekly),
+		KeepMonthly: store.IntOrDefault(SettingsPageID, FieldSnapshotKeepMonthly, defaults.KeepMonthly),
+	})
 }
 
 // EncryptionPassphraseVaultVar returns the configured unmasked vault variable name if set.
@@ -242,7 +290,8 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 	sections["snapshots"] = strings.TrimSpace(rest)
 
 	snaps, malformed := ParseSnapshots(sections["snapshots"])
-	summary := SummarizeSnapshots(snaps, time.Now())
+	now := time.Now()
+	summary := SummarizeSnapshots(snaps, now)
 	summary.Malformed = malformed
 
 	return map[string]any{
@@ -252,6 +301,8 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 		"zpoolList":       sections["zpoolList"],
 		"snapshots":       CapSnapshots(snaps, 200), // newest first, 200 max
 		"snapshotSummary": summary,
+		// The plan covers every parsed snapshot, never only the capped list.
+		"snapshotRetention": PlanRetention(snaps, RetentionPolicyFromSettings(), now),
 	}, nil
 }
 

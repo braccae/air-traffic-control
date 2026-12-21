@@ -63,7 +63,7 @@ func TestZFSPlugin_NewAPIInterfaces(t *testing.T) {
 		t.Errorf("expected 60s schedule for storage/zfs, got %+v", sched)
 	}
 	schema := dc.CollectionSchema()
-	if schema.Version != "v3" || schema.RootKey != "zfsList" {
+	if schema.Version != "v4" || schema.RootKey != "zfsList" {
 		t.Errorf("unexpected collection schema: %+v", schema)
 	}
 

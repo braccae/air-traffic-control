@@ -8,8 +8,9 @@ snapshot inventory described below. A successful read is now cached as the
 refresh is enabled, so the pool status text stays available to the aggregation
 APIs without re-reading the host.
 
-The collection schema is `v3`: the payload grew with the snapshot inventory
-compared to `v2`, which had only the four raw sections.
+The collection schema is `v4`: `v3` added the snapshot inventory and `v4` adds
+the advisory snapshot retention plan, compared to `v2`, which had only the four
+raw sections.
 
 ## Pool health rules
 
@@ -104,11 +105,52 @@ snapshots are counted once per snapshot, so the total is an **upper bound** and
 must never be presented as reclaimable space; real reclaim depends on which
 snapshots are destroyed together.
 
+## Snapshot retention
+
+The read payload also carries `snapshotRetention`: a deterministic, **advisory**
+prune plan computed from every parsed snapshot, never only from the capped 200.
+The plan deletes nothing - there is no destroy action, no API and no UI for it
+yet. Snapshot destruction is a destructive host action reserved for a later,
+owner-gated increment.
+
+The policy is generational and applied per dataset. A snapshot is kept when
+**any** enabled window keeps it:
+
+- `KeepLast` - always keep the N newest snapshots of the dataset.
+- `KeepDaily` - keep the newest snapshot of each of the last N UTC days.
+- `KeepWeekly` - keep the newest snapshot of each of the last N ISO weeks.
+- `KeepMonthly` - keep the newest snapshot of each of the last N calendar
+  months.
+
+Within a dataset snapshots are ordered newest first (creation time descending,
+then full name ascending). The newest `KeepLast` rows are kept, then each
+enabled window keeps the newest row of every bucket it has not covered yet. A
+future creation time counts as the current bucket, matching the age buckets of
+`snapshotSummary`. All-zero windows disable the policy and keep everything;
+negative windows are clamped to zero and windows above 1000 to 1000.
+
+The plan reports per-dataset and total counts (`Total`, `Keep`, `Prune`), the
+`PruneBytes` sum and a `PlanHash`. `PruneBytes` sums each candidate's used bytes,
+so shared blocks are counted once per snapshot: it is an **upper bound**, not
+reclaimable space. `Candidates` is the newest-first prune list capped at 200,
+while the counts and byte total always cover every candidate.
+
+`PlanHash` is the first 16 hex characters of a SHA-256 over the normalized
+policy and every candidate (full name and used bytes, sorted by full name). The
+same inventory and policy produce the same hash, and any changed candidate or
+window produces a different one. It is an advisory token for a future
+confirmation flow - a way to prove an operator approved exactly this plan - and
+not a security control.
+
+The four windows live in the ZFS settings page (`storage/zfs`), as the integer
+fields `snapshotKeepLast`, `snapshotKeepDaily`, `snapshotKeepWeekly` and
+`snapshotKeepMonthly`, each bounded to 0-1000. Their defaults are 10, 7, 4 and 6.
+
 ### What remains for the epic
 
 This increment is read-only. Still to come for snapshot and replication policy:
-a retention policy, schedule execution, `zfs send` replication, and a prune
-action that destroys snapshots through the mutation queue.
+schedule execution, `zfs send` replication, and a prune action that destroys
+snapshots through the mutation queue.
 
 ## Hosts without root
 
