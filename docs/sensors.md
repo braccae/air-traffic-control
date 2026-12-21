@@ -112,3 +112,38 @@ compatible with every OS family except `windows` and `router_switch`.
   controls.
 - Historical trending of sensor values (that belongs to the metrics store).
 - Non-hwmon sensor sources such as IPMI, SMART or the GPU driver CLIs.
+
+## Cross-host overview API
+
+`GET /api/sensors` (`backend-go/pkg/sensorsapi`) aggregates the cached
+`sensors` section of every host into one read-only fleet overview. It reads
+only state already written by the 5-minute background sweep: it never probes a
+host, opens SSH, runs a command or writes to the cache.
+
+```json
+{
+  "success": true,
+  "hosts": [
+    {
+      "host": "node-a",
+      "summary": {"chips": 2, "sensors": 8, "temperatures": 5, "fans": 1, "voltages": 1, "powers": 1, "currents": 0, "critical": 0, "warning": 1, "maxTemperature": 72, "hottestSensor": "coretemp Package id 0", "truncated": false},
+      "warnings": ["skipped 1 malformed hwmon readings"]
+    }
+  ],
+  "totals": {"hosts": 1, "withAlerts": 1, "sensors": 8, "temperatures": 5, "fans": 1, "voltages": 1, "powers": 1, "currents": 0, "critical": 0, "warning": 1, "maxTemperature": 72, "hottestHost": "node-a", "hottestSensor": "coretemp Package id 0"},
+  "warnings": []
+}
+```
+
+- A host without a cached section (or with an empty payload) is skipped.
+- A malformed or `null` cached entry becomes a row with the
+  `malformed cached sensors entry` warning and a zero summary; it never fails
+  the overview.
+- Rows are sorted by display name, then host id. `totals` sums each row's
+  `summary`, which is counted over every sensor before the plugin's 512-row cap,
+  so it stays honest for truncated hosts. `withAlerts` counts hosts with
+  `critical + warning > 0`.
+- Fleet `maxTemperature` is the maximum over hosts that measured a temperature;
+  `hottestHost` / `hottestSensor` identify that row (ties keep the first row).
+- Only `GET` is allowed (`405` otherwise). A cache read error returns `500`
+  with `{"success": false, "error": "..."}`.
