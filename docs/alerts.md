@@ -25,6 +25,7 @@ Rules read only state the daemon has already cached. Most read
 | `security_critical`, `security_warning` | `security` | per-host `summary` counts and `findings` titles |
 | `sensor_critical`, `sensor_warning` | `sensors` | per-chip `name`, per-sensor `label`, `path`, `value`, `unit`, `status`, and the `summary` severity counts / `truncated` flag |
 | `clock_unsynchronized` | `clock` | `ntpEnabled`, `ntpSynchronized`, `ntpClient` |
+| `reboot_required`, `kernel_update_pending` | `kernel` | `rebootRequired`, `rebootPackages`, `kernelUpdatePending`, `release`, `newestInstalledKernel` (top-level or `summary`) |
 | `cpu_temperature` | `host_telemetry_cache` | the cached telemetry blob's `cpuTempC` (only while the row is fresh) |
 | `memory_usage` | `host_telemetry_cache` | the cached telemetry blob's `memoryUsedGiB` / `memoryTotalGiB` (only while the row is fresh) |
 
@@ -73,6 +74,8 @@ if a section is absent, no alert is produced for it.
 | `sensor_critical` | a sensor's `status` is `critical` | `critical` |
 | `sensor_warning` | a sensor's `status` is `warning` | `warning` |
 | `clock_unsynchronized` | NTP is enabled but the clock is not synchronized | `warning` |
+| `reboot_required` | a reboot is pending (`rebootRequired`)       | `warning`  |
+| `kernel_update_pending` | a newer kernel is installed than the running release (`kernelUpdatePending`) | `warning` |
 | `cpu_temperature` | CPU temperature >= 85°C (default)                  | `warning`  |
 | `cpu_temperature` | CPU temperature >= 95°C (default)                  | `critical` |
 | `memory_usage`    | memory used / total >= 90% (fixed)                 | `warning`  |
@@ -227,7 +230,8 @@ A silence is one JSON object:
   `cpu_temperature`, `memory_usage`, `smart_health`, `service_failed`,
   `mdraid_degraded`, `mdraid_failed`, `certificate_expiry`, `zfs_pool_degraded`,
   `zfs_pool_failed`, `security_critical`, `security_warning`, `sensor_critical`,
-  `sensor_warning`, `clock_unsynchronized`.
+  `sensor_warning`, `clock_unsynchronized`, `reboot_required`,
+  `kernel_update_pending`.
 - `hostId` is optional. Empty means every host; otherwise only alerts of that
   host are muted.
 - `until` is the deadline (RFC 3339, UTC on the wire), `created` when the
@@ -525,6 +529,34 @@ tolerantly: the direct object and one-level `{"clock":{...}}` / `{"data":{...}}`
 envelopes are accepted, unknown fields are ignored, and a wrong-typed field or
 an undecodable section is one per-host warning (`clock: undecodable section`)
 with no alert.
+
+## Kernel reboot and update
+
+The `reboot_required` and `kernel_update_pending` rules read the cached
+`kernel` section (the `system/kernel` plugin's Read payload, refreshed by the
+background section sweep) and emit at most one `warning` per rule per host, with
+source `kernel`:
+
+| Condition | Kind | Message |
+| --------- | ---- | ------- |
+| `rebootRequired` is `true` | `reboot_required` | `Reboot required` |
+| `rebootRequired` is `true` with `rebootPackages` | `reboot_required` | `Reboot required (packages: a, b, c) (+N more)` |
+| `kernelUpdatePending` is `true` | `kernel_update_pending` | `Kernel update pending: running <release>, newest installed <newestInstalledKernel>` |
+
+The two flags are read from the top-level field or its `summary` counterpart
+(whichever is `true`), and they are independent: a host with both pending gets
+both alerts, never more than one of a kind. The package list names at most three
+packages and counts the rest as `(+N more)`. The update message drops the
+`, newest installed ...` part when `newestInstalledKernel` is empty, and becomes
+just `Kernel update pending` when `release` is empty too.
+
+An absent, `null` or empty section is quiet. The payload is decoded tolerantly:
+the direct object and one-level `{"kernel":{...}}` / `{"data":{...}}` envelopes
+are accepted, unknown fields are ignored, and a wrong-typed `rebootRequired`,
+`kernelUpdatePending`, `rebootPackages`, `release` or `newestInstalledKernel`
+is one warning for that field (treated as false/empty) while the other fields
+are still judged. An undecodable section is one per-host warning
+(`kernel: undecodable section`) and never an alert.
 
 ## CPU temperature
 

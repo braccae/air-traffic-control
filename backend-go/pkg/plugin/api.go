@@ -1124,6 +1124,7 @@ var pluginSectionWriters = map[string]string{
 	"system/hardware":   "hardware",
 	"system/sensors":    "sensors",
 	"system/clock":      "clock",
+	"system/kernel":     "kernel",
 }
 
 // sectionReadTimeout bounds one background section read so a wedged host

@@ -42,6 +42,8 @@ const (
 	KindSensorCritical      = "sensor_critical"
 	KindSensorWarning       = "sensor_warning"
 	KindClockUnsynchronized = "clock_unsynchronized"
+	KindRebootRequired      = "reboot_required"
+	KindKernelUpdatePending = "kernel_update_pending"
 )
 
 // Default usage thresholds shared by the disk and pool rules: a resource at or
@@ -270,6 +272,11 @@ func EvaluateWithThresholds(host hostcache.NodeRecord, sections map[string]json.
 	}
 	if raw, ok := sections[sectionClock]; ok {
 		a, w := evaluateClock(meta, raw)
+		alerts = append(alerts, a...)
+		warnings = append(warnings, w...)
+	}
+	if raw, ok := sections[sectionKernel]; ok {
+		a, w := evaluateKernel(meta, raw)
 		alerts = append(alerts, a...)
 		warnings = append(warnings, w...)
 	}
@@ -2270,6 +2277,169 @@ func decodeClockPayload(raw json.RawMessage) (clockPayload, bool, string) {
 	}
 	payload.ntpClient = strings.TrimSpace(payload.ntpClient)
 	return payload, false, ""
+}
+
+// ---------------------------------------------------------------------------
+// kernel section
+// ---------------------------------------------------------------------------
+
+// maxNamedRebootPackages caps the packages named in a reboot message; the rest
+// are counted as "(+N more)".
+const maxNamedRebootPackages = 3
+
+// kernelPayload is the subset of the cached kernel section (the system/kernel
+// plugin's State) the rules read.
+type kernelPayload struct {
+	release               string
+	newestInstalledKernel string
+	rebootPackages        []string
+	rebootRequired        bool
+	kernelUpdatePending   bool
+}
+
+// evaluateKernel judges the cached "kernel" section written by a system/kernel
+// plugin read: at most one warning for a pending reboot and at most one for a
+// pending kernel update. The two conditions are independent, so one host can
+// produce both alerts; a host that needs neither is quiet. A malformed field
+// costs only its own condition with one warning.
+func evaluateKernel(meta hostMeta, raw json.RawMessage) ([]Alert, []string) {
+	payload, warnings := decodeKernelPayload(raw)
+	alerts := []Alert{}
+	if payload.rebootRequired {
+		alerts = append(alerts, meta.alert(SeverityWarning, KindRebootRequired, "kernel",
+			rebootRequiredMessage(payload.rebootPackages)))
+	}
+	if payload.kernelUpdatePending {
+		alerts = append(alerts, meta.alert(SeverityWarning, KindKernelUpdatePending, "kernel",
+			kernelUpdateMessage(payload.release, payload.newestInstalledKernel)))
+	}
+	return alerts, warnings
+}
+
+// rebootRequiredMessage names the packages that asked for the reboot, capped at
+// maxNamedRebootPackages with the remainder counted.
+func rebootRequiredMessage(packages []string) string {
+	if len(packages) == 0 {
+		return "Reboot required"
+	}
+	named := packages
+	if len(named) > maxNamedRebootPackages {
+		named = named[:maxNamedRebootPackages]
+	}
+	message := fmt.Sprintf("Reboot required (packages: %s)", strings.Join(named, ", "))
+	if more := len(packages) - len(named); more > 0 {
+		message += fmt.Sprintf(" (+%d more)", more)
+	}
+	return message
+}
+
+// kernelUpdateMessage compares the running release with the newest installed
+// kernel, dropping each part it does not have.
+func kernelUpdateMessage(release, newest string) string {
+	release, newest = strings.TrimSpace(release), strings.TrimSpace(newest)
+	if release == "" {
+		return "Kernel update pending"
+	}
+	message := "Kernel update pending: running " + release
+	if newest != "" {
+		message += ", newest installed " + newest
+	}
+	return message
+}
+
+// decodeKernelPayload tolerantly decodes a cached kernel section. Accepted
+// shapes, matching the system/kernel plugin payload and the envelopes a generic
+// plugin read may be wrapped in:
+//   - the State itself {"release":...,"rebootRequired":...,"summary":{...}}
+//   - an envelope {"kernel":{...}} or {"data":{...}}
+//
+// A missing, null or empty section is quiet. Unknown fields are ignored, and a
+// wrong-typed field is one warning with that field treated as false/empty; the
+// other fields are still judged. rebootRequired and kernelUpdatePending are
+// true when either the top-level field or its summary counterpart is true.
+func decodeKernelPayload(raw json.RawMessage) (kernelPayload, []string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return kernelPayload{}, nil
+	}
+	if trimmed[0] != '{' {
+		return kernelPayload{}, []string{"kernel: undecodable section"}
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &fields); err != nil {
+		return kernelPayload{}, []string{"kernel: undecodable section"}
+	}
+	// Unwrap a RootKey/CollectionEnvelope wrapper first, one level only.
+	for _, key := range []string{"kernel", "data"} {
+		inner, ok := fields[key]
+		if !ok {
+			continue
+		}
+		inner = bytes.TrimSpace(inner)
+		if len(inner) == 0 || inner[0] != '{' {
+			continue
+		}
+		var innerFields map[string]json.RawMessage
+		if err := json.Unmarshal(inner, &innerFields); err == nil {
+			fields = innerFields
+			break
+		}
+	}
+
+	payload := kernelPayload{}
+	warnings := []string{}
+	decodeKernelBool(fields, "rebootRequired", &payload.rebootRequired, &warnings)
+	decodeKernelBool(fields, "kernelUpdatePending", &payload.kernelUpdatePending, &warnings)
+	decodeKernelString(fields, "release", &payload.release, &warnings)
+	decodeKernelString(fields, "newestInstalledKernel", &payload.newestInstalledKernel, &warnings)
+	if rawPackages, ok := fields["rebootPackages"]; ok {
+		var packages []string
+		if err := json.Unmarshal(rawPackages, &packages); err != nil {
+			warnings = append(warnings, "kernel rebootPackages: not a list")
+		} else {
+			payload.rebootPackages = packages
+		}
+	}
+	if rawSummary, ok := fields["summary"]; ok {
+		var summary map[string]json.RawMessage
+		if err := json.Unmarshal(rawSummary, &summary); err != nil {
+			warnings = append(warnings, "kernel summary: not a JSON object")
+		} else {
+			decodeKernelBool(summary, "rebootRequired", &payload.rebootRequired, &warnings)
+			decodeKernelBool(summary, "kernelUpdatePending", &payload.kernelUpdatePending, &warnings)
+		}
+	}
+	return payload, warnings
+}
+
+// decodeKernelBool ORs one boolean field into dst so a false summary entry never
+// hides a true top-level one. A wrong type is one warning and leaves dst alone.
+func decodeKernelBool(fields map[string]json.RawMessage, key string, dst *bool, warnings *[]string) {
+	raw, ok := fields[key]
+	if !ok {
+		return
+	}
+	var value bool
+	if err := json.Unmarshal(raw, &value); err != nil {
+		*warnings = append(*warnings, fmt.Sprintf("kernel %s: not a boolean", key))
+		return
+	}
+	*dst = *dst || value
+}
+
+// decodeKernelString decodes one trimmed string field. A wrong type is one
+// warning and leaves dst empty.
+func decodeKernelString(fields map[string]json.RawMessage, key string, dst *string, warnings *[]string) {
+	raw, ok := fields[key]
+	if !ok {
+		return
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		*warnings = append(*warnings, fmt.Sprintf("kernel %s: not a string", key))
+		return
+	}
+	*dst = strings.TrimSpace(value)
 }
 
 // ---------------------------------------------------------------------------
