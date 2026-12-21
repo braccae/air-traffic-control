@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"air-traffic-control/backend/pkg/plugin"
@@ -49,7 +50,16 @@ func (p *Plugin) Meta() plugin.Meta {
 }
 
 func (p *Plugin) Compatible(h plugin.HostFacts) bool {
+	if isWindowsHost(h) {
+		return false
+	}
 	return h.OSFamily != "router_switch"
+}
+
+// isWindowsHost reports whether the host runs Windows. The plugin's probes and
+// inspectors are POSIX shell commands, so Windows hosts are unsupported.
+func isWindowsHost(h plugin.HostFacts) bool {
+	return strings.EqualFold(strings.TrimSpace(h.OSFamily), "windows")
 }
 
 func (p *Plugin) Requirements() plugin.Requirements {
@@ -149,14 +159,14 @@ func (p *Plugin) Probe(ctx context.Context, r plugin.Runner, h plugin.HostFacts)
 	if err != nil {
 		return plugin.Detection{Detected: false, Status: "ERROR", Error: err.Error()}, nil
 	}
-	psLower := strings.ToLower(psOut)
-	if strings.Contains(psLower, "postgres") || strings.Contains(psLower, "postmaster") {
+	procs := pgrepEngineProcesses(psOut)
+	if procs["postgres"] || procs["postmaster"] {
 		if !contains(detectedEngines, "postgres") {
 			detectedEngines = append(detectedEngines, "postgres")
 		}
 	}
-	hasMysqld := strings.Contains(psLower, "mysqld")
-	hasMariadbd := strings.Contains(psLower, "mariadbd")
+	hasMysqld := procs["mysqld"]
+	hasMariadbd := procs["mariadbd"]
 	if hasMysqld && !contains(detectedEngines, "mariadb") {
 		detectedEngines = append(detectedEngines, "mariadb")
 	} else if hasMariadbd && !contains(detectedEngines, "mariadb") {
@@ -178,7 +188,7 @@ func (p *Plugin) Probe(ctx context.Context, r plugin.Runner, h plugin.HostFacts)
 			detectedEngines = append(detectedEngines, "mariadb")
 		}
 	}
-	if strings.Contains(psLower, "sqlservr") && !contains(detectedEngines, "mssql") {
+	if procs["sqlservr"] && !contains(detectedEngines, "mssql") {
 		detectedEngines = append(detectedEngines, "mssql")
 	}
 
@@ -246,6 +256,30 @@ func (p *Plugin) Probe(ctx context.Context, r plugin.Runner, h plugin.HostFacts)
 	}, nil
 }
 
+// pgrepEngineProcesses parses `pgrep -l` output ("<pid> <process-name>" per
+// line) and returns the SQL engine process names it found. Only a genuine
+// pgrep line counts: the pid field must be numeric and the process-name field
+// must match an engine exactly. Error text that merely mentions an engine (for
+// example a PowerShell parser error echoing the command) is never treated as a
+// running engine.
+func pgrepEngineProcesses(out string) map[string]bool {
+	processes := make(map[string]bool)
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		if _, err := strconv.Atoi(fields[0]); err != nil {
+			continue
+		}
+		switch name := strings.ToLower(fields[1]); name {
+		case "postgres", "postmaster", "mysqld", "mariadbd", "sqlservr":
+			processes[name] = true
+		}
+	}
+	return processes
+}
+
 // EngineStatus describes an inspected SQL engine on the host.
 type EngineStatus struct {
 	Engine    string         `json:"engine"`    // "postgres", "mariadb", "mssql"
@@ -267,6 +301,9 @@ type EngineUser struct {
 func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) (any, error) {
 	if r == nil {
 		return nil, fmt.Errorf("runner is nil")
+	}
+	if isWindowsHost(h) {
+		return nil, fmt.Errorf("database/sql is not supported on Windows hosts")
 	}
 
 	engines := make([]EngineStatus, 0)
