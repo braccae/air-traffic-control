@@ -161,6 +161,10 @@ func (r *LocalRunner) RunNodeCommand(ctx context.Context, node *Object, command 
 	}
 	effectiveCommand := command
 	cmd := exec.CommandContext(ctx, shell, "-c", effectiveCommand)
+	// The shell may leave grandchildren (a pipeline, sleep) holding the
+	// output pipe after the context kills the shell itself. Bound that wait
+	// so a timeout returns promptly instead of blocking on the grandchild.
+	cmd.WaitDelay = time.Second
 	if r != nil && strings.TrimSpace(r.WorkingDir) != "" {
 		cmd.Dir = strings.TrimSpace(r.WorkingDir)
 	}

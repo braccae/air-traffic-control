@@ -75,8 +75,16 @@ func TestAuthMethodsForHostUsesVaultSecret(t *testing.T) {
 	if err != nil {
 		t.Fatalf("authMethodsForHost: %v", err)
 	}
-	if len(methods) != 1 {
-		t.Fatalf("got %d auth methods, want 1 (the vault key)", len(methods))
+	// The vault key is always offered; the plugin also appends the local
+	// ssh-agent when this host has one, so allow exactly that extra method.
+	want := 1
+	detail := "the vault key"
+	if resolveAgentSocketPath() != "" {
+		want++
+		detail = "the vault key and the host ssh-agent"
+	}
+	if len(methods) != want {
+		t.Fatalf("got %d auth methods, want %d (%s)", len(methods), want, detail)
 	}
 	if !strings.HasPrefix(fingerprint, "vault:ssh_key:") {
 		t.Fatalf("fingerprint = %q, want the vault-key identity", fingerprint)
@@ -137,6 +145,11 @@ func TestAuthMethodsForHostFailsOnMissingVaultSecret(t *testing.T) {
 func TestAuthMethodsForHostWithoutCredentialsIsEmpty(t *testing.T) {
 	secrets.SetDefault(nil)
 	t.Setenv("SSH_AUTH_SOCK", "")
+	if sock := resolveAgentSocketPath(); sock != "" {
+		// A host ssh-agent is a credential; the no-agent branch cannot be
+		// exercised on a machine that has one (same constraint as pkg/ssh).
+		t.Skipf("ssh-agent socket present at %s", sock)
+	}
 
 	methods, fingerprint, err := authMethodsForHost(plugin.HostFacts{
 		Overrides: map[string]string{"authMethod": "ssh-ed25519 (ssh-agent)"},

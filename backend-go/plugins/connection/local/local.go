@@ -197,6 +197,10 @@ func (r *Runner) RunCommand(ctx context.Context, cmd string) (string, error) {
 		shell = strings.TrimSpace(r.Shell)
 	}
 	c := exec.CommandContext(ctx, shell, "-c", cmd)
+	// The shell may leave grandchildren (a pipeline, sleep) holding the
+	// output pipe after the context kills the shell itself. Bound that wait
+	// so a timeout returns promptly instead of blocking on the grandchild.
+	c.WaitDelay = time.Second
 	if r != nil && strings.TrimSpace(r.WorkingDir) != "" {
 		c.Dir = strings.TrimSpace(r.WorkingDir)
 	}
