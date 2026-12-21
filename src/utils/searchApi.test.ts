@@ -2,8 +2,10 @@ import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   findNodeForSearchResult,
+  globalResultAction,
   groupSearchResults,
   searchGlobal,
+  searchResultTargetTab,
   type GlobalSearchResult,
 } from './searchApi.ts';
 import type { NodeItem } from '../types/index.ts';
@@ -168,4 +170,49 @@ test('findNodeForSearchResult matches NodeItem.id against hostId', () => {
   assert.equal(findNodeForSearchResult(result('node-missing'), nodes), undefined);
   assert.equal(findNodeForSearchResult(result('NODE-A'), nodes), undefined, 'IDs match exactly');
   assert.equal(findNodeForSearchResult(result('node-a'), []), undefined);
+});
+
+test('searchResultTargetTab maps the deep-link kinds and leaves host and unknown kinds alone', () => {
+  assert.equal(searchResultTargetTab('host'), null);
+  assert.equal(searchResultTargetTab('container'), 'containers');
+  assert.equal(searchResultTargetTab('vm'), 'vms');
+  assert.equal(searchResultTargetTab('ip'), 'interfaces');
+  assert.equal(searchResultTargetTab('pods'), null, 'a kind the UI does not know yet never throws');
+  assert.equal(searchResultTargetTab('firmware'), null);
+});
+
+test('globalResultAction resolves the loaded node and its tab for every kind', () => {
+  const alpha = { id: 'node-a', name: 'alpha-host' } as NodeItem;
+  const nodes = [alpha];
+  const result = (kind: GlobalSearchResult['kind']): GlobalSearchResult =>
+    ({ kind, hostId: 'node-a', hostName: 'alpha-host', title: 'hit' });
+
+  const host = globalResultAction(result('host'), nodes);
+  assert.equal(host?.node, alpha);
+  assert.equal(host?.targetTab, null, 'a host hit only selects the host');
+
+  const container = globalResultAction(result('container'), nodes);
+  assert.equal(container?.node, alpha);
+  assert.equal(container?.targetTab, 'containers');
+
+  const vm = globalResultAction(result('vm'), nodes);
+  assert.equal(vm?.node, alpha);
+  assert.equal(vm?.targetTab, 'vms');
+
+  const ip = globalResultAction(result('ip'), nodes);
+  assert.equal(ip?.node, alpha);
+  assert.equal(ip?.targetTab, 'interfaces');
+});
+
+test('globalResultAction returns null when the host is not loaded', () => {
+  const nodes = [{ id: 'node-a', name: 'alpha-host' } as NodeItem];
+  const result: GlobalSearchResult = {
+    kind: 'container',
+    hostId: 'node-missing',
+    hostName: 'ghost-host',
+    title: 'nginx',
+  };
+
+  assert.equal(globalResultAction(result, nodes), null);
+  assert.equal(globalResultAction(result, []), null);
 });

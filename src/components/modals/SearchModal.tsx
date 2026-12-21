@@ -2,17 +2,18 @@ import React, { useState, useEffect, useRef } from 'react';
 import type { NodeItem } from '../../types/index.ts';
 import { filterNodesBySearchQuery } from '../../utils/navigationViewModel.ts';
 import {
-  findNodeForSearchResult,
+  globalResultAction,
   groupSearchResults,
   searchGlobal,
   type GlobalSearchResult,
+  type SearchTargetTab,
 } from '../../utils/searchApi.ts';
 
 interface SearchModalProps {
   isOpen: boolean;
   onClose: () => void;
   nodes: NodeItem[];
-  onSelectNode: (node: NodeItem) => void;
+  onSelectNode: (node: NodeItem, targetTab?: SearchTargetTab | null) => void;
   onOpenPlaybook: () => void;
   onOpenPlaybookEditor?: () => void;
   onOpenTerminal: () => void;
@@ -129,7 +130,7 @@ export interface SearchModalResultsProps {
   query: string;
   nodes: NodeItem[];
   remoteResults?: GlobalSearchResult[];
-  onSelectNode: (node: NodeItem) => void;
+  onSelectNode: (node: NodeItem, targetTab?: SearchTargetTab | null) => void;
   onClose: () => void;
   onOpenPlaybook: () => void;
   onOpenPlaybookEditor?: () => void;
@@ -182,7 +183,7 @@ export const SearchModalResults: React.FC<SearchModalResultsProps> = ({
             <div key={group.kind}>
               <div className="text-[10px] text-[#8d909b] px-2 py-1">{group.label}</div>
               {group.items.map((result, index) => {
-                const node = findNodeForSearchResult(result, nodes);
+                const action = globalResultAction(result, nodes);
                 const body = (
                   <>
                     <div className="flex items-center gap-2 min-w-0">
@@ -194,19 +195,19 @@ export const SearchModalResults: React.FC<SearchModalResultsProps> = ({
                         <p className="text-[10px] text-[#8d909b] truncate">{result.subtitle || result.hostName}</p>
                       </div>
                     </div>
-                    {node && (
+                    {action && (
                       <span className="text-[#8cd6cb] text-[10px] shrink-0">
-                        {node.tailscaleIp || node.name}
+                        {action.node.tailscaleIp || action.node.name}
                       </span>
                     )}
                   </>
                 );
-                return node ? (
+                return action ? (
                   <button
                     key={`${group.kind}-${index}`}
                     type="button"
                     onClick={() => {
-                      onSelectNode(node);
+                      onSelectNode(action.node, action.targetTab);
                       onClose();
                     }}
                     className="w-full text-left p-2 rounded hover:bg-[#1b1e31] flex items-center justify-between transition-colors cursor-pointer group"

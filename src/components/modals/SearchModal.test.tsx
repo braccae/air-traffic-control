@@ -226,3 +226,22 @@ test('global results render grouped above the local sections and only known host
   // Only the two hits whose host is loaded are buttons; the ghost host is not.
   assert.strictEqual(countButtons(html), 2);
 });
+
+test('a container hit is clickable for a loaded host and inert for an unknown host', () => {
+  const html = renderResults({
+    query: 'nginx',
+    nodes: [makeNode({ id: 'node-a', name: 'alpha-host' })],
+    remoteResults: [
+      { kind: 'container', hostId: 'node-a', hostName: 'alpha-host', title: 'nginx', subtitle: 'running' },
+      { kind: 'container', hostId: 'node-missing', hostName: 'ghost-host', title: 'redis', subtitle: 'stopped' },
+    ],
+  });
+
+  const buttons = html.match(/<button[^>]*>[\s\S]*?<\/button>/g) ?? [];
+  assert.strictEqual(buttons.length, 1, 'only the hit with a loaded host is a button');
+  assert.ok(buttons[0].includes('nginx'));
+
+  assert.ok(html.includes('aria-disabled="true"'), 'the unknown host hit renders as an inert row');
+  assert.ok(html.includes('redis'));
+  assert.ok(!buttons.some(button => button.includes('redis')));
+});
