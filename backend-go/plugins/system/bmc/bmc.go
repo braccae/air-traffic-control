@@ -66,7 +66,11 @@ func init() {
 }
 
 // Plugin implements read-only BMC/IPMI inventory.
-type Plugin struct{}
+type Plugin struct {
+	// getenv reads process environment variables for Redfish credentials.
+	// Tests replace it so no process environment is touched.
+	getenv func(string) string
+}
 
 // New returns a new BMC plugin.
 func New() *Plugin { return &Plugin{} }
@@ -154,7 +158,7 @@ func (p *Plugin) Meta() plugin.Meta {
 		Name:        "bmc",
 		Label:       "BMC / Out-of-band",
 		Icon:        "server",
-		Description: "Read-only BMC/IPMI inventory: chassis power, controller firmware, sensors and FRU",
+		Description: "Read-only BMC inventory over Redfish or IPMI: chassis power, controller firmware, sensors and FRU",
 		Order:       30,
 	}
 }
@@ -175,11 +179,40 @@ func (p *Plugin) Requirements() plugin.Requirements {
 	}
 }
 
-// Probe checks for ipmitool and then asks the BMC for its controller identity.
-// The caller bounds the context; this probe adds no timeout of its own.
+// Probe selects the transport: a configured Redfish endpoint is tried first,
+// then the unchanged ipmitool probe. Without a Redfish override the ipmitool
+// path runs exactly as before.
 func (p *Plugin) Probe(ctx context.Context, r plugin.Runner, h plugin.HostFacts) (plugin.Detection, error) {
+	cfg, cfgErr := p.redfishConfig(h)
+	if cfgErr == nil && !cfg.enabled() {
+		return probeIPMITool(ctx, r), nil
+	}
+
+	redfishErr := cfgErr
+	if redfishErr == nil {
+		det, err := p.probeRedfish(ctx, h)
+		if err == nil {
+			return det, nil
+		}
+		redfishErr = err
+	}
+
+	det := probeIPMITool(ctx, r)
+	if det.Detected {
+		return det, nil
+	}
+	return plugin.Detection{
+		Detected: false,
+		Status:   "UNAVAILABLE",
+		Error:    fmt.Sprintf("redfish: %v; ipmitool: %s", redfishErr, det.Error),
+	}, nil
+}
+
+// probeIPMITool is the original local-IPMI probe, unchanged apart from being a
+// helper so Probe can report both transports' reasons.
+func probeIPMITool(ctx context.Context, r plugin.Runner) plugin.Detection {
 	if r == nil {
-		return plugin.Detection{Detected: false, Status: "OFFLINE", Error: "runner is nil"}, nil
+		return plugin.Detection{Detected: false, Status: "OFFLINE", Error: "runner is nil"}
 	}
 
 	out, err := r.RunCommand(ctx, "command -v "+ipmitoolBinary)
@@ -188,7 +221,7 @@ func (p *Plugin) Probe(ctx context.Context, r plugin.Runner, h plugin.HostFacts)
 			Detected: false,
 			Status:   "UNAVAILABLE",
 			Error:    "ipmitool not found on host",
-		}, nil
+		}
 	}
 
 	infoOut, err := r.RunCommand(ctx, cmdMCInfo.String())
@@ -197,21 +230,21 @@ func (p *Plugin) Probe(ctx context.Context, r plugin.Runner, h plugin.HostFacts)
 			Detected: false,
 			Status:   "UNAVAILABLE",
 			Error:    fmt.Sprintf("ipmitool present but no BMC answered: %v", err),
-		}, nil
+		}
 	}
 	if strings.TrimSpace(infoOut) == "" {
 		return plugin.Detection{
 			Detected: false,
 			Status:   "UNAVAILABLE",
 			Error:    "ipmitool present but no BMC answered: empty mc info",
-		}, nil
+		}
 	}
 
 	details := parseMCInfo(infoOut).summary()
 	if details == "" {
 		details = "BMC responded to ipmitool mc info"
 	}
-	return plugin.Detection{Detected: true, Status: "ONLINE", Details: details}, nil
+	return plugin.Detection{Detected: true, Status: "ONLINE", Details: details}
 }
 
 // readCommand batches the four read-only ipmitool invocations into one shell
@@ -233,10 +266,37 @@ func readCommand() string {
 	return b.String()
 }
 
-// Read collects one read-only BMC snapshot. The four ipmitool commands run in
-// a single batched invocation and each section is parsed independently; a
-// section that fails is reported in Warnings with its real error text.
+// Read collects one read-only BMC snapshot, preferring Redfish when it is
+// configured and answers. A failed Redfish read falls back to the unchanged
+// ipmitool read with one honest warning; if both fail the error names both.
 func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) (any, error) {
+	cfg, cfgErr := p.redfishConfig(h)
+	if cfgErr == nil && !cfg.enabled() {
+		return readIPMITool(ctx, r)
+	}
+
+	redfishErr := cfgErr
+	if redfishErr == nil {
+		payload, err := p.readRedfish(ctx, h)
+		if err == nil {
+			return payload, nil
+		}
+		redfishErr = err
+	}
+
+	payload, ipmiErr := readIPMITool(ctx, r)
+	if ipmiErr == nil {
+		withWarning := payload.(ReadPayload)
+		withWarning.Warnings = append(withWarning.Warnings, "redfish unavailable: "+firstNonEmptyLine(redfishErr.Error()))
+		return withWarning, nil
+	}
+	return nil, fmt.Errorf("redfish: %v; ipmitool: %v", redfishErr, ipmiErr)
+}
+
+// readIPMITool is the original batched ipmitool read. The four commands run in
+// a single invocation and each section is parsed independently; a section that
+// fails is reported in Warnings with its real error text.
+func readIPMITool(ctx context.Context, r plugin.Runner) (any, error) {
 	if r == nil {
 		return nil, fmt.Errorf("runner is nil")
 	}
