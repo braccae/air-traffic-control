@@ -1,6 +1,7 @@
 package tlsca
 
 import (
+	"context"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
@@ -214,5 +215,39 @@ func TestAPIUnknownPathIs404(t *testing.T) {
 	rec := doRequest(t, mux, http.MethodGet, "/api/tlsca/nope", "")
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("code = %d, want 404", rec.Code)
+	}
+}
+
+func TestAPIRegisterNilIsNoOp(t *testing.T) {
+	var nilAPI *API
+	nilAPI.Register(http.NewServeMux())
+	NewAPI(APIOptions{}).Register(nil)
+
+	mux := http.NewServeMux()
+	NewAPI(APIOptions{}).Register(mux)
+	if rec := doRequest(t, mux, http.MethodGet, "/api/tlsca", ""); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("registered nil-CA route code = %d, want 503", rec.Code)
+	}
+}
+
+func TestAPIRevokeSerialWithSlash(t *testing.T) {
+	_, mux := newTestMux(t)
+	if rec := doRequest(t, mux, http.MethodDelete, "/api/tlsca/certificates/AB/CD", ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("code = %d, want 400", rec.Code)
+	}
+}
+
+func TestAPIRevokeCanceledContext(t *testing.T) {
+	_, mux := newTestMux(t)
+	req := httptest.NewRequest(http.MethodDelete, "/api/tlsca/certificates/ABC", nil)
+	ctx, cancel := context.WithCancel(req.Context())
+	cancel()
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req.WithContext(ctx))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("code = %d, want 400", rec.Code)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
 	}
 }
