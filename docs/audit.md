@@ -49,7 +49,7 @@ file cannot grow without bound.
 Recording is best effort: a store error is logged once and never changes the
 response the client already received. When the store cannot be opened at
 startup, the daemon still starts with a nil store: recording becomes a no-op
-and the read route answers `503`.
+and both `/api/audit` and `/api/audit/export` answer `503` instead of `404`.
 
 ## API
 
@@ -65,6 +65,22 @@ and the read route answers `503`.
 
 Each entry uses `id`, `ts`, `actor`, `role`, `method`, `path` and `status`.
 
+`GET /api/audit/export?limit=N&actor=<exact>&method=<exact>`
+
+- The same filters and the same `limit` rules (`50` default, `500` cap,
+  non-integer or below 1: `400`); the parameters are parsed by the read
+  route's helpers, so both routes accept exactly the same query.
+- Success: `200 text/csv; charset=utf-8` with
+  `Content-Disposition: attachment; filename="audit-export-<stamp>.csv"`,
+  where `<stamp>` is the UTC time as `YYYYMMDDTHHMMSSZ`.
+- The body starts with the header `id,ts,actor,role,method,path,status`, then
+  one row per entry in the read route's order (newest first). An empty result
+  is the header row only. `encoding/csv` quotes commas, quotes and newlines,
+  so an actor or path containing them round-trips.
+- Nil store: `503` with the same body as the read route.
+- Store failure: `500 {"success":false,"error":"..."}`.
+- Any other method: `405 {"success":false,"error":"Method not allowed"}`.
+
 ## Console tab
 
 The console drawer has a read-only **API Audit** tab next to Queue History
@@ -75,3 +91,10 @@ exact actor filter and a refresh button. It is purely read-only: it never
 mutates the trail, and it polls `GET /api/audit` every 5 seconds while open.
 The limit is always normalized to 1..500 before sending, so the endpoint's
 `400` path cannot be reached from the UI.
+
+**Export CSV** downloads the filtered trail from `GET /api/audit/export` with
+the current limit and the method/actor filters: the daemon builds the CSV, so
+it covers every matching row up to the limit, not only the page loaded in the
+tab. The button is disabled while the export runs or when the current filters
+match nothing; a failed export is shown as its own error line and leaves the
+table in place.

@@ -27,6 +27,11 @@ const textOf = (html: string): string =>
 
 const rowCount = (html: string): number => (html.match(/data-testid="api-audit-row"/g) || []).length;
 
+const exportButtonTag = (html: string): string =>
+  (html.match(/<button[^>]*data-testid="api-audit-export"[^>]*>/) || [''])[0];
+
+const exportDisabled = (html: string): boolean => exportButtonTag(html).includes('disabled=""');
+
 test('renders the read-only header, every limit option, the filters and the empty state', () => {
   const html = renderPanel();
   const text = textOf(html);
@@ -140,4 +145,33 @@ test('ApiAuditTab starts loading and honours initialLimit in SSR', () => {
   assert.ok(html.includes('data-testid="api-audit-panel"'));
   assert.ok(html.includes('data-testid="api-audit-loading"'));
   assert.ok(/value="250"[^>]*selected/.test(html));
+});
+
+test('renders the Export CSV button only with a handler, disabled while exporting or empty', () => {
+  assert.strictEqual(renderPanel().includes('data-testid="api-audit-export"'), false, 'no handler, no button');
+
+  const idle = renderPanel({ entries: [entry()], onExport: () => {} });
+  assert.ok(exportButtonTag(idle).length > 0);
+  assert.strictEqual(exportDisabled(idle), false, 'enabled with entries');
+  assert.ok(textOf(idle).includes('Export CSV'));
+
+  const empty = renderPanel({ onExport: () => {} });
+  assert.ok(exportDisabled(empty), 'disabled with nothing to export');
+
+  const exporting = renderPanel({ entries: [entry()], onExport: () => {}, exporting: true });
+  assert.ok(exportDisabled(exporting), 'disabled while exporting');
+  assert.ok(textOf(exporting).includes('Exporting…'));
+});
+
+test('renders the export error on its own line without hiding the table', () => {
+  const html = renderPanel({
+    entries: [entry({ id: 1 }), entry({ id: 2 })],
+    onExport: () => {},
+    exportError: 'audit store unavailable',
+  });
+
+  assert.ok(html.includes('data-testid="api-audit-export-error"'));
+  assert.ok(textOf(html).includes('audit store unavailable'));
+  assert.strictEqual(rowCount(html), 2, 'the table stays rendered');
+  assert.strictEqual(html.includes('api-audit-error"'), false, 'the load error is separate');
 });

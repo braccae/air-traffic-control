@@ -1,6 +1,7 @@
 package auditapi
 
 import (
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -116,9 +117,10 @@ func NewAPI(store *Store) *API {
 	return &API{store: store}
 }
 
-// Register mounts the audit route on mux.
+// Register mounts the audit routes on mux.
 func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/api/audit", a.handleAudit)
+	mux.HandleFunc("/api/audit/export", a.handleAuditExport)
 }
 
 // auditResponse is the GET /api/audit payload. Entries is always [], never
@@ -153,6 +155,58 @@ func (a *API) handleAudit(w http.ResponseWriter, r *http.Request) {
 		entries = []Entry{}
 	}
 	writeJSON(w, http.StatusOK, auditResponse{Entries: entries, Count: len(entries)})
+}
+
+// auditExportColumns is the CSV header of GET /api/audit/export, in the order of
+// the exported entry fields.
+var auditExportColumns = []string{"id", "ts", "actor", "role", "method", "path", "status"}
+
+// handleAuditExport serves the same filtered trail as GET /api/audit as a CSV
+// attachment. It reuses the read route's query parsing, so both routes accept
+// exactly the same limit, actor and method parameters.
+func (a *API) handleAuditExport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "error": "Method not allowed"})
+		return
+	}
+	query, err := requestQuery(r.URL.Query())
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+	if a.store == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "audit store unavailable"})
+		return
+	}
+
+	entries, err := a.store.List(query)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+
+	stamp := time.Now().UTC().Format("20060102T150405Z")
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", "audit-export-"+stamp+".csv"))
+	w.WriteHeader(http.StatusOK)
+
+	writer := csv.NewWriter(w)
+	_ = writer.Write(auditExportColumns)
+	for _, entry := range entries {
+		_ = writer.Write([]string{
+			strconv.FormatInt(entry.ID, 10),
+			entry.Timestamp,
+			entry.Actor,
+			entry.Role,
+			entry.Method,
+			entry.Path,
+			strconv.Itoa(entry.Status),
+		})
+	}
+	writer.Flush()
+	if err := writer.Error(); err != nil {
+		log.Printf("audit: export CSV: %v", err)
+	}
 }
 
 // requestQuery parses the optional limit, actor and method query parameters.

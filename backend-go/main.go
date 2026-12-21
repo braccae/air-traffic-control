@@ -667,13 +667,15 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 
 		// API mutation audit log shares the cache database file but owns its
 		// own table. It is optional like alert history: a failure only
-		// disables recording and the read route.
-		if audit, err := auditapi.OpenAuditStore(resolvedDB); err != nil {
-			log.Printf("API audit log disabled: %v", err)
+		// disables recording, while both routes stay registered and answer
+		// 503 instead of 404.
+		audit, auditErr := auditapi.OpenAuditStore(resolvedDB)
+		if auditErr != nil {
+			log.Printf("API audit log disabled: %v", auditErr)
 		} else {
 			services.auditStore = audit
-			auditapi.NewAPI(audit).Register(mux)
 		}
+		auditapi.NewAPI(audit).Register(mux)
 
 		// Mount the read-only alert evaluation engine. It evaluates only the
 		// cached storage/ups sections of every host: no host is probed, no
