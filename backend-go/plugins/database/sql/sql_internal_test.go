@@ -39,6 +39,76 @@ func (r scriptedRunner) RunCommand(_ context.Context, cmd string) (string, error
 	return "", nil
 }
 
+func TestCompatibleOSFamilies(t *testing.T) {
+	p := New()
+	for _, tc := range []struct {
+		osFamily string
+		want     bool
+	}{
+		{"", true},
+		{"linux", true},
+		{"freebsd", true},
+		{"darwin", true},
+		{"Linux", true},
+		{"windows", false},
+		{"Windows", false},
+		{" WINDOWS ", false},
+		{"router_switch", false},
+	} {
+		if got := p.Compatible(plugin.HostFacts{OSFamily: tc.osFamily}); got != tc.want {
+			t.Errorf("Compatible(OSFamily=%q) = %v, want %v", tc.osFamily, got, tc.want)
+		}
+	}
+}
+
+func TestPgrepEngineProcesses(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		out  string
+		want []string
+	}{
+		{"pgrep lines", "101 postgres\n202 mysqld\n303 sqlservr\n404 postmaster\n505 mariadbd", []string{"mariadbd", "mysqld", "postgres", "postmaster", "sqlservr"}},
+		{"error echoing command", "pgrep : The term 'pgrep' is not recognized.\n+ pgrep -l '^(postgres|postmaster|mysqld|mariadbd|sqlservr)$'", nil},
+		{"process name without pid", "postgres\nmysqld", nil},
+		{"non numeric pid", "pid postgres", nil},
+		{"unrelated process", "101 nginx", nil},
+		{"uppercase process name", "101 Postgres", []string{"postgres"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := pgrepEngineProcesses(tc.out)
+			if len(got) != len(tc.want) {
+				t.Fatalf("pgrepEngineProcesses(%q) = %v, want %v", tc.out, got, tc.want)
+			}
+			for _, name := range tc.want {
+				if !got[name] {
+					t.Errorf("pgrepEngineProcesses(%q) missing %q: %v", tc.out, name, got)
+				}
+			}
+		})
+	}
+}
+
+func TestProbeIgnoresEngineWordsInErrorText(t *testing.T) {
+	psError := "pgrep : The term 'pgrep' is not recognized as the name of a cmdlet, function, script file, or operable program.\n" +
+		"At line:1 char:1\n" +
+		"+ pgrep -l '^(postgres|postmaster|mysqld|mariadbd|sqlservr)$' 2>/dev/null || true\n" +
+		"+ ~~~~~\n" +
+		"    + CategoryInfo          : ObjectNotFound: (pgrep:String) [], CommandNotFoundException"
+	det, err := New().Probe(context.Background(), scriptedRunner{replies: []scriptedReply{{match: "pgrep", out: psError}}}, plugin.HostFacts{OSFamily: "windows"})
+	if err != nil {
+		t.Fatalf("Probe error: %v", err)
+	}
+	if det.Detected {
+		t.Errorf("Probe fabricated an engine from error text: %+v", det)
+	}
+	if det.Status != "UNAVAILABLE" {
+		t.Errorf("Probe status = %q, want UNAVAILABLE", det.Status)
+	}
+	if strings.Contains(det.Details, "Engines:") {
+		t.Errorf("Probe listed engines from error text: %+v", det)
+	}
+}
+
 func TestProbeOfflineAndError(t *testing.T) {
 	p := New()
 	ctx := context.Background()
@@ -143,6 +213,50 @@ func TestReadNilRunnerAndMSSQL(t *testing.T) {
 	}
 	if !found {
 		t.Error("mssql engine missing from Read result")
+	}
+}
+
+// TestReadUnsupportedOnWindows pins the Windows guard: the plugin's commands
+// are POSIX shell, so Read must fail before running anything instead of
+// parsing PowerShell CLIXML error text as engine data.
+func TestReadUnsupportedOnWindows(t *testing.T) {
+	seen := []string{}
+	clixml := "#< CLIXML\n" +
+		"<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\">" +
+		"<S S=\"error\">pgrep : The term 'pgrep' is not recognized as the name of a cmdlet.</S>" +
+		"<S S=\"error\">+ pgrep -l '^(postgres|postmaster|mysqld|mariadbd|sqlservr)$'</S></Objs>"
+	res, err := New().Read(context.Background(), scriptedRunner{seen: &seen, replies: []scriptedReply{{match: "", out: clixml}}}, plugin.HostFacts{OSFamily: " Windows "})
+	if err == nil || !strings.Contains(err.Error(), "not supported on Windows") {
+		t.Fatalf("Read error = %v, want unsupported Windows error", err)
+	}
+	if res != nil {
+		t.Errorf("Read result = %+v, want nil", res)
+	}
+	if len(seen) != 0 {
+		t.Errorf("Read ran %d commands on a Windows host, want 0: %v", len(seen), seen)
+	}
+}
+
+// TestReadDetectedEngine covers the positive detection path through Read.
+func TestReadDetectedEngine(t *testing.T) {
+	res, err := New().Read(context.Background(), scriptedRunner{replies: []scriptedReply{
+		{match: "pgrep -l", out: "101 postgres"},
+		{match: "command -v psql", out: "/usr/bin/psql"},
+		{match: "SELECT version();", out: "PostgreSQL 16.2"},
+		{match: "pg_database", out: "postgres"},
+		{match: "SELECT usename, usesuper", out: "postgres|t|t"},
+		{match: "pg_stat_activity", out: "1"},
+	}}, plugin.HostFacts{OSFamily: "linux"})
+	if err != nil {
+		t.Fatalf("Read error: %v", err)
+	}
+	data := res.(map[string]any)
+	if data["count"] != 1 {
+		t.Errorf("count = %v, want 1", data["count"])
+	}
+	engines := data["engines"].([]EngineStatus)
+	if len(engines) != 1 || engines[0].Engine != "postgres" || engines[0].Version != "PostgreSQL 16.2" {
+		t.Errorf("engines = %+v, want the detected postgres engine", engines)
 	}
 }
 
