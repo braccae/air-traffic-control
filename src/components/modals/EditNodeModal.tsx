@@ -13,6 +13,34 @@ export function buildNutOverrides(host: string, port: number): { nut_host?: stri
   return { nut_host: trimmed, nut_port: String(port || 3493) };
 }
 
+/**
+ * Maps the BMC / Redfish fields onto pluginOverrides. Every text value is
+ * trimmed and a blank value clears its key; `insecure` is only written when
+ * enabled, so unchecking it removes the key. The password itself never enters
+ * this form: `passwordEnv` is only the NAME of the host environment variable.
+ */
+export function buildRedfishOverrides(
+  url: string,
+  user: string,
+  passwordEnv: string,
+  insecure: boolean,
+): { redfish_url?: string; redfish_user?: string; redfish_password_env?: string; redfish_insecure?: string } {
+  return {
+    redfish_url: url.trim() || undefined,
+    redfish_user: user.trim() || undefined,
+    redfish_password_env: passwordEnv.trim() || undefined,
+    redfish_insecure: insecure ? 'true' : undefined,
+  };
+}
+
+/**
+ * The BMC / Redfish block follows the NUT block: system/bmc is Linux-only, so
+ * Windows nodes do not render it.
+ */
+export function showsRedfishSettings(nodeType: NodeType): boolean {
+  return nodeType !== 'windows';
+}
+
 interface EditNodeModalProps {
   node: NodeItem | null;
   isOpen: boolean;
@@ -74,6 +102,13 @@ export const EditNodeModal: React.FC<EditNodeModalProps> = ({
   // an address and port, not credentials.
   const [nutHost, setNutHost] = useState('');
   const [nutPort, setNutPort] = useState(3493);
+
+  // BMC / Redfish overrides for the read-only system/bmc plugin. Only the NAME
+  // of the password environment variable is stored here, never the password.
+  const [redfishUrl, setRedfishUrl] = useState('');
+  const [redfishUser, setRedfishUser] = useState('');
+  const [redfishPasswordEnv, setRedfishPasswordEnv] = useState('');
+  const [redfishInsecure, setRedfishInsecure] = useState(false);
 
   // VM / LXC specific
   const [hypervisorHost, setHypervisorHost] = useState('');
@@ -170,6 +205,12 @@ export const EditNodeModal: React.FC<EditNodeModalProps> = ({
       setSnmpV3PrivVaultVar(node.pluginOverrides?.snmp_v3_priv_vault_var || '');
       setNutHost(node.pluginOverrides?.nut_host || '');
       setNutPort(Number(node.pluginOverrides?.nut_port) || 3493);
+      setRedfishUrl(node.pluginOverrides?.redfish_url || '');
+      setRedfishUser(node.pluginOverrides?.redfish_user || '');
+      setRedfishPasswordEnv(node.pluginOverrides?.redfish_password_env || '');
+      setRedfishInsecure(
+        node.pluginOverrides?.redfish_insecure === 'true' || node.pluginOverrides?.redfish_insecure === '1',
+      );
       setProbeStatus(null);
     }
   }, [node, isOpen]);
@@ -279,6 +320,7 @@ export const EditNodeModal: React.FC<EditNodeModalProps> = ({
           ...(elevationOverride ? { elevation: elevationOverride } : { elevation: undefined }),
           ...(packageOverride ? { package: packageOverride } : { package: undefined }),
           ...buildNutOverrides(nutHost, nutPort),
+          ...buildRedfishOverrides(redfishUrl, redfishUser, redfishPasswordEnv, redfishInsecure),
           ...(nodeType === 'router_switch'
             ? {
                 snmp_version: snmpVersion,
@@ -804,6 +846,65 @@ export const EditNodeModal: React.FC<EditNodeModalProps> = ({
                   </div>
                   <p className="text-[10px] text-[#8d909b]">
                     Points UPS collection at a remote NUT server; leave the host empty to use the local upsd.
+                  </p>
+                </div>
+              )}
+
+              {/* BMC / Redfish: read-only out-of-band inventory. Only the NAME of
+                  the password environment variable is entered here, never the
+                  password. Like NUT, the block is hidden on Windows. */}
+              {showsRedfishSettings(nodeType) && (
+                <div className="rounded border border-[#26293c] bg-[#12152a] p-2.5 flex flex-col gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold text-[#8cd6cb]">
+                    <span className="material-symbols-outlined text-[15px]">developer_board</span>
+                    <span>BMC / Redfish</span>
+                    <span className="ml-auto text-[10px] font-normal text-[#8d909b]">
+                      read-only out-of-band inventory
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                    <div>
+                      <label className="block text-[#8d909b] mb-1 text-[11px]">REDFISH URL</label>
+                      <input
+                        type="text"
+                        value={redfishUrl}
+                        onChange={e => setRedfishUrl(e.target.value)}
+                        placeholder="https://10.0.0.50"
+                        className="w-full bg-[#1b1e31] border border-[#26293c] rounded px-2.5 py-1.5 text-[#dfe1fa] focus:border-[#b0c9ff] outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[#8d909b] mb-1 text-[11px]">REDFISH USER</label>
+                      <input
+                        type="text"
+                        value={redfishUser}
+                        onChange={e => setRedfishUser(e.target.value)}
+                        placeholder="admin"
+                        className="w-full bg-[#1b1e31] border border-[#26293c] rounded px-2.5 py-1.5 text-[#dfe1fa] focus:border-[#b0c9ff] outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[#8d909b] mb-1 text-[11px]">PASSWORD ENV VAR</label>
+                      <input
+                        type="text"
+                        value={redfishPasswordEnv}
+                        onChange={e => setRedfishPasswordEnv(e.target.value)}
+                        placeholder="BMC_PASSWORD"
+                        className="w-full bg-[#1b1e31] border border-[#26293c] rounded px-2.5 py-1.5 text-[#dfe1fa] focus:border-[#b0c9ff] outline-none"
+                      />
+                    </div>
+                  </div>
+                  <label className="flex items-center gap-2 text-[#c3c6d2] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={redfishInsecure}
+                      onChange={e => setRedfishInsecure(e.target.checked)}
+                      className="rounded border-[#434750] accent-[#b0c9ff]"
+                    />
+                    <span>Skip TLS verification (self-signed BMC certificate)</span>
+                  </label>
+                  <p className="text-[10px] text-[#8d909b]">
+                    The password is read on the host from that environment variable; it is never entered in this form.
                   </p>
                 </div>
               )}
