@@ -15,6 +15,7 @@ import {
 import { AlertThresholdsPanel } from './AlertThresholdsPanel.tsx';
 import { AlertHistoryPanel } from './AlertHistoryPanel.tsx';
 import { AlertSilencesPanel, AlertAcknowledgmentsPanel } from './AlertSilencesPanel.tsx';
+import { MaintenancePanel } from './MaintenancePanel.tsx';
 import { DigestPanel } from './DigestPanel.tsx';
 import {
   DEFAULT_DIGEST_LIMIT,
@@ -36,6 +37,10 @@ import {
   createAcknowledgment, createSilence, deleteAcknowledgment, deleteSilence, loadAcknowledgments, loadSilences,
   type AlertAcknowledgment, type AlertAcknowledgmentMutationResult, type AlertSilence, type AlertSilenceMutationResult,
 } from '../utils/alertSilences.ts';
+import {
+  createMaintenanceWindow, deleteMaintenanceWindow, loadMaintenanceWindows,
+  type MaintenanceMutationResult, type MaintenanceWindow,
+} from '../utils/maintenance.ts';
 
 /**
  * Read-only active-alerts overview as returned by `GET /api/alerts`.
@@ -76,11 +81,13 @@ export interface AlertsTotals {
   hosts: number;
 }
 
-/** Evaluated snapshot: alerts, totals and per-host decode warnings. */
+/** Evaluated snapshot: alerts, totals, per-host decode warnings and drained hosts. */
 export interface AlertsData {
   alerts: AlertEntry[];
   totals: AlertsTotals;
   warnings: string[];
+  /** Host IDs under an active maintenance window; their alerts are muted. */
+  drained: string[];
 }
 
 /** Wire envelope of `GET /api/alerts`. */
@@ -94,6 +101,7 @@ export const EMPTY_ALERTS_DATA: AlertsData = {
   alerts: [],
   totals: EMPTY_ALERTS_TOTALS,
   warnings: [],
+  drained: [],
 };
 
 function asRecord(raw: unknown): Record<string, unknown> {
@@ -187,6 +195,7 @@ export function parseAlertsResponse(raw: unknown): AlertsData {
       hosts: toCount(totalsRaw.hosts) ?? computed.hosts,
     },
     warnings: toStringList(obj.warnings),
+    drained: toStringList(obj.drained),
   };
 }
 
@@ -609,6 +618,32 @@ export const AlertsOverview: React.FC<{
         </details>
       )}
 
+      {/* Drained hosts: a maintenance window mutes their alerts, it never hides them. */}
+      {data.drained.length > 0 && (
+        <div
+          data-testid="alerts-drained"
+          className="rounded-lg bg-[#121528] border border-[#8cd6cb]/40 p-4 shadow-md flex flex-wrap items-center gap-2"
+        >
+          <span className="material-symbols-outlined text-[18px] text-[#8cd6cb]">pause_circle</span>
+          <h2 className="text-xs font-mono font-bold text-[#8cd6cb] uppercase tracking-wider">
+            {data.drained.length} host{data.drained.length === 1 ? '' : 's'} drained
+          </h2>
+          <span className="text-[10px] font-mono text-[#8d909b]">
+            under maintenance • skipped by orchestration and their alerts are muted
+          </span>
+          <div className="flex flex-wrap items-center gap-1.5 w-full">
+            {data.drained.map(hostId => (
+              <span
+                key={hostId}
+                className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-[#1b2a38] text-[#b0c9ff] border border-[#b0c9ff]/30"
+              >
+                {hostId}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Filters + per-host alert groups */}
       <div className="rounded-lg bg-[#121528] border border-[#26293c] p-4 shadow-md flex flex-col gap-3">
         <div className="flex flex-wrap items-center gap-2">
@@ -781,6 +816,14 @@ export const AlertsView: React.FC = () => {
   const [acknowledgmentsBusy, setAcknowledgmentsBusy] = useState(false);
   const [acknowledgmentActionError, setAcknowledgmentActionError] = useState('');
   const [acknowledgmentsVersion, setAcknowledgmentsVersion] = useState(0);
+  // Maintenance windows feed both the drained banner and the maintenance panel.
+  const [maintenanceWindows, setMaintenanceWindows] = useState<MaintenanceWindow[]>([]);
+  const [maintenanceNow, setMaintenanceNow] = useState<Date>(() => new Date());
+  const [maintenanceLoading, setMaintenanceLoading] = useState(true);
+  const [maintenanceError, setMaintenanceError] = useState('');
+  const [maintenanceBusy, setMaintenanceBusy] = useState(false);
+  const [maintenanceActionError, setMaintenanceActionError] = useState('');
+  const [maintenanceVersion, setMaintenanceVersion] = useState(0);
   // Active-alerts list: one acknowledgment at a time from a row, then refetch.
   const [alertsVersion, setAlertsVersion] = useState(0);
   const [acknowledgingKey, setAcknowledgingKey] = useState('');
@@ -914,6 +957,37 @@ export const AlertsView: React.FC = () => {
     });
   };
 
+  // Maintenance windows follow the same independent pattern: a failure lands
+  // inside their panel and a mutation bumps the version to refetch the list.
+  // The daemon's `now` is kept so the Active/Scheduled badges share its clock.
+  useEffect(() => {
+    let cancelled = false;
+    setMaintenanceLoading(true);
+    loadMaintenanceWindows().then(result => {
+      if (cancelled) return;
+      if (result.ok) {
+        const now = new Date(result.now);
+        setMaintenanceWindows(result.windows);
+        setMaintenanceNow(result.now && !Number.isNaN(now.getTime()) ? now : new Date());
+        setMaintenanceError('');
+      } else {
+        setMaintenanceError(result.error);
+      }
+      setMaintenanceLoading(false);
+    });
+    return () => { cancelled = true; };
+  }, [maintenanceVersion]);
+
+  const runMaintenanceAction = (action: Promise<MaintenanceMutationResult>) => {
+    setMaintenanceBusy(true);
+    setMaintenanceActionError('');
+    void action.then(result => {
+      setMaintenanceBusy(false);
+      if (result.ok) setMaintenanceVersion(version => version + 1);
+      else setMaintenanceActionError(result.error);
+    });
+  };
+
   // A row acknowledges for the four-hour default, then reloads the snapshot
   // (so its badge appears) and the panel list. A failure clears the busy state
   // so the row stays actionable, and shows the daemon's error above the list.
@@ -1004,6 +1078,10 @@ export const AlertsView: React.FC = () => {
       />
       <AlertSilencesPanel silences={silences} loading={silencesLoading} error={silencesError} createError={silenceActionError} busy={silencesBusy}
         onCreate={input => runSilenceAction(createSilence(input))} onDelete={id => runSilenceAction(deleteSilence(id))} />
+      <MaintenancePanel windows={maintenanceWindows} now={maintenanceNow} loading={maintenanceLoading} error={maintenanceError}
+        createError={maintenanceActionError} busy={maintenanceBusy}
+        onCreate={input => runMaintenanceAction(createMaintenanceWindow(input))}
+        onDelete={id => runMaintenanceAction(deleteMaintenanceWindow(id))} />
       <AlertAcknowledgmentsPanel acknowledgments={acknowledgments} loading={acknowledgmentsLoading} error={acknowledgmentsError}
         createError={acknowledgmentActionError} busy={acknowledgmentsBusy}
         onCreate={input => runAcknowledgmentAction(createAcknowledgment(input))}

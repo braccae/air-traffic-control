@@ -22,6 +22,7 @@ import {
   type AlertEntry,
 } from './AlertsView.tsx';
 import { alertThresholdsQuery, type AlertThresholds } from '../utils/alertThresholds.ts';
+import { loadMaintenanceWindows } from '../utils/maintenance.ts';
 
 /** React inserts `<!-- -->` between adjacent text nodes; strip it before matching prose. */
 const text = (html: string): string => html.replace(/<!--.*?-->/g, '');
@@ -206,7 +207,7 @@ test('AlertRow disables the button and says it is working while its request is i
 });
 
 test('AlertsOverview wires the row handler, busy key and last ack error', () => {
-  const data = { alerts: [alert()], totals: { critical: 0, warning: 1, hosts: 1 }, warnings: [] };
+  const data = { alerts: [alert()], totals: { critical: 0, warning: 1, hosts: 1 }, warnings: [], drained: [] };
   const html = text(
     renderToString(
       <AlertsOverview
@@ -727,4 +728,55 @@ test('the acknowledgments panel is wired below the silences and above the histor
   assert.ok(html.includes('Alert acknowledgments'));
   assert.ok(html.indexOf('data-testid="alert-silences-panel"') < html.indexOf('data-testid="alert-acknowledgments-panel"'));
   assert.ok(html.indexOf('data-testid="alert-acknowledgments-panel"') < html.indexOf('data-testid="alert-history-panel"'));
+});
+
+test('parseAlertsResponse decodes drained and defaults it to []', () => {
+  // Tolerant like warnings: strings only, trimmed, blanks dropped, order kept.
+  assert.deepEqual(parseAlertsResponse({ ...wirePayload, drained: [' node-b ', 'node-a', 7, ''] }).drained, ['node-b', 'node-a']);
+  assert.deepEqual(parseAlertsResponse(wirePayload).drained, []);
+  assert.deepEqual(parseAlertsResponse({ drained: 'nope' }).drained, []);
+  assert.deepEqual(parseAlertsResponse(null).drained, []);
+  assert.deepEqual(EMPTY_ALERTS_DATA.drained, []);
+});
+
+test('AlertsOverview shows the drained notice above the list without changing the totals', () => {
+  const html = text(renderToString(<AlertsOverview data={{ ...decoded, drained: ['node-a', 'node-b'] }} />));
+  assert.ok(html.includes('data-testid="alerts-drained"'));
+  assert.ok(html.includes('2 hosts drained'));
+  assert.ok(html.includes('node-a'));
+  assert.ok(html.includes('node-b'));
+  // Above the list, and it hides nothing: all three alerts still render.
+  assert.ok(html.indexOf('data-testid="alerts-drained"') < html.indexOf('data-testid="alerts-filter-query"'));
+  assert.equal(occurrences(html, 'data-testid="alerts-row"'), 3);
+  assert.ok(statText(html, 'alerts-stat-critical').includes('2'));
+  assert.ok(statText(html, 'alerts-stat-hosts').includes('2'));
+
+  const clean = text(renderToString(<AlertsOverview data={decoded} />));
+  assert.equal(clean.includes('data-testid="alerts-drained"'), false);
+});
+
+test('the maintenance panel is wired below the silences and above the history', () => {
+  const html = text(renderToString(<AlertsView />));
+  assert.ok(html.includes('data-testid="maintenance-panel"'));
+  assert.ok(html.includes('data-testid="maintenance-loading"'));
+  assert.ok(html.includes('Maintenance windows'));
+  assert.ok(html.indexOf('data-testid="alert-silences-panel"') < html.indexOf('data-testid="maintenance-panel"'));
+  assert.ok(html.indexOf('data-testid="maintenance-panel"') < html.indexOf('data-testid="alert-history-panel"'));
+});
+
+// AlertsView loads the windows from an effect, which react-dom/server never runs;
+// the loader it calls is exercised directly here instead.
+test('the maintenance loader AlertsView uses GETs /api/maintenance', async () => {
+  const calls: string[] = [];
+  await withFetch(
+    (async (input: RequestInfo | URL) => {
+      calls.push(String(input));
+      return jsonResponse({ success: true, now: '2026-01-02T03:04:05Z', windows: [] });
+    }) as unknown as typeof fetch,
+    async () => {
+      const result = await loadMaintenanceWindows();
+      assert.deepEqual(calls, ['/api/maintenance']);
+      assert.ok(result.ok);
+    }
+  );
 });
