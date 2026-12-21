@@ -701,3 +701,279 @@ export function detectStorageEngine(
   return 'none';
 }
 
+// ---------------------------------------------------------------------------
+// Snapshot inventory (storage/zfs collection v3) and advisory retention plan
+// (v4). The daemon serializes the Go structs without json tags, so the payload
+// keys are the Go field names; every parser below stays tolerant of missing
+// keys, null arrays, wrong types and numeric strings and never throws.
+// ---------------------------------------------------------------------------
+
+export interface ZfsSnapshot {
+  dataset: string;
+  name: string;
+  fullName: string;
+  usedBytes: number;
+  referencedBytes: number;
+  /** RFC3339 creation time, or null when absent / the Go zero time. */
+  createdAt: string | null;
+  auto: boolean;
+}
+
+export interface ZfsDatasetSnapshot {
+  dataset: string;
+  count: number;
+  usedBytes: number;
+}
+
+export interface ZfsSnapshotSummary {
+  total: number;
+  /** Sum of per-snapshot used: an UPPER BOUND, shared blocks are double counted. */
+  totalUsedBytes: number;
+  datasets: number;
+  autoCount: number;
+  manualCount: number;
+  oldest: string | null;
+  newest: string | null;
+  last24h: number;
+  days7: number;
+  days30: number;
+  older: number;
+  malformed: number;
+  topDatasets: ZfsDatasetSnapshot[];
+}
+
+export interface ZfsRetentionPolicy {
+  keepLast: number;
+  keepDaily: number;
+  keepWeekly: number;
+  keepMonthly: number;
+}
+
+export interface ZfsDatasetRetention {
+  dataset: string;
+  total: number;
+  keep: number;
+  prune: number;
+  usedBytes: number;
+  /** UPPER BOUND, shared blocks are double counted. */
+  pruneBytes: number;
+}
+
+export interface ZfsRetentionCandidate {
+  dataset: string;
+  name: string;
+  fullName: string;
+  createdAt: string | null;
+  usedBytes: number;
+}
+
+export interface ZfsRetentionPlan {
+  policy: ZfsRetentionPolicy;
+  datasets: ZfsDatasetRetention[];
+  candidates: ZfsRetentionCandidate[];
+  total: number;
+  keep: number;
+  prune: number;
+  /** UPPER BOUND, shared blocks are double counted. */
+  pruneBytes: number;
+  planHash: string;
+}
+
+export interface ZfsSnapshotInventory {
+  snapshots: ZfsSnapshot[];
+  summary: ZfsSnapshotSummary;
+  retention: ZfsRetentionPlan | null;
+}
+
+function snapshotRecord(raw: unknown): Record<string, unknown> | null {
+  return raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : null;
+}
+
+function snapshotText(value: unknown): string {
+  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return '';
+}
+
+function snapshotNumber(value: unknown): number {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value.trim());
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+}
+
+/** Non-negative integer; wrong types, fractions and negatives degrade to 0. */
+function snapshotCount(value: unknown): number {
+  const n = snapshotNumber(value);
+  return n > 0 ? Math.floor(n) : 0;
+}
+
+function snapshotBool(value: unknown): boolean {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value === 1;
+  if (typeof value === 'string') {
+    const text = value.trim().toLowerCase();
+    return text === 'true' || text === '1' || text === 'yes';
+  }
+  return false;
+}
+
+/** RFC3339 text, or null for a missing value or the Go zero time. */
+function snapshotTime(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  return !text || text.startsWith('0001-01-01') ? null : text;
+}
+
+function parseSnapshotEntry(raw: unknown): ZfsSnapshot | null {
+  const obj = snapshotRecord(raw);
+  const fullName = obj ? snapshotText(obj.FullName) : '';
+  if (!obj || !fullName) return null;
+  return {
+    dataset: snapshotText(obj.Dataset),
+    name: snapshotText(obj.Name),
+    fullName,
+    usedBytes: snapshotCount(obj.UsedBytes),
+    referencedBytes: snapshotCount(obj.ReferencedBytes),
+    createdAt: snapshotTime(obj.CreatedAt),
+    auto: snapshotBool(obj.Auto),
+  };
+}
+
+function parseTopDataset(raw: unknown): ZfsDatasetSnapshot | null {
+  const obj = snapshotRecord(raw);
+  const dataset = obj ? snapshotText(obj.Dataset) : '';
+  if (!obj || !dataset) return null;
+  return { dataset, count: snapshotCount(obj.Count), usedBytes: snapshotCount(obj.UsedBytes) };
+}
+
+function parseSnapshotSummary(raw: unknown): ZfsSnapshotSummary {
+  const obj = snapshotRecord(raw) ?? {};
+  return {
+    total: snapshotCount(obj.Total),
+    totalUsedBytes: snapshotCount(obj.TotalUsedBytes),
+    datasets: snapshotCount(obj.Datasets),
+    autoCount: snapshotCount(obj.AutoCount),
+    manualCount: snapshotCount(obj.ManualCount),
+    oldest: snapshotTime(obj.Oldest),
+    newest: snapshotTime(obj.Newest),
+    last24h: snapshotCount(obj.Last24h),
+    days7: snapshotCount(obj.Days7),
+    days30: snapshotCount(obj.Days30),
+    older: snapshotCount(obj.Older),
+    malformed: snapshotCount(obj.Malformed),
+    topDatasets: Array.isArray(obj.TopDatasets)
+      ? obj.TopDatasets.map(parseTopDataset).filter((entry): entry is ZfsDatasetSnapshot => entry !== null)
+      : [],
+  };
+}
+
+function parseRetentionPolicy(raw: unknown): ZfsRetentionPolicy {
+  const obj = snapshotRecord(raw) ?? {};
+  return {
+    keepLast: snapshotCount(obj.KeepLast),
+    keepDaily: snapshotCount(obj.KeepDaily),
+    keepWeekly: snapshotCount(obj.KeepWeekly),
+    keepMonthly: snapshotCount(obj.KeepMonthly),
+  };
+}
+
+function parseDatasetRetention(raw: unknown): ZfsDatasetRetention | null {
+  const obj = snapshotRecord(raw);
+  const dataset = obj ? snapshotText(obj.Dataset) : '';
+  if (!obj || !dataset) return null;
+  return {
+    dataset,
+    total: snapshotCount(obj.Total),
+    keep: snapshotCount(obj.Keep),
+    prune: snapshotCount(obj.Prune),
+    usedBytes: snapshotCount(obj.UsedBytes),
+    pruneBytes: snapshotCount(obj.PruneBytes),
+  };
+}
+
+function parseRetentionCandidate(raw: unknown): ZfsRetentionCandidate | null {
+  const obj = snapshotRecord(raw);
+  const fullName = obj ? snapshotText(obj.FullName) : '';
+  if (!obj || !fullName) return null;
+  return {
+    dataset: snapshotText(obj.Dataset),
+    name: snapshotText(obj.Name),
+    fullName,
+    createdAt: snapshotTime(obj.CreatedAt),
+    usedBytes: snapshotCount(obj.UsedBytes),
+  };
+}
+
+function parseRetentionPlan(raw: unknown): ZfsRetentionPlan | null {
+  const obj = snapshotRecord(raw);
+  if (!obj) return null;
+  return {
+    policy: parseRetentionPolicy(obj.Policy),
+    datasets: Array.isArray(obj.Datasets)
+      ? obj.Datasets.map(parseDatasetRetention).filter((entry): entry is ZfsDatasetRetention => entry !== null)
+      : [],
+    candidates: Array.isArray(obj.Candidates)
+      ? obj.Candidates.map(parseRetentionCandidate).filter((entry): entry is ZfsRetentionCandidate => entry !== null)
+      : [],
+    total: snapshotCount(obj.Total),
+    keep: snapshotCount(obj.Keep),
+    prune: snapshotCount(obj.Prune),
+    pruneBytes: snapshotCount(obj.PruneBytes),
+    planHash: snapshotText(obj.PlanHash),
+  };
+}
+
+/**
+ * Normalizes the `storage/zfs` read payload. Never throws: a non-object input,
+ * missing keys, null arrays and wrong-typed fields all degrade to empty values,
+ * malformed list entries are skipped and `snapshotRetention` missing is null.
+ */
+export function parseSnapshotInventory(raw: unknown): ZfsSnapshotInventory {
+  const obj = snapshotRecord(raw) ?? {};
+  const retention = snapshotRecord(obj.snapshotRetention);
+  return {
+    snapshots: Array.isArray(obj.snapshots)
+      ? obj.snapshots.map(parseSnapshotEntry).filter((entry): entry is ZfsSnapshot => entry !== null)
+      : [],
+    summary: parseSnapshotSummary(obj.snapshotSummary),
+    retention: retention ? parseRetentionPlan(retention) : null,
+  };
+}
+
+const BYTE_UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+
+/** Human byte size: 0/negative/non-finite -> `0 B`; one decimal above bytes. */
+export function formatBytes(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  let value = n;
+  let unit = 0;
+  while (value >= 1024 && unit < BYTE_UNITS.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return unit === 0 ? `${Math.round(value)} B` : `${value.toFixed(1)} ${BYTE_UNITS[unit]}`;
+}
+
+/** True when every retention window is zero, so the planner keeps everything. */
+export function isRetentionDisabled(policy: ZfsRetentionPolicy): boolean {
+  return (
+    policy.keepLast <= 0 && policy.keepDaily <= 0 && policy.keepWeekly <= 0 && policy.keepMonthly <= 0
+  );
+}
+
+/** Names the enabled retention windows for the plan header, e.g. `Last 10 · Daily 7`. */
+export function retentionWindowLabel(policy: ZfsRetentionPolicy): string {
+  if (isRetentionDisabled(policy)) return 'Retention disabled';
+  const parts: string[] = [];
+  if (policy.keepLast > 0) parts.push(`Last ${policy.keepLast}`);
+  if (policy.keepDaily > 0) parts.push(`Daily ${policy.keepDaily}`);
+  if (policy.keepWeekly > 0) parts.push(`Weekly ${policy.keepWeekly}`);
+  if (policy.keepMonthly > 0) parts.push(`Monthly ${policy.keepMonthly}`);
+  return parts.join(' · ');
+}
+

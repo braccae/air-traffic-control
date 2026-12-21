@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { ZfsManagementView } from './ZfsManagementView.tsx';
+import { ZfsManagementView, ZfsSnapshotSection } from './ZfsManagementView.tsx';
+import type { ZfsSnapshotInventory } from '../utils/zfsParser.ts';
 import type { NodeItem } from '../types/index.ts';
 
 /**
@@ -78,11 +79,12 @@ test('the zfs arm renders its own header, badge and refresh action', () => {
   assert.ok(text.includes('Kernel OpenZFS pools, dataset hierarchies, and scrub telemetry'), 'Must render the ZFS subtitle');
   assert.ok(text.includes('Engine: OpenZFS'), 'Must render the OpenZFS badge');
   assert.ok(text.includes('Refresh Storage'), 'Must render the refresh action');
+  assert.ok(text.includes('Load snapshots'), 'Must render the snapshot read control');
   assert.ok(html.includes('inventory_2'), 'Must render the ZFS header icon');
   assert.ok(html.includes('<section'), 'Must render the storage section');
-  assert.strictEqual((html.match(/type="button"/g) || []).length, 1, 'Refresh is the only button');
-  assert.strictEqual(html.includes('disabled=""'), false, 'Refresh is enabled while loading is false');
-  assert.strictEqual(html.includes('animate-spin'), false, 'Refresh icon does not spin while loading is false');
+  assert.strictEqual((html.match(/type="button"/g) || []).length, 2, 'Refresh and Load snapshots are the only buttons');
+  assert.strictEqual(html.includes('disabled=""'), false, 'Buttons are enabled while loading is false');
+  assert.strictEqual(html.includes('animate-spin'), false, 'Icons do not spin while loading is false');
 });
 
 test('the zfs arm never renders the native-storage section or empty-state card', () => {
@@ -182,5 +184,124 @@ test('rendering is deterministic for identical props', () => {
     const first = render(arm.targetType);
     const second = render(arm.targetType);
     assert.strictEqual(second, first, `${arm.label}: identical props must produce identical markup`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Snapshot inventory card
+// ---------------------------------------------------------------------------
+
+const SNAPSHOT_INVENTORY: ZfsSnapshotInventory = {
+  snapshots: [
+    { dataset: 'tank/data', name: 'auto-2026-12-21', fullName: 'tank/data@auto-2026-12-21',
+      usedBytes: 1048576, referencedBytes: 2097152, createdAt: '2026-12-21T00:00:00Z', auto: true },
+  ],
+  summary: {
+    total: 42, totalUsedBytes: 5 * 1024 ** 3, datasets: 3, autoCount: 30, manualCount: 12,
+    oldest: '2025-01-01T00:00:00Z', newest: '2026-12-21T00:00:00Z',
+    last24h: 3, days7: 8, days30: 11, older: 20, malformed: 2,
+    topDatasets: [{ dataset: 'tank/media', count: 20, usedBytes: 3 * 1024 ** 3 }],
+  },
+  retention: {
+    policy: { keepLast: 10, keepDaily: 7, keepWeekly: 4, keepMonthly: 6 },
+    datasets: [], candidates: [],
+    total: 42, keep: 30, prune: 12, pruneBytes: 2 * 1024 ** 3, planHash: '0123456789abcdef',
+  },
+};
+
+const EMPTY_SNAPSHOT_INVENTORY: ZfsSnapshotInventory = {
+  snapshots: [],
+  summary: { total: 0, totalUsedBytes: 0, datasets: 0, autoCount: 0, manualCount: 0,
+    oldest: null, newest: null, last24h: 0, days7: 0, days30: 0, older: 0, malformed: 0,
+    topDatasets: [] },
+  retention: { policy: { keepLast: 10, keepDaily: 7, keepWeekly: 4, keepMonthly: 6 },
+    datasets: [], candidates: [], total: 0, keep: 0, prune: 0, pruneBytes: 0,
+    planHash: 'abcdef0123456789' },
+};
+
+function renderSection(
+  overrides: Partial<React.ComponentProps<typeof ZfsSnapshotSection>> = {}
+): string {
+  return renderToStaticMarkup(
+    React.createElement(ZfsSnapshotSection, {
+      inventory: SNAPSHOT_INVENTORY, loading: false, error: null, hostName: 'atc-node', ...overrides,
+    })
+  );
+}
+
+test('ZfsSnapshotSection renders summary, age buckets, top datasets, plan and advisory wording', () => {
+  const text = textOf(renderSection());
+
+  assert.ok(text.includes('Total snapshots 42'));
+  assert.ok(text.includes('Auto / manual 30 / 12'));
+  assert.ok(text.includes('Total used (upper bound)'));
+  assert.ok(text.includes('Malformed rows skipped'));
+  assert.ok(text.includes('Last 24h 3'));
+  assert.ok(text.includes('1-7 days 8'));
+  assert.ok(text.includes('tank/media'));
+  assert.ok(text.includes('Daily 7'));
+  assert.ok(text.includes('Plan hash: 0123456789abcdef'));
+  assert.ok(text.includes('Prune bytes (upper bound)'));
+  assert.ok(text.includes('nothing is deleted'));
+  assert.strictEqual(text.includes('Retention disabled'), false);
+});
+
+test('ZfsSnapshotSection renders an honest empty state without a plan', () => {
+  const text = textOf(renderSection({ inventory: EMPTY_SNAPSHOT_INVENTORY }));
+
+  assert.ok(text.includes('No snapshots found on atc-node.'));
+  assert.strictEqual(text.includes('Advisory Retention Plan'), false);
+  assert.strictEqual(text.includes('Plan hash:'), false);
+});
+
+test('ZfsSnapshotSection renders the error text and no plan', () => {
+  const text = textOf(renderSection({ error: 'read failed for storage/zfs: SSH connection refused' }));
+
+  assert.ok(text.includes('Snapshot inventory unavailable'));
+  assert.ok(text.includes('read failed for storage/zfs: SSH connection refused'));
+  assert.strictEqual(text.includes('Advisory Retention Plan'), false);
+});
+
+test('ZfsSnapshotSection renders a loading line while the read is in flight', () => {
+  const text = textOf(renderSection({ loading: true, inventory: null }));
+
+  assert.ok(text.includes('Reading snapshot inventory from the host'));
+  assert.strictEqual(text.includes('Advisory Retention Plan'), false);
+});
+
+test('ZfsSnapshotSection says nothing would be pruned when retention is disabled', () => {
+  const text = textOf(
+    renderSection({
+      inventory: {
+        ...SNAPSHOT_INVENTORY,
+        retention: {
+          ...SNAPSHOT_INVENTORY.retention!,
+          policy: { keepLast: 0, keepDaily: 0, keepWeekly: 0, keepMonthly: 0 },
+          prune: 0, pruneBytes: 0, planHash: 'deadbeefdeadbeef',
+        },
+      },
+    })
+  );
+
+  assert.ok(text.includes('Retention disabled - nothing would be pruned.'));
+  assert.ok(text.includes('Plan hash: deadbeefdeadbeef'));
+});
+
+test('ZfsSnapshotSection markup is deterministic for identical props', () => {
+  assert.strictEqual(renderSection(), renderSection());
+  assert.strictEqual(
+    renderSection({ inventory: EMPTY_SNAPSHOT_INVENTORY }),
+    renderSection({ inventory: EMPTY_SNAPSHOT_INVENTORY })
+  );
+});
+
+test('the zfs arm renders the snapshot load control and the btrfs/lvm arms do not', () => {
+  assert.ok(textOf(render('zfs')).includes('Load snapshots'));
+  for (const arm of ['btrfs', 'lvm'] as const) {
+    assert.strictEqual(
+      textOf(render(arm)).includes('Load snapshots'),
+      false,
+      `${arm} arm must not offer the snapshot read`
+    );
   }
 });
