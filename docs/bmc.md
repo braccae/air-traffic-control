@@ -69,7 +69,7 @@ collection, because this increment compiles no Ansible task.
 
 ## 3. Detection
 
-`Probe`:
+Without a Redfish override, `Probe`:
 
 1. Returns `OFFLINE` when the runner is nil (it never panics).
 2. Runs `command -v ipmitool`; if the tool is missing it reports `UNAVAILABLE`.
@@ -77,6 +77,9 @@ collection, because this increment compiles no Ansible task.
    added here). A successful answer reports `ONLINE` with the firmware
    revision and manufacturer summary; an unreachable BMC reports
    `UNAVAILABLE` with the short reason.
+
+When `redfish_url` is configured, `Probe` tries Redfish first and falls back to
+this ipmitool probe; if both fail the reason names both. See §6.
 
 Nothing is fabricated: there are no synthetic sensors, temperatures or
 firmware strings.
@@ -92,16 +95,69 @@ implements `plugin.Plugin` and `plugin.Reader`.
 
 ## 5. Reaching the BMC in later increments
 
-The current read path uses the host's local IPMI device. Later increments can
-add a connection-level BMC transport (for example `ipmitool -I lanplus -H
-<bmc> -U <user>` with vault-resolved credentials, or Redfish over HTTPS) behind
-the same plugin ID, plus the corresponding mutation actions once a write
-design with audit and confirmation is agreed. Those transports and actions are
-not part of this PR.
+The local read path uses the host's IPMI device; the Redfish transport is
+covered in §6. Later increments can add the `ipmitool -I lanplus` network
+transport (with vault-resolved credentials) behind the same plugin ID, plus the
+corresponding mutation actions once a write design with audit and confirmation
+is agreed. Those actions are not part of this PR.
 
 ---
 
-## 6. Tests
+## 6. Redfish transport (read-only)
+
+When a node's plugin overrides configure a Redfish endpoint, `system/bmc` reads
+the same inventory over HTTPS (or HTTP) using GET requests only. Without
+`redfish_url` nothing changes: the ipmitool path runs exactly as before.
+
+| Override key | Meaning |
+| --- | --- |
+| `redfish_url` | Base URL, e.g. `https://10.8.10.50`. Empty or unset disables Redfish. |
+| `redfish_user` | Username for HTTP basic auth. |
+| `redfish_password_env` | Name of the environment variable holding the password (the `password_env` convention). The value is read with `os.Getenv`, never logged and never placed in a URL or argv. |
+| `redfish_insecure` | `true` or `1` skips TLS certificate verification. Anything else (the default) verifies the certificate. |
+
+The URL is validated before any request: it must be trimmed, use `http` or
+`https`, have a host, and contain no userinfo or fragment. An invalid URL is
+reported as "Redfish unavailable" with an honest reason; it is never used to
+build a request, and no password is echoed.
+
+Basic auth is sent only when `redfish_user` is set. The password comes from the
+environment variable named by `redfish_password_env`; it never appears in the
+payload, a warning or an error string. `redfish_insecure` is a deliberate
+opt-in for the self-signed certificates BMCs usually ship.
+
+Fallback order:
+
+- `Probe`: Redfish first when configured; if it fails, the ipmitool probe runs.
+  If both fail the reason names both (`redfish: ...; ipmitool: ...`).
+- `Read`: Redfish first when `/redfish/v1` answers; its sub-read failures stay
+  as warnings inside one Redfish payload. If the whole Redfish read fails, the
+  ipmitool read runs and, when it succeeds, one `redfish unavailable: ...`
+  warning is appended. If both fail the error names both.
+- One payload never mixes transports.
+
+The payload shape is unchanged; only `tool` differs:
+
+```json
+{
+  "tool": "redfish",
+  "power": { "state": "on", "raw": "On" },
+  "controller": { "firmwareRevision": "01.73.12", "manufacturer": "Supermicro", "product": "AST2600" },
+  "sensors": [
+    { "name": "CPU Temp", "reading": "38.5", "unit": "degrees C", "status": "Enabled", "available": true, "value": 38.5 }
+  ],
+  "fru": { "productManufacturer": "Supermicro", "productName": "SYS-1029P-WTR", "productPartNumber": "SKU-1", "productSerial": "S123456" },
+  "collectedAt": "2026-12-21T12:00:00Z",
+  "readOnly": true
+}
+```
+
+Power-control actions (`On`, `Off`, `Reset`) are still out of scope: every
+Redfish request is a GET.
+
+---
+
+## 7. Tests
 
 Offline only, with a fake runner (no host, no BMC, no `ipmitool`):
 
@@ -112,11 +168,13 @@ cd backend-go && go test -race -count=1 -cover ./plugins/system/bmc/
 The tests cover the nil runner, missing `ipmitool`, unreachable BMC,
 power on/off/unknown parsing, `mc info` parsing with fallbacks, sensor
 parsing including `na`/`disabled` and malformed rows, FRU parsing, partial
-section warnings and the fully unreadable case.
+section warnings and the fully unreadable case. The Redfish tests are offline
+too, using `httptest` servers plus the fake runner and an injected `getenv`:
+no Redfish request, no real credential and no BMC is needed.
 
 ---
 
-## 7. Cross-host inventory API (`GET /api/bmc`)
+## 8. Cross-host inventory API (`GET /api/bmc`)
 
 `backend-go/pkg/bmcapi` aggregates every host's cached `bmc` section behind one
 read-only endpoint. **No host is probed; this is cached data only** - the
@@ -177,7 +235,7 @@ Tolerance rules:
 
 ---
 
-## 8. Frontend view
+## 9. Frontend view
 
 The **BMC & Out-of-Band** page (`src/components/BmcView.tsx`) renders the
 `GET /api/bmc` snapshot under Datacenter Settings → System → BMC & Out-of-Band
