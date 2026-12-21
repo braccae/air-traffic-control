@@ -375,6 +375,110 @@ func TestAPIWrappedPluginTaskPayloadAndTasksAlias(t *testing.T) {
 	}
 }
 
+// A plugin compile response marshals its module arguments as `params`
+// (plugin.TaskStep). Posting those steps straight into the flat queue payload
+// must keep the arguments instead of silently storing parameters: null.
+func TestAPIEnqueueAcceptsPluginParamsStepKey(t *testing.T) {
+	_, store, srv := newTestAPI(t, successExec())
+
+	payload := `{
+  "title": "Stop Windows service Spooler",
+  "targetNodeId": "hwtest-win",
+  "targetHostRoute": "10.0.0.123",
+  "primaryModule": "ansible.windows.win_service",
+  "steps": [{
+    "name": "Stop Windows service Spooler",
+    "module": "ansible.windows.win_service",
+    "params": {"name": "Spooler", "state": "stopped"}
+  }]
+}`
+	resp, body := doRequest(t, srv, http.MethodPost, "/api/queue/task", payload)
+	if resp.StatusCode != http.StatusOK || body["success"] != true {
+		t.Fatalf("status = %d, body = %v", resp.StatusCode, body)
+	}
+
+	task := store.Snapshot().Tasks[0]
+	if len(task.Steps) != 1 {
+		t.Fatalf("steps = %d, want 1", len(task.Steps))
+	}
+	got := task.Steps[0].Parameters
+	if got["name"] != "Spooler" || got["state"] != "stopped" {
+		t.Fatalf("parameters = %#v, want name=Spooler state=stopped", got)
+	}
+
+	// The stored contract stays `parameters`: no `params` key is emitted.
+	blob, err := MarshalTaskJSON(task)
+	if err != nil {
+		t.Fatalf("MarshalTaskJSON: %v", err)
+	}
+	var raw struct {
+		Steps []map[string]json.RawMessage `json:"steps"`
+	}
+	if err := json.Unmarshal(blob, &raw); err != nil {
+		t.Fatalf("decode stored task: %v", err)
+	}
+	if _, ok := raw.Steps[0]["params"]; ok {
+		t.Errorf("stored step must not emit a params key: %s", blob)
+	}
+	if _, ok := raw.Steps[0]["parameters"]; !ok {
+		t.Errorf("stored step must emit parameters: %s", blob)
+	}
+}
+
+func TestAPIEnqueueStepParameterKeyPrecedence(t *testing.T) {
+	cases := []struct {
+		name string
+		step string
+		want map[string]any
+	}{
+		{
+			name: "parameters only is unchanged",
+			step: `{"name":"s","module":"ansible.builtin.systemd_service","parameters":{"name":"nginx","state":"restarted"}}`,
+			want: map[string]any{"name": "nginx", "state": "restarted"},
+		},
+		{
+			name: "parameters wins over params",
+			step: `{"name":"s","module":"m","params":{"name":"from-params"},"parameters":{"name":"from-parameters"}}`,
+			want: map[string]any{"name": "from-parameters"},
+		},
+		{
+			name: "neither key stays nil",
+			step: `{"name":"s","module":"m"}`,
+			want: nil,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, store, srv := newTestAPI(t, successExec())
+			payload := `{"title":"t","targetNodeId":"n","targetHostRoute":"h","steps":[` + tc.step + `]}`
+			resp, body := doRequest(t, srv, http.MethodPost, "/api/queue/task", payload)
+			if resp.StatusCode != http.StatusOK || body["success"] != true {
+				t.Fatalf("status = %d, body = %v", resp.StatusCode, body)
+			}
+
+			task := store.Snapshot().Tasks[0]
+			if len(task.Steps) != 1 {
+				t.Fatalf("steps = %d, want 1", len(task.Steps))
+			}
+			got := task.Steps[0].Parameters
+			if tc.want == nil {
+				if got != nil {
+					t.Fatalf("parameters = %#v, want nil", got)
+				}
+				return
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("parameters = %#v, want %#v", got, tc.want)
+			}
+			for k, want := range tc.want {
+				if got[k] != want {
+					t.Errorf("parameters[%q] = %v, want %v", k, got[k], want)
+				}
+			}
+		})
+	}
+}
+
 func TestExecutePlaybookRunTaskAndRecordBackgroundTask(t *testing.T) {
 	hostStore, err := hostcache.Open(filepath.Join(t.TempDir(), "hosts.sqlite"))
 	if err != nil {
