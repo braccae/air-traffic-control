@@ -288,6 +288,12 @@ func TestBuildEmptyInput(t *testing.T) {
 	if len(result.Summary.BySource) != 0 || len(result.Summary.SkippedByReason) != 0 {
 		t.Fatalf("summary = %+v", result.Summary)
 	}
+	if result.Discovery.UnknownDevices == nil || result.Discovery.Summary.SkippedByReason == nil {
+		t.Fatalf("empty discovery must use empty slices, got %+v", result.Discovery)
+	}
+	if result.Discovery.Summary.NeighborCount != 0 || result.Discovery.Summary.UnknownCount != 0 {
+		t.Fatalf("discovery summary = %+v", result.Discovery.Summary)
+	}
 }
 
 func findSubnet(subnets []Subnet, cidr string) *Subnet {
@@ -579,5 +585,209 @@ func TestBuildLeaseInvalidIPIsSkipped(t *testing.T) {
 	}
 	if got := skipCount(result.Summary, SkipLoopback); got != 1 {
 		t.Fatalf("loopback skips = %d, want 1", got)
+	}
+}
+
+func findDevice(devices []DiscoveredDevice, ip string) *DiscoveredDevice {
+	for i := range devices {
+		if devices[i].IP == ip {
+			return &devices[i]
+		}
+	}
+	return nil
+}
+
+func discoverySkipCount(summary DiscoverySummary, reason string) int {
+	for _, s := range summary.SkippedByReason {
+		if s.Reason == reason {
+			return s.Count
+		}
+	}
+	return 0
+}
+
+func TestBuildDiscoveryReconcilesKnownByIPAndMAC(t *testing.T) {
+	result := Build(Input{
+		Nodes: []NodeRecord{
+			{ID: "node-a", Name: "alpha"},
+			{ID: "node-b", Name: "beta"},
+		},
+		Interfaces: []InterfaceRecord{
+			{NodeID: "node-a", Name: "eth0", IP: "192.168.1.10/24", MAC: "aa:bb:cc:dd:ee:01"},
+			{NodeID: "node-b", Name: "eth1", IP: "192.168.1.11/24", MAC: "AA:BB:CC:DD:EE:02"},
+		},
+		Neighbors: []NeighborRecord{
+			{NodeID: "node-a", IP: "192.168.1.10", MAC: "aa:bb:cc:dd:ee:01", State: "reachable"},
+			{NodeID: "node-a", IP: "192.168.1.99", MAC: "aa:bb:cc:dd:ee:02", State: "stale"},
+			{NodeID: "node-a", IP: "192.168.1.50", MAC: "11:22:33:44:55:66", State: "reachable"},
+		},
+	})
+
+	d := result.Discovery
+	if d.Summary.NeighborCount != 3 || d.Summary.KnownCount != 2 {
+		t.Fatalf("summary = %+v, want 3 rows and 2 known (by ip and by mac)", d.Summary)
+	}
+	if d.Summary.UnknownCount != 1 || len(d.UnknownDevices) != 1 {
+		t.Fatalf("unknown = %+v", d)
+	}
+	device := d.UnknownDevices[0]
+	if device.IP != "192.168.1.50" || device.MAC != "11:22:33:44:55:66" || device.State != "reachable" {
+		t.Fatalf("unknown device = %+v", device)
+	}
+	if !reflect.DeepEqual(device.SeenBy, []string{"alpha"}) {
+		t.Fatalf("seenBy = %v, want [alpha]", device.SeenBy)
+	}
+}
+
+func TestBuildDiscoveryDedupesUnknownAcrossHosts(t *testing.T) {
+	result := Build(Input{
+		Nodes: []NodeRecord{
+			{ID: "node-a", Name: "alpha"},
+			{ID: "node-b", Name: "beta"},
+		},
+		Neighbors: []NeighborRecord{
+			{NodeID: "node-b", IP: "192.168.1.50", MAC: "11:22:33:44:55:66", State: "stale"},
+			{NodeID: "node-a", IP: "192.168.1.50", MAC: "11:22:33:44:55:66", State: "reachable"},
+			{NodeID: "node-a", IP: "192.168.1.50", MAC: "11:22:33:44:55:66"},
+			{NodeID: "node-zzz", IP: "192.168.1.51", MAC: "11:22:33:44:55:67"},
+			{NodeID: "node-a", IP: "192.168.1.52", MAC: "11:22:33:44:55:68", State: "reachable"},
+			{NodeID: "node-b", IP: "192.168.1.52", MAC: "11:22:33:44:55:68", State: "stale"},
+		},
+	})
+
+	d := result.Discovery
+	if d.Summary.UnknownCount != 3 || len(d.UnknownDevices) != 3 {
+		t.Fatalf("unknown = %+v", d)
+	}
+	merged := findDevice(d.UnknownDevices, "192.168.1.50")
+	if merged == nil || !reflect.DeepEqual(merged.SeenBy, []string{"alpha", "beta"}) {
+		t.Fatalf("merged device = %+v, want seenBy [alpha beta]", merged)
+	}
+	if merged.State != "reachable" { // alphabetically first of reachable/stale
+		t.Fatalf("state = %q, want reachable", merged.State)
+	}
+	if fallback := findDevice(d.UnknownDevices, "192.168.1.51"); fallback == nil || !reflect.DeepEqual(fallback.SeenBy, []string{"node-zzz"}) {
+		t.Fatalf("fallback device = %+v, want the raw node id", fallback)
+	}
+	if kept := findDevice(d.UnknownDevices, "192.168.1.52"); kept == nil || kept.State != "reachable" {
+		t.Fatalf("device = %+v, want reachable kept over the later stale", kept)
+	}
+}
+
+func TestBuildDiscoverySkipsUnusableRows(t *testing.T) {
+	result := Build(Input{
+		Neighbors: []NeighborRecord{
+			{NodeID: "node-a", MAC: "aa:bb:cc:dd:ee:01"},
+			{NodeID: "node-a", IP: "not-an-ip", MAC: "aa:bb:cc:dd:ee:01"},
+			{NodeID: "node-a", IP: "127.0.0.1", MAC: "aa:bb:cc:dd:ee:01"},
+			{NodeID: "node-a", IP: "0.0.0.0", MAC: "aa:bb:cc:dd:ee:01"},
+			{NodeID: "node-a", IP: "::", MAC: "aa:bb:cc:dd:ee:01"},
+			{NodeID: "node-a", IP: "224.0.0.1", MAC: "aa:bb:cc:dd:ee:01"},
+			{NodeID: "node-a", IP: "169.254.1.5", MAC: "aa:bb:cc:dd:ee:01"},
+			{NodeID: "node-a", IP: "fe80::1", MAC: "aa:bb:cc:dd:ee:01"},
+			{NodeID: "node-a", IP: "192.168.1.70", MAC: ""},
+			{NodeID: "node-a", IP: "192.168.1.71", MAC: "00:00:00:00:00:00"},
+			{NodeID: "node-a", IP: "192.168.1.72", MAC: "not-a-mac"},
+		},
+	})
+
+	d := result.Discovery
+	if d.Summary.NeighborCount != 0 || d.Summary.KnownCount != 0 || d.Summary.UnknownCount != 0 || len(d.UnknownDevices) != 0 {
+		t.Fatalf("discovery = %+v, want no valid rows", d)
+	}
+	if d.Summary.Skipped != 11 {
+		t.Fatalf("skipped = %d, want 11: %+v", d.Summary.Skipped, d.Summary.SkippedByReason)
+	}
+	want := map[string]int{
+		SkipEmptyIP:           1,
+		SkipInvalidIP:         4, // unparseable, 0.0.0.0, ::, multicast
+		SkipLoopback:          1,
+		SkipLinkLocal:         2,
+		SkipNoHardwareAddress: 3, // empty, placeholder, unparseable
+	}
+	for reason, count := range want {
+		if got := discoverySkipCount(d.Summary, reason); got != count {
+			t.Fatalf("skip %q = %d, want %d: %+v", reason, got, count, d.Summary.SkippedByReason)
+		}
+	}
+}
+
+func TestBuildDiscoveryExpiredLeaseDoesNotSuppressNeighbor(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	result := Build(Input{
+		Now: now,
+		Leases: []LeaseRecord{
+			{NodeID: "node-a", IP: "192.168.1.60", MAC: "aa:bb:cc:dd:ee:60", Hostname: "old", ExpiresAt: "2026-12-21T11:59:59Z"},
+		},
+		Neighbors: []NeighborRecord{
+			{NodeID: "node-a", IP: "192.168.1.60", MAC: "aa:bb:cc:dd:ee:60", State: "reachable"},
+		},
+	})
+
+	if got := skipCount(result.Summary, SkipExpiredLease); got != 1 {
+		t.Fatalf("expired-lease skips = %d, want 1", got)
+	}
+	if result.Discovery.Summary.UnknownCount != 1 || findDevice(result.Discovery.UnknownDevices, "192.168.1.60") == nil {
+		t.Fatalf("discovery = %+v, want the neighbor unknown", result.Discovery)
+	}
+}
+
+func TestBuildDiscoveryCapsUnknownDevices(t *testing.T) {
+	rows := make([]NeighborRecord, 0, 201)
+	for i := 0; i < 201; i++ {
+		rows = append(rows, NeighborRecord{
+			NodeID: "node-a",
+			IP:     fmt.Sprintf("10.2.%d.%d", i/254, i%254+1),
+			MAC:    fmt.Sprintf("02:00:00:00:%02x:%02x", i/256, i%256),
+		})
+	}
+	result := Build(Input{
+		Nodes:     []NodeRecord{{ID: "node-a", Name: "alpha"}},
+		Neighbors: rows,
+	})
+
+	d := result.Discovery
+	if d.Summary.NeighborCount != 201 || d.Summary.UnknownCount != 201 || d.Summary.Truncated != 1 {
+		t.Fatalf("summary = %+v", d.Summary)
+	}
+	if len(d.UnknownDevices) != 200 {
+		t.Fatalf("devices = %d, want the 200 cap", len(d.UnknownDevices))
+	}
+	if d.UnknownDevices[0].IP != "10.2.0.1" || d.UnknownDevices[199].IP != "10.2.0.200" {
+		t.Fatalf("kept range = %s..%s", d.UnknownDevices[0].IP, d.UnknownDevices[199].IP)
+	}
+}
+
+func TestBuildDiscoveryOrdersDeterministically(t *testing.T) {
+	rows := []NeighborRecord{
+		{NodeID: "node-a", IP: "2001:db8::2", MAC: "aa:bb:cc:dd:ee:02"},
+		{NodeID: "node-b", IP: "10.0.0.2", MAC: "aa:bb:cc:dd:ee:03"},
+		{NodeID: "node-a", IP: "10.0.0.1", MAC: "aa:bb:cc:dd:ee:04"},
+		{NodeID: "node-b", IP: "10.0.0.1", MAC: "aa:bb:cc:dd:ee:01"},
+		{NodeID: "node-a", IP: "2001:db8::1", MAC: "aa:bb:cc:dd:ee:05"},
+	}
+	in := Input{
+		Nodes:     []NodeRecord{{ID: "node-a", Name: "alpha"}, {ID: "node-b", Name: "beta"}},
+		Neighbors: rows,
+	}
+	first := Build(in)
+
+	reversed := append([]NeighborRecord(nil), rows...)
+	for i, j := 0, len(reversed)-1; i < j; i, j = i+1, j-1 {
+		reversed[i], reversed[j] = reversed[j], reversed[i]
+	}
+	in.Neighbors = reversed
+	second := Build(in)
+
+	if !reflect.DeepEqual(first.Discovery, second.Discovery) {
+		t.Fatalf("discovery is not deterministic:\n%+v\n%+v", first.Discovery, second.Discovery)
+	}
+	want := []string{"10.0.0.1", "10.0.0.1", "10.0.0.2", "2001:db8::1", "2001:db8::2"}
+	got := make([]string, 0, len(first.Discovery.UnknownDevices))
+	for _, d := range first.Discovery.UnknownDevices {
+		got = append(got, d.IP)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("device order = %v, want %v", got, want)
 	}
 }

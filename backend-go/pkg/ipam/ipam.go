@@ -96,6 +96,40 @@ type LeaseRecord struct {
 	ExpiresAt string `json:"expiresAt"`
 }
 
+// NeighborRecord is one decoded ARP/NDP row from the cached neighbors section.
+type NeighborRecord struct {
+	NodeID string `json:"-"` // the host that reported the row
+	IP     string `json:"ip"`
+	MAC    string `json:"mac"`
+	Dev    string `json:"dev,omitempty"`
+	State  string `json:"state,omitempty"`
+}
+
+// DiscoveredDevice is one neighbor row that nothing in the address map claims.
+// SeenBy lists the reporting hosts by display name.
+type DiscoveredDevice struct {
+	IP     string   `json:"ip"`
+	MAC    string   `json:"mac,omitempty"`
+	SeenBy []string `json:"seenBy"` // reporting host display names, sorted and unique
+	State  string   `json:"state,omitempty"`
+}
+
+// DiscoverySummary is a small aggregate of the neighbor reconciliation.
+type DiscoverySummary struct {
+	NeighborCount   int            `json:"neighborCount"` // valid rows considered
+	KnownCount      int            `json:"knownCount"`    // rows matching the map
+	UnknownCount    int            `json:"unknownCount"`  // unique unknown devices (before the cap)
+	Truncated       int            `json:"truncated"`     // unknown devices dropped by the cap
+	Skipped         int            `json:"skipped"`
+	SkippedByReason []SkippedCount `json:"skippedByReason"`
+}
+
+// Discovery is the reconciliation of observed neighbors against the map.
+type Discovery struct {
+	UnknownDevices []DiscoveredDevice `json:"unknownDevices"`
+	Summary        DiscoverySummary   `json:"summary"`
+}
+
 // Input is everything Build needs. The caller has already fetched it.
 type Input struct {
 	Nodes      []NodeRecord
@@ -103,6 +137,7 @@ type Input struct {
 	VMs        []VMRecord
 	Containers []ContainerRecord
 	Leases     []LeaseRecord
+	Neighbors  []NeighborRecord
 	// Now filters expired leases; the zero value keeps every lease because
 	// the pure core never calls time.Now itself.
 	Now time.Time
@@ -141,13 +176,23 @@ type SkippedCount struct {
 
 // Skip reasons. They are stable identifiers the UI can translate.
 const (
-	SkipEmptyIP      = "empty-ip"
-	SkipInvalidIP    = "invalid-ip"
-	SkipLoopback     = "loopback"
-	SkipDuplicate    = "duplicate"
-	SkipExpiredLease = "expired-lease"
-	SkipSameDevice   = "same-device"
+	SkipEmptyIP           = "empty-ip"
+	SkipInvalidIP         = "invalid-ip"
+	SkipLoopback          = "loopback"
+	SkipDuplicate         = "duplicate"
+	SkipExpiredLease      = "expired-lease"
+	SkipSameDevice        = "same-device"
+	SkipLinkLocal         = "link-local"
+	SkipNoHardwareAddress = "no-hardware-address"
 )
+
+// maxUnknownDevices caps the discovered-device list so one busy LAN cannot
+// flood the response. Dropped devices are counted in DiscoverySummary.Truncated.
+const maxUnknownDevices = 200
+
+// placeholderMAC is what iproute2 prints when no hardware address is known; it
+// identifies nothing and is dropped like an empty MAC.
+const placeholderMAC = "00:00:00:00:00:00"
 
 // leaseOwnerFallback names a lease without a hostname. It deliberately does not
 // use the reporting node's display name: the same lease seen by several hosts
@@ -171,6 +216,7 @@ type Result struct {
 	Conflicts []Conflict `json:"conflicts"`
 	Subnets   []Subnet   `json:"subnets"`
 	Summary   Summary    `json:"summary"`
+	Discovery Discovery  `json:"discovery"`
 }
 
 // Build aggregates the input records into a deduplicated address map with IP
@@ -295,15 +341,9 @@ func Build(in Input) Result {
 	}
 
 	conflicts := detectConflicts(addresses)
-	skipped := 0
-	reasons := make([]SkippedCount, 0, len(skips))
-	for reason, count := range skips {
-		skipped += count
-		reasons = append(reasons, SkippedCount{Reason: reason, Count: count})
-	}
-	sort.Slice(reasons, func(i, j int) bool { return reasons[i].Reason < reasons[j].Reason })
 
 	subnets, truncated := buildSubnets(in.Interfaces, addresses)
+	reasons, skipped := summarizeSkips(skips)
 
 	return Result{
 		Addresses: addresses,
@@ -318,7 +358,21 @@ func Build(in Input) Result {
 			SubnetCount:      len(subnets),
 			TruncatedSubnets: truncated,
 		},
+		Discovery: reconcileNeighbors(in.Neighbors, nodes, addresses),
 	}
+}
+
+// summarizeSkips flattens a reason counter into the stable sorted list the
+// summaries expose, and returns the total number of skipped entries.
+func summarizeSkips(skips map[string]int) ([]SkippedCount, int) {
+	total := 0
+	counts := make([]SkippedCount, 0, len(skips))
+	for reason, count := range skips {
+		total += count
+		counts = append(counts, SkippedCount{Reason: reason, Count: count})
+	}
+	sort.Slice(counts, func(i, j int) bool { return counts[i].Reason < counts[j].Reason })
+	return counts, total
 }
 
 // buildSubnets derives canonical subnets from interface addresses that carry a
@@ -598,4 +652,122 @@ func compareIP(a, b string) int {
 		return strings.Compare(a, b)
 	}
 	return bytes.Compare(ia.To16(), ib.To16())
+}
+
+// reconcileNeighbors classifies ARP/NDP rows against the finished address map
+// and returns the devices nothing in the map claims. Rows without a usable
+// address or hardware address are skipped by reason. It is a reconciliation of
+// what hosts already reported, never a scan.
+func reconcileNeighbors(rows []NeighborRecord, nodes map[string]NodeRecord, addresses []Address) Discovery {
+	knownIPs := make(map[string]bool, len(addresses))
+	knownMACs := make(map[string]bool, len(addresses))
+	for _, a := range addresses {
+		knownIPs[a.IP] = true
+		if a.MAC != "" {
+			knownMACs[a.MAC] = true
+		}
+	}
+
+	type mergedDevice struct {
+		device DiscoveredDevice
+		seen   map[string]bool
+		key    string
+	}
+	merged := map[string]*mergedDevice{}
+	skips := map[string]int{}
+	summary := DiscoverySummary{}
+
+	for _, row := range rows {
+		ip, status := parseAddress(row.IP)
+		switch status {
+		case ipEmpty:
+			skips[SkipEmptyIP]++
+			continue
+		case ipInvalid:
+			skips[SkipInvalidIP]++
+			continue
+		case ipLoopback:
+			skips[SkipLoopback]++
+			continue
+		}
+
+		parsed := net.ParseIP(ip)
+		if parsed.IsUnspecified() || parsed.IsMulticast() {
+			skips[SkipInvalidIP]++
+			continue
+		}
+		if parsed.IsLinkLocalUnicast() {
+			skips[SkipLinkLocal]++
+			continue
+		}
+		mac := normalizeMAC(row.MAC)
+		if mac == "" || mac == placeholderMAC {
+			skips[SkipNoHardwareAddress]++
+			continue
+		}
+
+		summary.NeighborCount++
+		if knownIPs[ip] || knownMACs[mac] {
+			summary.KnownCount++
+			continue
+		}
+
+		key := ip + "\x00" + mac
+		device, ok := merged[key]
+		if !ok {
+			device = &mergedDevice{
+				device: DiscoveredDevice{IP: ip, MAC: mac},
+				seen:   map[string]bool{},
+			}
+			merged[key] = device
+		}
+		if state := strings.TrimSpace(row.State); state != "" && (device.device.State == "" || state < device.device.State) {
+			device.device.State = state
+		}
+		name := nodeDisplayName(nodes[row.NodeID])
+		if name == "" {
+			name = strings.TrimSpace(row.NodeID)
+		}
+		if name != "" {
+			device.seen[name] = true
+		}
+	}
+
+	entries := make([]*mergedDevice, 0, len(merged))
+	for _, device := range merged {
+		seen := make([]string, 0, len(device.seen))
+		for name := range device.seen {
+			seen = append(seen, name)
+		}
+		sort.Strings(seen)
+		device.device.SeenBy = seen
+		device.key = deviceSortKey(device.device)
+		entries = append(entries, device)
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].key < entries[j].key })
+
+	summary.UnknownCount = len(entries)
+	if len(entries) > maxUnknownDevices {
+		summary.Truncated = len(entries) - maxUnknownDevices
+		entries = entries[:maxUnknownDevices]
+	}
+
+	unknown := make([]DiscoveredDevice, 0, len(entries))
+	for _, device := range entries {
+		unknown = append(unknown, device.device)
+	}
+	summary.SkippedByReason, summary.Skipped = summarizeSkips(skips)
+	return Discovery{UnknownDevices: unknown, Summary: summary}
+}
+
+// deviceSortKey orders devices deterministically: IPv4 before IPv6, then by
+// address bytes, then MAC. The 16-byte form makes plain string comparison the
+// desired order.
+func deviceSortKey(d DiscoveredDevice) string {
+	parsed := net.ParseIP(d.IP)
+	family := "1"
+	if parsed.To4() != nil {
+		family = "0"
+	}
+	return family + string(parsed.To16()) + d.MAC
 }

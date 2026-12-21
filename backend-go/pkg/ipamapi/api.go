@@ -88,6 +88,12 @@ func (a *API) Snapshot() (ipam.Result, error) {
 			in.Leases = append(in.Leases, decodeLeases(h.ID, entry.DataJSON)...)
 		}
 
+		if entry, ok, err := a.store.GetHostSection(h.ID, "neighbors"); err != nil {
+			return ipam.Result{}, fmt.Errorf("read neighbors section for %s: %w", h.ID, err)
+		} else if ok {
+			in.Neighbors = append(in.Neighbors, decodeNeighbors(h.ID, entry.DataJSON)...)
+		}
+
 		if c, ok, err := a.store.GetHostContainers(h.ID); err != nil {
 			return ipam.Result{}, fmt.Errorf("read containers for %s: %w", h.ID, err)
 		} else if ok {
@@ -117,6 +123,7 @@ func (a *API) handleMap(w http.ResponseWriter, r *http.Request) {
 		"conflicts": result.Conflicts,
 		"subnets":   result.Subnets,
 		"summary":   result.Summary,
+		"discovery": result.Discovery,
 	})
 }
 
@@ -224,4 +231,35 @@ func decodeLeases(nodeID string, raw json.RawMessage) []ipam.LeaseRecord {
 		leases = append(leases, lease)
 	}
 	return leases
+}
+
+// decodeNeighbors decodes the cached neighbors section: the
+// {"neighbors":[...]} plugin envelope (lldp is ignored) or a bare array. Each
+// element is decoded on its own so one malformed entry is dropped without
+// losing the others. A malformed blob yields no records.
+func decodeNeighbors(nodeID string, raw json.RawMessage) []ipam.NeighborRecord {
+	if len(raw) == 0 {
+		return nil
+	}
+
+	var elements []json.RawMessage
+	var envelope struct {
+		Neighbors []json.RawMessage `json:"neighbors"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err == nil && envelope.Neighbors != nil {
+		elements = envelope.Neighbors
+	} else if err := json.Unmarshal(raw, &elements); err != nil {
+		return nil
+	}
+
+	neighbors := make([]ipam.NeighborRecord, 0, len(elements))
+	for _, element := range elements {
+		var neighbor ipam.NeighborRecord
+		if err := json.Unmarshal(element, &neighbor); err != nil {
+			continue
+		}
+		neighbor.NodeID = nodeID
+		neighbors = append(neighbors, neighbor)
+	}
+	return neighbors
 }

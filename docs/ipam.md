@@ -63,6 +63,36 @@ lease whose IP and MAC already match an address in the map (typically the
 host's own interface) is suppressed as `same-device` instead of being reported
 as a false IP conflict. The source filter lists leases as **Lease**.
 
+## Discovered devices
+
+The `discovery` block reconciles the ARP/NDP neighbor rows hosts already
+reported against the address map and lists the devices nothing in the map
+claims. Rows come from the cached `neighbors` section, written by the
+`network/neighbors` plugin from `ip -j neigh show` (its optional LLDP rows are
+ignored here). No new probe runs: this is what the hosts already see, not a
+scan, a ping sweep or a reservation.
+
+A row is **known** when its normalized (lowercase, trimmed) MAC equals the MAC
+of any address in the map, or its IP equals any address IP. Everything else is
+**unknown**, deduplicated by `(ip, mac)` across reporting hosts: `seenBy`
+merges the reporting host display names (sorted and unique) and `state` is the
+alphabetically first non-empty state seen.
+
+Rows without a usable identity are dropped and counted in
+`summary.skippedByReason`:
+
+- `empty-ip`, `invalid-ip` (unparseable, unspecified or multicast),
+  `loopback`.
+- `link-local`: IPv4 `169.254.0.0/16` and IPv6 `fe80::/10`; link-local
+  addresses are not unique across hosts.
+- `no-hardware-address`: an empty MAC or the iproute2 placeholder
+  `00:00:00:00:00:00`.
+
+`summary.neighborCount` counts valid rows, `knownCount` the rows matching the
+map, `unknownCount` the unique unknown devices and `truncated` the ones dropped
+by the cap. At most 200 unknown devices are listed, ordered IPv4 before IPv6,
+then by address bytes, then MAC.
+
 ## Subnet utilization
 
 Prefixes are derived only from interface entries in the cached `interfaces`

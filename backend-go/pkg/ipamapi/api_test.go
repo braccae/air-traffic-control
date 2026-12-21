@@ -16,6 +16,7 @@ type ipamResponse struct {
 	Conflicts []ipam.Conflict `json:"conflicts"`
 	Subnets   []ipam.Subnet   `json:"subnets"`
 	Summary   ipam.Summary    `json:"summary"`
+	Discovery ipam.Discovery  `json:"discovery"`
 	Error     string          `json:"error"`
 }
 
@@ -301,5 +302,106 @@ func TestIPAMMapKeepsGoodLeaseWhenSiblingIsMalformed(t *testing.T) {
 	}
 	if len(body.Addresses) != 1 || body.Addresses[0].IP != "192.168.1.51" || body.Addresses[0].Owner != "nas" {
 		t.Fatalf("addresses = %+v, want only the valid lease", body.Addresses)
+	}
+}
+
+func TestIPAMMapReconcilesCachedNeighbors(t *testing.T) {
+	api, store := newTestAPI(t)
+
+	seedHost(t, store, `{"id":"node-a","name":"alpha","ip":"192.168.1.10"}`)
+	if err := store.UpsertHostSection("node-a", "interfaces", json.RawMessage(
+		`{"interfaces":[{"name":"eth0","ip":"192.168.1.10/24","mac":"aa:bb:cc:dd:ee:01"}]}`,
+	)); err != nil {
+		t.Fatalf("seed interfaces: %v", err)
+	}
+	// The plugin envelope: LLDP rows are ignored by the IPAM reconciler.
+	if err := store.UpsertHostSection("node-a", "neighbors", json.RawMessage(
+		`{"neighbors":[{"ip":"192.168.1.10","mac":"aa:bb:cc:dd:ee:01","dev":"eth0","state":"reachable"},{"ip":"192.168.1.50","mac":"11:22:33:44:55:66","state":"stale"}],"lldp":[{"chassisId":"aa:bb:cc:dd:ee:99","mgmtIps":["192.168.1.90"]}]}`,
+	)); err != nil {
+		t.Fatalf("seed neighbors: %v", err)
+	}
+
+	rec, body := getIPAM(t, api)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/ipam = %d: %s", rec.Code, rec.Body.String())
+	}
+	d := body.Discovery
+	if d.Summary.NeighborCount != 2 || d.Summary.KnownCount != 1 || d.Summary.UnknownCount != 1 {
+		t.Fatalf("discovery summary = %+v", d.Summary)
+	}
+	if len(d.UnknownDevices) != 1 {
+		t.Fatalf("unknown devices = %+v", d.UnknownDevices)
+	}
+	device := d.UnknownDevices[0]
+	if device.IP != "192.168.1.50" || device.MAC != "11:22:33:44:55:66" || device.State != "stale" {
+		t.Fatalf("unknown device = %+v", device)
+	}
+	if len(device.SeenBy) != 1 || device.SeenBy[0] != "alpha" {
+		t.Fatalf("seenBy = %v, want [alpha]", device.SeenBy)
+	}
+}
+
+func TestIPAMMapToleratesMalformedNeighborRows(t *testing.T) {
+	api, store := newTestAPI(t)
+
+	seedHost(t, store, `{"id":"node-a","name":"alpha"}`)
+	seedHost(t, store, `{"id":"node-b","name":"beta"}`)
+	// A bare array with one wrong-typed element: only that element is lost.
+	if err := store.UpsertHostSection("node-a", "neighbors", json.RawMessage(
+		`[{"ip":7,"mac":"broken"},{"ip":"192.168.1.51","mac":"aa:bb:cc:dd:ee:03","state":"reachable"}]`,
+	)); err != nil {
+		t.Fatalf("seed neighbors: %v", err)
+	}
+	// A corrupt blob contributes nothing instead of failing the map.
+	if err := store.UpsertHostSection("node-b", "neighbors", json.RawMessage(`{not json`)); err != nil {
+		t.Fatalf("seed malformed neighbors: %v", err)
+	}
+
+	rec, body := getIPAM(t, api)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/ipam = %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(body.Discovery.UnknownDevices) != 1 || body.Discovery.UnknownDevices[0].IP != "192.168.1.51" {
+		t.Fatalf("unknown devices = %+v, want only the valid row", body.Discovery.UnknownDevices)
+	}
+}
+
+func TestDecodeNeighborsEmptyBlob(t *testing.T) {
+	if got := decodeNeighbors("node-a", nil); got != nil {
+		t.Fatalf("decodeNeighbors(nil) = %+v, want nil", got)
+	}
+	if got := decodeLeases("node-a", nil); got != nil {
+		t.Fatalf("decodeLeases(nil) = %+v, want nil", got)
+	}
+}
+
+// TestSnapshotSectionReadErrorsForLeasesAndNeighbors injects a read fault for
+// one section at a time (a view whose CASE raises on that section) so the
+// dhcpdns and neighbors error paths return the wrapped error like the others.
+func TestSnapshotSectionReadErrorsForLeasesAndNeighbors(t *testing.T) {
+	for _, section := range []string{"dhcpdns", "neighbors"} {
+		t.Run(section, func(t *testing.T) {
+			api, store := newTestAPI(t)
+			seedHost(t, store, `{"id":"node-a","name":"alpha"}`)
+			if err := store.UpsertHostSection("node-a", section, json.RawMessage(`{}`)); err != nil {
+				t.Fatalf("seed %s: %v", section, err)
+			}
+
+			for _, stmt := range []string{
+				`ALTER TABLE host_section_cache RENAME TO host_section_cache_real`,
+				`CREATE VIEW host_section_cache AS
+				   SELECT host_id, section,
+				          CASE WHEN section = '` + section + `' THEN json('broken') ELSE data_json END AS data_json,
+				          updated_at
+				   FROM host_section_cache_real`,
+			} {
+				if _, err := store.SQLDB().Exec(stmt); err != nil {
+					t.Fatalf("inject %s read fault: %v", section, err)
+				}
+			}
+
+			rec, _ := getIPAM(t, api)
+			requireErrorBody(t, rec, "read "+section+" section for node-a")
+		})
 	}
 }
