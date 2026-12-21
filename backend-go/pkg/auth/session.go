@@ -135,6 +135,15 @@ CREATE TABLE IF NOT EXISTS auth_local_users (
 	display_name  TEXT NOT NULL DEFAULT '',
 	created_at    INTEGER NOT NULL,
 	updated_at    INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS api_tokens (
+	id           TEXT PRIMARY KEY,
+	token_hash   TEXT NOT NULL UNIQUE,
+	name         TEXT NOT NULL,
+	role         TEXT NOT NULL,
+	created_at   INTEGER NOT NULL,
+	last_used_at INTEGER NOT NULL DEFAULT 0,
+	expires_at   INTEGER NOT NULL DEFAULT 0
 );`)
 	if err != nil {
 		return fmt.Errorf("auth: ensure schema: %w", err)

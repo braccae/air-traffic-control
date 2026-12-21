@@ -36,7 +36,7 @@ request:
 | Any other `GET`/`HEAD`/`OPTIONS` | `viewer` |
 | Any other mutation | `operator` |
 | `/api/settings*`, `/api/vault*`, `/api/ansible/config*`, `/api/ansible/collections*` | `admin` |
-| `/api/auth/users*` | `admin` |
+| `/api/auth/users*`, `/api/auth/tokens*` | `admin` |
 | `POST /api/nodes`, `PUT|PATCH|DELETE /api/nodes/:id` | `admin` |
 | `/api/nodes/:id/<capability>/...` mutations | `operator` |
 
@@ -142,7 +142,69 @@ Use it only to recover a locked-out daemon, then fix the configuration.
 
 ---
 
-## 5. API surface
+## 5. API tokens
+
+API tokens are named, revocable, role-scoped credentials for external
+integrations (scripts, monitoring, CI, the owner's own tools) that cannot reuse
+a browser login. A token authenticates with `Authorization: Bearer atc_...` and
+is checked **only when authentication is required**: in open mode the daemon
+still runs as the local admin principal and tokens are irrelevant.
+
+- The plaintext token (`atc_` + 32 random bytes, url-safe base64) is returned
+  **once**, in the `POST` response. Only its SHA-256 hash is stored
+  (`api_tokens.token_hash` in `data/hosts-cache.sqlite`), so a database leak
+  does not leak usable credentials.
+- The role is fixed when the token is created (`viewer`, `operator` or
+  `admin`) and is re-checked on every request exactly like a session role.
+- `expiresAt` is optional; without it the token never expires. An expired token
+  is rejected and removed on use, and the hourly cleanup loop removes the rest.
+- `lastUsedAt` records the last successful use (zero means never used).
+- Revocation is immediate: deleting the row makes the token fail on its next
+  request.
+
+Token management is admin-only for every method.
+
+### Routes
+
+| Endpoint | Access | Purpose |
+| :--- | :--- | :--- |
+| `GET /api/auth/tokens` | admin | List token metadata (never the hash or plaintext). |
+| `POST /api/auth/tokens` | admin | Create a token and return its plaintext once. |
+| `DELETE /api/auth/tokens/{id}` | admin | Revoke a token (`204`; unknown id is `404`). |
+
+```bash
+# List tokens (using an admin session cookie or an admin token).
+curl -s http://localhost:18090/api/auth/tokens \
+  -H "Authorization: Bearer $ATC_ADMIN_TOKEN"
+
+# Create an operator token that expires in a day. The response contains
+# "token": "atc_..." exactly once - store it in a secret manager.
+curl -s -X POST http://localhost:18090/api/auth/tokens \
+  -H "Authorization: Bearer $ATC_ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"ci-deploy","role":"operator","expiresAt":"2026-12-31T00:00:00Z"}'
+
+# Use it like any other credential.
+curl -s http://localhost:18090/api/nodes \
+  -H "Authorization: Bearer atc_..."
+
+# Revoke it.
+curl -s -o /dev/null -w '%{http_code}\n' -X DELETE \
+  http://localhost:18090/api/auth/tokens/<id> \
+  -H "Authorization: Bearer $ATC_ADMIN_TOKEN"
+```
+
+`POST` validates: `name` trimmed to 1–64 characters, `role` one of the three
+roles (empty defaults to `viewer`), `expiresAt` an RFC3339 timestamp in the
+future. Invalid input is `400`, other methods `405`, store failures `500`.
+
+A token is accepted only from the `Authorization` header. A browser session
+cookie is never treated as an API token, and a token placed in the session
+cookie is not accepted.
+
+---
+
+## 6. API surface
 
 | Endpoint | Access | Purpose |
 | :--- | :--- | :--- |
@@ -155,11 +217,13 @@ Use it only to recover a locked-out daemon, then fix the configuration.
 | `GET /api/auth/oidc/callback` | public | Authorization-code callback. |
 | `GET|POST /api/auth/users` | admin | List/create local accounts. |
 | `PUT|DELETE /api/auth/users/:username` | admin | Update/delete an account. The last local admin cannot be deleted or demoted. |
+| `GET|POST /api/auth/tokens` | admin | List/create API tokens (plaintext returned once on create). |
+| `DELETE /api/auth/tokens/:id` | admin | Revoke an API token. |
 | `POST /api/auth/password` | session | Change the signed-in local account's password. |
 
 ---
 
-## 6. Testing
+## 7. Testing
 
 Offline coverage lives in `backend-go/pkg/auth/*_test.go` and
 `src/utils/authModel.test.ts` / `src/components/LoginPage.test.tsx`:

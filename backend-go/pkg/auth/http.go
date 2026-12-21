@@ -74,20 +74,27 @@ func (a *API) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
+		principal := sess.Principal
 		if !hasSession {
-			if isWS {
-				http.Error(w, "authentication required", http.StatusUnauthorized)
+			// Fall back to an API token. It is read only from the
+			// Authorization header, never from the session cookie.
+			p, ok := a.loadAPIToken(r)
+			if !ok {
+				if isWS {
+					http.Error(w, "authentication required", http.StatusUnauthorized)
+					return
+				}
+				writeAPIError(w, http.StatusUnauthorized, "authentication required")
 				return
 			}
-			writeAPIError(w, http.StatusUnauthorized, "authentication required")
-			return
+			principal = p
 		}
 
 		minRole := RequiredRole(r.Method, path)
 		if isWS {
 			minRole = RequiredWebSocketRole()
 		}
-		if !sess.Principal.Role.AtLeast(minRole) {
+		if !principal.Role.AtLeast(minRole) {
 			if isWS {
 				http.Error(w, "forbidden", http.StatusForbidden)
 				return
@@ -96,7 +103,7 @@ func (a *API) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		next.ServeHTTP(w, r.WithContext(WithPrincipal(r.Context(), sess.Principal)))
+		next.ServeHTTP(w, r.WithContext(WithPrincipal(r.Context(), principal)))
 	})
 }
 
