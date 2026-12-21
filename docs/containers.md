@@ -84,8 +84,30 @@ through the tolerant parsers in `src/utils/podmanImages.ts`.
   action yet, and a failed image read shows an error without hiding the
   container list.
 
+## Layer history
+
+Next to the inventory, `Read` returns `imageLayers`: a map from full image ID
+to that image's history entries (`id`, `created`, `createdBy`, `size`,
+`comment`).
+
+- **What is collected.** For each image, the Libpod endpoint
+  `/v4.0.0/libpod/images/<id>/history`, falling back to
+  `podman image history <id> --format json`. Rootful images use the rootful
+  store; rootless images use their owning user store with the same `su` and
+  `XDG_RUNTIME_DIR` fallbacks as the image list.
+- **Ten-largest cap.** History commands are expensive, so only the 10 largest
+  images (size descending, then ID ascending) are queried. A host with 30
+  images runs at most 10 history commands.
+- **Failures are skipped.** A failing or empty history produces no entry for
+  that image and never fails `Read`; the rest of the payload is unaffected.
+- **Sizes are history sizes.** Each entry's size is what Podman reports for
+  that history step, not a reclaim estimate: layers are shared between images,
+  so summing them is not the space a prune would free.
+- **Nothing is pruned.** Layer browsing is read-only. No image is removed,
+  pruned, pulled or tagged from this view.
+
 ## Not implemented yet
 
 Pruning is a write action and is deliberately absent from this increment.
 There is no `podman image prune`, no image removal action, and no registry
-browsing or layer inspection. Those belong to later increments of item 305.
+browsing. Those belong to later increments of item 305.

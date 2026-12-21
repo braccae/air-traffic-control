@@ -5,6 +5,8 @@ import {
   groupImagesByStore,
   imageDisplayName,
   parsePodmanImage,
+  parsePodmanImageLayer,
+  parsePodmanImageLayers,
   parsePodmanImages,
   parsePodmanImageSummary,
   parsePodmanImageUsages,
@@ -148,6 +150,68 @@ test('parsePodmanImageSummary keeps byte totals as whole numbers', () => {
   const summary = parsePodmanImageSummary({ totalBytes: 1536.9, reclaimableBytes: '2048' });
   assert.equal(summary.totalBytes, 1536);
   assert.equal(summary.reclaimableBytes, 2048);
+});
+
+// --- parsePodmanImageLayer / parsePodmanImageLayers ------------------------
+
+test('parsePodmanImageLayer normalizes the lowercase wire payload', () => {
+  assert.deepEqual(
+    parsePodmanImageLayer({ id: 'layer-1', created: '2024-01-02', createdBy: 'RUN x', size: 10, comment: 'note' }),
+    { id: 'layer-1', created: '2024-01-02', createdBy: 'RUN x', size: 10, comment: 'note' }
+  );
+});
+
+test('parsePodmanImageLayer accepts Id/ID spellings, numeric size strings and trims text', () => {
+  const parsed = parsePodmanImageLayer({ Id: 'layer-2', Size: '12', CreatedBy: '  RUN y  ', Created: ' now ' });
+  assert.equal(parsed?.id, 'layer-2');
+  assert.equal(parsed?.size, 12);
+  assert.equal(parsed?.createdBy, 'RUN y');
+  assert.equal(parsed?.created, 'now');
+});
+
+test('parsePodmanImageLayer clamps negative and junk sizes to zero and defaults strings', () => {
+  assert.deepEqual(parsePodmanImageLayer({ ID: 'layer-3', Size: -3 }), {
+    id: 'layer-3',
+    created: '',
+    createdBy: '',
+    size: 0,
+    comment: '',
+  });
+  assert.equal(parsePodmanImageLayer({ id: 'layer-4', size: 'NaN' })?.size, 0);
+  assert.equal(parsePodmanImageLayer({ id: 'layer-4', size: Infinity })?.size, 0);
+  assert.equal(parsePodmanImageLayer({ id: 'layer-4', size: null })?.size, 0);
+});
+
+test('parsePodmanImageLayer returns null when there is no non-empty id', () => {
+  assert.equal(parsePodmanImageLayer({ size: 1 }), null);
+  assert.equal(parsePodmanImageLayer({ id: '   ' }), null);
+  assert.equal(parsePodmanImageLayer({ id: 42 }), null);
+  assert.equal(parsePodmanImageLayer(null), null);
+  assert.equal(parsePodmanImageLayer('nope'), null);
+});
+
+test('parsePodmanImageLayers keeps only object entries with valid rows', () => {
+  const parsed = parsePodmanImageLayers({ a: [{ id: 'x', size: '12' }], b: [null], c: 'nope' });
+  assert.deepEqual(Object.keys(parsed), ['a']);
+  assert.equal(parsed.a[0].id, 'x');
+  assert.equal(parsed.a[0].size, 12);
+});
+
+test('parsePodmanImageLayers rejects non-objects', () => {
+  assert.deepEqual(parsePodmanImageLayers(null), {});
+  assert.deepEqual(parsePodmanImageLayers('nope'), {});
+  assert.deepEqual(parsePodmanImageLayers([]), {});
+  assert.deepEqual(parsePodmanImageLayers([{ a: [{ id: 'x' }] }]), {});
+});
+
+test('parsePodmanImageLayers drops empty arrays and trims keys', () => {
+  const parsed = parsePodmanImageLayers({ ' a ': [], b: [{ id: 'y' }] });
+  assert.deepEqual(Object.keys(parsed), ['b']);
+});
+
+test('parsePodmanImageLayers preserves object key order', () => {
+  const parsed = parsePodmanImageLayers({ z: [{ id: '1' }], a: [{ id: '2' }] });
+  assert.deepEqual(Object.keys(parsed), ['z', 'a']);
 });
 
 // --- formatImageBytes ------------------------------------------------------

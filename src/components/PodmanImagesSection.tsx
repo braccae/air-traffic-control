@@ -1,11 +1,12 @@
 import React from 'react';
-import type { PodmanImage, PodmanImageSummary, PodmanImageUsage } from '../types/index.ts';
+import type { PodmanImage, PodmanImageLayer, PodmanImageSummary, PodmanImageUsage } from '../types/index.ts';
 import { formatImageBytes, groupImagesByStore, imageDisplayName, shortImageId } from '../utils/podmanImages.ts';
 
 export interface PodmanImagesSectionProps {
   images: PodmanImage[];
   usages: PodmanImageUsage[];
   summary: PodmanImageSummary | null;
+  layers?: Record<string, PodmanImageLayer[]>;
   error?: string | null;
   loading?: boolean;
 }
@@ -32,11 +33,15 @@ export const PodmanImagesSection: React.FC<PodmanImagesSectionProps> = ({
   images,
   usages,
   summary,
+  layers,
   error = null,
   loading = false,
 }) => {
   const usageById = new Map(usages.map(usage => [usage.image.id, usage]));
   const groups = groupImagesByStore(images);
+  const layerEntries = images
+    .map(img => ({ image: img, layers: layers?.[img.id] ?? [] }))
+    .filter(entry => entry.layers.length > 0);
   const chips = summary
     ? [
         ['Total', String(summary.total)],
@@ -147,6 +152,78 @@ export const PodmanImagesSection: React.FC<PodmanImagesSectionProps> = ({
           </div>
         </div>
       ))}
+
+      {layerEntries.length > 0 && (
+        <div data-testid="podman-layer-details" className="bg-[#1b1e31] rounded p-2.5 border border-[#26293c]">
+          <div className="flex items-center justify-between pb-2 border-b border-[#26293c]/40 flex-wrap gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="material-symbols-outlined text-[#d9b9ff] text-[18px]">layers</span>
+              <span className="text-[#dfe1fa] font-bold text-xs tracking-wider">LAYER DETAILS</span>
+              <span className="px-1.5 py-0.5 rounded text-[10px] font-bold border bg-[#d9b9ff]/15 text-[#d9b9ff] border-[#d9b9ff]/30">
+                {layerEntries.length} image(s)
+              </span>
+            </div>
+            <span className="text-[10px] text-[#8d909b] font-mono">read-only history</span>
+          </div>
+
+          <p className="text-[10px] text-[#8d909b] pt-1.5">
+            Layer history is collected for the largest images only; layer sizes can differ from the image total.
+          </p>
+
+          {layerEntries.map(({ image, layers: history }) => {
+            const totalSize = history.reduce((sum, layer) => sum + layer.size, 0);
+            return (
+              <details
+                key={image.id}
+                data-testid="podman-layer-details-entry"
+                className="mt-1.5 rounded border border-[#26293c]/60 bg-[#0a0d1f]/40"
+              >
+                <summary className="flex items-center gap-2 flex-wrap px-2 py-1 cursor-pointer text-[11px] hover:bg-[#26293c]/40">
+                  <span className="material-symbols-outlined text-[#d9b9ff] text-[14px]">layers</span>
+                  <span className="text-[#dfe1fa] font-medium truncate max-w-[18rem]" title={imageDisplayName(image)}>
+                    {imageDisplayName(image)}
+                  </span>
+                  <span className="text-[#8d909b] font-mono" title={image.id}>{shortImageId(image.id)}</span>
+                  <span className="px-1.5 py-0.2 bg-[#26293c] text-[#dfe1fa] rounded border border-[#434750]/30 text-[10px]">
+                    {history.length} layers
+                  </span>
+                  <span className="px-1.5 py-0.2 bg-[#b0c9ff]/15 text-[#b0c9ff] rounded border border-[#b0c9ff]/30 text-[10px]">
+                    {formatImageBytes(totalSize)}
+                  </span>
+                </summary>
+                <div className="overflow-x-auto border-t border-[#26293c]/40">
+                  <table className="w-full text-left font-mono text-xs">
+                    <thead className="bg-[#0a0d1f]/70 text-[#8d909b] text-[10px]">
+                      <tr className="h-6">
+                        <th className="px-2">CreatedBy</th>
+                        <th className="px-2">Size</th>
+                        <th className="px-2">Created</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#26293c]/50">
+                      {history.map((layer, index) => (
+                        <tr
+                          key={`${layer.id}-${index}`}
+                          data-testid="podman-layer-row"
+                          className="h-7 hover:bg-[#26293c]/40 transition-colors"
+                        >
+                          <td className="px-2 text-[#c3c6d2]">
+                            <span className="block truncate max-w-[24rem]" title={layer.createdBy}>
+                              {layer.createdBy || '-'}
+                            </span>
+                          </td>
+                          <td className="px-2 text-[#dfe1fa]">{formatImageBytes(layer.size)}</td>
+                          <td className="px-2 text-[#8d909b]">{layer.created || '-'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </details>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 };

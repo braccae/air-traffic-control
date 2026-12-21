@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { PodmanImagesSection, type PodmanImagesSectionProps } from './PodmanImagesSection.tsx';
-import type { PodmanImage, PodmanImageSummary, PodmanImageUsage } from '../types/index.ts';
+import type { PodmanImage, PodmanImageLayer, PodmanImageSummary, PodmanImageUsage } from '../types/index.ts';
 
 /**
  * SSR-only render matrix for the presentational image inventory. There is no
@@ -178,6 +178,104 @@ test('renders no mutation action for images', () => {
     assert.strictEqual(lower.includes(`>${action}<`), false, `No ${action} action may be rendered`);
   }
   assert.strictEqual(html.includes('<button'), false, 'The section has no buttons at all');
+});
+
+// --- Layer details --------------------------------------------------------
+
+const rootLayers: PodmanImageLayer[] = [
+  { id: 'l1', created: '2024-01-02T03:04:05Z', createdBy: 'RUN apk add --no-cache curl', size: 1024, comment: '' },
+  { id: 'l2', created: '2024-01-01T00:00:00Z', createdBy: 'ADD rootfs.tar /', size: 512, comment: 'import' },
+];
+
+const aliceLayers: PodmanImageLayer[] = [
+  { id: 'l3', created: '2024-02-01T00:00:00Z', createdBy: 'RUN npm ci', size: 2048, comment: '' },
+];
+
+test('renders no layer card when the layers prop is missing or empty', () => {
+  const withoutProp = render({ images: [rootImage], usages: [usages[0]], summary });
+  const withEmpty = render({ images: [rootImage], usages: [usages[0]], summary, layers: { [rootImage.id]: [] } });
+
+  for (const html of [withoutProp, withEmpty]) {
+    assert.strictEqual(textOf(html).includes('LAYER DETAILS'), false, 'No layer card is invented');
+    assert.strictEqual(html.includes('podman-layer-details'), false, 'No layer card markup without layers');
+  }
+});
+
+test('renders layer details for an image with history', () => {
+  const html = render({ images: [rootImage], usages: [usages[0]], summary, layers: { [rootImage.id]: rootLayers } });
+  const text = textOf(html);
+
+  assert.ok(text.includes('LAYER DETAILS'), 'Layer card is rendered');
+  assert.ok(text.includes('docker.io/library/nginx:1.27'), 'Display name is in the summary');
+  assert.ok(text.includes('sha256:aaaa1'), 'Short id is in the summary');
+  assert.ok(text.includes('2 layers'), 'Layer count is in the summary');
+  assert.ok(text.includes('1.5 KiB'), 'Summed layer size is in the summary');
+});
+
+test('renders one layer entry per image in images input order', () => {
+  const html = render({
+    images: [aliceImage, rootImage],
+    usages,
+    summary,
+    layers: { [rootImage.id]: rootLayers, [aliceImage.id]: aliceLayers },
+  });
+  const layerText = textOf(html).slice(textOf(html).indexOf('LAYER DETAILS'));
+
+  assert.strictEqual((html.match(/podman-layer-details-entry/g) || []).length, 2, 'One details block per image');
+  assert.ok(
+    layerText.indexOf('localhost/app:dev') < layerText.indexOf('docker.io/library/nginx:1.27'),
+    'Layer entries follow the images input order, not the store order'
+  );
+});
+
+test('renders the layer table with truncated CreatedBy, Size and Created', () => {
+  const html = render({ images: [rootImage], usages: [usages[0]], summary, layers: { [rootImage.id]: rootLayers } });
+  const text = textOf(html);
+
+  assert.ok(html.includes('title="RUN apk add --no-cache curl"'), 'Full CreatedBy is kept in title');
+  assert.ok(text.includes('RUN apk add --no-cache curl'), 'CreatedBy is shown');
+  assert.ok(html.includes('title="ADD rootfs.tar /"'), 'Second CreatedBy title');
+  assert.ok(text.includes('1.0 KiB'), 'Per-layer size is formatted');
+  assert.ok(text.includes('512 B'), 'Second layer size is formatted');
+  assert.ok(text.includes('2024-01-02T03:04:05Z'), 'Created is shown');
+  assert.strictEqual((html.match(/podman-layer-row/g) || []).length, 2, 'One row per layer');
+});
+
+test('does not render layer entries whose image id is not in images', () => {
+  const html = render({
+    images: [rootImage],
+    usages: [usages[0]],
+    summary,
+    layers: { 'unknown-image-id': [{ id: 'u1', created: '', createdBy: 'SECRET LAYER CMD', size: 1, comment: '' }] },
+  });
+  const text = textOf(html);
+
+  assert.strictEqual(text.includes('SECRET LAYER CMD'), false, 'Unknown image layers are not rendered');
+  assert.strictEqual((html.match(/podman-layer-details-entry/g) || []).length, 0, 'No details block for an unknown image');
+});
+
+test('notes the largest-images cap and that layer sizes differ from the image total', () => {
+  const text = textOf(render({ images: [rootImage], usages: [usages[0]], summary, layers: { [rootImage.id]: rootLayers } }));
+
+  assert.ok(text.includes('collected for the largest images only'), 'Cap is explained');
+  assert.ok(text.includes('layer sizes can differ from the image total'), 'History sizes are not a reclaim estimate');
+});
+
+test('renders no mutation action inside the layer card', () => {
+  const html = render({ images: [rootImage], usages: [usages[0]], summary, layers: { [rootImage.id]: rootLayers } });
+  const layerHtml = html.slice(html.indexOf('podman-layer-details'));
+  const lower = layerHtml.toLowerCase();
+
+  for (const action of ['prune', 'remove', 'pull', 'tag']) {
+    assert.strictEqual(lower.includes(`>${action}<`), false, `No ${action} action may be rendered`);
+  }
+  assert.strictEqual(layerHtml.includes('<button'), false, 'The layer card has no buttons');
+});
+
+test('keeps the layer card after the store cards', () => {
+  const text = textOf(render({ images: [rootImage], usages: [usages[0]], summary, layers: { [rootImage.id]: rootLayers } }));
+
+  assert.ok(text.indexOf('root (System)') < text.indexOf('LAYER DETAILS'), 'Layer card follows the store card');
 });
 
 test('omits summary chips when the summary is missing', () => {

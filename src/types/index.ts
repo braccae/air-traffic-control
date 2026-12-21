@@ -141,6 +141,10 @@ export interface PodmanImage {
   user: string; uid: number; rootless: boolean;
 }
 
+export interface PodmanImageLayer {
+  id: string; created: string; createdBy: string; size: number; comment: string;
+}
+
 export interface PodmanImageUsage { image: PodmanImage; inUse: boolean; usedBy: string[]; }
 
 export interface PodmanImageSummary {

@@ -99,6 +99,15 @@ type PodmanImage struct {
 	Rootless bool     `json:"rootless"`
 }
 
+// PodmanImageLayer is one entry of a Podman image's history.
+type PodmanImageLayer struct {
+	ID        string `json:"id"`
+	Created   string `json:"created,omitempty"`
+	CreatedBy string `json:"createdBy,omitempty"`
+	Size      int64  `json:"size"`
+	Comment   string `json:"comment,omitempty"`
+}
+
 // PodmanPod represents a group of containers sharing IPC and network
 type PodmanPod struct {
 	ID                     string            `json:"id"`
