@@ -116,6 +116,8 @@ the same inventory over HTTPS (or HTTP) using GET requests only. Without
 | `redfish_password_env` | Name of the environment variable holding the password (the `password_env` convention). The value is read with `os.Getenv`, never logged and never placed in a URL or argv. |
 | `redfish_insecure` | `true` or `1` skips TLS certificate verification. Anything else (the default) verifies the certificate. |
 
+The node modal exposes these four fields in its BMC / Redfish block and writes them onto the node's `pluginOverrides` (accepting only the *name* of the password environment variable, never the password); the table above stays the source of truth for their meaning.
+
 The URL is validated before any request: it must be trimmed, use `http` or
 `https`, have a host, and contain no userinfo or fragment. An invalid URL is
 reported as "Redfish unavailable" with an honest reason; it is never used to

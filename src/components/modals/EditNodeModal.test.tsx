@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { EditNodeModal, buildNutOverrides } from './EditNodeModal.tsx';
+import { EditNodeModal, buildNutOverrides, buildRedfishOverrides, showsRedfishSettings } from './EditNodeModal.tsx';
 import type { NodeItem } from '../../types/index.ts';
 
 /** Decodes the handful of entities React emits so text assertions read naturally. */
@@ -97,7 +97,7 @@ test('renders initial state, not the node prop values, under SSR', () => {
   // controlled field keeps the value from its useState initializer.
   assert.strictEqual(html.includes('value="atc-node"'), false, 'Name input must not be synced from the node');
   assert.match(html, /required=""[^>]*value=""/, 'The required name input starts empty');
-  assert.strictEqual((html.match(/value=""/g) || []).length, 8, 'Empty inputs and selects keep their initial values, including the NUT host');
+  assert.strictEqual((html.match(/value=""/g) || []).length, 11, 'Empty inputs and selects keep their initial values, including the NUT and Redfish fields');
   assert.ok(html.includes('value="3493"'), 'NUT server port defaults to 3493');
   assert.ok(html.includes('value="tag:host"'), 'Group defaults to tag:host');
   assert.ok(html.includes('value="core"'), 'SSH user defaults to core');
@@ -168,6 +168,69 @@ test('buildNutOverrides maps the NUT fields onto pluginOverrides', () => {
   assert.deepStrictEqual(buildNutOverrides('', 3493), { nut_host: undefined, nut_port: undefined }, 'Blank host clears both keys');
   assert.deepStrictEqual(buildNutOverrides('   ', 3493), { nut_host: undefined, nut_port: undefined }, 'Whitespace-only host is blank');
   assert.deepStrictEqual(buildNutOverrides(' 10.0.0.5 ', 1234), { nut_host: '10.0.0.5', nut_port: '1234' }, 'Host is trimmed');
+});
+
+test('renders the BMC / Redfish settings block on a Linux node', () => {
+  const html = render();
+  const text = textOf(html);
+
+  assert.ok(text.includes('BMC / Redfish'), 'BMC block title renders');
+  assert.ok(text.includes('read-only out-of-band inventory'), 'BMC block hint renders');
+  assert.ok(text.includes('REDFISH URL'), 'Redfish URL label renders');
+  assert.ok(text.includes('REDFISH USER'), 'Redfish user label renders');
+  assert.ok(text.includes('PASSWORD ENV VAR'), 'Password env var label renders');
+  assert.ok(html.includes('placeholder="https://10.0.0.50"'), 'Redfish URL input renders its placeholder');
+  assert.ok(html.includes('placeholder="BMC_PASSWORD"'), 'Password env input renders its placeholder');
+  assert.ok(text.includes('Skip TLS verification (self-signed BMC certificate)'), 'Insecure checkbox label renders');
+  assert.ok(text.includes('never entered in this form'), 'Hint keeps the password off the form');
+  assert.strictEqual(html.includes('type="password"'), false, 'No password value field is ever rendered');
+
+  const beforeInsecure = html.slice(0, html.indexOf('Skip TLS verification'));
+  const insecureInput = beforeInsecure.slice(beforeInsecure.lastIndexOf('<input'));
+  assert.strictEqual(insecureInput.includes('checked'), false, 'Insecure TLS is opt-in and unchecked by default');
+});
+
+test('hides the BMC / Redfish block on Windows like the NUT block', () => {
+  // renderToStaticMarkup never runs the node-sync effect, so the rendered
+  // nodeType state is always the linux initial value (the same reason the NUT
+  // block has no Windows SSR test). The Windows branch is covered by the rule
+  // the JSX uses.
+  assert.strictEqual(showsRedfishSettings('windows'), false, 'Windows nodes do not render the BMC block');
+  assert.strictEqual(showsRedfishSettings('linux'), true);
+  assert.strictEqual(showsRedfishSettings('pve'), true);
+});
+
+test('buildRedfishOverrides maps the Redfish fields onto pluginOverrides', () => {
+  assert.deepStrictEqual(
+    buildRedfishOverrides(' https://10.0.0.50 ', ' admin ', ' BMC_PASSWORD ', true),
+    {
+      redfish_url: 'https://10.0.0.50',
+      redfish_user: 'admin',
+      redfish_password_env: 'BMC_PASSWORD',
+      redfish_insecure: 'true',
+    },
+    'Every text value is trimmed and insecure is written when enabled',
+  );
+  assert.deepStrictEqual(
+    buildRedfishOverrides('https://bmc.lan', 'root', 'BMC_PW', false),
+    {
+      redfish_url: 'https://bmc.lan',
+      redfish_user: 'root',
+      redfish_password_env: 'BMC_PW',
+      redfish_insecure: undefined,
+    },
+    'Unchecked insecure leaves the key cleared',
+  );
+  assert.deepStrictEqual(
+    buildRedfishOverrides('', '', '', false),
+    { redfish_url: undefined, redfish_user: undefined, redfish_password_env: undefined, redfish_insecure: undefined },
+    'Blank fields clear every key',
+  );
+  assert.deepStrictEqual(
+    buildRedfishOverrides('   ', '  ', ' \t ', false),
+    { redfish_url: undefined, redfish_user: undefined, redfish_password_env: undefined, redfish_insecure: undefined },
+    'Whitespace-only values are blank',
+  );
 });
 
 test('a node prop nodeType cannot change the rendered section under SSR', () => {
