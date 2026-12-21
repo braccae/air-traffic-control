@@ -207,6 +207,22 @@ func hostFactsFromNode(node *Object) plugin.HostFacts {
 	}
 
 	overrides := map[string]string{}
+	// Seed from the node's pluginOverrides so probe host facts carry the same
+	// connection settings (password_env, winrm_transport, ...) that the plugin
+	// read path gets from plugin.buildHostFacts. Explicit fields below still win.
+	if raw, ok := node.Get("pluginOverrides"); ok && len(raw) > 0 && string(raw) != "null" {
+		var pluginOverrides map[string]any
+		if err := json.Unmarshal(raw, &pluginOverrides); err == nil {
+			for key, value := range pluginOverrides {
+				if key == "" {
+					continue
+				}
+				if str, ok := value.(string); ok {
+					overrides[key] = str
+				}
+			}
+		}
+	}
 	if user, _ := node.GetString("sshUser"); strings.TrimSpace(user) != "" {
 		overrides["user"] = strings.TrimSpace(user)
 	}
