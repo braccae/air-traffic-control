@@ -158,12 +158,18 @@ trap cleanup EXIT INT TERM
 # ---------------------------------------------------------------- fleet
 load_fleet() {
   [[ -r $FLEET_FILE ]] || die "fleet file not readable: $FLEET_FILE"
-  local line name vmid ostype image octet cores mem role
+  local line name vmid ostype image octet cores mem role kind
   while IFS= read -r line || [[ -n $line ]]; do
     [[ -z $line || $line == \#* ]] && continue
-    IFS=$'\t' read -r name vmid ostype image octet cores mem role <<<"$line"
+    IFS=$'\t' read -r name vmid ostype image octet cores mem role kind <<<"$line"
     [[ -n ${name:-} && -n ${octet:-} ]] || die "malformed fleet row (need TAB separated fields): $line"
     [[ $name =~ $HOST_RE ]] || die "invalid host name in fleet: $name"
+    # `iso` entries (Windows) are managed over WinRM, not SSH, so the SSH-based
+    # sweep cannot read them. Skip them instead of reporting them unreachable.
+    if [[ ${kind:-cloud} != cloud ]]; then
+      echo "sweep: skipping $name (kind ${kind:-cloud}: no SSH)" >&2
+      continue
+    fi
     [[ $octet =~ ^[0-9]+$ ]] && (( octet >= 1 && octet <= 254 )) || die "invalid ip_last_octet for $name: $octet"
     [[ -z ${HOST_IP[$name]:-} ]] || die "duplicate host in fleet: $name"
     HOST_NAMES+=("$name")

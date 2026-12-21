@@ -1,7 +1,8 @@
 # Hardware-test VM fleet (noodle)
 
-A reproducible set of Linux cloud VMs on **noodle** (Proxmox VE 9.2.20) used to
-exercise Air Traffic Control against real hosts instead of mocks. The fleet is
+A reproducible set of test VMs on **noodle** (Proxmox VE 9.2.20) used to
+exercise Air Traffic Control against real hosts instead of mocks - Linux cloud
+VMs plus one Windows Server VM. The fleet is
 defined once in [`scripts/hwtest-fleet/fleet.tsv`](../scripts/hwtest-fleet/fleet.tsv)
 and driven by [`scripts/hwtest-fleet/recreate.sh`](../scripts/hwtest-fleet/recreate.sh).
 
@@ -22,7 +23,7 @@ ssh -i ~/.ssh/id_ed25519 root@10.8.10.3      # correct
 
 ## Instances (verified 2026-12-21)
 
-| Name | VMID | OS (verified `/etc/os-release`) | Role | Address | vCPU/RAM | Guest agent |
+| Name | VMID | OS (verified) | Role | Address | vCPU/RAM | Guest agent |
 | --- | --- | --- | --- | --- | --- | --- |
 | `debian1` | 110 | Debian GNU/Linux 13 (trixie) | adopted, read-only | 10.8.10.231 | 2 / 4096 MB | FAIL (not running in guest) |
 | `alma1` | 111 | AlmaLinux 9.9 (Chartreuse Bobcat) | adopted, read-only | 10.8.10.232 | 2 / 4096 MB | PASS |
@@ -31,12 +32,14 @@ ssh -i ~/.ssh/id_ed25519 root@10.8.10.3      # correct
 | `opensuse1` | 122 | openSUSE Leap 15.6 | managed | 10.8.10.235 | 2 / 2048 MB | PASS |
 | `arch1` | 123 | Arch Linux | managed | 10.8.10.240 | 2 / 1024 MB | PASS |
 | `alpine1` | 124 | Alpine Linux v3.25 | managed | 10.8.10.238 | 1 / 1024 MB | FAIL (image ships no agent) |
+| `win` | 125 | Windows Server 2025 Standard Evaluation (Desktop Experience) | managed, ISO install | 10.8.10.241 | 2 / 4096 MB | PASS |
 
-All seven answered SSH as `atc-test`, reported their OS, were `running` (Alpine
-is OpenRC, reported `n/a` for systemd), had a working package manager and a
-configured `eth0`. `qm guest cmd <vmid> ping` is the agent column: agent
-availability depends on the cloud image, and VM 110 is deliberately not touched
-to fix it.
+The seven Linux VMs answered SSH as `atc-test`, reported their OS, were
+`running` (Alpine is OpenRC, reported `n/a` for systemd), had a working package
+manager and a configured `eth0`. `qm guest cmd <vmid> ping` is the agent column:
+agent availability depends on the cloud image, and VM 110 is deliberately not
+touched to fix it. The Windows VM is covered by its own section below: it is an
+unattended ISO install, not a cloud image, and answers WinRM instead of SSH.
 
 Images currently cached on noodle:
 
@@ -49,23 +52,27 @@ Images currently cached on noodle:
 | `openSUSE-Leap-15.6-Minimal-VM.x86_64-Cloud.qcow2` | 122 |
 | `Arch-Linux-x86_64-cloudimg.qcow2` | 123 |
 | `alpine-3.25.1-x86_64-cloudinit-r0.qcow2` | 124 |
+| `Windows-Server-2025-EVAL-x64-en-us.iso` | 125 (Windows install media) |
+| `virtio-win.iso` | 125 (virtio disk/net drivers + qemu-guest-agent) |
 
 ## Reserved ranges
 
 - **VMIDs:** `120-129` are reserved for the fleet. `110`/`111` are the adopted
   VMs and stay outside that block. Do not reuse a VMID that is present in
   `qm list`; `recreate.sh` checks the live host.
-- **Addresses:** the block `10.8.10.231-240` is reserved for hardware-test VMs.
-  In use by the fleet: `.231 .232 .233 .234 .235 .238 .240`. Other devices hold
-  `.236 .237 .239`, so always probe a candidate from noodle before assigning it:
+- **Addresses:** the block `10.8.10.231-245` is reserved for hardware-test VMs.
+  In use by the fleet: `.231 .232 .233 .234 .235 .238 .240 .241`. Other devices
+  hold `.236 .237 .239`. The block was extended past `.240` for the Windows VM
+  because every address in the original block was in use or held by another
+  device. Always probe a candidate from noodle before assigning it:
 
   ```bash
   ping -c1 -W1 10.8.10.<n> && echo in use
-  arp -n | grep ' 10.8.10.<n> '
+  ip neigh show dev vmbr0 | grep ' 10.8.10.<n> '
   ```
 
-  `recreate.sh up` refuses to create a VM when the address answers ping or has a
-  complete ARP entry.
+  `recreate.sh up`/`install` refuse to create a VM when the address answers
+  ping or has a complete neighbour entry.
 
 ## Connecting to a test VM
 
@@ -80,27 +87,39 @@ disable root SSH login. Test VMs are disposable and reuse addresses, so
 `UserKnownHostsFile=/dev/null`); the connection to the Proxmox host itself keeps
 strict host-key checking.
 
+The Windows VM has no SSH server: it is reached over WinRM with the `atc-test`
+password from `fleet-secrets.env` (see the Windows section below).
+
 ## Using recreate.sh
 
 ```bash
 scripts/hwtest-fleet/recreate.sh list          # fleet + live qm status
 scripts/hwtest-fleet/recreate.sh plan          # alias: --dry-run; no changes
-scripts/hwtest-fleet/recreate.sh up            # create missing, start stopped
+scripts/hwtest-fleet/recreate.sh up            # create missing cloud VMs, start stopped
 scripts/hwtest-fleet/recreate.sh up ubuntu1    # just one entry
+scripts/hwtest-fleet/recreate.sh install win   # unattended Windows install (iso entry)
+scripts/hwtest-fleet/recreate.sh reset win     # roll Windows back to its clean snapshot
 scripts/hwtest-fleet/recreate.sh verify        # full PASS/FAIL matrix
 scripts/hwtest-fleet/recreate.sh down 120      # stop+destroy, asks for confirmation
 ```
 
-`up` is idempotent: an existing VM that matches `fleet.tsv` is reported
-`up to date` and is never recreated. A VM whose config drifted is reported and
-left alone on purpose. `down` requires an explicit VMID, asks you to type the
-fleet name, and refuses the adopted VMs 110/111.
+`up` is idempotent for `cloud` entries: an existing VM that matches `fleet.tsv`
+is reported `up to date` and is never recreated. A VM whose config drifted is
+reported and left alone on purpose. `iso` entries are different - an unattended
+Windows install is not idempotent - so `up` refuses an absent `iso` entry and
+tells you to run `install`; `reset` restores the `clean` snapshot. `down`
+requires an explicit VMID, asks you to type the fleet name, and refuses the
+adopted VMs 110/111.
 
 Environment overrides: `FLEET_SSH` (`root@10.8.10.3`), `FLEET_KEY`,
 `FLEET_SUBNET` (`10.8.10`), `FLEET_GATEWAY` (`10.8.10.1`), `FLEET_ISO_DIR`
-(`/var/lib/vz/template/iso`), `FLEET_STORAGE` (`local-zfs`), `FLEET_BRIDGE`
-(`vmbr0`), `FLEET_SSH_USER` (`atc-test`), `FLEET_DISK_GB` (`20`),
-`FLEET_BOOT_TIMEOUT` (`300`), `FLEET_DNS`, `FLEET_FILE`.
+(`/var/lib/vz/template/iso`), `FLEET_ISO_STORAGE` (`local`), `FLEET_STORAGE`
+(`local-zfs`), `FLEET_BRIDGE` (`vmbr0`), `FLEET_SSH_USER` (`atc-test`),
+`FLEET_DISK_GB` (`20`), `FLEET_BOOT_TIMEOUT` (`300`), `FLEET_DNS`, `FLEET_FILE`,
+`FLEET_VIRTIO_ISO` (`virtio-win.iso`), `FLEET_WIN_USER` (`atc-test`),
+`FLEET_WIN_PORT` (`5985`), `FLEET_WIN_DISK_GB` (`40`),
+`FLEET_WIN_IMAGE_INDEX` (`2`), `FLEET_INSTALL_TIMEOUT` (`3600`),
+`FLEET_SECRETS_FILE` (`scripts/hwtest-fleet/fleet-secrets.env`).
 
 ### DNS on noodle
 
@@ -129,13 +148,16 @@ afterwards. Never leave the expected-votes value changed.
 ## Adding an OS
 
 1. Pick a free VMID from `120-129` and a free address suffix (probe with ping
-   and ARP as above).
+   and the neighbour table as above).
 2. Put an official cloud image in `/var/lib/vz/template/iso/` on noodle, or use
    its URL and let `recreate.sh` download it.
 3. Add one TAB-separated row to `fleet.tsv`:
-   `name  vmid  ostype  image  ip_last_octet  cores  memory_mb  role`
-   (`role` is `managed`; use `adopted` only for VMs the script must not touch).
-4. `recreate.sh plan` to check, then `recreate.sh up <name>`.
+   `name  vmid  ostype  image  ip_last_octet  cores  memory_mb  role  kind`
+   (`role` is `managed`; use `adopted` only for VMs the script must not touch;
+   `kind` is `cloud` for a cloud image or `iso` for an unattended ISO install,
+   and may be omitted for `cloud`).
+4. `recreate.sh plan` to check, then `recreate.sh up <name>` (cloud) or
+   `recreate.sh install <name>` (iso).
 5. `recreate.sh verify <name>` and add the OS string and result to the table
    above.
 
@@ -148,24 +170,119 @@ Notes from the current images:
 - `qemu-guest-agent` is only available if the image ships it; the agent column
   above records the truth per image.
 
-## Windows (follow-up, currently out of scope)
+## Windows test VM (`win`, VMID 125)
 
-No Windows ISO and no virtio-win ISO exist on noodle (checked 2026-12-21); the
-fleet is Linux-only for now. A Windows test VM needs:
+Windows is a real OS installation, not a cloud image, so its fleet entry has
+`kind: iso`: it is installed once from the official evaluation ISO with an
+unattended answer file, and its good state is preserved by a Proxmox snapshot
+named `clean`. `up` never recreates it - `install` installs it and `reset`
+restores the snapshot.
 
-- a Windows evaluation ISO (e.g. Server or Windows 11 Enterprise eval),
-- the `virtio-win` driver ISO (virtio disk/network/balloon),
-- an `autounattend.xml` (or equivalent) for an unattended install,
-- WinRM enabled in the image (ATC manages Windows over WinRM/OpenSSH), plus
-  `qemu-guest-agent` for Proxmox lifecycle operations,
-- UEFI + vTPM for Windows 11, and a VMID/address from the reserved block
-  (`ostype: win11`).
+| Item | Value |
+| --- | --- |
+| Name / VMID | `atc-test-win` / 125 |
+| Address | 10.8.10.241/24, gateway and DNS 10.8.10.1, bridge `vmbr0` |
+| OS | Windows Server 2025 Standard Evaluation (Desktop Experience), 180-day evaluation |
+| Resources | 2 vCPU, 4096 MB RAM, 40 GB disk on `local-zfs`, q35 machine, SeaBIOS |
+| Install media | `Windows-Server-2025-EVAL-x64-en-us.iso`, `virtio-win.iso` (both cached on noodle) |
+| Account | local `atc-test`, member of `Administrators` |
+| Password | `ATC_WIN_PASSWORD` in `scripts/hwtest-fleet/fleet-secrets.env` (0600, gitignored) |
+| Remote access | WinRM HTTP 5985 (NTLM/Basic), firewall restricted to `10.8.10.0/24` |
+| Guest agent | `qemu-guest-agent` installed from the virtio-win ISO |
 
-**Blocker from item 278:** "Windows blocked on owner access (WinRM + port
-forward on dev-pc)". The Windows VM lives on `dev-pc`, and access to it has to
-be sorted out with the owner before an unattended install can be tested. Item
-447 stays open for that follow-up; this increment deliberately does not attempt
-it.
+### Install
+
+The two ISOs must be in `/var/lib/vz/template/iso` on noodle:
+
+- `Windows-Server-2025-EVAL-x64-en-us.iso` from the Microsoft Evaluation
+  Center (Windows Server 2025, 64-bit edition; ~7.6 GiB, sha256
+  `7b052573ba7894c9924e3e87ba732ccd354d18cb75a883efa9b900ea125bfd51`).
+  The download link redirects to
+  `software-static.download.prss.microsoft.com/.../SERVER_EVAL_x64FRE_en-us.iso`.
+  noodle's resolver is broken, so download it from a machine with working DNS
+  and `scp` it, or pin the CDN address with `curl --resolve`.
+- `virtio-win.iso` from
+  `https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso`
+  (sha256 `303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d`).
+
+Then:
+
+```bash
+scripts/hwtest-fleet/recreate.sh plan          # shows [install] for win
+scripts/hwtest-fleet/recreate.sh install win   # unattended install, ~16 minutes
+scripts/hwtest-fleet/recreate.sh verify win    # WinRM + guest agent
+```
+
+`install` renders `scripts/hwtest-fleet/windows/autounattend.xml.in` with a
+generated password (`fleet-secrets.env` is created on first use, mode 0600),
+builds a small `ATCAUTO` CD with the answer file and
+`scripts/hwtest-fleet/windows/post-install.ps1`, and creates VM 125 with three
+CD-ROMs (Windows, virtio-win, ATCAUTO) and a SATA disk. Windows Setup partitions
+the disk and installs unattended; at first logon the post-install script:
+
+1. installs the virtio disk/network/balloon drivers and `qemu-guest-agent`,
+2. gives the virtio NIC the static address,
+3. enables WinRM on 5985 and limits the firewall rules to the lab subnet.
+
+WinRM answering on 5985 plus the guest-side completion marker is the signal
+that the install finished. `install` then shuts the VM
+down, moves the boot disk from SATA to virtio, boots it (proving the virtio
+driver works), shuts it down again, takes the `clean` snapshot and starts it.
+The generated `ATCAUTO` CD is deleted afterwards because it contains the
+password.
+
+The installed edition is selected from the four-image ISO by
+`FLEET_WIN_IMAGE_INDEX` (default `2`). The Setup image list on this ISO is:
+1 Standard Evaluation, 2 Standard Evaluation (Desktop Experience),
+3 Datacenter Evaluation, 4 Datacenter Evaluation (Desktop Experience).
+`qm guest cmd 125 get-osinfo` shows the installed edition.
+
+### Reset and rebuild
+
+```bash
+# Fast reset: roll back to the clean snapshot (VM stopped, rolled back, started).
+scripts/hwtest-fleet/recreate.sh reset win
+
+# Full rebuild: destroy and install again.
+scripts/hwtest-fleet/recreate.sh down 125
+scripts/hwtest-fleet/recreate.sh install win
+```
+
+`reset` refuses to run when the `clean` snapshot is missing; reinstall in that
+case. Test VMs are disposable, so a reset discards everything a test changed
+since the snapshot.
+
+### Verification from dev-world
+
+```bash
+nc -vz 10.8.10.241 5985
+```
+
+Results on 2026-12-21, after `install` and again after `reset`:
+
+- `nc -vz 10.8.10.241 5985` -> `Connected to 10.8.10.241:5985`.
+- `GET /wsman` -> `HTTP/1.1 405`, `Server: Microsoft-HTTPAPI/2.0` (a real
+  WinRM listener, not just an open port).
+- `recreate.sh verify win` -> `RESULT PASS`, `AGENT PASS`.
+- A real PowerShell command through ATC's `connection/winrm` plugin returned
+  `atc-test-win`, `Microsoft Windows Server 2025 Standard Evaluation`,
+  PowerShell `5.1.26100.7462` and the `Red Hat VirtIO Ethernet Adapter`. No ATC
+  daemon was running, so the plugin was exercised directly instead of through a
+  node in the UI; with a daemon running the same check is the node's
+  `test_connection` action.
+- `qm guest cmd 125 get-osinfo` -> `Windows Server 2025 Standard Evaluation`
+  (the guest agent reports the base caption; the installed image is the
+  Desktop Experience edition selected by index 2).
+
+### Adding it to ATC
+
+Onboard `10.8.10.241` as a node with the WinRM connection override:
+
+- connection: `connection/winrm`, port `5985`, transport `NTLM`
+- user: `atc-test`, password: the value from `fleet-secrets.env`, stored as an
+  Ansible Vault secret (or `password_env` for a local run)
+- then use the `test_connection` / `gather_facts` actions from the node's
+  WinRM context menu.
 
 ## Destroy / recreate walkthrough
 
@@ -185,6 +302,16 @@ scripts/hwtest-fleet/recreate.sh verify ubuntu1
 `down` never runs automatically and never touches the adopted VMs 110/111. A
 full fleet rebuild is `down <vmid>` for each managed VM followed by `up`; images
 stay cached, so it is fast.
+
+The Windows VM is not recreated like the cloud VMs - it is rolled back to its
+snapshot (or reinstalled):
+
+```bash
+scripts/hwtest-fleet/recreate.sh reset win   # rollback to 'clean', start, wait for WinRM
+scripts/hwtest-fleet/recreate.sh verify win
+scripts/hwtest-fleet/recreate.sh down 125    # full reinstall: down + install win
+scripts/hwtest-fleet/recreate.sh install win
+```
 
 ## Recurring sweep
 
@@ -258,6 +385,9 @@ Requirements: `bash`, `go`, `curl`, `jq`, `flock`, `ssh`, `ssh-agent`/`ssh-add`
 and the fleet SSH key (default `~/.ssh/id_ed25519`, override with `FLEET_KEY`).
 The script is non-interactive and cleans up daemon, agent and temp dir in a trap.
 `FLEET_FILE`, `FLEET_SUBNET` and `FLEET_SSH_USER` work like in `recreate.sh`.
+
+`iso` entries are skipped (`sweep: skipping win (kind iso: no SSH)`): the sweep
+reads hosts over SSH and the Windows VM is WinRM-only.
 
 The baseline is triaged by hand: every recorded `fail` needs a one-line reason
 (host limitation, missing package) in the PR that records it, and a real product

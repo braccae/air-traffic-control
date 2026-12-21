@@ -1,18 +1,23 @@
 # Hardware-test VM fleet on noodle (Proxmox VE).
-# Columns (TAB separated): name, vmid, ostype, image, ip_last_octet, cores, memory_mb, role
+# Columns (TAB separated): name, vmid, ostype, image, ip_last_octet, cores, memory_mb, role, kind
 #
 # role:  adopted = pre-existing VM, managed read-only by recreate.sh (never recreated/destroyed)
 #        managed = created and started by recreate.sh
+#
+# kind:  cloud = cloud image + cloud-init, fully idempotent (default when omitted)
+#        iso   = unattended ISO install (Windows); installed once, kept by a
+#                `clean` snapshot, reset with `recreate.sh reset <name>`
 #
 # image: an http(s) URL (downloaded into FLEET_ISO_DIR on the Proxmox host) or a
 #        file name already present in FLEET_ISO_DIR.
 #
 # Addresses: FLEET_SUBNET.<ip_last_octet>; reserved block is documented in
 # docs/hardware-test-fleet.md.
-debian1	110	l26	debian-13-genericcloud-amd64.qcow2	231	2	4096	adopted
-alma1	111	l26	AlmaLinux-9-GenericCloud-latest.x86_64.qcow2	232	2	4096	adopted
-ubuntu1	120	l26	https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img	233	2	4096	managed
-fedora1	121	l26	https://download.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2	234	2	4096	managed
-opensuse1	122	l26	https://download.opensuse.org/distribution/leap/15.6/appliances/openSUSE-Leap-15.6-Minimal-VM.x86_64-Cloud.qcow2	235	2	2048	managed
-arch1	123	l26	https://geo.mirror.pkgbuild.com/images/latest/Arch-Linux-x86_64-cloudimg.qcow2	240	2	1024	managed
-alpine1	124	l26	https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/cloud/alpine-3.25.1-x86_64-cloudinit-r0.qcow2	238	1	1024	managed
+debian1	110	l26	debian-13-genericcloud-amd64.qcow2	231	2	4096	adopted	cloud
+alma1	111	l26	AlmaLinux-9-GenericCloud-latest.x86_64.qcow2	232	2	4096	adopted	cloud
+ubuntu1	120	l26	https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img	233	2	4096	managed	cloud
+fedora1	121	l26	https://download.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2	234	2	4096	managed	cloud
+opensuse1	122	l26	https://download.opensuse.org/distribution/leap/15.6/appliances/openSUSE-Leap-15.6-Minimal-VM.x86_64-Cloud.qcow2	235	2	2048	managed	cloud
+arch1	123	l26	https://geo.mirror.pkgbuild.com/images/latest/Arch-Linux-x86_64-cloudimg.qcow2	240	2	1024	managed	cloud
+alpine1	124	l26	https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/cloud/alpine-3.25.1-x86_64-cloudinit-r0.qcow2	238	1	1024	managed	cloud
+win	125	win10	Windows-Server-2025-EVAL-x64-en-us.iso	241	2	4096	managed	iso
