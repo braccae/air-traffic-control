@@ -61,11 +61,13 @@ type Recorder interface {
 }
 
 // Payload is the JSON body POSTed to the webhook. Text makes it render in chat
-// webhooks (Slack incoming webhooks and friends); Active and Resolved carry
-// the same transitions in structured form and Totals is the current snapshot
+// webhooks (Slack incoming webhooks and friends); Blocks is the Slack Block Kit
+// rendering of the same transitions for webhooks that understand it; Active and
+// Resolved carry them in structured form and Totals is the current snapshot
 // aggregate.
 type Payload struct {
 	Text     string            `json:"text"`
+	Blocks   []SlackBlock      `json:"blocks,omitempty"`
 	Active   []alertsapi.Alert `json:"active"`
 	Resolved []alertsapi.Alert `json:"resolved"`
 	Totals   alertsapi.Totals  `json:"totals"`
@@ -536,6 +538,7 @@ func (n *Notifier) payloadLocked(batch []pendingAlert) Payload {
 		payload.Active = append(payload.Active, item.alert)
 	}
 	payload.Text = truncateText(renderText(payload), DefaultMaxTextRunes)
+	payload.Blocks = slackBlocks(payload)
 	return payload
 }
 
