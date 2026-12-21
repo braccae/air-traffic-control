@@ -54,6 +54,17 @@ export interface WinRMTestPayload {
   vaultSecretId?: string;
 }
 
+// WinRMProbePayload is what the WinRM tab sends to the Windows-aware unbound
+// hardware probe (POST /api/nodes/probe-host) before the node is saved.
+export interface WinRMProbePayload {
+  host: string;
+  port: number;
+  https: boolean;
+  transport: string;
+  user: string;
+  vaultSecretId?: string;
+}
+
 export interface WinRMTestHttpResult {
   httpOk: boolean;
   status: number;
@@ -138,14 +149,51 @@ export interface WinRMProvisionDeps extends WinRMConnectionDeps {
   tailscaleHost: string;
   addNode: (node: Partial<NodeItem>) => void;
   close: () => void;
+  // Optional best-effort hardware probe run after the WinRM test succeeded.
+  // A null result (or a rejection) just leaves the node at Pending probe.
+  probeHardware?: (payload: WinRMProbePayload) => Promise<ProbedHardware | null>;
 }
 
 // Verify-then-save: the node is created only after a real WinRM test succeeded.
+// The hardware probe is best effort: it runs after the test and never blocks
+// the save, so a failed probe still records the node with empty specs.
 export async function verifyAndAddWinRMNode(deps: WinRMProvisionDeps): Promise<WinRMConnectionOutcome> {
   const outcome = await testWinRMConnection(deps);
   if (!outcome.ok) return outcome;
 
   const host = deps.host.trim();
+  let hardware: ProbedHardware | null = null;
+  if (deps.probeHardware) {
+    try {
+      hardware = await deps.probeHardware({
+        host,
+        port: deps.port,
+        https: deps.https,
+        transport: deps.transport,
+        user: deps.user.trim(),
+        vaultSecretId: outcome.vaultSecretId,
+      });
+    } catch {
+      // Non-blocking probe failure: keep Pending probe and still save.
+      hardware = null;
+    }
+  }
+
+  // Zero-Mock: specs exist only when the host really answered the probe.
+  const specs = hardware
+    ? {
+        cpu: hardware.cpu,
+        vcpus: hardware.vcpus,
+        ramGiB: hardware.ramGiB,
+        motherboard: hardware.motherboard,
+        bios: hardware.bios,
+        secureBoot: hardware.secureBoot || '',
+        ipmi: hardware.ipmi ?? '',
+        ecc: hardware.ecc ?? '',
+        iommu: hardware.iommu ?? '',
+      }
+    : undefined;
+
   deps.addNode(
     buildProvisionedNode({
       name: deps.name.trim() || host,
@@ -161,6 +209,8 @@ export async function verifyAndAddWinRMNode(deps: WinRMProvisionDeps): Promise<W
       winrmPort: deps.port,
       tailscaleIp: deps.tailscaleIp,
       tailscaleHost: deps.tailscaleHost,
+      ...(specs ? { specs } : {}),
+      osDescription: hardware?.osDescription || 'Pending probe',
     })
   );
   deps.close();
@@ -421,6 +471,26 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
     });
     const data = await resp.json().catch(() => ({}));
     return { httpOk: resp.ok, status: resp.status, data };
+  };
+
+  // Best-effort hardware probe for the WinRM tab: the unbound probe endpoint is
+  // Windows-aware, so a real answer fills the new node's specs before it saves.
+  const postWinRMProbe = async (payload: WinRMProbePayload): Promise<ProbedHardware | null> => {
+    const resp = await fetch('/api/nodes/probe-host', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        host: payload.host,
+        port: payload.port,
+        sshUser: payload.user,
+        authMethod: payload.transport,
+        vaultSecretId: payload.vaultSecretId,
+        nodeType: 'windows',
+        https: payload.https,
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    return data.success && data.hardware ? data.hardware : null;
   };
 
   // Real WinRM connectivity check against the host: POST /api/winrm/test.
@@ -684,6 +754,7 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
           tailscaleHost,
           resolveVaultSecret: resolveWinRMCredential,
           testConnection: postWinRMTest,
+          probeHardware: postWinRMProbe,
           addNode: onAddNode,
           close: onClose,
         });

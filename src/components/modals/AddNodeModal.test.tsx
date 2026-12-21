@@ -353,6 +353,129 @@ test('verifyAndAddWinRMNode saves a windows node with the WinRM fields after a s
   assert.equal(node.osDescription, 'Pending probe');
 });
 
+test('verifyAndAddWinRMNode probes the host before save and keeps the real specs', async () => {
+  const added: any[] = [];
+  const probePayloads: any[] = [];
+  const hardware = {
+    cpu: 'Intel(R) Xeon(R) CPU E5-2670 0 @ 2.60GHz',
+    vcpus: 8,
+    ramGiB: 16,
+    motherboard: 'Dell Inc. 0XYZ',
+    bios: 'Dell Inc. 2.5.4',
+    osDescription: 'Microsoft Windows Server 2022 Datacenter (10.0.20348)',
+    arch: '64-bit',
+    secureBoot: 'Enabled',
+    iommu: 'Unknown',
+  };
+  const outcome = await verifyAndAddWinRMNode({
+    ...winrmBaseDeps(),
+    name: 'win-server-01',
+    group: 'tag:host',
+    datacenter: 'leo-banjo.ts.net',
+    ip: '',
+    tailscaleIp: '',
+    tailscaleHost: '',
+    addNode: node => added.push(node),
+    close: () => {},
+    testConnection: async (): Promise<WinRMTestHttpResult> => ({
+      httpOk: true,
+      status: 200,
+      data: { success: true, output: 'host=WIN-SERVER-01', latencyMs: 5 },
+    }),
+    probeHardware: async payload => {
+      probePayloads.push(payload);
+      return hardware;
+    },
+  });
+  assert.equal(outcome.ok, true);
+  assert.equal(probePayloads.length, 1, 'the probe must run exactly once');
+  assert.deepEqual(probePayloads[0], {
+    host: 'win-server-01',
+    port: 5986,
+    https: true,
+    transport: 'basic',
+    user: 'Administrator',
+    vaultSecretId: 'win_admin_password',
+  });
+  assert.equal(added.length, 1);
+  const node = added[0];
+  assert.equal(node.specs.cpu, hardware.cpu);
+  assert.equal(node.specs.vcpus, 8);
+  assert.equal(node.specs.ramGiB, 16);
+  assert.equal(node.specs.motherboard, hardware.motherboard);
+  assert.equal(node.specs.bios, hardware.bios);
+  assert.equal(node.specs.secureBoot, 'Enabled');
+  assert.equal(node.specs.ipmi, '');
+  assert.equal(node.specs.ecc, '');
+  assert.equal(node.specs.iommu, 'Unknown');
+  assert.equal(node.osDescription, hardware.osDescription);
+});
+
+test('verifyAndAddWinRMNode still saves the node when the probe fails', async () => {
+  const added: any[] = [];
+  const outcome = await verifyAndAddWinRMNode({
+    ...winrmBaseDeps(),
+    name: 'win-server-01',
+    group: 'tag:host',
+    datacenter: '',
+    ip: '',
+    tailscaleIp: '',
+    tailscaleHost: '',
+    addNode: node => added.push(node),
+    close: () => {},
+    testConnection: async (): Promise<WinRMTestHttpResult> => ({
+      httpOk: true,
+      status: 200,
+      data: { success: true, output: 'host=WIN-SERVER-01', latencyMs: 5 },
+    }),
+    probeHardware: async () => {
+      throw new Error('probe exploded');
+    },
+  });
+  assert.equal(outcome.ok, true, 'a probe failure must not fail the save');
+  assert.equal(added.length, 1);
+  assert.deepEqual(added[0].specs, {
+    cpu: '',
+    vcpus: 0,
+    ramGiB: 0,
+    motherboard: '',
+    bios: '',
+    ipmi: '',
+    ecc: '',
+    secureBoot: '',
+    iommu: '',
+  });
+  assert.equal(added[0].osDescription, 'Pending probe');
+});
+
+test('verifyAndAddWinRMNode never probes when the WinRM test fails', async () => {
+  const added: any[] = [];
+  let probed = false;
+  const outcome = await verifyAndAddWinRMNode({
+    ...winrmBaseDeps(),
+    name: 'win-server-01',
+    group: 'tag:host',
+    datacenter: '',
+    ip: '',
+    tailscaleIp: '',
+    tailscaleHost: '',
+    addNode: node => added.push(node),
+    close: () => {},
+    testConnection: async (): Promise<WinRMTestHttpResult> => ({
+      httpOk: false,
+      status: 502,
+      data: { success: false, error: 'winrm command failed: connection refused' },
+    }),
+    probeHardware: async () => {
+      probed = true;
+      return null;
+    },
+  });
+  assert.equal(outcome.ok, false);
+  assert.equal(probed, false, 'the probe must not run after a failed WinRM test');
+  assert.equal(added.length, 0);
+});
+
 test('verifyAndAddWinRMNode reports credential resolution failures and adds nothing', async () => {
   const added: any[] = [];
   const outcome = await verifyAndAddWinRMNode({

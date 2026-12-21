@@ -894,6 +894,12 @@ type probeHostRequest struct {
 	SSHUser       string `json:"sshUser"`
 	AuthMethod    string `json:"authMethod"`
 	VaultSecretID string `json:"vaultSecretId"`
+	// NodeType names the target's OS family for an ad-hoc probe; empty keeps
+	// the historical linux path.
+	NodeType string `json:"nodeType"`
+	// HTTPS is a pointer so an absent field never overrides the scheme the
+	// WinRM plugin infers from the port; when present it is authoritative.
+	HTTPS *bool `json:"https"`
 }
 
 func (a *API) handleProbeHostUnbound(w http.ResponseWriter, r *http.Request) {
@@ -958,7 +964,11 @@ func (a *API) handleProbeHostUnbound(w http.ResponseWriter, r *http.Request) {
 		targetNode.SetString("id", fmt.Sprintf("probe-%d", a.now().UnixMilli()))
 		targetNode.SetString("name", host)
 		targetNode.SetString("shortName", strings.Split(host, ".")[0])
-		targetNode.SetString("nodeType", "linux")
+		nodeType := strings.TrimSpace(req.NodeType)
+		if nodeType == "" {
+			nodeType = "linux"
+		}
+		targetNode.SetString("nodeType", nodeType)
 		targetNode.SetString("ip", host)
 
 		port := req.Port
@@ -966,6 +976,12 @@ func (a *API) handleProbeHostUnbound(w http.ResponseWriter, r *http.Request) {
 			port = 22
 		}
 		targetNode.SetJSON("port", port)
+		if isWindowsNode(targetNode) {
+			// Mirror a saved Windows node's shape so hostFactsFromNode and
+			// nodeTargetPort resolve the WinRM listener, not SSH.
+			targetNode.SetString("connectionProtocol", "winrm")
+			targetNode.SetJSON("winrmPort", port)
+		}
 
 		sshUser := req.SSHUser
 		if sshUser == "" {
@@ -992,6 +1008,11 @@ func (a *API) handleProbeHostUnbound(w http.ResponseWriter, r *http.Request) {
 		// (ApplyProbe) or from the values the operator supplied.
 		targetNode.SetString("osDescription", "Probing...")
 		targetNode.SetString("status", "unmonitored")
+	}
+
+	if isWindowsNode(targetNode) {
+		a.probeWindowsHostUnbound(w, r, host, targetNode, req.HTTPS)
+		return
 	}
 
 	if a.runner == nil {
