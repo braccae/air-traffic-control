@@ -25,6 +25,7 @@ import { DatacenterPlaybooksPage } from './DatacenterPlaybooksPage.tsx';
 import { RcloneRemotesView } from './RcloneRemotesView.tsx';
 import { DatacenterTailscalePage } from './DatacenterTailscalePage.tsx';
 import { DatacenterClockPage } from './DatacenterClockPage.tsx';
+import { DatacenterTlsCaPage } from './DatacenterTlsCaPage.tsx';
 import { DatacenterAuthPage } from './DatacenterAuthPage.tsx';
 import { AssistantProviderSettings } from './AssistantProviderSettings.tsx';
 import { IpamView } from './IpamView.tsx';
@@ -2221,6 +2222,13 @@ export const DatacenterSettingsView: React.FC<DatacenterSettingsViewProps> = ({
     return (
       <SettingsPageFrame page={meta.id}>
         <IngressView />
+      </SettingsPageFrame>
+    );
+  }
+  if (meta.id === 'security/tls-ca') {
+    return (
+      <SettingsPageFrame page={meta.id}>
+        <DatacenterTlsCaPage />
       </SettingsPageFrame>
     );
   }

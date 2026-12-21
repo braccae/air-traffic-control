@@ -8,8 +8,8 @@ implemented in `backend-go/pkg/tlsca` and served by the ATC daemon under
 
 It is separate from the agent mTLS CA (`backend-go/pkg/agent/ca.go`): that CA
 authenticates agents to ATC, while this CA only issues `ServerAuth`
-certificates for services. The two are not wired together yet, and there is no
-UI: the API is the only surface.
+certificates for services. The two are not wired together yet. The API is
+served by the daemon and the operator page below drives it.
 
 ## Material on disk
 
@@ -149,6 +149,33 @@ or in Go with `x509.ParseRevocationList` followed by
 `/api/tlsca/crl` require the daemon's normal API authentication like every
 other route. OCSP is not provided.
 
+## Operator UI
+
+The CA management page lives at **Datacenter → Settings → Security & Access →
+Internal TLS CA** (deep link `#/datacenter/settings/security/tls-ca`,
+implementation `src/components/DatacenterTlsCaPage.tsx`). It is frontend-only
+and calls the routes above:
+
+- **Root summary**: common name, serial, validity window, SHA-256 fingerprint,
+  issued/revoked counters and a warning when `needsRotation` is true.
+- **Issued certificates**: serial, common name, SANs, expiry badge (expired,
+  expiring within 30 days, valid) and a revoked marker with the stored reason.
+- **Revoke**: per-row inline confirmation with a reason select (`rotated`,
+  `keycompromise`, `cessationofoperation`, `superseded`), then
+  `DELETE /api/tlsca/certificates/<serial>?reason=...` and a list re-read.
+  Nothing is revoked without the explicit confirm click.
+- **Issue**: DNS names, IP addresses, common name and TTL, validated locally
+  (at least one DNS name or IP, integer TTL in `[3600, 31536000]`) before the
+  `POST`. The `201` response is shown once in a dismissible panel with copy
+  buttons and a warning that the private key cannot be recovered.
+- **Trust bundle and CRL**: plain download links to `/api/tlsca/trust` and
+  `/api/tlsca/crl`.
+
+The issued private key is held only in component state for the lifetime of the
+panel: it is never written to `localStorage`, `sessionStorage`, the URL or a
+re-fetch, and dismissing the panel clears it. Both downloads use the daemon's
+normal API authentication, so a browser session signed in to ATC is required.
+
 ## Limits and validation
 
 - Leaf keys are ECDSA P-256; leaves carry `DigitalSignature` usage,
@@ -176,4 +203,3 @@ rotation is mostly a matter of reissuing them.
 ## Planned
 
 - Wire the CA into the agent mTLS CA as an alternative `CertificateAuthority`.
-- A UI for issuing, listing and revoking certificates.
