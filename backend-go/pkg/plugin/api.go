@@ -1114,6 +1114,7 @@ func (a *API) handleNodeModules(w http.ResponseWriter, r *http.Request, nodeID s
 // handler already writes with a different shape (e.g. the readonlyapi
 // "interfaces" handler).
 var pluginSectionWriters = map[string]string{
+	"network/dhcpdns":   "dhcpdns",
 	"network/ingress":   "ingress",
 	"network/listeners": "listeners",
 	"storage/mdraid":    "mdraid",

@@ -16,6 +16,7 @@ import (
 	"air-traffic-control/backend/pkg/hostcache"
 	"air-traffic-control/backend/pkg/plugin"
 	"air-traffic-control/backend/pkg/upsapi"
+	"air-traffic-control/backend/plugins/network/dhcpdns"
 	"air-traffic-control/backend/plugins/system/clock"
 	"air-traffic-control/backend/plugins/system/hardware"
 	"air-traffic-control/backend/plugins/system/service"
@@ -704,5 +705,61 @@ func TestAPI_PluginReadCachesClockSection(t *testing.T) {
 	}
 	if !state.NTPEnabled || state.NTPSynchronized || state.NTPClient != "chrony" || state.Source != "timedatectl" {
 		t.Fatalf("unexpected cached clock state: %+v", state)
+	}
+}
+
+// TestAPI_CacheSectionReadStoresDHCPDNSLeases pins network/dhcpdns as a section
+// writer: the lease payload is cached under "dhcpdns" for IPAM, and a failing
+// read stores nothing.
+func TestAPI_CacheSectionReadStoresDHCPDNSLeases(t *testing.T) {
+	store := newSectionCacheStore(t)
+	const hostID = "host-dhcpdns-1"
+	seedSectionHost(t, store, hostID)
+
+	reg := plugin.NewRegistry()
+	mustRegisterPlugin(t, reg, dhcpdns.New())
+	leaseRunner := &fakeRunner{
+		cmdHandler: func(cmd string) (string, error) {
+			if strings.HasPrefix(cmd, "cat --") {
+				return "9999999999 aa:bb:cc:dd:ee:ff 192.168.1.50 printer *\n", nil
+			}
+			return "", nil
+		},
+	}
+	api := newSectionCacheAPI(t, reg, plugin.NewStoreNodeResolver(store), leaseRunner, store)
+
+	stored, err := api.CacheSectionRead(context.Background(), sectionHostFacts(hostID), leaseRunner, dhcpdns.PluginID)
+	if err != nil {
+		t.Fatalf("CacheSectionRead: %v", err)
+	}
+	if !stored {
+		t.Fatal("CacheSectionRead = false, want true for the dhcpdns section")
+	}
+	entry, ok, err := store.GetHostSection(hostID, "dhcpdns")
+	if err != nil || !ok {
+		t.Fatalf("GetHostSection: ok=%v err=%v", ok, err)
+	}
+	if !strings.Contains(string(entry.DataJSON), "192.168.1.50") {
+		t.Fatalf("cached dhcpdns section has no lease IP: %s", entry.DataJSON)
+	}
+
+	// A failing runner makes Read fail, so nothing is cached.
+	failStore := newSectionCacheStore(t)
+	const failHostID = "host-dhcpdns-2"
+	seedSectionHost(t, failStore, failHostID)
+	failRunner := &fakeRunner{
+		cmdHandler: func(string) (string, error) { return "", errors.New("cat boom") },
+	}
+	failAPI := newSectionCacheAPI(t, reg, plugin.NewStoreNodeResolver(failStore), failRunner, failStore)
+
+	stored, err = failAPI.CacheSectionRead(context.Background(), sectionHostFacts(failHostID), failRunner, dhcpdns.PluginID)
+	if stored {
+		t.Fatal("CacheSectionRead = true after a failed DHCP/DNS read")
+	}
+	if err == nil || !strings.Contains(err.Error(), "cat boom") {
+		t.Fatalf("CacheSectionRead error = %v, want the runner failure", err)
+	}
+	if n := hostSectionCount(t, failStore); n != 0 {
+		t.Fatalf("host_section_cache rows = %d, want 0 after a failed read", n)
 	}
 }

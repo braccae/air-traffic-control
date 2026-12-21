@@ -286,6 +286,7 @@ const SOURCE_TONES: Record<string, string> = {
   tailscale: 'bg-[#291e3b] text-[#d9b9ff] border-[#d9b9ff]/30',
   interface: 'bg-[#1b2a38] text-[#8cd6cb] border-[#8cd6cb]/30',
   vm: 'bg-[#2d281b] text-[#ffd580] border-[#ffd580]/30',
+  lease: 'bg-[#16351f] text-[#7ee787] border-[#7ee787]/30',
   container: 'bg-[#21262d] text-[#8d909b] border-[#30363d]',
 };
 

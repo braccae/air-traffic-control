@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Source identifies the kind of inventory record an address came from.
@@ -28,6 +29,7 @@ const (
 	SourceInterface Source = "interface"
 	SourceVM        Source = "vm"
 	SourceContainer Source = "container"
+	SourceLease     Source = "lease"
 )
 
 // Address is one IP claim: who claims it, where the claim was observed and
@@ -84,12 +86,26 @@ type ContainerRecord struct {
 	MAC    string `json:"mac"`
 }
 
+// LeaseRecord is one decoded DHCP lease. NodeID is the host that reported it.
+// ExpiresAt is RFC 3339 and empty for an infinite lease.
+type LeaseRecord struct {
+	NodeID    string `json:"-"`
+	IP        string `json:"ip"`
+	MAC       string `json:"mac"`
+	Hostname  string `json:"hostname"`
+	ExpiresAt string `json:"expiresAt"`
+}
+
 // Input is everything Build needs. The caller has already fetched it.
 type Input struct {
 	Nodes      []NodeRecord
 	Interfaces []InterfaceRecord
 	VMs        []VMRecord
 	Containers []ContainerRecord
+	Leases     []LeaseRecord
+	// Now filters expired leases; the zero value keeps every lease because
+	// the pure core never calls time.Now itself.
+	Now time.Time
 }
 
 // Conflict is one contested value: an IP claimed by two or more owners, or a
@@ -125,11 +141,18 @@ type SkippedCount struct {
 
 // Skip reasons. They are stable identifiers the UI can translate.
 const (
-	SkipEmptyIP   = "empty-ip"
-	SkipInvalidIP = "invalid-ip"
-	SkipLoopback  = "loopback"
-	SkipDuplicate = "duplicate"
+	SkipEmptyIP      = "empty-ip"
+	SkipInvalidIP    = "invalid-ip"
+	SkipLoopback     = "loopback"
+	SkipDuplicate    = "duplicate"
+	SkipExpiredLease = "expired-lease"
+	SkipSameDevice   = "same-device"
 )
+
+// leaseOwnerFallback names a lease without a hostname. It deliberately does not
+// use the reporting node's display name: the same lease seen by several hosts
+// must collapse through the (ip, owner, source) key.
+const leaseOwnerFallback = "dhcp-lease"
 
 // Summary is a small aggregate of the result.
 type Summary struct {
@@ -188,6 +211,7 @@ func Build(in Input) Result {
 			skips[SkipLoopback]++
 			return
 		}
+		mac := normalizeMAC(rawMAC)
 
 		key := ip + "\x00" + owner + "\x00" + string(source)
 		if seen[key] {
@@ -196,9 +220,20 @@ func Build(in Input) Result {
 		}
 		seen[key] = true
 
+		// A host interface and its own DHCP lease share IP and MAC: that is
+		// one device, not an IP conflict claimed by two owners.
+		if source == SourceLease && mac != "" {
+			for _, existing := range addresses {
+				if existing.IP == ip && existing.MAC == mac {
+					skips[SkipSameDevice]++
+					return
+				}
+			}
+		}
+
 		addresses = append(addresses, Address{
 			IP:         ip,
-			MAC:        normalizeMAC(rawMAC),
+			MAC:        mac,
 			NodeID:     nodeID,
 			NodeName:   display,
 			Datacenter: strings.TrimSpace(node.Datacenter),
@@ -235,6 +270,21 @@ func Build(in Input) Result {
 			owner = strings.TrimSpace(c.ID)
 		}
 		add(c.IP, c.MAC, c.NodeID, SourceContainer, "", owner)
+	}
+	for _, lease := range in.Leases {
+		// An empty or unparseable expiry is never treated as expired: a
+		// fabricated expiry would hide a real lease.
+		if !in.Now.IsZero() {
+			if expires, err := time.Parse(time.RFC3339, strings.TrimSpace(lease.ExpiresAt)); err == nil && !expires.After(in.Now) {
+				skips[SkipExpiredLease]++
+				continue
+			}
+		}
+		owner := strings.TrimSpace(lease.Hostname)
+		if owner == "" {
+			owner = leaseOwnerFallback
+		}
+		add(lease.IP, lease.MAC, lease.NodeID, SourceLease, "", owner)
 	}
 
 	sortAddresses(addresses)

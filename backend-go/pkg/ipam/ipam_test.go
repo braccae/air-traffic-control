@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"reflect"
 	"testing"
+	"time"
 )
 
 // findAddress returns the first address matching ip+source, or nil.
@@ -445,5 +446,138 @@ func TestBuildSubnetCapKeeps32AndCountsDropped(t *testing.T) {
 	// The kept list is the deterministic prefix of the sorted order.
 	if result.Subnets[0].CIDR != "10.0.0.0/24" || result.Subnets[31].CIDR != "10.0.31.0/24" {
 		t.Fatalf("first/last kept = %s / %s", result.Subnets[0].CIDR, result.Subnets[31].CIDR)
+	}
+}
+
+func TestBuildLeaseAddressesUseHostnameOwner(t *testing.T) {
+	result := Build(Input{
+		Nodes: []NodeRecord{{ID: "node-a", Name: "alpha"}},
+		Leases: []LeaseRecord{
+			{NodeID: "node-a", IP: "192.168.1.50", MAC: "AA:BB:CC:DD:EE:FF", Hostname: " printer "},
+			{NodeID: "node-a", IP: "192.168.1.51", MAC: "aa:bb:cc:dd:ee:01"},
+		},
+	})
+
+	if len(result.Addresses) != 2 {
+		t.Fatalf("addresses = %+v, want two leases", result.Addresses)
+	}
+	printer := findAddress(result.Addresses, "192.168.1.50", SourceLease)
+	if printer == nil || printer.Owner != "printer" || printer.MAC != "aa:bb:cc:dd:ee:ff" {
+		t.Fatalf("named lease = %+v", printer)
+	}
+	anonymous := findAddress(result.Addresses, "192.168.1.51", SourceLease)
+	if anonymous == nil || anonymous.Owner != leaseOwnerFallback {
+		t.Fatalf("unnamed lease = %+v, want owner %q", anonymous, leaseOwnerFallback)
+	}
+	if got := result.Summary.BySource["lease"]; got != 2 {
+		t.Fatalf("bySource[lease] = %d, want 2: %+v", got, result.Summary.BySource)
+	}
+}
+
+func TestBuildDeduplicatesSameLeaseAcrossNodes(t *testing.T) {
+	// The owner is the lease hostname, not the reporting node, so the same
+	// lease seen by two hosts is one address.
+	result := Build(Input{
+		Leases: []LeaseRecord{
+			{NodeID: "node-a", IP: "192.168.1.50", MAC: "aa:bb:cc:dd:ee:ff", Hostname: "printer"},
+			{NodeID: "node-b", IP: "192.168.1.50", MAC: "aa:bb:cc:dd:ee:ff", Hostname: "printer"},
+		},
+	})
+
+	if len(result.Addresses) != 1 {
+		t.Fatalf("addresses = %+v, want one", result.Addresses)
+	}
+	if got := skipCount(result.Summary, SkipDuplicate); got != 1 {
+		t.Fatalf("duplicate skips = %d, want 1", got)
+	}
+	if result.Addresses[0].NodeID != "node-a" {
+		t.Fatalf("kept lease node = %q, want the first reporter", result.Addresses[0].NodeID)
+	}
+}
+
+func TestBuildLeaseExpiryUsesProvidedNow(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	result := Build(Input{
+		Now: now,
+		Leases: []LeaseRecord{
+			{NodeID: "node-a", IP: "192.168.1.60", Hostname: "expired", ExpiresAt: "2026-12-21T11:59:59Z"},
+			{NodeID: "node-a", IP: "192.168.1.61", Hostname: "future", ExpiresAt: "2026-12-21T12:00:01Z"},
+			{NodeID: "node-a", IP: "192.168.1.62", Hostname: "infinite"},
+			{NodeID: "node-a", IP: "192.168.1.63", Hostname: "garbage", ExpiresAt: "not-a-time"},
+		},
+	})
+
+	if len(result.Addresses) != 3 {
+		t.Fatalf("addresses = %+v, want the 3 unexpired leases", result.Addresses)
+	}
+	if findAddress(result.Addresses, "192.168.1.60", SourceLease) != nil {
+		t.Fatalf("expired lease was kept: %+v", result.Addresses)
+	}
+	if got := skipCount(result.Summary, SkipExpiredLease); got != 1 {
+		t.Fatalf("expired-lease skips = %d, want 1", got)
+	}
+	for _, ip := range []string{"192.168.1.61", "192.168.1.62", "192.168.1.63"} {
+		if findAddress(result.Addresses, ip, SourceLease) == nil {
+			t.Fatalf("lease %s was dropped: %+v", ip, result.Addresses)
+		}
+	}
+}
+
+func TestBuildLeaseExpiryIsNotFilteredWithoutNow(t *testing.T) {
+	// Zero Now means "no expiry filter": the pure core never calls time.Now.
+	result := Build(Input{
+		Leases: []LeaseRecord{
+			{NodeID: "node-a", IP: "192.168.1.60", Hostname: "old", ExpiresAt: "2000-01-01T00:00:00Z"},
+		},
+	})
+	if len(result.Addresses) != 1 {
+		t.Fatalf("addresses = %+v, want the lease kept without Now", result.Addresses)
+	}
+	if got := skipCount(result.Summary, SkipExpiredLease); got != 0 {
+		t.Fatalf("expired-lease skips = %d, want 0", got)
+	}
+}
+
+func TestBuildLeaseSameDeviceAsInterfaceIsSuppressed(t *testing.T) {
+	result := Build(Input{
+		Nodes: []NodeRecord{{ID: "node-a", Name: "alpha"}},
+		Interfaces: []InterfaceRecord{
+			{NodeID: "node-a", Name: "eth0", IP: "192.168.1.10/24", MAC: "aa:bb:cc:dd:ee:10"},
+		},
+		Leases: []LeaseRecord{
+			{NodeID: "node-a", IP: "192.168.1.10", MAC: "AA:BB:CC:DD:EE:10", Hostname: "printer"},
+		},
+	})
+
+	if len(result.Addresses) != 1 {
+		t.Fatalf("addresses = %+v, want only the interface", result.Addresses)
+	}
+	if result.Addresses[0].Source != SourceInterface {
+		t.Fatalf("kept address = %+v, want the interface", result.Addresses[0])
+	}
+	if got := skipCount(result.Summary, SkipSameDevice); got != 1 {
+		t.Fatalf("same-device skips = %d, want 1", got)
+	}
+	if len(result.Conflicts) != 0 {
+		t.Fatalf("unexpected conflicts: %+v", result.Conflicts)
+	}
+}
+
+func TestBuildLeaseInvalidIPIsSkipped(t *testing.T) {
+	result := Build(Input{
+		Leases: []LeaseRecord{
+			{NodeID: "node-a", IP: "not-an-ip", Hostname: "broken"},
+			{NodeID: "node-a", IP: "127.0.0.1", Hostname: "loopback"},
+		},
+	})
+
+	if len(result.Addresses) != 0 {
+		t.Fatalf("addresses = %+v, want none", result.Addresses)
+	}
+	if got := skipCount(result.Summary, SkipInvalidIP); got != 1 {
+		t.Fatalf("invalid-ip skips = %d, want 1", got)
+	}
+	if got := skipCount(result.Summary, SkipLoopback); got != 1 {
+		t.Fatalf("loopback skips = %d, want 1", got)
 	}
 }
