@@ -234,7 +234,9 @@ func (a *API) probeWindowsHost(w http.ResponseWriter, r *http.Request, nodeObj *
 // ad-hoc (unbound) probe endpoint. Unlike the bound path it persists nothing:
 // the caller only receives the host's real answer. https is a pointer so an
 // absent value leaves the scheme to the WinRM plugin's port inference.
-func (a *API) probeWindowsHostUnbound(w http.ResponseWriter, r *http.Request, host string, nodeObj *Object, https *bool) {
+// passwordEnv, when non-empty, names the environment variable holding the
+// WinRM password and wins over a saved password_env override.
+func (a *API) probeWindowsHostUnbound(w http.ResponseWriter, r *http.Request, host string, nodeObj *Object, https *bool, passwordEnv string) {
 	if a.winrmRunner == nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{
 			"success": false,
@@ -245,14 +247,21 @@ func (a *API) probeWindowsHostUnbound(w http.ResponseWriter, r *http.Request, ho
 
 	facts := hostFactsFromNode(nodeObj)
 	facts.OSFamily = "windows"
-	if https != nil {
+	passwordEnv = strings.TrimSpace(passwordEnv)
+	if https != nil || passwordEnv != "" {
 		// hostFactsFromNode builds a fresh map, but copy before mutating so the
-		// override never leaks into a map this function did not create.
-		overrides := make(map[string]string, len(facts.Overrides)+1)
+		// override never leaks into a map this function did not create. Every
+		// existing override survives; only the keys the request names change.
+		overrides := make(map[string]string, len(facts.Overrides)+2)
 		for k, v := range facts.Overrides {
 			overrides[k] = v
 		}
-		overrides[winrm.OverrideWinRMHTTPS] = strconv.FormatBool(*https)
+		if https != nil {
+			overrides[winrm.OverrideWinRMHTTPS] = strconv.FormatBool(*https)
+		}
+		if passwordEnv != "" {
+			overrides[winrm.OverridePasswordEnv] = passwordEnv
+		}
 		facts.Overrides = overrides
 	}
 
