@@ -9,10 +9,8 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -69,36 +67,42 @@ type Options struct {
 
 // Status summarizes the root and the stored certificates.
 type Status struct {
-	CommonName    string    `json:"commonName"`
-	SerialNumber  string    `json:"serialNumber"`
-	NotBefore     time.Time `json:"notBefore"`
-	NotAfter      time.Time `json:"notAfter"`
-	Fingerprint   string    `json:"fingerprint"`
-	IssuedCount   int       `json:"issuedCount"`
-	RevokedCount  int       `json:"revokedCount"`
-	NeedsRotation bool      `json:"needsRotation"`
+	CommonName   string    `json:"commonName"`
+	SerialNumber string    `json:"serialNumber"`
+	NotBefore    time.Time `json:"notBefore"`
+	NotAfter     time.Time `json:"notAfter"`
+	Fingerprint  string    `json:"fingerprint"`
+	IssuedCount  int       `json:"issuedCount"`
+	RevokedCount int       `json:"revokedCount"`
+	// NeedsRotation is kept for the operator UI; RotationDue is the same
+	// value under the name used by the rotation API.
+	NeedsRotation bool       `json:"needsRotation"`
+	RotationDue   bool       `json:"rotationDue"`
+	Roots         []RootInfo `json:"roots"`
 }
 
 // CertificateInfo is the stored metadata of one issued certificate. The
 // private key is never stored, so it cannot appear here.
 type CertificateInfo struct {
-	Serial        string    `json:"serial"`
-	CommonName    string    `json:"commonName"`
-	DNSNames      []string  `json:"dnsNames"`
-	IPAddresses   []string  `json:"ipAddresses"`
-	NotAfter      time.Time `json:"notAfter"`
-	IssuedAt      time.Time `json:"issuedAt"`
-	Revoked       bool      `json:"revoked"`
-	RevokedReason string    `json:"revokedReason,omitempty"`
+	Serial          string    `json:"serial"`
+	CommonName      string    `json:"commonName"`
+	DNSNames        []string  `json:"dnsNames"`
+	IPAddresses     []string  `json:"ipAddresses"`
+	NotAfter        time.Time `json:"notAfter"`
+	IssuedAt        time.Time `json:"issuedAt"`
+	Revoked         bool      `json:"revoked"`
+	RevokedReason   string    `json:"revokedReason,omitempty"`
+	RootFingerprint string    `json:"rootFingerprint,omitempty"`
 }
 
 type storedCert struct {
-	Serial      string    `json:"serial"`
-	CommonName  string    `json:"commonName"`
-	DNSNames    []string  `json:"dnsNames"`
-	IPAddresses []string  `json:"ipAddresses"`
-	NotAfter    time.Time `json:"notAfter"`
-	IssuedAt    time.Time `json:"issuedAt"`
+	Serial          string    `json:"serial"`
+	CommonName      string    `json:"commonName"`
+	DNSNames        []string  `json:"dnsNames"`
+	IPAddresses     []string  `json:"ipAddresses"`
+	NotAfter        time.Time `json:"notAfter"`
+	IssuedAt        time.Time `json:"issuedAt"`
+	RootFingerprint string    `json:"rootFingerprint,omitempty"`
 }
 
 type storedRevoked struct {
@@ -123,11 +127,12 @@ type CA struct {
 	opts      Options
 	mu        sync.Mutex
 	state     caState
+	prevRoots []previousRoot
 }
 
 // Open loads the CA in dir, generating the root on first use, and restores the
-// issued/revoked state. A corrupt state file fails instead of forgetting
-// revocations.
+// issued/revoked state and the trusted previous roots. A corrupt state file or
+// previous-roots index fails instead of forgetting revocations or trust.
 func Open(dir string, opts Options) (*CA, error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, errors.New("tlsca: CA directory is required")
@@ -140,12 +145,23 @@ func Open(dir string, opts Options) (*CA, error) {
 	if err := c.loadOrCreate(); err != nil {
 		return nil, err
 	}
-	if err := c.loadState(); err != nil {
+	if err := c.loadPreviousRoots(); err != nil {
+		return nil, err
+	}
+	migrated, err := c.loadState()
+	if err != nil {
 		return nil, err
 	}
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	// Legacy certificates are attributed to the current root and persisted
+	// before any rotation can run.
+	if migrated {
+		if err := c.saveLocked(); err != nil {
+			return nil, err
+		}
+	}
 	c.pruneLocked(opts.Now())
-	c.mu.Unlock()
 	return c, nil
 }
 
@@ -211,6 +227,10 @@ func (c *CA) loadOrCreate() error {
 		if !ok {
 			return fmt.Errorf("tlsca: %s is not an ECDSA private key", keyPath)
 		}
+		pub, ok := cert.PublicKey.(*ecdsa.PublicKey)
+		if !ok || !pub.Equal(&key.PublicKey) {
+			return fmt.Errorf("tlsca: %s and %s do not match (refusing to sign with the wrong key)", certPath, keyPath)
+		}
 		c.cert, c.key, c.certPEM = cert, key, certPEM
 		return nil
 	}
@@ -259,34 +279,58 @@ func (c *CA) loadOrCreate() error {
 }
 
 // loadState decodes the state file strictly: unknown fields, malformed JSON
-// and trailing data are all errors so revocations are never silently lost.
-func (c *CA) loadState() error {
+// and trailing data are all errors so revocations are never silently lost. It
+// reports whether legacy certificates were attributed to the current root.
+func (c *CA) loadState() (bool, error) {
 	data, err := os.ReadFile(c.statePath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil
+			return false, nil
 		}
-		return fmt.Errorf("tlsca: read state %s: %w", c.statePath, err)
+		return false, fmt.Errorf("tlsca: read state %s: %w", c.statePath, err)
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	var st caState
 	if err := dec.Decode(&st); err != nil {
-		return fmt.Errorf("tlsca: parse state %s: %w", c.statePath, err)
+		return false, fmt.Errorf("tlsca: parse state %s: %w", c.statePath, err)
 	}
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		return fmt.Errorf("tlsca: parse state %s: trailing data", c.statePath)
+		return false, fmt.Errorf("tlsca: parse state %s: trailing data", c.statePath)
 	}
 	if st.Revoked == nil {
 		st.Revoked = map[string]storedRevoked{}
 	}
 	c.state = st
-	return nil
+	return c.migrateLocked(), nil
+}
+
+// migrateLocked attributes stored certificates that predate per-certificate
+// root attribution to the current root. Callers run it before generating a new
+// root, so a legacy entry is never attributed to a newer root.
+func (c *CA) migrateLocked() bool {
+	current := fingerprint(c.cert)
+	if current == "" {
+		return false
+	}
+	changed := false
+	for i := range c.state.Issued {
+		if c.state.Issued[i].RootFingerprint == "" {
+			c.state.Issued[i].RootFingerprint = current
+			changed = true
+		}
+	}
+	return changed
 }
 
 // saveLocked prunes expired entries and atomically rewrites the state file.
 func (c *CA) saveLocked() error {
 	c.pruneLocked(c.opts.Now())
+	return c.saveStateLocked()
+}
+
+// saveStateLocked atomically rewrites the state file without pruning.
+func (c *CA) saveStateLocked() error {
 	data, err := json.MarshalIndent(c.state, "", "  ")
 	if err != nil {
 		return fmt.Errorf("tlsca: marshal state: %w", err)
@@ -308,10 +352,12 @@ func (c *CA) pruneLocked(now time.Time) {
 			delete(c.state.Revoked, serial)
 		}
 	}
+	c.prunePreviousRootsLocked(now)
 }
 
-// Issue mints a server certificate. The serial is persisted before the key is
-// returned, so a state save failure yields no usable certificate.
+// Issue mints a server certificate from the current root. The serial is
+// persisted before the key is returned, so a state save failure yields no
+// usable certificate.
 func (c *CA) Issue(ctx context.Context, req Request) (Issued, error) {
 	if err := ctx.Err(); err != nil {
 		return Issued{}, err
@@ -320,6 +366,21 @@ func (c *CA) Issue(ctx context.Context, req Request) (Issued, error) {
 	if err != nil {
 		return Issued{}, err
 	}
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return Issued{}, fmt.Errorf("tlsca: generate certificate key: %w", err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(leafKey)
+	if err != nil {
+		return Issued{}, fmt.Errorf("tlsca: marshal certificate key: %w", err)
+	}
+	serial, err := randomSerial()
+	if err != nil {
+		return Issued{}, err
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	now := c.opts.Now()
 	if !c.cert.NotAfter.After(now) {
 		return Issued{}, fmt.Errorf("tlsca: CA certificate expired at %s", c.cert.NotAfter.Format(time.RFC3339))
@@ -339,14 +400,6 @@ func (c *CA) Issue(ctx context.Context, req Request) (Issued, error) {
 		notAfter = c.cert.NotAfter
 	}
 
-	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return Issued{}, fmt.Errorf("tlsca: generate certificate key: %w", err)
-	}
-	serial, err := randomSerial()
-	if err != nil {
-		return Issued{}, err
-	}
 	tmpl := &x509.Certificate{
 		SerialNumber:          serial,
 		Subject:               pkix.Name{CommonName: cn},
@@ -366,14 +419,8 @@ func (c *CA) Issue(ctx context.Context, req Request) (Issued, error) {
 	if err != nil {
 		return Issued{}, fmt.Errorf("tlsca: parse issued certificate: %w", err)
 	}
-	keyDER, err := x509.MarshalPKCS8PrivateKey(leafKey)
-	if err != nil {
-		return Issued{}, fmt.Errorf("tlsca: marshal certificate key: %w", err)
-	}
 
-	entry := storedCert{Serial: SerialString(cert), CommonName: cn, DNSNames: dnsNames, IPAddresses: ipStrings(ips), NotAfter: cert.NotAfter, IssuedAt: now}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	entry := storedCert{Serial: SerialString(cert), CommonName: cn, DNSNames: dnsNames, IPAddresses: ipStrings(ips), NotAfter: cert.NotAfter, IssuedAt: now, RootFingerprint: fingerprint(c.cert)}
 	c.pruneLocked(now)
 	if len(c.state.Issued) >= maxStored {
 		return Issued{}, fmt.Errorf("tlsca: certificate store is full: %d live certificates (max %d); revoke or wait for expiry", len(c.state.Issued), maxStored)
@@ -497,16 +544,19 @@ func (c *CA) Revoke(ctx context.Context, serial, reason string) error {
 func (c *CA) Status() Status {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	sum := sha256.Sum256(c.cert.Raw)
+	now := c.opts.Now()
+	due := !c.cert.NotAfter.After(now.Add(c.opts.RotationWindow))
 	return Status{
 		CommonName:    c.cert.Subject.CommonName,
 		SerialNumber:  SerialString(c.cert),
 		NotBefore:     c.cert.NotBefore,
 		NotAfter:      c.cert.NotAfter,
-		Fingerprint:   hex.EncodeToString(sum[:]),
+		Fingerprint:   fingerprint(c.cert),
 		IssuedCount:   len(c.state.Issued),
 		RevokedCount:  len(c.state.Revoked),
-		NeedsRotation: !c.cert.NotAfter.After(c.opts.Now().Add(c.opts.RotationWindow)),
+		NeedsRotation: due,
+		RotationDue:   due,
+		Roots:         c.rootInfosLocked(now),
 	}
 }
 
@@ -517,12 +567,13 @@ func (c *CA) List() []CertificateInfo {
 	out := make([]CertificateInfo, 0, len(c.state.Issued))
 	for _, e := range c.state.Issued {
 		info := CertificateInfo{
-			Serial:      e.Serial,
-			CommonName:  e.CommonName,
-			DNSNames:    append([]string{}, e.DNSNames...),
-			IPAddresses: append([]string{}, e.IPAddresses...),
-			NotAfter:    e.NotAfter,
-			IssuedAt:    e.IssuedAt,
+			Serial:          e.Serial,
+			CommonName:      e.CommonName,
+			DNSNames:        append([]string{}, e.DNSNames...),
+			IPAddresses:     append([]string{}, e.IPAddresses...),
+			NotAfter:        e.NotAfter,
+			IssuedAt:        e.IssuedAt,
+			RootFingerprint: e.RootFingerprint,
 		}
 		if r, ok := c.state.Revoked[e.Serial]; ok {
 			info.Revoked = true
@@ -539,18 +590,78 @@ func (c *CA) List() []CertificateInfo {
 	return out
 }
 
-// TrustBundlePEM returns the root certificate as PEM.
-func (c *CA) TrustBundlePEM() []byte { return c.certPEM }
+// TrustBundlePEM returns the current root followed by every still-trusted
+// previous root, each as PEM. Consumers must trust all of them until the last
+// certificate of a previous root expires.
+func (c *CA) TrustBundlePEM() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var buf bytes.Buffer
+	buf.Write(c.certPEM)
+	for _, r := range c.trustedPreviousLocked(c.opts.Now()) {
+		buf.Write(r.certPEM)
+	}
+	return buf.Bytes()
+}
 
-// RevocationList builds and signs a CRL of the live revoked serials at now.
-// Expired certificates are omitted because they can no longer be accepted;
-// a serial that does not parse is a corrupt state file and fails the build
-// rather than silently dropping a revocation.
+// RevocationList builds and signs the current root's CRL at now. It keeps the
+// single-root behavior of the original implementation; use RevocationLists to
+// serve every trusted root.
 func (c *CA) RevocationList(now time.Time) (*x509.RevocationList, error) {
+	lists, err := c.RevocationLists(now)
+	if err != nil {
+		return nil, err
+	}
+	if len(lists) == 0 {
+		return nil, errors.New("tlsca: no root to sign a revocation list")
+	}
+	return lists[0], nil
+}
+
+// RevocationLists builds one signed CRL per trusted root, current first. Each
+// list carries exactly the unexpired revoked serials that its root signed.
+// Expired certificates are omitted because they can no longer be accepted; a
+// serial that does not parse is a corrupt state file and fails the build rather
+// than silently dropping a revocation.
+func (c *CA) RevocationLists(now time.Time) ([]*x509.RevocationList, error) {
 	now = now.UTC()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	entries := make([]x509.RevocationListEntry, 0, len(c.state.Revoked))
+	grouped, err := c.revocationEntriesLocked(now)
+	if err != nil {
+		return nil, err
+	}
+	type rootSigner struct {
+		cert *x509.Certificate
+		key  *ecdsa.PrivateKey
+	}
+	signers := []rootSigner{{cert: c.cert, key: c.key}}
+	for _, r := range c.trustedPreviousLocked(now) {
+		if r.key != nil {
+			signers = append(signers, rootSigner{cert: r.cert, key: r.key})
+		}
+	}
+	lists := make([]*x509.RevocationList, 0, len(signers))
+	for _, s := range signers {
+		crl, err := signRevocationList(s.cert, s.key, grouped[fingerprint(s.cert)], now)
+		if err != nil {
+			return nil, err
+		}
+		lists = append(lists, crl)
+	}
+	return lists, nil
+}
+
+// revocationEntriesLocked groups the live revoked serials by the fingerprint
+// of the root that signed their certificate. A revocation without a matching
+// issued record falls back to the current root.
+func (c *CA) revocationEntriesLocked(now time.Time) (map[string][]x509.RevocationListEntry, error) {
+	bySerial := make(map[string]string, len(c.state.Issued))
+	for _, e := range c.state.Issued {
+		bySerial[e.Serial] = e.RootFingerprint
+	}
+	current := fingerprint(c.cert)
+	grouped := make(map[string][]x509.RevocationListEntry)
 	for serial, r := range c.state.Revoked {
 		if !r.NotAfter.After(now) {
 			continue
@@ -559,15 +670,27 @@ func (c *CA) RevocationList(now time.Time) (*x509.RevocationList, error) {
 		if !ok {
 			return nil, fmt.Errorf("tlsca: corrupt state: revoked serial %q is not hexadecimal", serial)
 		}
-		entries = append(entries, x509.RevocationListEntry{
+		fp := bySerial[serial]
+		if fp == "" {
+			fp = current
+		}
+		grouped[fp] = append(grouped[fp], x509.RevocationListEntry{
 			SerialNumber:   number,
 			RevocationTime: r.RevokedAt,
 			ReasonCode:     crlReasonCode(r.Reason),
 		})
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].SerialNumber.Cmp(entries[j].SerialNumber) < 0
-	})
+	for fp := range grouped {
+		entries := grouped[fp]
+		sort.Slice(entries, func(i, j int) bool {
+			return entries[i].SerialNumber.Cmp(entries[j].SerialNumber) < 0
+		})
+	}
+	return grouped, nil
+}
+
+// signRevocationList signs one CRL with the given root.
+func signRevocationList(root *x509.Certificate, key *ecdsa.PrivateKey, entries []x509.RevocationListEntry, now time.Time) (*x509.RevocationList, error) {
 	thisUpdate := now.Add(-5 * time.Minute)
 	tmpl := &x509.RevocationList{
 		Number:                    big.NewInt(now.Unix()),
@@ -575,7 +698,7 @@ func (c *CA) RevocationList(now time.Time) (*x509.RevocationList, error) {
 		NextUpdate:                thisUpdate.Add(7 * 24 * time.Hour),
 		RevokedCertificateEntries: entries,
 	}
-	der, err := x509.CreateRevocationList(rand.Reader, tmpl, c.cert, c.key)
+	der, err := x509.CreateRevocationList(rand.Reader, tmpl, root, key)
 	if err != nil {
 		return nil, fmt.Errorf("tlsca: sign revocation list: %w", err)
 	}
@@ -587,13 +710,18 @@ func (c *CA) RevocationList(now time.Time) (*x509.RevocationList, error) {
 	return crl, nil
 }
 
-// RevocationListPEM is RevocationList PEM-encoded with type "X509 CRL".
+// RevocationListPEM returns every per-root CRL as PEM, concatenated in the
+// trust bundle order so a client can match each block to its root.
 func (c *CA) RevocationListPEM(now time.Time) ([]byte, error) {
-	crl, err := c.RevocationList(now)
+	lists, err := c.RevocationLists(now)
 	if err != nil {
 		return nil, err
 	}
-	return pem.EncodeToMemory(&pem.Block{Type: "X509 CRL", Bytes: crl.Raw}), nil
+	var out []byte
+	for _, crl := range lists {
+		out = append(out, pem.EncodeToMemory(&pem.Block{Type: "X509 CRL", Bytes: crl.Raw})...)
+	}
+	return out, nil
 }
 
 // crlReasonCode maps the stored free-text reason to an RFC 5280 CRLReason.
@@ -641,27 +769,11 @@ func randomSerial() (*big.Int, error) {
 // writeFileAtomic writes through a temporary file in the same directory and
 // renames it, so a crash never leaves a partial key or state file.
 func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	tmpName, err := stageFile(path, data, mode)
 	if err != nil {
-		return fmt.Errorf("tlsca: create temp file for %s: %w", path, err)
+		return err
 	}
-	tmpName := tmp.Name()
 	defer func() { _ = os.Remove(tmpName) }()
-	if err := tmp.Chmod(mode); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("tlsca: chmod %s: %w", tmpName, err)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("tlsca: write %s: %w", tmpName, err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("tlsca: sync %s: %w", tmpName, err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("tlsca: close %s: %w", tmpName, err)
-	}
 	if err := os.Rename(tmpName, path); err != nil {
 		return fmt.Errorf("tlsca: rename %s to %s: %w", tmpName, path, err)
 	}

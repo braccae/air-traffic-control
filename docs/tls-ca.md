@@ -18,16 +18,22 @@ Everything lives in `<directory of hosts-cache.sqlite>/tlsca` (default
 
 | File | Mode | Content |
 | --- | --- | --- |
-| `ca.crt` | `0644` | Root certificate (public trust bundle). |
-| `ca.key` | `0600` | Root private key. `Open` refuses a key readable by group or other and names the `chmod 600` fix. |
+| `ca.crt` | `0644` | Current root certificate (public trust bundle). |
+| `ca.key` | `0600` | Current root private key. `Open` refuses a key readable by group or other and names the `chmod 600` fix. |
 | `tlsca-state.json` | `0600` | Issued and revoked certificate metadata, written atomically (temp file plus rename). |
+| `roots/index.json` | `0600` | Previous roots: fingerprint, serial number, `notAfter` and `rotatedAt` per entry. |
+| `roots/<fingerprint>.crt` | `0600` | Retired root certificate, kept in the trust bundle while it has live certificates. |
+| `roots/<fingerprint>.key` | `0600` | Retired root private key, kept only to sign that root's CRL. |
 
 The root is ECDSA P-256, valid for 10 years, with `IsCA`, path length 0 and
 `CertSign | CRLSign | DigitalSignature` usage. The state file is decoded
 strictly: a corrupt file fails startup instead of silently forgetting
 revocations. Expired records are pruned on load and before every save; at most
 1000 live records are kept, and issuance is refused (never a live record
-dropped) when that cap is reached.
+dropped) when that cap is reached. The previous-roots index is decoded strictly
+too: a corrupt or unreadable index, a missing root file, a fingerprint, serial
+or expiry that disagrees with the certificate, or a group-readable root key is a
+hard `Open` error, never a silent loss of trust.
 
 ## API
 
@@ -48,12 +54,28 @@ Returns the root and counters:
   "fingerprint": "9a3c...",
   "issuedCount": 3,
   "revokedCount": 1,
-  "needsRotation": false
+  "needsRotation": false,
+  "rotationDue": false,
+  "roots": [
+    {
+      "fingerprint": "9a3c...",
+      "serialNumber": "4F1C...",
+      "commonName": "Air Traffic Control Internal CA",
+      "notBefore": "2026-01-02T03:03:05Z",
+      "notAfter": "2036-01-01T03:04:05Z",
+      "rotatedAt": "0001-01-01T00:00:00Z",
+      "current": true,
+      "certificates": 3
+    }
+  ]
 }
 ```
 
-`fingerprint` is the SHA-256 of the root DER. `needsRotation` is true once the
-root expires within the rotation window (30 days by default).
+`fingerprint` is the SHA-256 of the root DER. `needsRotation` (kept for the
+operator UI) and `rotationDue` are true once the root expires within the
+rotation window (30 days by default). `roots` lists the current root first and
+then every still-trusted previous root, with the number of stored certificates
+attributed to each and `rotatedAt` set for retired roots.
 
 ### `GET /api/tlsca/certificates`
 
@@ -70,7 +92,8 @@ serial:
       "ipAddresses": ["10.0.0.20"],
       "notAfter": "2026-04-02T03:04:05Z",
       "issuedAt": "2026-01-02T03:04:05Z",
-      "revoked": false
+      "revoked": false,
+      "rootFingerprint": "9a3c..."
     }
   ]
 }
@@ -113,22 +136,27 @@ stored with the revocation and shown by the list route.
 
 ### `GET /api/tlsca/trust`
 
-Returns the root certificate as a PEM trust bundle, served as
-`Content-Type: application/x-pem-file` with `Cache-Control: no-store`. This is
-the same bytes as `ca.crt`: distribute it to clients that must trust the CA.
+Returns the trust bundle as PEM, served as `Content-Type: application/x-pem-file`
+with `Cache-Control: no-store`: the current root first, then every still-trusted
+previous root (ordered by `rotatedAt` descending, then fingerprint ascending).
+The first block is the same bytes as `ca.crt`. Distribute the whole bundle to
+clients that must trust the CA.
 
 ### `GET /api/tlsca/crl`
 
-Returns the signed certificate revocation list as a PEM `X509 CRL`, served as
-`Content-Type: application/x-pem-file` with `Cache-Control: no-store`.
+Returns the signed certificate revocation lists as concatenated PEM `X509 CRL`
+blocks, served as `Content-Type: application/x-pem-file` with
+`Cache-Control: no-store`. There is one CRL per trusted root, in the same order
+as the trust bundle: each root signs the revocations of the certificates it
+issued.
 
-The CRL is rebuilt on every request from the live state:
+Each CRL is rebuilt on every request from the live state:
 
 - `number` is `thisUpdate` in Unix seconds; `thisUpdate` is now minus 5 minutes
   (clock-skew tolerance) and `nextUpdate` is 7 days after `thisUpdate`.
-- It carries one entry per revoked serial whose certificate has not yet
-  expired. Expired entries are omitted silently: a certificate past
-  `notAfter` is no longer accepted anyway.
+- It carries one entry per revoked serial that its root signed and whose
+  certificate has not yet expired. Expired entries are omitted silently: a
+  certificate past `notAfter` is no longer accepted anyway.
 - Entries are sorted by serial number so the signed content is deterministic.
 - The stored free-text reason maps to the RFC 5280 reason code:
   `keycompromise` -> 1 (`keyCompromise`), `rotated` or `superseded` -> 4
@@ -138,16 +166,40 @@ The CRL is rebuilt on every request from the live state:
   the route answers `500` with `{"error":"could not build the revocation list"}`
   rather than dropping the revocation from the CRL.
 
-Verify it against the trust bundle with OpenSSL:
+Verify the block for a root against that root with OpenSSL:
 
 ```bash
-openssl crl -in crl.pem -CAfile ca.crt -noout -text
+openssl crl -in crl.pem -CAfile old-root.crt -noout -text
 ```
 
 or in Go with `x509.ParseRevocationList` followed by
 `(*x509.RevocationList).CheckSignatureFrom(root)`. Both `/api/tlsca/trust` and
 `/api/tlsca/crl` require the daemon's normal API authentication like every
 other route. OCSP is not provided.
+
+### `POST /api/tlsca/rotate`
+
+Replaces the root once and returns the new status (same shape as
+`GET /api/tlsca`). The body must be exactly:
+
+```json
+{"confirm": true}
+```
+
+Missing or `false` `confirm` is `400` and rotates nothing. Unknown fields,
+trailing data and bodies over 1 KiB are `400`; a wrong method is `405` with
+`Allow: POST`; a CA that could not be opened is `503`; reaching the cap of five
+trusted previous roots is `409`; any other failure is `500` without internal
+details. The trigger is operator-only; there is no automatic scheduled
+rotation.
+
+```bash
+curl -fsS -X POST \
+  -H "Authorization: Bearer $ATC_ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"confirm":true}' \
+  https://atc.example.com/api/tlsca/rotate
+```
 
 ## Operator UI
 
@@ -191,14 +243,33 @@ normal API authentication, so a browser session signed in to ATC is required.
 ## Revocation and rotation
 
 Revocation is recorded in the state file and survives restarts. Consumers
-fetch the signed CRL from `/api/tlsca/crl` (or the list route when they only
-need metadata); an OCSP responder is still not provided. The CRL is signed
-with the root key, so anything trusting the root bundle can validate it.
+fetch the signed CRLs from `/api/tlsca/crl` (or the list route when they only
+need metadata); an OCSP responder is still not provided.
 
-Rotation is not automated: `needsRotation` only reports that the root is close
-to expiry. Replacing the root means retiring the directory and distributing
-the new `ca.crt` trust bundle. Leaf certificates are short-lived by design, so
-rotation is mostly a matter of reissuing them.
+Rotation is explicit and owner-triggered (`POST /api/tlsca/rotate`), never
+scheduled. `needsRotation`/`rotationDue` only report that the root is close to
+expiry. A rotation:
+
+1. Attributes every legacy stored certificate to the current root and persists
+   that first, so an old entry is never credited to the new root.
+2. Generates a new ECDSA P-256 root with the same subject common name and the
+   same 10-year validity, stages it with `fsync`, records the old root and its
+   key under `roots/`, then renames the new material over `ca.crt`/`ca.key`.
+   A failure at any step restores the old root and the matching index.
+3. Keeps the old root in the trust bundle while at least one stored certificate
+   it signed has not expired. New certificates are signed only by the new root.
+4. Keeps the old root's private key on disk until then, because that root still
+   signs the CRL of the certificates it issued. The `/api/tlsca/crl` route
+   serves one CRL per trusted root, so a revoked old-root certificate stays
+   enforced.
+
+Previous roots are pruned (index entry, certificate and key) once their last
+certificate expires, and a rotation is refused with `409` while five previous
+roots are still trusted rather than silently dropping an old root's trust. A
+second rotation is allowed and previous roots accumulate. Leaf certificates are
+short-lived by design, so clients should still be migrated and leaves reissued
+after a rotation; the old root remains in the bundle only until its last
+certificate expires.
 
 ## Planned
 

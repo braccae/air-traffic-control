@@ -1,9 +1,11 @@
 package tlsca
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -80,6 +82,16 @@ func (a *API) handleSubtree(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.revoke(w, r, strings.TrimPrefix(path, "certificates/"))
+	case path == "rotate":
+		if !a.available(w) {
+			return
+		}
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			writeJSON(w, http.StatusMethodNotAllowed, errorBody("method not allowed"))
+			return
+		}
+		a.rotate(w, r)
 	case path == "trust":
 		if !a.available(w) {
 			return
@@ -165,6 +177,53 @@ func (a *API) issue(w http.ResponseWriter, r *http.Request) {
 		PrivateKeyPEM:  string(issued.PrivateKeyPEM),
 		NotAfter:       issued.NotAfter,
 	})
+}
+
+// maxRotateBodyBytes caps the rotate payload: it only carries a confirmation.
+const maxRotateBodyBytes = 1 << 10
+
+// rotateRequest is the POST /api/tlsca/rotate payload. Rotation replaces the
+// root, so it only happens with an explicit confirm.
+type rotateRequest struct {
+	Confirm bool `json:"confirm"`
+}
+
+// rotate replaces the root and answers the fresh Status. Without
+// {"confirm":true} nothing is rotated.
+func (a *API) rotate(w http.ResponseWriter, r *http.Request) {
+	var body rotateRequest
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRotateBodyBytes))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeJSON(w, http.StatusBadRequest, errorBody(fmt.Sprintf("body: must be at most %d bytes", maxRotateBodyBytes)))
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, errorBody("body: must be valid JSON"))
+		return
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		writeJSON(w, http.StatusBadRequest, errorBody("body: must be a single JSON object"))
+		return
+	}
+	if !body.Confirm {
+		writeJSON(w, http.StatusBadRequest, errorBody("confirm: must be true"))
+		return
+	}
+	if _, err := a.ca.Rotate(r.Context()); err != nil {
+		switch {
+		case errors.Is(err, ErrTooManyRoots):
+			writeJSON(w, http.StatusConflict, errorBody(err.Error()))
+		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			writeJSON(w, http.StatusBadRequest, errorBody(err.Error()))
+		default:
+			// The internal error may name file paths, so it is not echoed.
+			writeJSON(w, http.StatusInternalServerError, errorBody("could not rotate the root"))
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, a.ca.Status())
 }
 
 func (a *API) revoke(w http.ResponseWriter, r *http.Request, serial string) {
