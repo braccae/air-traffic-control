@@ -8,10 +8,15 @@
 #            [--update-baseline] [--keep] [--timeout SEC] [--help]
 #
 # Environment:
-#   SWEEP_LOCK_WAIT  seconds to wait for the shared build locks (default 3600)
+#   SWEEP_LOCK_WAIT     seconds to wait for the shared build locks (default 3600)
+#   FLEET_SECRETS_FILE  Windows credentials for WinRM hosts (default
+#                       scripts/hwtest-fleet/fleet-secrets.env; ATC_WIN_USER and
+#                       ATC_WIN_PASSWORD, same names as recreate.sh)
+#   FLEET_WIN_USER      Windows account when the secrets file names none (atc-test)
+#   FLEET_WIN_PORT      WinRM listener port (5985)
 #
 # Exit codes: 0 no regressions, 1 at least one regression or unreachable host,
-# 2 setup error.
+# 2 setup error. A Windows (iso) host that cannot be swept is skipped, not failed.
 # See docs/hardware-test-fleet.md ("Recurring sweep").
 set -euo pipefail
 
@@ -22,6 +27,14 @@ FLEET_FILE=${FLEET_FILE:-$SCRIPT_DIR/fleet.tsv}
 FLEET_SUBNET=${FLEET_SUBNET:-10.8.10}
 FLEET_SSH_USER=${FLEET_SSH_USER:-atc-test}
 FLEET_KEY=${FLEET_KEY:-$HOME/.ssh/id_ed25519}
+# Windows (iso) fleet entries are swept over WinRM. Credentials come from the
+# same gitignored secrets file recreate.sh writes; the password is only ever
+# handed to the daemon through its environment (password_env), never on a
+# command line, in a curl payload or in the report.
+FLEET_WIN_USER=${FLEET_WIN_USER:-atc-test}
+FLEET_WIN_PORT=${FLEET_WIN_PORT:-5985}
+FLEET_SECRETS_FILE=${FLEET_SECRETS_FILE:-$SCRIPT_DIR/fleet-secrets.env}
+WIN_PASSWORD_ENV=ATC_WIN_PASSWORD
 
 # Shared build locks, held in the same order as every gate: main checkout
 # first, then this workspace. Overridable only so tests can use temp locks.
@@ -51,14 +64,19 @@ TMP=""
 DAEMON_PID=""
 AGENT_STARTED=0
 BASELINE_MISSING=0
+BASELINE_READ=0
 
 HOST_NAMES=()
 HOSTS=()
 PLUGINS=()
 ALLOW_DOWN=()
 UNREACHABLE=()
-declare -A HOST_IP=() HOST_REACH=() HOST_ERR=() STATUS=() DETAIL=()
-declare -A BASE_STATUS=() BASE_HOSTS=() ALLOW_DOWN_SET=()
+SKIPPED=()
+WIN_USER=""
+WIN_PASSWORD=""
+DAEMON_STARTED=0
+declare -A HOST_IP=() HOST_KIND=() HOST_REACH=() HOST_ERR=() HOST_SKIP=() STATUS=() DETAIL=()
+declare -A BASE_STATUS=() BASE_HOSTS=() ALLOW_DOWN_SET=() HOST_UNSUPPORTED=()
 REGRESSIONS=()
 IMPROVEMENTS=()
 
@@ -118,6 +136,8 @@ while (( $# )); do
 done
 
 [[ $PORT =~ ^[0-9]+$ ]] && (( PORT >= 1 && PORT <= 65535 )) || die "invalid --port: $PORT"
+[[ $FLEET_WIN_PORT =~ ^[0-9]+$ ]] && (( FLEET_WIN_PORT >= 1 && FLEET_WIN_PORT <= 65535 )) ||
+  die "invalid FLEET_WIN_PORT: $FLEET_WIN_PORT"
 [[ $TIMEOUT =~ ^[0-9]+$ ]] && (( TIMEOUT >= 1 )) || die "invalid --timeout: $TIMEOUT"
 [[ -z $PR || $PR =~ ^[0-9]+$ ]] || die "invalid --pr: $PR"
 [[ $SWEEP_LOCK_WAIT =~ ^[0-9]+$ ]] && (( SWEEP_LOCK_WAIT >= 1 )) ||
@@ -164,16 +184,16 @@ load_fleet() {
     IFS=$'\t' read -r name vmid ostype image octet cores mem role kind <<<"$line"
     [[ -n ${name:-} && -n ${octet:-} ]] || die "malformed fleet row (need TAB separated fields): $line"
     [[ $name =~ $HOST_RE ]] || die "invalid host name in fleet: $name"
-    # `iso` entries (Windows) are managed over WinRM, not SSH, so the SSH-based
-    # sweep cannot read them. Skip them instead of reporting them unreachable.
-    if [[ ${kind:-cloud} != cloud ]]; then
-      echo "sweep: skipping $name (kind ${kind:-cloud}: no SSH)" >&2
-      continue
-    fi
+    kind=${kind:-cloud}
+    case $kind in
+      cloud | iso) ;;
+      *) die "unknown kind for $name in fleet: $kind (expected cloud or iso)" ;;
+    esac
     [[ $octet =~ ^[0-9]+$ ]] && (( octet >= 1 && octet <= 254 )) || die "invalid ip_last_octet for $name: $octet"
     [[ -z ${HOST_IP[$name]:-} ]] || die "duplicate host in fleet: $name"
     HOST_NAMES+=("$name")
     HOST_IP[$name]="$FLEET_SUBNET.$octet"
+    HOST_KIND[$name]=$kind
   done <"$FLEET_FILE"
   (( ${#HOST_NAMES[@]} )) || die "fleet file has no entries: $FLEET_FILE"
 }
@@ -193,6 +213,62 @@ select_hosts() {
     HOSTS+=("$n")
   done
   (( ${#HOSTS[@]} )) || die "--hosts selected no hosts"
+}
+
+# ---------------------------------------------------------------- windows
+# `iso` fleet entries are Windows hosts: no SSH server, managed over WinRM.
+is_windows_host() { [[ ${HOST_KIND[$1]:-cloud} != cloud ]]; }
+
+# A real WinRM listener answers HTTP on /wsman (405 for GET). Any HTTP answer
+# means the transport is up; a refused connection means the VM is stopped or
+# the service is down.
+winrm_reachable() {
+  local ip=$1 code
+  code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 10 \
+    "http://$ip:$FLEET_WIN_PORT/wsman" 2>/dev/null) || return 1
+  [[ $code != 000 ]]
+}
+
+# Read the Windows account and password from the fleet secrets file using the
+# same variable names recreate.sh writes. The password stays in WIN_PASSWORD:
+# it is never echoed and only enters the daemon's environment (see start_stack).
+load_win_credentials() {
+  WIN_USER=$FLEET_WIN_USER
+  WIN_PASSWORD=""
+  [[ -r $FLEET_SECRETS_FILE ]] || return 0
+  local mode value
+  mode=$(stat -c '%a' "$FLEET_SECRETS_FILE" 2>/dev/null || echo unknown)
+  [[ $mode == 600 || $mode == 400 || $mode == unknown ]] ||
+    warn "$FLEET_SECRETS_FILE has mode $mode; expected 600"
+  value=$(awk -F= '$1 == "ATC_WIN_USER" { sub(/^[^=]*=/, ""); sub(/\r$/, ""); print; exit }' "$FLEET_SECRETS_FILE")
+  [[ -z $value ]] || WIN_USER=$value
+  WIN_PASSWORD=$(awk -F= '$1 == "ATC_WIN_PASSWORD" { sub(/^[^=]*=/, ""); sub(/\r$/, ""); print; exit }' "$FLEET_SECRETS_FILE")
+}
+
+# Decide whether each selected Windows host can be swept before the daemon
+# starts. A missing secret or an unreachable WinRM is an honest skip, never a
+# failure: the Windows VM is optional coverage and must not gate the sweep.
+prepare_hosts() {
+  local name need_win=0
+  for name in "${HOSTS[@]}"; do
+    if is_windows_host "$name"; then need_win=1; fi
+  done
+  (( need_win )) || return 0
+  load_win_credentials
+  for name in "${HOSTS[@]}"; do
+    is_windows_host "$name" || continue
+    if [[ -z $WIN_PASSWORD ]]; then
+      HOST_SKIP[$name]="no WinRM credentials (set ATC_WIN_PASSWORD in $FLEET_SECRETS_FILE)"
+    elif ! winrm_reachable "${HOST_IP[$name]}"; then
+      HOST_SKIP[$name]="WinRM http://${HOST_IP[$name]}:$FLEET_WIN_PORT/wsman is not reachable"
+    else
+      HOST_REACH[$name]=1
+    fi
+    if [[ -n ${HOST_SKIP[$name]:-} ]]; then
+      SKIPPED+=("$name")
+      echo "sweep: skipping $name (${HOST_SKIP[$name]})" >&2
+    fi
+  done
 }
 
 # ---------------------------------------------------------------- daemon
@@ -236,8 +312,14 @@ release_build_locks() {
 }
 
 start_stack() {
+  local name have_ssh=0
   TMP=$(mktemp -d "${TMPDIR:-/tmp}/atc-hwtest-sweep.XXXXXX")
-  [[ -r $FLEET_KEY ]] || die "SSH key not readable: $FLEET_KEY (set FLEET_KEY)"
+  for name in "${HOSTS[@]}"; do
+    is_windows_host "$name" || have_ssh=1
+  done
+  if (( have_ssh )); then
+    [[ -r $FLEET_KEY ]] || die "SSH key not readable: $FLEET_KEY (set FLEET_KEY)"
+  fi
 
   echo "building daemon from $REPO_ROOT/backend-go (shared build locks, wait ${SWEEP_LOCK_WAIT}s) ..." >&2
   acquire_build_locks
@@ -247,18 +329,28 @@ start_stack() {
   fi
   release_build_locks
 
-  eval "$(ssh-agent -s)" >/dev/null
-  AGENT_STARTED=1
-  if ! ssh-add "$FLEET_KEY" >/dev/null 2>"$TMP/ssh-add.err" </dev/null; then
-    die "ssh-add $FLEET_KEY failed: $(head -1 "$TMP/ssh-add.err" 2>/dev/null)"
+  if (( have_ssh )); then
+    eval "$(ssh-agent -s)" >/dev/null
+    AGENT_STARTED=1
+    if ! ssh-add "$FLEET_KEY" >/dev/null 2>"$TMP/ssh-add.err" </dev/null; then
+      die "ssh-add $FLEET_KEY failed: $(head -1 "$TMP/ssh-add.err" 2>/dev/null)"
+    fi
+    export SSH_AUTH_SOCK
   fi
-  export SSH_AUTH_SOCK
 
   choose_port
   BASE_URL="http://127.0.0.1:$PORT"
-  ATC_AUTH_DISABLED=1 SSH_AUTH_SOCK="$SSH_AUTH_SOCK" \
-    "$TMP/atc" -port "$PORT" -db "$TMP/hosts-cache.sqlite" >"$TMP/daemon.log" 2>&1 &
+  # The WinRM password is exported into this subshell only, so it reaches the
+  # daemon's environment (where connection/winrm reads password_env) but never
+  # this script's own environment, its child curl calls, or the process argv.
+  (
+    export ATC_AUTH_DISABLED=1
+    [[ -z ${SSH_AUTH_SOCK:-} ]] || export SSH_AUTH_SOCK
+    [[ -z $WIN_PASSWORD ]] || export "$WIN_PASSWORD_ENV=$WIN_PASSWORD"
+    exec "$TMP/atc" -port "$PORT" -db "$TMP/hosts-cache.sqlite"
+  ) >"$TMP/daemon.log" 2>&1 &
   DAEMON_PID=$!
+  DAEMON_STARTED=1
 
   local deadline=$((SECONDS + 60))
   while (( SECONDS < deadline )); do
@@ -280,12 +372,28 @@ daemon_alive() {
 
 register_host() {
   local name=$1 id="hwtest-$1" ip=${HOST_IP[$1]} payload resp
-  payload=$(printf '{"id":"%s","name":"%s","ip":"%s","port":22,"sshUser":"%s","nodeType":"linux"}' \
-    "$id" "$id" "$ip" "$FLEET_SSH_USER")
+  if is_windows_host "$name"; then
+    payload=$(printf '{"id":"%s","name":"%s","ip":"%s","port":%d,"sshUser":"%s","authMethod":"ntlm","nodeType":"windows"}' \
+      "$id" "$id" "$ip" "$FLEET_WIN_PORT" "$WIN_USER")
+  else
+    payload=$(printf '{"id":"%s","name":"%s","ip":"%s","port":22,"sshUser":"%s","nodeType":"linux"}' \
+      "$id" "$id" "$ip" "$FLEET_SSH_USER")
+  fi
   resp=$(curl -sS --max-time 15 -X POST -H 'Content-Type: application/json' --data "$payload" \
     "$BASE_URL/api/nodes") || die "node registration transport failed for $name"
   [[ $(jq -r '.success // false' <<<"$resp" 2>/dev/null) == true ]] ||
     die "node registration failed for $name: $(printf '%s' "$resp" | sanitize)"
+  if is_windows_host "$name"; then
+    # Same node update as the Windows E2E: the node names the environment
+    # variable carrying the password (password_env); the password itself is
+    # never sent over HTTP.
+    payload=$(printf '{"pluginOverrides":{"connection":"connection/winrm","winrm_port":"%d","winrm_transport":"ntlm","password_env":"%s"}}' \
+      "$FLEET_WIN_PORT" "$WIN_PASSWORD_ENV")
+    resp=$(curl -sS --max-time 15 -X PUT -H 'Content-Type: application/json' --data "$payload" \
+      "$BASE_URL/api/nodes/$id") || die "node update transport failed for $name"
+    [[ $(jq -r '.success // false' <<<"$resp" 2>/dev/null) == true ]] ||
+      die "node update failed for $name: $(printf '%s' "$resp" | sanitize)"
+  fi
 }
 
 preflight_host() {
@@ -388,15 +496,39 @@ read_plugin() {
   esac
 }
 
+# Mark the plugins the daemon's own module list reports as unsupported on a
+# Windows host, so Linux-only plugins are recorded n/a instead of being dialed
+# and failing for the wrong reason. Best effort: if the list cannot be read,
+# every selected plugin is attempted and the real result is recorded.
+load_windows_compat() {
+  local name=$1 json id
+  if ! json=$(curl -sS --max-time "$(( TIMEOUT * 3 ))" "$BASE_URL/api/nodes/hwtest-$name/modules"); then
+    warn "cannot read the module list for $name; every selected plugin will be attempted"
+    return 0
+  fi
+  while IFS= read -r id; do
+    [[ -z $id ]] || HOST_UNSUPPORTED[$name|$id]=1
+  done < <(jq -r '.[] | select(.status == "unsupported") | .id' <<<"$json" 2>/dev/null || true)
+}
+
 sweep_host() {
   local name=$1 p
+  if is_windows_host "$name"; then
+    load_windows_compat "$name"
+  fi
   for p in "${PLUGINS[@]}"; do
+    if [[ -n ${HOST_UNSUPPORTED[$name|$p]:-} ]]; then
+      STATUS[$name|$p]="n/a"
+      DETAIL[$name|$p]="not supported on this host (daemon module list)"
+      continue
+    fi
     read_plugin "$name" "$p"
   done
 }
 
 # ---------------------------------------------------------------- baseline
 load_baseline() {
+  BASELINE_READ=1
   if [[ ! -e $BASELINE ]]; then
     BASELINE_MISSING=1
     return
@@ -423,6 +555,8 @@ unreachable_note() {
 diff_baseline() {
   local h p s b
   for h in "${HOSTS[@]}"; do
+    # A skipped Windows host is optional coverage, not an unreachable host.
+    [[ -z ${HOST_SKIP[$h]:-} ]] || continue
     if (( ! HOST_REACH[$h] )); then
       # An intentionally stopped host is not a failure; any other unreachable
       # host is, whether or not it appears in the baseline.
@@ -447,9 +581,10 @@ diff_baseline() {
 current_fail_entries() {
   local h p
   for h in "${HOSTS[@]}"; do
-    if (( ! HOST_REACH[$h] )); then
-      # write_baseline carries an unreachable host's previous entries over, so
-      # count them as current here and the added/removed summary stays honest.
+    if [[ -n ${HOST_SKIP[$h]:-} ]] || (( ! HOST_REACH[$h] )); then
+      # write_baseline carries a skipped or unreachable host's previous entries
+      # over, so count them as current here and the added/removed summary stays
+      # honest.
       [[ -e $BASELINE ]] || continue
       jq -r --arg h "$h" '.[$h] // {} | to_entries[]
              | select(.value.status == "fail") | [$h, .key] | @tsv' "$BASELINE"
@@ -473,9 +608,9 @@ write_baseline() {
   {
     printf '{\n'
     for h in "${HOSTS[@]}"; do
-      if (( ! HOST_REACH[$h] )); then
-        # Never drop a baseline host's entries because it is unreachable:
-        # carry its previous object over unchanged.
+      if [[ -n ${HOST_SKIP[$h]:-} ]] || (( ! HOST_REACH[$h] )); then
+        # Never drop a baseline host's entries because it is skipped or
+        # unreachable: carry its previous object over unchanged.
         merged=""
         if [[ -e $BASELINE ]]; then
           merged=$(jq -c --arg h "$h" '.[$h] // empty' "$BASELINE") ||
@@ -534,6 +669,10 @@ host_counts() {
 
 matrix_cell() {
   local h=$1 p=$2 s
+  if [[ -n ${HOST_SKIP[$h]:-} ]]; then
+    printf 'skip'
+    return
+  fi
   if (( ! HOST_REACH[$h] )); then
     printf -- '-'
     return
@@ -548,10 +687,17 @@ matrix_cell() {
 
 print_summary() {
   local h
-  printf 'sweep: %d host(s), %d plugin(s), commit %s, port %s%s\n' \
-    "${#HOSTS[@]}" "${#PLUGINS[@]}" "$COMMIT" "$PORT" "${PR:+ (PR #$PR)}"
+  if (( DAEMON_STARTED )); then
+    printf 'sweep: %d host(s), %d plugin(s), commit %s, port %s%s\n' \
+      "${#HOSTS[@]}" "${#PLUGINS[@]}" "$COMMIT" "$PORT" "${PR:+ (PR #$PR)}"
+  else
+    printf 'sweep: %d host(s), commit %s - no daemon started%s\n' \
+      "${#HOSTS[@]}" "$COMMIT" "${PR:+ (PR #$PR)}"
+  fi
   for h in "${HOSTS[@]}"; do
-    if (( HOST_REACH[$h] )); then
+    if [[ -n ${HOST_SKIP[$h]:-} ]]; then
+      printf '  %-12s %-13s skipped: %s\n' "$h" "${HOST_IP[$h]}" "${HOST_SKIP[$h]}"
+    elif (( HOST_REACH[$h] )); then
       printf '  %-12s %-13s %s\n' "$h" "${HOST_IP[$h]}" "$(host_counts "$h")"
     elif [[ -n ${ALLOW_DOWN_SET[$h]:-} ]]; then
       printf '  %-12s %-13s allowed down: %s\n' "$h" "${HOST_IP[$h]}" "${HOST_ERR[$h]}"
@@ -559,6 +705,9 @@ print_summary() {
       printf '  %-12s %-13s %s\n' "$h" "${HOST_IP[$h]}" "$(unreachable_note "$h")"
     fi
   done
+  if (( ${#SKIPPED[@]} )); then
+    printf 'skipped hosts (%d): %s\n' "${#SKIPPED[@]}" "$(join_by ', ' "${SKIPPED[@]}")"
+  fi
   if (( ${#UNREACHABLE[@]} )); then
     printf 'unreachable hosts (%d): %s\n' "${#UNREACHABLE[@]}" "$(join_by ', ' "${UNREACHABLE[@]}")"
   fi
@@ -586,19 +735,27 @@ write_report() {
     printf -- '- Date: %s\n' "$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
     printf -- '- Commit: `%s`\n' "$COMMIT"
     [[ -z $PR ]] || printf -- '- PR: #%s%s\n' "$PR" "${PR_TITLE:+ - $PR_TITLE}"
-    printf -- '- Daemon port: %s\n' "$PORT"
+    if (( DAEMON_STARTED )); then
+      printf -- '- Daemon port: %s\n' "$PORT"
+    else
+      printf -- '- Daemon: not started (no host to sweep)\n'
+    fi
     printf -- '- Fleet: %d host(s) - %s\n' "${#HOSTS[@]}" "$(join_by ', ' "${HOSTS[@]}")"
     printf -- '- Plugins: %d - %s\n' "${#PLUGINS[@]}" "$PLUGIN_REASON"
-    if (( BASELINE_MISSING )); then
+    if (( ! BASELINE_READ )); then
+      printf -- '- Baseline: `%s` (not compared: no host swept)\n' "$BASELINE"
+    elif (( BASELINE_MISSING )); then
       printf -- '- Baseline: `%s` (missing - every failure is a regression)\n' "$BASELINE"
     else
       printf -- '- Baseline: `%s`\n' "$BASELINE"
     fi
-    printf -- '- Legend: pass = HTTP 200, fail = HTTP 500 or transport error, n/a = HTTP 400/404, `-` = host unreachable. **bold** fail = regression.\n'
+    printf -- '- Legend: pass = HTTP 200, fail = HTTP 500 or transport error, n/a = HTTP 400/404, `-` = host unreachable, `skip` = host skipped (no WinRM credentials or unreachable WinRM; not a failure). **bold** fail = regression.\n'
 
     printf '\n## Hosts\n\n'
     for h in "${HOSTS[@]}"; do
-      if (( HOST_REACH[$h] )); then
+      if [[ -n ${HOST_SKIP[$h]:-} ]]; then
+        printf -- '- %s (%s): skipped - %s\n' "$h" "${HOST_IP[$h]}" "${HOST_SKIP[$h]}"
+      elif (( HOST_REACH[$h] )); then
         printf -- '- %s (%s): %s\n' "$h" "${HOST_IP[$h]}" "$(host_counts "$h")"
       elif [[ -n ${ALLOW_DOWN_SET[$h]:-} ]]; then
         printf -- '- %s (%s): allowed down - %s\n' "$h" "${HOST_IP[$h]}" "${HOST_ERR[$h]}"
@@ -670,6 +827,18 @@ main() {
   validate_plugin_arg
   [[ -n $REPORT ]] || REPORT=$SCRIPT_DIR/results/$STAMP${PR:+-pr$PR}.md
 
+  # Decide WinRM reachability before building anything: a skipped Windows host
+  # with nothing else selected must not pay for a daemon build.
+  prepare_hosts
+  if (( ${#SKIPPED[@]} == ${#HOSTS[@]} )); then
+    PLUGIN_REASON="not fetched (every selected host was skipped)"
+    print_summary
+    write_report
+    echo "report: $REPORT"
+    echo "nothing to sweep; skipped host(s) do not fail the run"
+    return 0
+  fi
+
   start_stack
   fetch_readable_plugins
   select_plugins
@@ -678,11 +847,16 @@ main() {
 
   local name
   for name in "${HOSTS[@]}"; do
-    register_host "$name"
+    [[ -n ${HOST_SKIP[$name]:-} ]] || register_host "$name"
   done
 
   for name in "${HOSTS[@]}"; do
-    if preflight_host "$name"; then
+    if [[ -n ${HOST_SKIP[$name]:-} ]]; then
+      continue
+    elif is_windows_host "$name"; then
+      echo "sweeping $name (${HOST_IP[$name]}) over WinRM ..." >&2
+      sweep_host "$name"
+    elif preflight_host "$name"; then
       HOST_REACH[$name]=1
       echo "sweeping $name (${HOST_IP[$name]}) ..." >&2
       sweep_host "$name"
