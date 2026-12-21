@@ -79,10 +79,30 @@ exit code is reported as an error with the real output.
 
 A node reached over WinRM (or whose `nodeType` is Windows) gets a real
 PowerShell terminal tab instead of an SSH spawn error. The hub starts one
-persistent `powershell.exe -NoLogo -NoExit -Command -` command on the WinRM
-shell: keystrokes typed in the browser are streamed to the command's stdin, and
-its stdout and stderr are merged back into the terminal view. WinRM exposes no
-PTY, so a terminal resize is an honest no-op (documented, never faked).
+persistent PowerShell host on the WinRM shell as a single encoded
+`powershell.exe` invocation: it reads the shell's stdin one character at a
+time and runs a line as soon as CR or LF ends it (so the bare CR a browser
+terminal sends for Enter works, and DEL edits the pending line), so output
+streams while the terminal is still open and a failing line is reported
+without ending the session.
+
+A plain `powershell.exe ... -Command -` is deliberately not used. With
+`-NoExit`, PowerShell leaves its stdin loop after the first chunk and waits on
+a console prompt WinRM does not provide, so later keystrokes are dropped;
+without it, an incomplete statement (an open brace, a dangling quote) wedges
+the parser waiting for console continuation input. The terminal is therefore
+line-oriented: a multi-line block must be entered on one line or pasted, and
+full-screen console programs are not supported. WinRM exposes no PTY, so a
+terminal resize is an honest no-op (documented, never faked).
+
+The interactive shell's WinRM client uses a one-second `OperationTimeout`
+(`InteractiveOperationTimeout`). WinRM serializes operations on one shell and
+the Go transport reads output with a long-polling `GetOutput` request: with the
+library default of 60 seconds a keystroke queued behind that poll waited for
+the HTTP response-header timeout (15 seconds by default), so the terminal
+looked dead until stdin closed and flushed everything at once. Releasing the
+poll every second keeps input and output flowing.
+
 Closing the tab ends stdin, signals the command and deletes the WinRM shell;
 the command context is cancelled exactly once.
 
@@ -227,8 +247,9 @@ written into the task JSON.
   Windows host has no cheap, honest read for them). Fields the host does not
   report are left untouched, never synthesized.
 - The interactive terminal on Windows is a line-oriented PowerShell session
-  over WinRM. WinRM exposes no PTY, so full-screen console programs are not
-  supported and terminal resize is a no-op.
+  over WinRM: each line runs independently (no continuation prompt), and
+  WinRM exposes no PTY, so full-screen console programs are not supported and
+  terminal resize is a no-op.
 - Windows event log collection is available through the read-only
   `logs/wineventlog` plugin page (`Get-WinEvent` over WinRM/OpenSSH); the service
   detail drawer for a Windows node shows the same event log read-only instead of

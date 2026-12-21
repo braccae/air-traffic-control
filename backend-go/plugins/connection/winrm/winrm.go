@@ -574,10 +574,63 @@ func (p *Plugin) NewRunner(h plugin.HostFacts) (plugin.Runner, error) {
 	return &Runner{exec: exec}, nil
 }
 
-// InteractivePowerShellCommand is the persistent PowerShell invocation behind
-// a WinRM terminal: PowerShell reads commands from stdin line by line and
-// stays alive (-NoExit) between them.
-const InteractivePowerShellCommand = "powershell.exe -NoLogo -NoExit -Command -"
+// interactivePowerShellScript is the line-oriented PowerShell host behind a
+// WinRM terminal. It reads the shell's stdin one character at a time and runs
+// each line as soon as CR or LF ends it, so output streams while the terminal
+// is still open; a failing line is reported without ending the session.
+//
+// A plain `powershell.exe ... -Command -` cannot do this. With -NoExit,
+// PowerShell leaves its stdin loop after the first chunk and waits on a
+// console prompt WinRM does not provide, so later keystrokes are silently
+// dropped. Without it, an incomplete statement (an open brace, a dangling
+// quote) wedges the parser waiting for console continuation input. Reading
+// [Console]::OpenStandardInput directly keeps every line independent.
+//
+// The read is character-by-character on purpose: a browser terminal sends a
+// bare CR for Enter, and StreamReader.ReadLine peeks past a trailing CR to
+// decide whether an LF follows, which blocks until more input arrives.
+const interactivePowerShellScript = `$ProgressPreference = 'SilentlyContinue'
+$reader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)
+$line = ''
+while (($ch = $reader.Read()) -ge 0) {
+  $c = [char]$ch
+  if ($c -eq [char]13 -or $c -eq [char]10) {
+    if ($line.Length -gt 0) {
+      try {
+        Invoke-Expression $line
+      } catch {
+        [Console]::Error.WriteLine($_.ToString())
+      }
+      $line = ''
+    }
+  } elseif ($c -eq [char]8 -or $c -eq [char]127) {
+    if ($line.Length -gt 0) {
+      $line = $line.Substring(0, $line.Length - 1)
+    }
+  } else {
+    $line += $c
+  }
+}`
+
+// interactivePowerShellCommand renders the terminal host as one encoded
+// powershell.exe invocation, so no quoting layer can mangle the script. The
+// invocation is -NonInteractive: a cmdlet that prompts would race the line
+// reader for the same stdin, so it must fail instead of hang.
+func interactivePowerShellCommand() (string, error) {
+	return winshell.EncodedCommand(interactivePowerShellScript)
+}
+
+// InteractiveOperationTimeout is the WinRM OperationTimeout of the shell that
+// backs the interactive terminal.
+//
+// The WinRM library reads a command's output with a background GetOutput
+// request that the server holds open for the OperationTimeout. WinRM
+// serializes operations on one shell, so a keystroke (SendInput) queued behind
+// that poll waits for it to finish: with the library default of 60s the
+// terminal appears dead until the HTTP response-header timeout expires (15s
+// with the default connect timeout) or stdin closes and flushes everything at
+// once. Releasing the poll every second keeps input and output flowing.
+const InteractiveOperationTimeout = "PT1S"
 
 // interactiveCommand is the running-command subset the terminal consumes:
 // streaming pipes plus a way to stop the remote command.
@@ -677,21 +730,37 @@ func (p *Plugin) openWinRMShell(ctx context.Context, h plugin.HostFacts) (shellS
 	if err != nil {
 		return shellSession{}, err
 	}
-	client, ok := exec.(*winrmlib.Client)
-	if !ok {
-		return shellSession{}, fmt.Errorf("winrm: executor %T cannot open an interactive shell", exec)
+	client, err := interactiveClient(exec)
+	if err != nil {
+		return shellSession{}, err
+	}
+	command, err := interactivePowerShellCommand()
+	if err != nil {
+		return shellSession{}, fmt.Errorf("winrm: build interactive PowerShell command: %w", err)
 	}
 	shell, err := client.CreateShell()
 	if err != nil {
 		return shellSession{}, fmt.Errorf("winrm: create shell: %w", err)
 	}
 	adapter := &winrmShell{shell: shell}
-	cmd, err := adapter.ExecuteWithContext(ctx, InteractivePowerShellCommand)
+	cmd, err := adapter.ExecuteWithContext(ctx, command)
 	if err != nil {
 		_ = shell.Close()
 		return shellSession{}, fmt.Errorf("winrm: start PowerShell: %w", err)
 	}
 	return shellSession{cmd: cmd, shell: adapter}, nil
+}
+
+// interactiveClient narrows a plugin executor to the WinRM client that backs
+// an interactive shell and shortens its OperationTimeout so the background
+// output poll cannot starve stdin (see InteractiveOperationTimeout).
+func interactiveClient(exec executor) (*winrmlib.Client, error) {
+	client, ok := exec.(*winrmlib.Client)
+	if !ok {
+		return nil, fmt.Errorf("winrm: executor %T cannot open an interactive shell", exec)
+	}
+	client.Parameters.Timeout = InteractiveOperationTimeout
+	return client, nil
 }
 
 // Dial satisfies plugin.Dialer. Tailnet addresses are dialed through ATC's
