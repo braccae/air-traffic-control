@@ -12,6 +12,7 @@ import { ZfsManagementView } from '../../components/ZfsManagementView.tsx';
 import { NetworkSharesView } from '../../components/NetworkSharesView.tsx';
 import type { ShareScope } from '../../utils/sharesManager.ts';
 import { SystemLogsView } from '../../components/SystemLogsView.tsx';
+import { WindowsEventLogView } from '../../components/WindowsEventLogView.tsx';
 import { PodmanManager } from '../../components/PodmanManager.tsx';
 import { DisksSmartView } from '../../components/DisksSmartView.tsx';
 import { NetworkInterfacesView } from '../../components/NetworkInterfacesView.tsx';
@@ -446,6 +447,7 @@ export const PLUGIN_VIEW_REGISTRY: Record<string, PluginViewComponent> = {
 
   // Logs
   'logs/journald': SystemLogsViewAdapter,
+  'logs/wineventlog': WindowsEventLogView,
   'logs': SystemLogsViewAdapter,
 
   // Containers

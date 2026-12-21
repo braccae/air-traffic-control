@@ -59,6 +59,7 @@ import (
 
 	// Logs plugin
 	_ "air-traffic-control/backend/plugins/logs/journald"
+	_ "air-traffic-control/backend/plugins/logs/wineventlog"
 
 	// Disk & SMART plugin
 	_ "air-traffic-control/backend/plugins/disk/smart"
