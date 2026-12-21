@@ -1,0 +1,71 @@
+# Container images (`container/podman`)
+
+The `container/podman` plugin's `Read` payload gained a read-only image
+inventory next to the container and pod lists. It answers "which images exist
+on this host, which ones does a container still use, and how much could
+removing the unused ones free". Nothing here mutates a host: no image is
+pulled, tagged, or pruned.
+
+## What is collected
+
+For every Podman image store reachable on the host:
+
+- the rootful store (`/run/podman/podman.sock`, or the escalated
+  `podman images --format json` CLI fallback), and
+- every unprivileged user store discovered by `ProbeUnprivilegedUsers`
+  (`/run/user/<uid>/podman/podman.sock`, with the same `su` and direct
+  `XDG_RUNTIME_DIR` CLI fallbacks used for containers).
+
+Each image row is normalized to:
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Full image ID (`Id`, `ID` or `id` from Podman JSON) |
+| `repoTags` | Repository tags, omitted when there are none |
+| `size` | Image size in bytes (JSON number or numeric string) |
+| `dangling` | `true` when the image has no repository tags |
+| `user`, `uid`, `rootless` | Owning store identity |
+
+Rows without an ID are skipped instead of failing the whole store, and a
+failing user store is skipped. A store that cannot be read leaves the image
+list empty; image collection errors never fail the plugin `Read`.
+
+`Read` returns `images` (all stores), `imageUsages` (one entry per image) and
+`imageSummary` (`total`, `inUse`, `unused`, `dangling`, `totalBytes`,
+`reclaimableBytes`).
+
+## Matching rules
+
+`ClassifyImages(images, containers)` decides whether a container references an
+image:
+
+- **Same store only.** A container can only use an image from its own store:
+  rootless flag, user and UID must all be equal. A rootless container whose
+  image tag is identical to a rootful image does not mark that rootful image as
+  used, and two users never share usage.
+- **Reference forms.** A container references an image when its `Image` value
+  equals one of the image's repository tags, the full image ID, the 12
+  character short ID, or a normalized tag. Normalization strips a leading
+  `docker.io/` and then `library/`, so `alpine:3.20`,
+  `library/alpine:3.20` and `docker.io/library/alpine:3.20` are the same tag.
+  Empty tags never match.
+- `usedBy` lists the container names that reference the image, sorted and
+  deduplicated, so two containers on one image produce a single entry with
+  both names.
+
+Entries are ordered by size descending, then image ID ascending, so repeated
+collections are stable.
+
+## Reclaimable bytes is an upper bound
+
+`reclaimableBytes` is the sum of the sizes of all unused images. It is an
+**upper bound**, not a promise: image layers are shared between images, and an
+unused image can still share layers with a used one, so actually removing
+everything unused frees less than the number suggests. `dangling` images (no
+tags) are usually the safest part of that estimate.
+
+## Not implemented yet
+
+Pruning is a write action and is deliberately absent from this increment.
+There is no `podman image prune`, no image removal action, and no registry
+browsing or layer inspection. Those belong to later increments of item 305.

@@ -643,6 +643,84 @@ func parseContainersJSON(out string, user string, uid int) ([]types.PodmanContai
 	return containers, nil
 }
 
+// parseImagesJSON parses the Podman images JSON payload (Libpod socket
+// `/v4.0.0/libpod/images/json` or CLI `podman images --format json`) for a
+// single image store. It is tolerant of the field name variants and of
+// numeric-string sizes, and skips rows without an ID instead of failing.
+func parseImagesJSON(out string, user string, uid int) ([]types.PodmanImage, error) {
+	out = strings.TrimSpace(out)
+	if out == "" || out == "null" {
+		return nil, nil
+	}
+
+	var rawImages []struct {
+		ID       string          `json:"Id"`
+		IdAlt    string          `json:"ID"`
+		IdAlt2   string          `json:"id"`
+		RepoTags []string        `json:"RepoTags"`
+		Size     json.RawMessage `json:"Size"`
+	}
+
+	if err := json.Unmarshal([]byte(out), &rawImages); err != nil {
+		return nil, fmt.Errorf("failed to parse images json for user %s: %w", user, err)
+	}
+
+	var images []types.PodmanImage
+	for _, ri := range rawImages {
+		id := ri.ID
+		if id == "" {
+			id = ri.IdAlt
+		}
+		if id == "" {
+			id = ri.IdAlt2
+		}
+		if id == "" {
+			continue
+		}
+
+		var tags []string
+		for _, tag := range ri.RepoTags {
+			if trimmed := strings.TrimSpace(tag); trimmed != "" {
+				tags = append(tags, trimmed)
+			}
+		}
+
+		images = append(images, types.PodmanImage{
+			ID:       id,
+			RepoTags: tags,
+			Size:     parseImageSize(ri.Size),
+			Dangling: len(tags) == 0,
+			User:     user,
+			UID:      uid,
+			Rootless: uid != 0,
+		})
+	}
+	return images, nil
+}
+
+// parseImageSize decodes a Podman image `Size` value, which is a JSON number
+// over the Libpod API but a numeric string in some CLI versions.
+func parseImageSize(raw json.RawMessage) int64 {
+	if len(raw) == 0 || string(raw) == "null" {
+		return 0
+	}
+	var num float64
+	if err := json.Unmarshal(raw, &num); err == nil {
+		return int64(num)
+	}
+	var str string
+	if err := json.Unmarshal(raw, &str); err == nil {
+		str = strings.TrimSpace(str)
+		if v, err := strconv.ParseInt(str, 10, 64); err == nil {
+			return v
+		}
+		if v, err := strconv.ParseFloat(str, 64); err == nil {
+			return int64(v)
+		}
+	}
+	return 0
+}
+
 func matchesPod(c types.PodmanContainer, p types.PodmanPod) bool {
 	podID := strings.TrimSpace(c.PodID)
 	podName := strings.TrimSpace(c.PodName)
@@ -819,6 +897,26 @@ func (m *Manager) listUserPods(user string, uid int) ([]types.PodmanPod, error) 
 	return pods, nil
 }
 
+// listUserImages lists the images of one unprivileged user's rootless store,
+// falling back to the `su` and direct `XDG_RUNTIME_DIR` CLI invocations the same
+// way listUserContainers does.
+func (m *Manager) listUserImages(user string, uid int) ([]types.PodmanImage, error) {
+	cmd := UserSocketOrCLICommand(user, uid, "/v4.0.0/libpod/images/json", "podman images --format json")
+	out, err := m.sshMgr.RunCommand(m.cfg, cmd)
+	if err != nil {
+		suCmd := fmt.Sprintf("su - %s -s /bin/sh -c \"XDG_RUNTIME_DIR=/run/user/%d podman images --format json\"", user, uid)
+		out, err = m.sshMgr.RunCommand(m.cfg, suCmd)
+		if err != nil {
+			directCmd := fmt.Sprintf("XDG_RUNTIME_DIR=/run/user/%d podman images --format json", uid)
+			out, err = m.sshMgr.RunCommand(m.cfg, directCmd)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return parseImagesJSON(out, user, uid)
+}
+
 // ListAllContainers returns all containers across both root and unprivileged users
 func (m *Manager) ListAllContainers() ([]types.PodmanContainer, error) {
 	var all []types.PodmanContainer
@@ -842,6 +940,45 @@ func (m *Manager) ListAllContainers() ([]types.PodmanContainer, error) {
 		all = append(all, u.Containers...)
 	}
 
+	return all, nil
+}
+
+// ListImages lists images from the rootful Podman image store via the Libpod
+// `/v4.0.0/libpod/images/json` socket endpoint, falling back to the
+// `podman images --format json` CLI.
+func (m *Manager) ListImages() ([]types.PodmanImage, error) {
+	cmd := RootSocketOrCLICommand("/v4.0.0/libpod/images/json", "podman images --format json")
+	out, err := m.sshMgr.RunCommand(m.cfg, cmd)
+	if err != nil {
+		return nil, err
+	}
+	return parseImagesJSON(out, "root", 0)
+}
+
+// ListAllImages returns images across the rootful store and every
+// unprivileged user store discovered by ProbeUnprivilegedUsers. A failing
+// user store is skipped; an error is returned only when the root store failed
+// and no image was parsed at all.
+func (m *Manager) ListAllImages() ([]types.PodmanImage, error) {
+	var all []types.PodmanImage
+
+	rootImages, rootErr := m.ListImages()
+	if rootErr == nil {
+		all = append(all, rootImages...)
+	}
+
+	unprivUsers, _ := m.ProbeUnprivilegedUsers()
+	for _, u := range unprivUsers {
+		userImages, err := m.listUserImages(u.User, u.UID)
+		if err != nil {
+			continue
+		}
+		all = append(all, userImages...)
+	}
+
+	if rootErr != nil && len(all) == 0 {
+		return nil, fmt.Errorf("failed to list root and rootless images: %w", rootErr)
+	}
 	return all, nil
 }
 

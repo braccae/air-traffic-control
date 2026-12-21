@@ -212,12 +212,20 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 	}
 	unprivUsers, _ := mgr.ProbeUnprivilegedUsers()
 
+	// Images are read-only inventory: a collection failure must never fail
+	// the whole Read, it just yields empty image data.
+	images, _ := mgr.ListAllImages()
+	imageUsages, imageSummary := pkgpodman.ClassifyImages(images, containers)
+
 	return map[string]any{
 		"containers":     containers,
 		"rootContainers": rootContainers,
 		"pods":           pods,
 		"rootPods":       rootPods,
 		"probedUsers":    unprivUsers,
+		"images":         images,
+		"imageUsages":    imageUsages,
+		"imageSummary":   imageSummary,
 	}, nil
 }
 
