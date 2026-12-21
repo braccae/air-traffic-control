@@ -238,6 +238,55 @@ func TestRead_NativePowerShellRunner(t *testing.T) {
 	}
 }
 
+func TestRead_NoMatchingEventsIsEmptyPayload(t *testing.T) {
+	tests := []struct {
+		name string
+		out  string
+	}{
+		{name: "empty output", out: ""},
+		{name: "null output", out: "null"},
+		{name: "empty array", out: "[]"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := &fakePowerShellRunner{result: winshell.Result{Stdout: tt.out}}
+			data, err := New().Read(context.Background(), r, windowsFacts(nil))
+			if err != nil {
+				t.Fatalf("Read: %v", err)
+			}
+			entries := payloadEntries(t, data)
+			if entries == nil || len(entries) != 0 {
+				t.Fatalf("entries = %#v, want a non-nil empty slice", entries)
+			}
+			got := payload(t, data)
+			if got["count"] != 0 || got["truncated"] != false {
+				t.Fatalf("payload = %+v, want count 0 and truncated false", got)
+			}
+		})
+	}
+}
+
+func TestReadScript_NoMatchingEventsGuard(t *testing.T) {
+	r := &fakeRunner{out: ""}
+	if _, err := New().Read(context.Background(), r, windowsFacts(nil)); err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	script := r.scripts[0]
+	for _, want := range []string{
+		"try {",
+		"} catch {",
+		"$_.FullyQualifiedErrorId -notlike 'NoMatchingEvents*'",
+		"Get-WinEvent -FilterHashtable $f",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("script missing %q:\n%s", want, script)
+		}
+	}
+	if strings.Contains(script, "-ErrorAction SilentlyContinue") {
+		t.Errorf("script must not swallow errors silently:\n%s", script)
+	}
+}
+
 func TestRead_Decoding(t *testing.T) {
 	long := `{"TimeCreated":"2024-01-02T03:04:05Z","Id":1,"Unknown":{"nested":true},"Message":"ok"}`
 	tests := []struct {
@@ -424,6 +473,20 @@ func TestRead_RunnerErrors(t *testing.T) {
 
 	if _, err := New().Read(context.Background(), nil, windowsFacts(nil)); err == nil || !strings.Contains(err.Error(), "runner is nil") {
 		t.Fatalf("nil runner error = %v", err)
+	}
+}
+
+func TestRead_GetWinEventFailureStillSurfaces(t *testing.T) {
+	native := &fakePowerShellRunner{result: winshell.Result{Stderr: "access denied", ExitCode: 2}}
+	_, err := New().Read(context.Background(), native, windowsFacts(nil))
+	if err == nil || !strings.Contains(err.Error(), "access denied") {
+		t.Fatalf("error = %v, want the access denied failure", err)
+	}
+
+	encoded := &fakeRunner{err: errors.New("powershell exited with code 1: invalid channel")}
+	_, err = New().Read(context.Background(), encoded, windowsFacts(nil))
+	if err == nil || !strings.Contains(err.Error(), "invalid channel") {
+		t.Fatalf("error = %v, want the encoded-path failure", err)
 	}
 }
 

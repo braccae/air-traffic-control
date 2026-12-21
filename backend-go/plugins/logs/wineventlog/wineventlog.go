@@ -245,10 +245,19 @@ func buildReadScript(logName string, levels []string, provider string, maxEvents
 	if provider != "" {
 		fmt.Fprintf(&b, "$f.ProviderName = %s\n", quotePowerShell(provider))
 	}
-	b.WriteString("Get-WinEvent -FilterHashtable $f |\n" +
-		"  Select-Object @{n='TimeCreated';e={$_.TimeCreated.ToString('o')}}, Id,\n" +
-		"                LevelDisplayName, ProviderName, Message |\n" +
-		"  ConvertTo-Json -Depth 3 -Compress")
+	// A filter that matches nothing makes Get-WinEvent raise the
+	// NoMatchingEventsFound error. Under 'Stop' that terminates the script, so
+	// it is caught by error id (the message is localized) and answered with an
+	// empty array; every other failure is rethrown.
+	b.WriteString("try {\n" +
+		"  Get-WinEvent -FilterHashtable $f |\n" +
+		"    Select-Object @{n='TimeCreated';e={$_.TimeCreated.ToString('o')}}, Id,\n" +
+		"                  LevelDisplayName, ProviderName, Message |\n" +
+		"    ConvertTo-Json -Depth 3 -Compress\n" +
+		"} catch {\n" +
+		"  if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEvents*') { throw }\n" +
+		"  '[]'\n" +
+		"}")
 	return b.String()
 }
 
