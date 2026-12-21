@@ -7,8 +7,12 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
+
+	winrmlib "github.com/masterzen/winrm"
 
 	"air-traffic-control/backend/pkg/plugin"
+	"air-traffic-control/backend/pkg/winshell"
 )
 
 // fakeInteractiveStdin records what the terminal writes to the remote stdin.
@@ -138,6 +142,31 @@ func TestOpenWinRMShellRejectsNonLibraryExecutor(t *testing.T) {
 	}
 }
 
+func TestInteractiveClientUsesShortOperationTimeout(t *testing.T) {
+	endpoint := winrmlib.NewEndpoint("127.0.0.1", 5985, false, true, nil, nil, nil, time.Second)
+	client, err := winrmlib.NewClientWithParameters(endpoint, "user", "password", winrmlib.DefaultParameters)
+	if err != nil {
+		t.Fatalf("NewClientWithParameters: %v", err)
+	}
+	if client.Parameters.Timeout == InteractiveOperationTimeout {
+		t.Fatalf("library default operation timeout is already %q; the test cannot tell the two apart", InteractiveOperationTimeout)
+	}
+
+	got, err := interactiveClient(client)
+	if err != nil {
+		t.Fatalf("interactiveClient: %v", err)
+	}
+	if got.Parameters.Timeout != InteractiveOperationTimeout {
+		t.Fatalf("operation timeout = %q, want %q (the output poll must release the shell quickly)", got.Parameters.Timeout, InteractiveOperationTimeout)
+	}
+}
+
+func TestInteractiveClientRejectsNonLibraryExecutor(t *testing.T) {
+	if _, err := interactiveClient(&fakeExecutor{}); err == nil || !strings.Contains(err.Error(), "cannot open an interactive shell") {
+		t.Fatalf("interactiveClient = %v, want cannot open an interactive shell", err)
+	}
+}
+
 func TestOpenWinRMShellPropagatesExecutorError(t *testing.T) {
 	wantErr := errors.New("hostRoute is required")
 	p := New()
@@ -161,10 +190,30 @@ func TestOpenPowerShellStreamFallsBackToRealShellOpener(t *testing.T) {
 	}
 }
 
-func TestInteractivePowerShellCommandShape(t *testing.T) {
-	for _, want := range []string{"powershell.exe", "-NoLogo", "-NoExit", "-Command -"} {
-		if !strings.Contains(InteractivePowerShellCommand, want) {
-			t.Fatalf("InteractivePowerShellCommand %q does not contain %q", InteractivePowerShellCommand, want)
+func TestInteractivePowerShellCommandStreamsLines(t *testing.T) {
+	command, err := interactivePowerShellCommand()
+	if err != nil {
+		t.Fatalf("interactivePowerShellCommand: %v", err)
+	}
+	script, err := winshell.DecodeCommand(command)
+	if err != nil {
+		t.Fatalf("interactive command is not an encoded PowerShell invocation: %v", err)
+	}
+	for _, want := range []string{
+		"OpenStandardInput",       // reads the WinRM stdin pipe directly
+		"$reader.Read()",          // one character at a time: a bare CR must not block on lookahead
+		"[char]13",                // Enter from a browser terminal is CR
+		"[char]10",                // LF from a pasted line
+		"Invoke-Expression $line", // runs a line as soon as it is terminated
+		"$ProgressPreference = 'SilentlyContinue'", // no CLIXML progress noise on stderr
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("interactive PowerShell script does not contain %q:\n%s", want, script)
+		}
+	}
+	for _, reject := range []string{"-Command -", "-NoExit"} {
+		if strings.Contains(command, reject) {
+			t.Fatalf("interactive command %q uses %q, which stops streaming after the first chunk", command, reject)
 		}
 	}
 }

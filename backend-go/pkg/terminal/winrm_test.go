@@ -1,12 +1,15 @@
 package terminal
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // fakeWinRMStream is an in-process WinRMStream: writes land in stdin, reads
@@ -198,5 +201,86 @@ func TestWinRMSessionWriteWithoutStdin(t *testing.T) {
 
 	if _, err := session.Write([]byte("x")); err == nil || !strings.Contains(err.Error(), "stdin is closed") {
 		t.Fatalf("Write without stdin = %v, want stdin is closed", err)
+	}
+}
+
+// lineStreamingWinRM is a fake WinRMStream that behaves like a line-oriented
+// remote shell: it answers a command only after a complete line arrives on
+// stdin, and it writes the answer through a pipe immediately. A session that
+// buffered output until stdin closed would never deliver the answer while the
+// test keeps stdin open.
+type lineStreamingWinRM struct {
+	stdinR  *io.PipeReader
+	stdinW  *io.PipeWriter
+	stdoutR *io.PipeReader
+	stdoutW *io.PipeWriter
+}
+
+func newLineStreamingWinRM() *lineStreamingWinRM {
+	stdinR, stdinW := io.Pipe()
+	stdoutR, stdoutW := io.Pipe()
+	s := &lineStreamingWinRM{stdinR: stdinR, stdinW: stdinW, stdoutR: stdoutR, stdoutW: stdoutW}
+	go func() {
+		reader := bufio.NewReader(stdinR)
+		for {
+			line, err := reader.ReadString('\n')
+			if line != "" {
+				_, _ = fmt.Fprintf(stdoutW, "ran: %s", line)
+			}
+			if err != nil {
+				_ = stdoutW.Close()
+				return
+			}
+		}
+	}()
+	return s
+}
+
+func (s *lineStreamingWinRM) Stdin() io.WriteCloser { return s.stdinW }
+func (s *lineStreamingWinRM) Stdout() io.Reader     { return s.stdoutR }
+func (s *lineStreamingWinRM) Stderr() io.Reader     { return nil }
+
+func (s *lineStreamingWinRM) Close() error {
+	_ = s.stdinW.Close()
+	_ = s.stdoutR.Close()
+	return nil
+}
+
+func TestOpenWinRMPowerShellSessionStreamsOutputBeforeStdinCloses(t *testing.T) {
+	stream := newLineStreamingWinRM()
+	session, err := OpenWinRMPowerShellSession(context.Background(), func(context.Context) (WinRMStream, error) {
+		return stream, nil
+	})
+	if err != nil {
+		t.Fatalf("OpenWinRMPowerShellSession: %v", err)
+	}
+	defer session.Close()
+
+	// Send a command but deliberately keep stdin open: a streaming session
+	// must deliver its output anyway.
+	if _, err := session.Write([]byte("Get-Date\r\n")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	type readResult struct {
+		line string
+		err  error
+	}
+	read := make(chan readResult, 1)
+	go func() {
+		line, err := bufio.NewReader(session).ReadString('\n')
+		read <- readResult{line: line, err: err}
+	}()
+
+	select {
+	case got := <-read:
+		if got.err != nil {
+			t.Fatalf("Read before stdin close: %v", got.err)
+		}
+		if !strings.Contains(got.line, "ran: Get-Date") {
+			t.Fatalf("Read before stdin close = %q, want the command's output", got.line)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no output arrived while stdin was still open")
 	}
 }
