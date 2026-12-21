@@ -23,24 +23,25 @@ const (
 // alertKinds in silences.go, the mute list: a kind the rules can emit but the
 // list misses can never be silenced or acknowledged.
 const (
-	KindDiskUsage         = "disk_usage"
-	KindPoolUsage         = "pool_usage"
-	KindUPSOnBattery      = "ups_on_battery"
-	KindUPSLowBattery     = "ups_low_battery"
-	KindUPSOverloaded     = "ups_overloaded"
-	KindCPUTemperature    = "cpu_temperature"
-	KindMemoryUsage       = "memory_usage"
-	KindSMARTHealth       = "smart_health"
-	KindServiceFailed     = "service_failed"
-	KindMDRAIDDegraded    = "mdraid_degraded"
-	KindMDRAIDFailed      = "mdraid_failed"
-	KindCertificateExpiry = "certificate_expiry"
-	KindZFSPoolDegraded   = "zfs_pool_degraded"
-	KindZFSPoolFailed     = "zfs_pool_failed"
-	KindSecurityCritical  = "security_critical"
-	KindSecurityWarning   = "security_warning"
-	KindSensorCritical    = "sensor_critical"
-	KindSensorWarning     = "sensor_warning"
+	KindDiskUsage           = "disk_usage"
+	KindPoolUsage           = "pool_usage"
+	KindUPSOnBattery        = "ups_on_battery"
+	KindUPSLowBattery       = "ups_low_battery"
+	KindUPSOverloaded       = "ups_overloaded"
+	KindCPUTemperature      = "cpu_temperature"
+	KindMemoryUsage         = "memory_usage"
+	KindSMARTHealth         = "smart_health"
+	KindServiceFailed       = "service_failed"
+	KindMDRAIDDegraded      = "mdraid_degraded"
+	KindMDRAIDFailed        = "mdraid_failed"
+	KindCertificateExpiry   = "certificate_expiry"
+	KindZFSPoolDegraded     = "zfs_pool_degraded"
+	KindZFSPoolFailed       = "zfs_pool_failed"
+	KindSecurityCritical    = "security_critical"
+	KindSecurityWarning     = "security_warning"
+	KindSensorCritical      = "sensor_critical"
+	KindSensorWarning       = "sensor_warning"
+	KindClockUnsynchronized = "clock_unsynchronized"
 )
 
 // Default usage thresholds shared by the disk and pool rules: a resource at or
@@ -264,6 +265,11 @@ func EvaluateWithThresholds(host hostcache.NodeRecord, sections map[string]json.
 	}
 	if raw, ok := sections[sectionSensors]; ok {
 		a, w := evaluateSensors(meta, raw)
+		alerts = append(alerts, a...)
+		warnings = append(warnings, w...)
+	}
+	if raw, ok := sections[sectionClock]; ok {
+		a, w := evaluateClock(meta, raw)
 		alerts = append(alerts, a...)
 		warnings = append(warnings, w...)
 	}
@@ -2173,6 +2179,97 @@ func decodeSensorChip(index int, raw json.RawMessage) (sensorChip, []string) {
 		chip.sensors = append(chip.sensors, sensor)
 	}
 	return chip, warnings
+}
+
+// ---------------------------------------------------------------------------
+// clock section
+// ---------------------------------------------------------------------------
+
+// clockPayload is the subset of the cached clock section (the system/clock
+// plugin's ClockState) the rule reads.
+type clockPayload struct {
+	ntpEnabled      bool
+	ntpSynchronized bool
+	ntpClient       string
+}
+
+// evaluateClock judges the cached "clock" section written by a system/clock
+// plugin read: exactly one warning when NTP is enabled but the host is not
+// synchronized. A host with NTP disabled is quiet (there is no reference to
+// judge drift against) and a synchronized one is healthy, so at most one alert
+// is ever emitted per host.
+func evaluateClock(meta hostMeta, raw json.RawMessage) ([]Alert, []string) {
+	payload, quiet, warning := decodeClockPayload(raw)
+	if warning != "" {
+		return nil, []string{warning}
+	}
+	if quiet || !payload.ntpEnabled || payload.ntpSynchronized {
+		return nil, nil
+	}
+	message := "Clock not synchronized (NTP enabled)"
+	if client := strings.TrimSpace(payload.ntpClient); client != "" {
+		message = fmt.Sprintf("Clock not synchronized (NTP enabled, client %s)", client)
+	}
+	return []Alert{meta.alert(SeverityWarning, KindClockUnsynchronized, "clock", message)}, nil
+}
+
+// decodeClockPayload tolerantly decodes a cached clock section. Accepted
+// shapes, matching the system/clock plugin payload and the envelopes a generic
+// plugin read may be wrapped in:
+//   - the ClockState itself {"timezone":...,"ntpEnabled":...,"ntpSynchronized":...,"ntpClient":...}
+//   - an envelope {"clock":{...}} or {"data":{...}}
+//
+// A missing, null or empty section is quiet. Unknown fields are ignored, and a
+// wrong-typed ntpEnabled, ntpSynchronized or ntpClient field is one warning,
+// never an error or a panic.
+func decodeClockPayload(raw json.RawMessage) (clockPayload, bool, string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return clockPayload{}, true, ""
+	}
+	if trimmed[0] != '{' {
+		return clockPayload{}, false, "clock: undecodable section"
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &fields); err != nil {
+		return clockPayload{}, false, "clock: undecodable section"
+	}
+	// Unwrap a RootKey/CollectionEnvelope wrapper first, one level only.
+	for _, key := range []string{"clock", "data"} {
+		inner, ok := fields[key]
+		if !ok {
+			continue
+		}
+		inner = bytes.TrimSpace(inner)
+		if len(inner) == 0 || inner[0] != '{' {
+			continue
+		}
+		var innerFields map[string]json.RawMessage
+		if err := json.Unmarshal(inner, &innerFields); err == nil {
+			fields = innerFields
+			break
+		}
+	}
+
+	payload := clockPayload{}
+	for _, field := range []struct {
+		key string
+		dst any
+	}{
+		{"ntpEnabled", &payload.ntpEnabled},
+		{"ntpSynchronized", &payload.ntpSynchronized},
+		{"ntpClient", &payload.ntpClient},
+	} {
+		rawValue, ok := fields[field.key]
+		if !ok {
+			continue
+		}
+		if err := json.Unmarshal(rawValue, field.dst); err != nil {
+			return clockPayload{}, false, "clock: undecodable section"
+		}
+	}
+	payload.ntpClient = strings.TrimSpace(payload.ntpClient)
+	return payload, false, ""
 }
 
 // ---------------------------------------------------------------------------

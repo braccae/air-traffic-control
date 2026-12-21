@@ -16,6 +16,7 @@ import (
 	"air-traffic-control/backend/pkg/hostcache"
 	"air-traffic-control/backend/pkg/plugin"
 	"air-traffic-control/backend/pkg/upsapi"
+	"air-traffic-control/backend/plugins/system/clock"
 	"air-traffic-control/backend/plugins/system/hardware"
 	"air-traffic-control/backend/plugins/system/service"
 	"air-traffic-control/backend/plugins/system/ups"
@@ -649,5 +650,59 @@ func TestAPI_CacheSectionReadMarshalErrorReportsStored(t *testing.T) {
 	}
 	if n := hostSectionCount(t, store); n != 0 {
 		t.Fatalf("host_section_cache rows = %d, want 0 after a marshal failure", n)
+	}
+}
+
+// clockCommandRunner answers the system/clock read: timedatectl reports NTP
+// enabled but unsynchronized, chronyc is the detected client, and date supplies
+// the local time.
+func clockCommandRunner() *fakeRunner {
+	return &fakeRunner{cmdHandler: func(cmd string) (string, error) {
+		switch {
+		case cmd == "timedatectl show":
+			return strings.Join([]string{
+				"Timezone=UTC",
+				"NTP=yes",
+				"NTPSynchronized=no",
+				"LocalRTC=no",
+			}, "\n"), nil
+		case strings.HasPrefix(cmd, "command -v chronyc"):
+			return "/usr/bin/chronyc\n", nil
+		case strings.HasPrefix(cmd, "date "):
+			return "2026-12-21T03:00:00+0000\n", nil
+		}
+		return "", nil
+	}}
+}
+
+// TestAPI_PluginReadCachesClockSection pins system/clock as a section writer:
+// a successful read is cached under the canonical host ID as the "clock"
+// section the clock alert rule reads.
+func TestAPI_PluginReadCachesClockSection(t *testing.T) {
+	store := newSectionCacheStore(t)
+	const hostID = "host-clock-1"
+	seedSectionHost(t, store, hostID)
+
+	reg := plugin.NewRegistry()
+	mustRegisterPlugin(t, reg, clock.New())
+	api := newSectionCacheAPI(t, reg, plugin.NewStoreNodeResolver(store), clockCommandRunner(), store)
+
+	if rec := getPluginRead(t, api, "/api/nodes/"+hostID+"/plugins/system/clock"); rec.Code != http.StatusOK {
+		t.Fatalf("clock read = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+
+	entry, ok, err := store.GetHostSection(hostID, "clock")
+	if err != nil {
+		t.Fatalf("GetHostSection: %v", err)
+	}
+	if !ok {
+		t.Fatal("clock section was not cached after a successful read")
+	}
+	var state clock.ClockState
+	if err := json.Unmarshal(entry.DataJSON, &state); err != nil {
+		t.Fatalf("decode cached clock section: %v", err)
+	}
+	if !state.NTPEnabled || state.NTPSynchronized || state.NTPClient != "chrony" || state.Source != "timedatectl" {
+		t.Fatalf("unexpected cached clock state: %+v", state)
 	}
 }
