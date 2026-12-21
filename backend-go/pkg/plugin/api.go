@@ -1230,7 +1230,11 @@ func (a *API) handlePluginRead(w http.ResponseWriter, r *http.Request, nodeID st
 
 	data, err := reader.Read(ctx, runner, facts)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("read failed for %s: %v", pluginID, err), http.StatusInternalServerError)
+		status := http.StatusInternalServerError
+		if errors.Is(err, ErrInvalidInput) {
+			status = http.StatusBadRequest
+		}
+		http.Error(w, fmt.Sprintf("read failed for %s: %v", pluginID, err), status)
 		return
 	}
 

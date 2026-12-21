@@ -162,7 +162,7 @@ func TestRead_DefaultScriptAndPayload(t *testing.T) {
 		t.Fatalf("scripts = %d, want 1", len(r.scripts))
 	}
 	script := r.scripts[0]
-	for _, want := range []string{"$ErrorActionPreference = 'Stop'", "LogName = 'System'", "MaxEvents = 100", "Get-WinEvent -FilterHashtable $f", "ConvertTo-Json -Depth 3 -Compress"} {
+	for _, want := range []string{"$ErrorActionPreference = 'Stop'", "LogName = 'System'", "Get-WinEvent -FilterHashtable $f -MaxEvents 100", "ConvertTo-Json -Depth 3 -Compress"} {
 		if !strings.Contains(script, want) {
 			t.Errorf("script missing %q:\n%s", want, script)
 		}
@@ -208,7 +208,7 @@ func TestRead_OverridesAreValidatedAndQuoted(t *testing.T) {
 		"LogName = 'Microsoft-Windows-Sysmon/Operational'",
 		"$f.Level = @(2,3)",
 		"$f.ProviderName = 'Service Control Manager'",
-		"MaxEvents = 250",
+		"-MaxEvents 250",
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("script missing %q:\n%s", want, script)
@@ -284,6 +284,67 @@ func TestReadScript_NoMatchingEventsGuard(t *testing.T) {
 	}
 	if strings.Contains(script, "-ErrorAction SilentlyContinue") {
 		t.Errorf("script must not swallow errors silently:\n%s", script)
+	}
+}
+
+// filterHashtableKeys parses the `$f = @{ ... }` line into its filter keys, so
+// assertions do not depend on key order or spacing.
+func filterHashtableKeys(t *testing.T, script string) []string {
+	t.Helper()
+	for _, line := range strings.Split(script, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "$f = @{") {
+			continue
+		}
+		body := strings.TrimSuffix(strings.TrimPrefix(line, "$f = @{"), "}")
+		keys := make([]string, 0, 2)
+		for _, pair := range strings.Split(body, ";") {
+			if key, _, ok := strings.Cut(pair, "="); ok {
+				keys = append(keys, strings.TrimSpace(key))
+			}
+		}
+		return keys
+	}
+	t.Fatalf("script has no $f hashtable:\n%s", script)
+	return nil
+}
+
+// TestReadScript_MaxEventsIsAParameter pins the hardware-test regression:
+// MaxEvents is a Get-WinEvent parameter, not a FilterHashtable key. Inside the
+// hashtable it matched nothing and the NoMatchingEvents catch hid the bug.
+func TestReadScript_MaxEventsIsAParameter(t *testing.T) {
+	tests := []struct {
+		name      string
+		overrides map[string]string
+		want      string
+	}{
+		{name: "default limit", overrides: nil, want: "-MaxEvents 100"},
+		{name: "override limit", overrides: map[string]string{"lines": "42"}, want: "-MaxEvents 42"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := &fakeRunner{out: ""}
+			if _, err := New().Read(context.Background(), r, windowsFacts(tt.overrides)); err != nil {
+				t.Fatalf("Read: %v", err)
+			}
+			script := r.scripts[0]
+			if want := "Get-WinEvent -FilterHashtable $f " + tt.want; !strings.Contains(script, want) {
+				t.Fatalf("script missing %q:\n%s", want, script)
+			}
+			keys := filterHashtableKeys(t, script)
+			hasLogName := false
+			for _, key := range keys {
+				if key == "LogName" {
+					hasLogName = true
+				}
+				if key == "MaxEvents" {
+					t.Fatalf("MaxEvents must not be a FilterHashtable key:\n%s", script)
+				}
+			}
+			if !hasLogName {
+				t.Fatalf("hashtable keys = %v, want a LogName filter", keys)
+			}
+		})
 	}
 }
 
@@ -366,6 +427,9 @@ func TestRead_InvalidOptionsRunNoScript(t *testing.T) {
 			_, err := New().Read(context.Background(), r, windowsFacts(tt.overrides))
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("error = %v, want containing %q", err, tt.wantErr)
+			}
+			if !errors.Is(err, plugin.ErrInvalidInput) {
+				t.Fatalf("error = %v, want it to wrap plugin.ErrInvalidInput", err)
 			}
 			if len(r.scripts) != 0 {
 				t.Fatalf("runner was called for invalid input: %#v", r.scripts)
@@ -560,7 +624,7 @@ func TestRead_UsesSettingsDefaults(t *testing.T) {
 		"LogName = 'Application'",
 		"$f.Level = @(3,2)",
 		"$f.ProviderName = 'Test Provider'",
-		"MaxEvents = 42",
+		"-MaxEvents 42",
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("script missing %q:\n%s", want, script)
@@ -587,7 +651,7 @@ func TestRead_SettingsDefaultsFallBackToConstants(t *testing.T) {
 			if _, err := New().Read(context.Background(), r, windowsFacts(nil)); err != nil {
 				t.Fatalf("Read: %v", err)
 			}
-			if !strings.Contains(r.scripts[0], "MaxEvents = 100") {
+			if !strings.Contains(r.scripts[0], "-MaxEvents 100") {
 				t.Fatalf("script = %s, want the 100 default", r.scripts[0])
 			}
 		})
@@ -598,7 +662,7 @@ func TestRead_SettingsDefaultsFallBackToConstants(t *testing.T) {
 	if _, err := New().Read(context.Background(), r, windowsFacts(nil)); err != nil {
 		t.Fatalf("Read: %v", err)
 	}
-	if !strings.Contains(r.scripts[0], "LogName = 'System'") || !strings.Contains(r.scripts[0], "MaxEvents = 100") {
+	if !strings.Contains(r.scripts[0], "LogName = 'System'") || !strings.Contains(r.scripts[0], "-MaxEvents 100") {
 		t.Fatalf("script = %s, want the built-in defaults", r.scripts[0])
 	}
 }
