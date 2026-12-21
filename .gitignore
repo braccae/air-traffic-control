@@ -57,6 +57,9 @@ data/.rclone-key
 /backend-go/pkg/hostcache/data/
 data/.vault-password
 
+# Hardware-test fleet local secrets (generated Windows admin password, 0600).
+scripts/hwtest-fleet/fleet-secrets.env
+
 # Python bytecode from the Ansible callback plugins (interpreter-specific and
 # regenerated on demand; a committed 3.14 .pyc breaks nothing but is noise).
 __pycache__/
