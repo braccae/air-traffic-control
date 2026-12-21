@@ -111,6 +111,44 @@ Marks a serial revoked and answers `{"revoked": true}`. Revoking an already
 revoked serial is a no-op success; an unknown serial is `404`. The reason is
 stored with the revocation and shown by the list route.
 
+### `GET /api/tlsca/trust`
+
+Returns the root certificate as a PEM trust bundle, served as
+`Content-Type: application/x-pem-file` with `Cache-Control: no-store`. This is
+the same bytes as `ca.crt`: distribute it to clients that must trust the CA.
+
+### `GET /api/tlsca/crl`
+
+Returns the signed certificate revocation list as a PEM `X509 CRL`, served as
+`Content-Type: application/x-pem-file` with `Cache-Control: no-store`.
+
+The CRL is rebuilt on every request from the live state:
+
+- `number` is `thisUpdate` in Unix seconds; `thisUpdate` is now minus 5 minutes
+  (clock-skew tolerance) and `nextUpdate` is 7 days after `thisUpdate`.
+- It carries one entry per revoked serial whose certificate has not yet
+  expired. Expired entries are omitted silently: a certificate past
+  `notAfter` is no longer accepted anyway.
+- Entries are sorted by serial number so the signed content is deterministic.
+- The stored free-text reason maps to the RFC 5280 reason code:
+  `keycompromise` -> 1 (`keyCompromise`), `rotated` or `superseded` -> 4
+  (`superseded`), `cessationofoperation` -> 5 (`cessationOfOperation`),
+  anything else -> 0 (`unspecified`).
+- A revoked serial that is not hexadecimal means the state file is corrupt:
+  the route answers `500` with `{"error":"could not build the revocation list"}`
+  rather than dropping the revocation from the CRL.
+
+Verify it against the trust bundle with OpenSSL:
+
+```bash
+openssl crl -in crl.pem -CAfile ca.crt -noout -text
+```
+
+or in Go with `x509.ParseRevocationList` followed by
+`(*x509.RevocationList).CheckSignatureFrom(root)`. Both `/api/tlsca/trust` and
+`/api/tlsca/crl` require the daemon's normal API authentication like every
+other route. OCSP is not provided.
+
 ## Limits and validation
 
 - Leaf keys are ECDSA P-256; leaves carry `DigitalSignature` usage,
@@ -125,9 +163,10 @@ stored with the revocation and shown by the list route.
 
 ## Revocation and rotation
 
-Revocation is recorded in the state file and survives restarts. The API does
-not yet publish a CRL or OCSP responder, so consumers must check the list
-route (or the state) themselves until that increment lands.
+Revocation is recorded in the state file and survives restarts. Consumers
+fetch the signed CRL from `/api/tlsca/crl` (or the list route when they only
+need metadata); an OCSP responder is still not provided. The CRL is signed
+with the root key, so anything trusting the root bundle can validate it.
 
 Rotation is not automated: `needsRotation` only reports that the root is close
 to expiry. Replacing the root means retiring the directory and distributing
@@ -136,6 +175,5 @@ rotation is mostly a matter of reissuing them.
 
 ## Planned
 
-- Serve the trust bundle and a CRL from the API.
 - Wire the CA into the agent mTLS CA as an alternative `CertificateAuthority`.
 - A UI for issuing, listing and revoking certificates.

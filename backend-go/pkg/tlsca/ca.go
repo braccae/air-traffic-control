@@ -542,6 +542,74 @@ func (c *CA) List() []CertificateInfo {
 // TrustBundlePEM returns the root certificate as PEM.
 func (c *CA) TrustBundlePEM() []byte { return c.certPEM }
 
+// RevocationList builds and signs a CRL of the live revoked serials at now.
+// Expired certificates are omitted because they can no longer be accepted;
+// a serial that does not parse is a corrupt state file and fails the build
+// rather than silently dropping a revocation.
+func (c *CA) RevocationList(now time.Time) (*x509.RevocationList, error) {
+	now = now.UTC()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entries := make([]x509.RevocationListEntry, 0, len(c.state.Revoked))
+	for serial, r := range c.state.Revoked {
+		if !r.NotAfter.After(now) {
+			continue
+		}
+		number, ok := new(big.Int).SetString(serial, 16)
+		if !ok {
+			return nil, fmt.Errorf("tlsca: corrupt state: revoked serial %q is not hexadecimal", serial)
+		}
+		entries = append(entries, x509.RevocationListEntry{
+			SerialNumber:   number,
+			RevocationTime: r.RevokedAt,
+			ReasonCode:     crlReasonCode(r.Reason),
+		})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].SerialNumber.Cmp(entries[j].SerialNumber) < 0
+	})
+	thisUpdate := now.Add(-5 * time.Minute)
+	tmpl := &x509.RevocationList{
+		Number:                    big.NewInt(now.Unix()),
+		ThisUpdate:                thisUpdate,
+		NextUpdate:                thisUpdate.Add(7 * 24 * time.Hour),
+		RevokedCertificateEntries: entries,
+	}
+	der, err := x509.CreateRevocationList(rand.Reader, tmpl, c.cert, c.key)
+	if err != nil {
+		return nil, fmt.Errorf("tlsca: sign revocation list: %w", err)
+	}
+	// Parse what was just signed so a broken CRL is never served.
+	crl, err := x509.ParseRevocationList(der)
+	if err != nil {
+		return nil, fmt.Errorf("tlsca: parse revocation list: %w", err)
+	}
+	return crl, nil
+}
+
+// RevocationListPEM is RevocationList PEM-encoded with type "X509 CRL".
+func (c *CA) RevocationListPEM(now time.Time) ([]byte, error) {
+	crl, err := c.RevocationList(now)
+	if err != nil {
+		return nil, err
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "X509 CRL", Bytes: crl.Raw}), nil
+}
+
+// crlReasonCode maps the stored free-text reason to an RFC 5280 CRLReason.
+func crlReasonCode(reason string) int {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "keycompromise":
+		return 1 // keyCompromise: the certificate's private key was compromised.
+	case "rotated", "superseded":
+		return 4 // superseded: the certificate was replaced by a newer one.
+	case "cessationofoperation":
+		return 5 // cessationOfOperation: the service stopped using the certificate.
+	default:
+		return 0 // unspecified: no RFC 5280 reason applies.
+	}
+}
+
 // SerialString normalizes a certificate serial for storage and comparison.
 func SerialString(cert *x509.Certificate) string {
 	if cert == nil || cert.SerialNumber == nil {

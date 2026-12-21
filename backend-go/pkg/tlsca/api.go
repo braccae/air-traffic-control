@@ -80,6 +80,36 @@ func (a *API) handleSubtree(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.revoke(w, r, strings.TrimPrefix(path, "certificates/"))
+	case path == "trust":
+		if !a.available(w) {
+			return
+		}
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			writeJSON(w, http.StatusMethodNotAllowed, errorBody("method not allowed"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-pem-file")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(a.ca.TrustBundlePEM())
+	case path == "crl":
+		if !a.available(w) {
+			return
+		}
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			writeJSON(w, http.StatusMethodNotAllowed, errorBody("method not allowed"))
+			return
+		}
+		crlPEM, err := a.ca.RevocationListPEM(a.now())
+		if err != nil {
+			// The internal error may name a corrupt serial, so it is not echoed.
+			writeJSON(w, http.StatusInternalServerError, errorBody("could not build the revocation list"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-pem-file")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(crlPEM)
 	default:
 		writeJSON(w, http.StatusNotFound, errorBody("not found"))
 	}
