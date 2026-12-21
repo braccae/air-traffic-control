@@ -26,6 +26,7 @@ import (
 	"air-traffic-control/backend/pkg/ansibleapi"
 	"air-traffic-control/backend/pkg/ansqueue"
 	"air-traffic-control/backend/pkg/assistant"
+	"air-traffic-control/backend/pkg/auditapi"
 	"air-traffic-control/backend/pkg/auth"
 	"air-traffic-control/backend/pkg/bmcapi"
 	"air-traffic-control/backend/pkg/cache"
@@ -664,6 +665,16 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 			services.alertHistory = history
 		}
 
+		// API mutation audit log shares the cache database file but owns its
+		// own table. It is optional like alert history: a failure only
+		// disables recording and the read route.
+		if audit, err := auditapi.OpenAuditStore(resolvedDB); err != nil {
+			log.Printf("API audit log disabled: %v", err)
+		} else {
+			services.auditStore = audit
+			auditapi.NewAPI(audit).Register(mux)
+		}
+
 		// Mount the read-only alert evaluation engine. It evaluates only the
 		// cached storage/ups sections of every host: no host is probed, no
 		// command runs and nothing is mutated or delivered.
@@ -1287,7 +1298,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:    fmt.Sprintf(":%d", *port),
-		Handler: authAPI.Middleware(httplimit.BodyLimit(mux, maxRequestBodyBytes)),
+		Handler: authAPI.Middleware(auditapi.Middleware(services.auditStore, httplimit.BodyLimit(mux, maxRequestBodyBytes))),
 	}
 	if err := serveAndShutdown(shutdownCtx, srv, hub, services); err != nil {
 		log.Fatalf("Server stopped: %v", err)
@@ -1350,6 +1361,9 @@ type daemonServices struct {
 	hostStore   closer
 	// alertHistory persists alert transitions. Nil when history is disabled.
 	alertHistory *alertsapi.HistoryStore
+	// auditStore records mutating API requests. Nil when the audit log is
+	// disabled; the middleware then passes through and /api/audit answers 503.
+	auditStore *auditapi.Store
 }
 
 // cleanupStep is one bounded shutdown action.
