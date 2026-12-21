@@ -568,6 +568,8 @@ finalize_win_vm() {
   # The small virtio disk existed during install so viostor was bound to a real
   # device and became boot-critical; it is not needed once the boot disk moves.
   remote_ok qm set "$vmid" --delete virtio1
+  remote pvesm free "$FLEET_STORAGE:vm-$vmid-disk-1" ||
+    warn "could not free the temporary virtio disk $FLEET_STORAGE:vm-$vmid-disk-1"
   remote_ok qm set "$vmid" --delete sata0
   remote_ok qm set "$vmid" --virtio0 "$FLEET_STORAGE:vm-$vmid-disk-0"
   remote_ok qm set "$vmid" --boot "order=virtio0"
