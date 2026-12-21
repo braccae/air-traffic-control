@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"air-traffic-control/backend/plugins/connection/winrm"
 )
 
 // windowsProbeScript is the bounded, read-only PowerShell probe run over WinRM.
@@ -226,4 +228,83 @@ func (a *API) probeWindowsHost(w http.ResponseWriter, r *http.Request, nodeObj *
 	}
 
 	a.finishProbe(w, nodeObj, hardware, out)
+}
+
+// probeWindowsHostUnbound runs the read-only hardware probe over WinRM for the
+// ad-hoc (unbound) probe endpoint. Unlike the bound path it persists nothing:
+// the caller only receives the host's real answer. https is a pointer so an
+// absent value leaves the scheme to the WinRM plugin's port inference.
+func (a *API) probeWindowsHostUnbound(w http.ResponseWriter, r *http.Request, host string, nodeObj *Object, https *bool) {
+	if a.winrmRunner == nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"success": false,
+			"error":   "winrm runner factory is not configured",
+		})
+		return
+	}
+
+	facts := hostFactsFromNode(nodeObj)
+	facts.OSFamily = "windows"
+	if https != nil {
+		// hostFactsFromNode builds a fresh map, but copy before mutating so the
+		// override never leaks into a map this function did not create.
+		overrides := make(map[string]string, len(facts.Overrides)+1)
+		for k, v := range facts.Overrides {
+			overrides[k] = v
+		}
+		overrides[winrm.OverrideWinRMHTTPS] = strconv.FormatBool(*https)
+		facts.Overrides = overrides
+	}
+
+	runner, err := a.winrmRunner(facts)
+	if err != nil {
+		errMsg := strings.TrimSpace(err.Error())
+		if errMsg == "" {
+			errMsg = fmt.Sprintf("WinRM runner for %s could not be created", host)
+		}
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"success": false,
+			"error":   errMsg,
+		})
+		return
+	}
+	if runner == nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"success": false,
+			"error":   fmt.Sprintf("WinRM runner for %s is not configured", host),
+		})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), windowsProbeTimeout)
+	defer cancel()
+
+	out, err := runner.RunCommand(ctx, WindowsProbeCommand())
+	if err != nil {
+		errMsg := strings.TrimSpace(err.Error())
+		if errMsg == "" {
+			errMsg = fmt.Sprintf("Failed to probe hardware on %s", host)
+		}
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"success": false,
+			"error":   errMsg,
+		})
+		return
+	}
+
+	hardware, err := ParseWindowsProbeOutput(out)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"success": false,
+			"error":   fmt.Sprintf("Failed to parse hardware probe output from %s: %v", host, err),
+		})
+		return
+	}
+
+	// The unbound probe persists nothing: no ApplyProbe, no store write.
+	writeJSON(w, http.StatusOK, probeHostResponse{
+		Success:   true,
+		Hardware:  hardware,
+		RawOutput: out,
+	})
 }

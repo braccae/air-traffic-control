@@ -200,9 +200,10 @@ written into the task JSON.
   `ansible-vault encrypt_string`), calls `POST /api/winrm/test`, and only then
   records a `windows` node. The test runs `$env:COMPUTERNAME` and `whoami` over
   the real WinRM transport and shows exactly what the host returned; a failure
-  shows the transport error and creates nothing. No hardware specs are
-  invented, so the new node still starts unmonitored with `Pending probe`; a
-  follow-up can probe before save.
+  shows the transport error and creates nothing. After the test succeeds the
+  form also probes the host's hardware over WinRM and saves the real specs and
+  OS description when the host answers. No hardware specs are invented: a
+  failed or partial probe still saves the node unmonitored with `Pending probe`.
 - **Hardware probe on a saved Windows node** now runs over WinRM: "Probe
   hardware" executes a read-only PowerShell script on the host and fills the
   node's specs with the real OS caption/version, CPU name, logical processors,
