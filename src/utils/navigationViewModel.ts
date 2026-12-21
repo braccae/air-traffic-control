@@ -374,6 +374,7 @@ export type DatacenterSettingPageId =
   | 'ipam'
   | 'ingress'
   | 'topology'
+  | 'listeners'
   | 'kubernetes'
   | 'proxmox'
   | 'hardware'
@@ -600,6 +601,14 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'account_tree',
         description: 'Read-only host, VM, container and network-link graph',
         slug: 'topology',
+      },
+      {
+        id: 'listeners',
+        category: 'network',
+        title: 'Listening Sockets',
+        icon: 'settings_ethernet',
+        description: 'Read-only cross-host listening TCP/UDP sockets and exposed ports from cached host sections',
+        slug: 'listeners',
       },
     ],
   },

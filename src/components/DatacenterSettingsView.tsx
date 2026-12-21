@@ -31,6 +31,7 @@ import { IpamView } from './IpamView.tsx';
 import { IngressView } from './IngressView.tsx';
 import { SecurityView } from './SecurityView.tsx';
 import { SensorsView } from './SensorsView.tsx';
+import { ListenersView } from './ListenersView.tsx';
 import { TopologyView } from './TopologyView.tsx';
 import { KubernetesView } from './KubernetesView.tsx';
 import { ProxmoxClustersView } from './ProxmoxClustersView.tsx';
@@ -2234,6 +2235,13 @@ export const DatacenterSettingsView: React.FC<DatacenterSettingsViewProps> = ({
     return (
       <SettingsPageFrame page={meta.id}>
         <SensorsView />
+      </SettingsPageFrame>
+    );
+  }
+  if (meta.id === 'listeners') {
+    return (
+      <SettingsPageFrame page={meta.id}>
+        <ListenersView />
       </SettingsPageFrame>
     );
   }
