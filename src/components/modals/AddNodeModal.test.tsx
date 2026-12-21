@@ -5,14 +5,17 @@ import { renderToString } from 'react-dom/server';
 import {
   AddNodeModal,
   WinRMTestResultBox,
-  WinRMProbeResultBox,
+  HardwareProbeResultBox,
   formatWinRMTestResult,
   testWinRMConnection,
+  testSSHConnectionAndProbe,
   verifyAndAddWinRMNode,
   matchesTailscaleTag,
   type AddNodeModalProps,
   type TailscalePeerOption,
-  type WinRMProbeState,
+  type HardwareProbeState,
+  type SSHConnectionPayload,
+  type SSHTestHttpResult,
   type WinRMTestHttpResult,
 } from './AddNodeModal.tsx';
 
@@ -482,8 +485,8 @@ test('verifyAndAddWinRMNode never probes when the WinRM test fails', async () =>
 // the WinRM tab would render, plus the node that was created.
 const runWinRMProbe = async (
   probeHardware: (payload: any) => Promise<any>
-): Promise<{ state: WinRMProbeState; added: any[] }> => {
-  let state: WinRMProbeState = { status: 'idle' };
+): Promise<{ state: HardwareProbeState; added: any[] }> => {
+  let state: HardwareProbeState = { status: 'idle' };
   const added: any[] = [];
   await verifyAndAddWinRMNode({
     ...winrmBaseDeps(),
@@ -511,7 +514,7 @@ const runWinRMProbe = async (
   return { state, added };
 };
 
-test('WinRMProbeResultBox summarizes the real probed hardware', async () => {
+test('HardwareProbeResultBox summarizes the real probed hardware', async () => {
   const hardware = {
     cpu: 'Intel(R) Xeon(R) CPU E5-2670 0 @ 2.60GHz',
     vcpus: 8,
@@ -525,7 +528,7 @@ test('WinRMProbeResultBox summarizes the real probed hardware', async () => {
   };
   const { state, added } = await runWinRMProbe(async () => hardware);
   assert.equal(added.length, 1);
-  const html = renderToString(React.createElement(WinRMProbeResultBox, { state }));
+  const html = renderToString(React.createElement(HardwareProbeResultBox, { state, transport: 'WinRM' }));
   assert.ok(html.includes(hardware.osDescription), 'summary must show the probed OS');
   assert.ok(html.includes(hardware.cpu), 'summary must show the probed CPU model');
   assert.ok(html.includes('8 cores'), 'summary must show the probed core count');
@@ -533,29 +536,29 @@ test('WinRMProbeResultBox summarizes the real probed hardware', async () => {
   assert.ok(html.includes(hardware.motherboard), 'summary must show the probed platform');
 });
 
-test('WinRMProbeResultBox warns in amber when the probe returns nothing, and the node still saves', async () => {
+test('HardwareProbeResultBox warns in amber when the probe returns nothing, and the node still saves', async () => {
   const { state, added } = await runWinRMProbe(async () => null);
   assert.equal(added.length, 1, 'an unanswered probe must not block the save');
   assert.equal(added[0].osDescription, 'Pending probe');
-  const html = renderToString(React.createElement(WinRMProbeResultBox, { state }));
+  const html = renderToString(React.createElement(HardwareProbeResultBox, { state, transport: 'WinRM' }));
   assert.ok(html.includes('Hardware probe did not answer - the node will be saved as Pending probe.'));
   assert.ok(html.includes('ffd580'), 'the notice must use the amber style');
   assert.ok(!html.includes('ffb4ab'), 'the notice must not use the red error style');
 });
 
-test('WinRMProbeResultBox warns in amber when the probe rejects', async () => {
+test('HardwareProbeResultBox warns in amber when the probe rejects', async () => {
   const { state, added } = await runWinRMProbe(async () => {
     throw new Error('probe exploded');
   });
   assert.equal(added.length, 1, 'a rejected probe must not block the save');
   assert.equal(added[0].osDescription, 'Pending probe');
-  const html = renderToString(React.createElement(WinRMProbeResultBox, { state }));
+  const html = renderToString(React.createElement(HardwareProbeResultBox, { state, transport: 'WinRM' }));
   assert.ok(html.includes('Hardware probe did not answer - the node will be saved as Pending probe.'));
 });
 
-test('WinRMProbeResultBox renders nothing and the probe never runs when the WinRM test fails', async () => {
+test('HardwareProbeResultBox renders nothing and the probe never runs when the WinRM test fails', async () => {
   let probed = false;
-  let state: WinRMProbeState = { status: 'idle' };
+  let state: HardwareProbeState = { status: 'idle' };
   const added: any[] = [];
   const outcome = await verifyAndAddWinRMNode({
     ...winrmBaseDeps(),
@@ -586,24 +589,25 @@ test('WinRMProbeResultBox renders nothing and the probe never runs when the WinR
   assert.equal(outcome.ok, false);
   assert.equal(probed, false, 'the probe must not run after a failed WinRM test');
   assert.equal(added.length, 0);
-  const html = renderToString(React.createElement(WinRMProbeResultBox, { state }));
+  const html = renderToString(React.createElement(HardwareProbeResultBox, { state, transport: 'WinRM' }));
   assert.equal(html, '', 'no probe box may render when the probe was never attempted');
 });
 
-test('WinRMProbeResultBox reports the probe while it is running', () => {
+test('HardwareProbeResultBox reports the probe while it is running', () => {
   const html = renderToString(
-    React.createElement(WinRMProbeResultBox, { state: { status: 'probing' } })
+    React.createElement(HardwareProbeResultBox, { state: { status: 'probing' }, transport: 'WinRM' })
   );
   assert.ok(html.includes('Probing hardware over WinRM...'));
 });
 
-test('WinRMProbeResultBox never fabricates values the probe did not return', () => {
+test('HardwareProbeResultBox never fabricates values the probe did not return', () => {
   const html = renderToString(
-    React.createElement(WinRMProbeResultBox, {
+    React.createElement(HardwareProbeResultBox, {
       state: {
         status: 'done',
         hardware: { osDescription: 'Microsoft Windows Server 2025' } as any,
       },
+      transport: 'WinRM',
     })
   );
   assert.ok(html.includes('Microsoft Windows Server 2025'));
@@ -636,3 +640,138 @@ test('verifyAndAddWinRMNode reports credential resolution failures and adds noth
   assert.match(outcome.message, /Secret value is required/);
   assert.equal(added.length, 0);
 });
+
+// Drives the real SSH test + probe sequence with stubbed transport and captures
+// the probe state the SSH tab would render, plus the payloads the probe saw.
+const runSSHTestAndProbe = async (opts: {
+  testResult?: SSHTestHttpResult;
+  probe?: (payload: SSHConnectionPayload) => Promise<any>;
+  authMethod?: string;
+}): Promise<{
+  state: HardwareProbeState;
+  outcome: { ok: boolean; message: string; vaultSecretId?: string };
+  probePayloads: SSHConnectionPayload[];
+}> => {
+  let state: HardwareProbeState = { status: 'idle' };
+  const probePayloads: SSHConnectionPayload[] = [];
+  const outcome = await testSSHConnectionAndProbe({
+    host: 'likes-it-cold.leo-banjo.ts.net',
+    port: 22,
+    sshUser: 'core',
+    authMethod: opts.authMethod,
+    resolveVaultSecret: async () => 'ssh_key',
+    testConnection: async () =>
+      opts.testResult ?? {
+        httpOk: true,
+        status: 200,
+        data: { success: true, output: 'host=likes-it-cold\nuser=core', latencyMs: 11 },
+      },
+    probeHardware: async payload => {
+      probePayloads.push(payload);
+      return opts.probe ? opts.probe(payload) : null;
+    },
+    onProbeStart: () => {
+      state = { status: 'probing' };
+    },
+    onProbeResult: hardware => {
+      state = { status: 'done', hardware };
+    },
+  });
+  return { state, outcome, probePayloads };
+};
+
+test('SSH test success followed by a real probe renders the hardware summary labeled SSH', async () => {
+  const hardware = {
+    cpu: 'AMD EPYC 7302 16-Core Processor',
+    vcpus: 16,
+    ramGiB: 128,
+    motherboard: 'Supermicro H12SSL-i',
+    bios: 'Supermicro 2.5',
+    osDescription: 'Debian GNU/Linux 12 (bookworm)',
+    arch: 'x86_64',
+    secureBoot: 'Enabled',
+    iommu: 'Enabled (AMD-Vi)',
+  };
+  const { state, outcome, probePayloads } = await runSSHTestAndProbe({
+    probe: async () => hardware,
+    authMethod: 'ssh-agent',
+  });
+  assert.equal(outcome.ok, true);
+  assert.equal(probePayloads.length, 1, 'the probe must run exactly once');
+  assert.deepEqual(probePayloads[0], {
+    host: 'likes-it-cold.leo-banjo.ts.net',
+    port: 22,
+    sshUser: 'core',
+    authMethod: 'ssh-agent',
+    vaultSecretId: 'ssh_key',
+  });
+  const html = renderToString(
+    React.createElement(HardwareProbeResultBox, { state, transport: 'SSH' })
+  );
+  assert.ok(html.includes(hardware.osDescription), 'summary must show the probed OS');
+  assert.ok(html.includes(hardware.cpu), 'summary must show the probed CPU model');
+  assert.ok(html.includes('16 cores'), 'summary must show the probed core count');
+  assert.ok(html.includes('128 GiB'), 'summary must show the probed memory');
+  assert.ok(html.includes('over SSH'), 'the summary must be labeled SSH');
+  assert.ok(!html.includes('WinRM'), 'the SSH tab must not claim a WinRM probe');
+});
+
+test('SSH probe returning null shows the amber notice and keeps the test successful', async () => {
+  const { state, outcome } = await runSSHTestAndProbe({ probe: async () => null });
+  assert.equal(outcome.ok, true, 'an unanswered probe must not fail the test');
+  const html = renderToString(
+    React.createElement(HardwareProbeResultBox, { state, transport: 'SSH' })
+  );
+  assert.ok(html.includes('Hardware probe did not answer - the node will be saved as Pending probe.'));
+  assert.ok(html.includes('ffd580'), 'the notice must use the amber style');
+  assert.ok(!html.includes('ffb4ab'), 'the notice must not use the red error style');
+});
+
+test('SSH probe rejection shows the same amber notice without failing the test', async () => {
+  const { state, outcome } = await runSSHTestAndProbe({
+    probe: async () => {
+      throw new Error('probe exploded');
+    },
+  });
+  assert.equal(outcome.ok, true, 'a rejected probe must not fail the test');
+  const html = renderToString(
+    React.createElement(HardwareProbeResultBox, { state, transport: 'SSH' })
+  );
+  assert.ok(html.includes('Hardware probe did not answer - the node will be saved as Pending probe.'));
+});
+
+test('SSH test failure never runs the probe and renders no probe box', async () => {
+  const { state, outcome, probePayloads } = await runSSHTestAndProbe({
+    testResult: {
+      httpOk: false,
+      status: 502,
+      data: { success: false, error: 'ssh: connect to host 100.64.0.9 port 22: connection refused' },
+    },
+    probe: async () => ({ osDescription: 'must not be reached' }) as any,
+  });
+  assert.equal(outcome.ok, false);
+  assert.match(outcome.message, /connection refused/);
+  assert.equal(probePayloads.length, 0, 'the probe must not run after a failed SSH test');
+  const html = renderToString(
+    React.createElement(HardwareProbeResultBox, { state, transport: 'SSH' })
+  );
+  assert.equal(html, '', 'no probe box may render when the probe was never attempted');
+});
+
+test('SSH probe summary omits fields the probe did not return', () => {
+  const html = renderToString(
+    React.createElement(HardwareProbeResultBox, {
+      state: {
+        status: 'done',
+        hardware: { osDescription: 'Ubuntu 24.04.1 LTS' } as any,
+      },
+      transport: 'SSH',
+    })
+  );
+  assert.ok(html.includes('Ubuntu 24.04.1 LTS'));
+  assert.ok(!html.includes('undefined'), 'missing fields must be omitted, not printed as undefined');
+  assert.ok(!html.includes('0 cores'), 'a missing core count must not become 0 cores');
+  assert.ok(!html.includes('0 GiB'), 'missing memory must not become 0 GiB');
+  assert.ok(!html.includes('NaN'));
+});
+
