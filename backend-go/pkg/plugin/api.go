@@ -1114,14 +1114,15 @@ func (a *API) handleNodeModules(w http.ResponseWriter, r *http.Request, nodeID s
 // handler already writes with a different shape (e.g. the readonlyapi
 // "interfaces" handler).
 var pluginSectionWriters = map[string]string{
-	"network/ingress": "ingress",
-	"storage/mdraid":  "mdraid",
-	"storage/zfs":     "zfs",
-	"system/ups":      "ups",
-	"system/service":  "service",
-	"system/security": "security",
-	"system/hardware": "hardware",
-	"system/sensors":  "sensors",
+	"network/ingress":   "ingress",
+	"network/listeners": "listeners",
+	"storage/mdraid":    "mdraid",
+	"storage/zfs":       "zfs",
+	"system/ups":        "ups",
+	"system/service":    "service",
+	"system/security":   "security",
+	"system/hardware":   "hardware",
+	"system/sensors":    "sensors",
 }
 
 // sectionReadTimeout bounds one background section read so a wedged host
