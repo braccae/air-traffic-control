@@ -446,6 +446,43 @@ test('renders loading, honest empty and distinct error states', () => {
   assert.ok(warnings.includes('w2'));
 });
 
+test('a host with no measured temperature never shows an invented Max chip', () => {
+  // Fans-only host: maxTemperature is 0 on the wire because nothing was measured.
+  const fansOnly = parseSensorsResponse({
+    hosts: [{ host: 'fanbox', summary: { fans: 2, temperatures: 0, maxTemperature: 0 } }],
+  });
+  const fansHtml = text(renderToString(<SensorsHostCard host={fansOnly.hosts[0]} />));
+  assert.equal(count(fansHtml, 'sensors-host-max-temperature'), 0);
+  assert.ok(!fansHtml.includes('Max:'));
+  assert.ok(fansHtml.includes('Fans: 2'));
+
+  // A real 0°C reading has temperatures >= 1, so it must still be shown.
+  const realZero = parseSensorsResponse({
+    hosts: [{ host: 'cold', summary: { temperatures: 1, maxTemperature: 0 } }],
+  });
+  const zeroHtml = text(renderToString(<SensorsHostCard host={realZero.hosts[0]} />));
+  assert.equal(count(zeroHtml, 'sensors-host-max-temperature'), 1);
+  assert.ok(zeroHtml.includes('Max: 0°C'));
+});
+
+test('the fleet Max temp stat is a dash when no temperature was measured', () => {
+  const fansOnly = parseSensorsResponse({
+    hosts: [{ host: 'fanbox', summary: { fans: 1, temperatures: 0, maxTemperature: 0 } }],
+    totals: { temperatures: 0, maxTemperature: 0 },
+  });
+  const fansHtml = text(renderToString(<SensorsOverviewPanel data={fansOnly} />));
+  assert.equal(statValue(fansHtml, 'sensors-stat-max-temperature'), '—');
+  assert.equal(statValue(fansHtml, 'sensors-stat-hottest-host'), '—');
+
+  // A measured 0°C fleet keeps the degree value instead of hiding behind a dash.
+  const measured = parseSensorsResponse({
+    hosts: [{ host: 'cold', summary: { temperatures: 1, maxTemperature: 0 } }],
+    totals: { temperatures: 1, maxTemperature: 0 },
+  });
+  const measuredHtml = text(renderToString(<SensorsOverviewPanel data={measured} />));
+  assert.equal(statValue(measuredHtml, 'sensors-stat-max-temperature'), '0°C');
+});
+
 test('SensorsView is SSR-safe: it renders the loading state without touching window or document', () => {
   const html = text(renderToString(<SensorsView />));
   assert.ok(html.includes('data-testid="sensors-view"'));

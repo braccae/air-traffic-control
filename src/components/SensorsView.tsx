@@ -325,9 +325,11 @@ export const SensorsHostCard: React.FC<{ host: SensorsHostOverview }> = ({ host 
         <CountChip label="Volts" value={summary.voltages} testId="sensors-host-voltages" />
         <CountChip label="Power" value={summary.powers} testId="sensors-host-powers" />
         <CountChip label="Current" value={summary.currents} testId="sensors-host-currents" />
-        <span data-testid="sensors-host-max-temperature" className={chipClass}>
-          Max: {summary.maxTemperature}°C
-        </span>
+        {summary.temperatures > 0 && (
+          <span data-testid="sensors-host-max-temperature" className={chipClass}>
+            Max: {summary.maxTemperature}°C
+          </span>
+        )}
         {summary.hottestSensor && (
           <span data-testid="sensors-host-hottest-sensor" className={chipClass}>
             Hottest: {summary.hottestSensor}
@@ -386,7 +388,12 @@ export const SensorsOverviewPanel: React.FC<{ data: SensorsOverviewData; loading
     { label: 'Currents', value: totals.currents, testId: 'sensors-stat-currents', color: 'text-[#79c0ff]' },
     { label: 'Critical', value: totals.critical, testId: 'sensors-stat-critical', color: 'text-[#ffb4ab]' },
     { label: 'Warning', value: totals.warning, testId: 'sensors-stat-warning', color: 'text-[#ffd580]' },
-    { label: 'Max temp', value: `${totals.maxTemperature}°C`, testId: 'sensors-stat-max-temperature', color: 'text-[#ffb4ab]' },
+    {
+      label: 'Max temp',
+      value: totals.temperatures > 0 ? `${totals.maxTemperature}°C` : '—',
+      testId: 'sensors-stat-max-temperature',
+      color: 'text-[#ffb4ab]',
+    },
     { label: 'Hottest host', value: totals.hottestHost ?? '—', testId: 'sensors-stat-hottest-host', color: 'text-[#b0c9ff]' },
     { label: 'Hottest sensor', value: totals.hottestSensor ?? '—', testId: 'sensors-stat-hottest-sensor', color: 'text-[#b0c9ff]' },
   ];
