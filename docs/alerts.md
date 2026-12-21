@@ -719,18 +719,32 @@ transition. Unchanged active alerts are **never re-sent** by default (the
 `Reminders` option, off in the daemon, could re-send them at most once per
 cooldown).
 
-The POST body is JSON with a Slack-friendly `text` plus structured lists and the
-current totals:
+The POST body is JSON with a Slack-friendly `text`, a Block Kit `blocks`
+rendering, structured lists and the current totals:
 
 ```json
 {
   "text": "ATC alerts: 1 active, 0 resolved (critical 1, warning 0, hosts 1)\nACTIVE [critical] pve-1 pool_usage tank: pool tank is 96.0% full",
+  "blocks": [
+    { "type": "header", "text": { "type": "plain_text", "text": "ATC alerts: 1 active, 0 resolved" } },
+    { "type": "context", "elements": [ { "type": "mrkdwn", "text": "critical 1 · warning 0 · hosts 1" } ] },
+    { "type": "section", "text": { "type": "mrkdwn", "text": "*ACTIVE* [CRITICAL] pve-1\npool_usage · tank\npool tank is 96.0% full" } }
+  ],
   "active": [ { "hostId": "host-1", "hostname": "pve-1", "...": "..." } ],
   "resolved": [],
   "totals": { "critical": 1, "warning": 0, "hosts": 1 }
 }
 ```
 
+- `blocks` is the Slack Block Kit rendering of the same batch: a header
+  (`ATC alerts: N active, M resolved`), a context line with the totals, one
+  section per alert (`*ACTIVE*`/`*RESOLVED*`, uppercase severity, host, kind,
+  source and message) and, when the 50-block cap drops alerts, a final
+  `…and K more in text` context line. `&`, `<` and `>` in mrkdwn text are
+  escaped as `&amp;`, `&lt;` and `&gt;`, so an alert message cannot inject a
+  link or mention. Slack incoming webhooks render it natively; every other
+  consumer can ignore it and keep using `text`. It is omitted when a batch has
+  no alerts, and a section text is capped at 3000 characters.
 - At most 20 alert entries go into one payload and `text` is truncated to 2000
   characters; the rest stays pending for the next tick.
 - A failed snapshot, a non-2xx response or a network error is logged
