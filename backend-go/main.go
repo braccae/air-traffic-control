@@ -457,6 +457,7 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 				Invalidator: ansqueue.NewCacheInvalidator(store),
 				TaskStore:   store,
 				Broadcast:   queueBroadcast,
+				Maintenance: pluginAPI.SettingsStore(),
 			},
 			Broadcast: queueBroadcast,
 		}); err != nil {
