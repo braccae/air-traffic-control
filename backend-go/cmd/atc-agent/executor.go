@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	agentv1 "air-traffic-control/backend/pkg/agent/proto/agentv1"
@@ -67,17 +66,8 @@ func (e *Executor) Execute(ctx context.Context, command string) *agentv1.ExecRes
 	cmd.Stderr = buf
 	// Put the child in its own process group so a timeout kills the whole
 	// pipeline, not just the shell (same approach as the main daemon).
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		if errors.Is(err, syscall.ESRCH) {
-			return nil
-		}
-		return err
-	}
+	setProcessGroup(cmd)
+	cmd.Cancel = func() error { return killProcessGroup(cmd) }
 	cmd.WaitDelay = 2 * time.Second
 
 	runErr := cmd.Run()
