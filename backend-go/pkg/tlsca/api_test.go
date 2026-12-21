@@ -7,6 +7,8 @@ import (
 	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -249,5 +251,139 @@ func TestAPIRevokeCanceledContext(t *testing.T) {
 	}
 	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
 		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+}
+
+func TestAPIRotate(t *testing.T) {
+	ca, mux := newTestMux(t)
+	issue(t, ca, Request{DNSNames: []string{"old.example.com"}, TTL: 24 * time.Hour})
+	before := ca.Status().Fingerprint
+
+	rec := doRequest(t, mux, http.MethodPost, "/api/tlsca/rotate", `{"confirm":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rotate code = %d, body %s", rec.Code, rec.Body)
+	}
+	status := decodeBody[Status](t, rec)
+	if status.Fingerprint == before || status.Fingerprint == "" {
+		t.Fatalf("rotate response fingerprint = %q, want a new root (old %q)", status.Fingerprint, before)
+	}
+	if len(status.Roots) != 2 || !status.Roots[0].Current {
+		t.Fatalf("rotate response roots = %+v", status.Roots)
+	}
+	if status.Roots[1].Fingerprint != before || status.Roots[1].Certificates != 1 {
+		t.Fatalf("previous root = %+v, want the old root with one certificate", status.Roots[1])
+	}
+
+	rec = doRequest(t, mux, http.MethodGet, "/api/tlsca", "")
+	refetched := decodeBody[Status](t, rec)
+	if refetched.Fingerprint != status.Fingerprint || len(refetched.Roots) != 2 {
+		t.Fatalf("refetched status = %+v, want the rotated root", refetched)
+	}
+}
+
+func TestAPIRotateMethodNotAllowed(t *testing.T) {
+	_, mux := newTestMux(t)
+	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
+		rec := doRequest(t, mux, method, "/api/tlsca/rotate", "")
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("%s rotate code = %d, want 405", method, rec.Code)
+		}
+		if got := rec.Header().Get("Allow"); got != http.MethodPost {
+			t.Fatalf("%s rotate Allow = %q, want POST", method, got)
+		}
+	}
+}
+
+func TestAPIRotateNilCA(t *testing.T) {
+	mux := http.NewServeMux()
+	NewAPI(APIOptions{}).Register(mux)
+	rec := doRequest(t, mux, http.MethodPost, "/api/tlsca/rotate", `{"confirm":true}`)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("nil CA rotate code = %d, want 503", rec.Code)
+	}
+}
+
+func TestAPIRotateBadRequests(t *testing.T) {
+	ca, mux := newTestMux(t)
+	before := ca.Status().Fingerprint
+	cases := []struct{ name, body string }{
+		{"missing confirm", `{}`},
+		{"false confirm", `{"confirm":false}`},
+		{"unknown field", `{"confirm":true,"nope":1}`},
+		{"malformed JSON", `{"confirm":`},
+		{"wrong type", `{"confirm":"yes"}`},
+		{"trailing data", `{"confirm":true} {}`},
+		{"too large", `{"confirm":true,"note":"` + strings.Repeat("a", maxRotateBodyBytes) + `"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doRequest(t, mux, http.MethodPost, "/api/tlsca/rotate", tc.body)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("code = %d, want 400, body %s", rec.Code, rec.Body)
+			}
+			if got := ca.Status().Fingerprint; got != before {
+				t.Fatalf("rejected rotate changed the root to %s", got)
+			}
+		})
+	}
+}
+
+func TestAPIRotateCanceledContext(t *testing.T) {
+	_, mux := newTestMux(t)
+	req := httptest.NewRequest(http.MethodPost, "/api/tlsca/rotate", strings.NewReader(`{"confirm":true}`))
+	ctx, cancel := context.WithCancel(req.Context())
+	cancel()
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req.WithContext(ctx))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("code = %d, want 400", rec.Code)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+}
+
+func TestAPIRotateTooManyRoots(t *testing.T) {
+	ca, mux := newTestMux(t)
+	for i := 0; i < maxPreviousRoots; i++ {
+		issue(t, ca, Request{DNSNames: []string{"cap.example.com"}, TTL: 24 * time.Hour})
+		if _, err := ca.Rotate(context.Background()); err != nil {
+			t.Fatalf("Rotate %d: %v", i, err)
+		}
+	}
+	rec := doRequest(t, mux, http.MethodPost, "/api/tlsca/rotate", `{"confirm":true}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("code = %d, want 409, body %s", rec.Code, rec.Body)
+	}
+}
+
+func TestAPIRotateInternalErrorIsNotLeaked(t *testing.T) {
+	ca, dir := newCA(t, fixedOptions())
+	issue(t, ca, Request{DNSNames: []string{"old.example.com"}, TTL: 24 * time.Hour})
+	mux := http.NewServeMux()
+	NewAPI(APIOptions{CA: ca}).Register(mux)
+	statePath := filepath.Join(dir, stateFile)
+	saved, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("read state: %v", err)
+	}
+	if err := os.Remove(statePath); err != nil {
+		t.Fatalf("remove state: %v", err)
+	}
+	if err := os.Mkdir(statePath, 0o700); err != nil {
+		t.Fatalf("mkdir state: %v", err)
+	}
+	rec := doRequest(t, mux, http.MethodPost, "/api/tlsca/rotate", `{"confirm":true}`)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("code = %d, want 500", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), dir) {
+		t.Fatalf("response leaked the internal error: %s", rec.Body)
+	}
+	if err := os.Remove(statePath); err != nil {
+		t.Fatalf("remove state dir: %v", err)
+	}
+	if err := os.WriteFile(statePath, saved, 0o600); err != nil {
+		t.Fatalf("restore state: %v", err)
 	}
 }
