@@ -51,6 +51,11 @@ jobs:
         run: npm ci --no-audit --no-fund --legacy-peer-deps
 
       - name: just check (lint, unit, Go, build)
+        # -count=1 disables Go test caching. Besides being what a gate wants,
+        # it stops the go command from asking the test binary for a testlog
+        # file, which can hit EFBIG on runners when a verbose package is big.
+        env:
+          GOFLAGS: -count=1
         run: just check
 
   linux-e2e:
@@ -143,7 +148,7 @@ jobs:
         # tree is exercised by linux-gate instead.
         working-directory: backend-go
         run: >
-          go test -v
+          go test -count=1 -v
           ./pkg/winshell
           ./plugins/connection/winrm
           ./plugins/system/service
