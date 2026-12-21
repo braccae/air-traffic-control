@@ -317,7 +317,8 @@ export function discoveryGroupLabel(group: IpamDiscoveryGroup): string {
  * Tolerant normalizer for the `/api/ipam` payload. Never throws: a daemon that
  * is down, returns HTML or omits fields all collapse to an empty map.
  */
-export function parseIpamResponse(raw: unknown): IpamMapData {  const obj = asRecord(raw);
+export function parseIpamResponse(raw: unknown): IpamMapData {
+  const obj = asRecord(raw);
 
   const addresses = Array.isArray(obj.addresses)
     ? obj.addresses.map(parseIpamAddress).filter((a): a is IpamAddress => a !== null)
