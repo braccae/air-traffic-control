@@ -139,18 +139,13 @@ func TestSilenceValidate(t *testing.T) {
 	}
 }
 
-// everyRuleKind is every kind the rule engine can emit. A new Kind* constant
-// must join both this list and alertKinds: a kind missing from the mute list
-// can never be silenced or acknowledged.
+// everyRuleKind is every kind the rule engine can emit, for the mute-kind
+// regression tests below. It is alertKinds itself, so these tests exercise the
+// exact list the validators use. The Kind* constants in rules.go are guarded
+// against that list at the source by TestMuteKindsMatchKindConstants in
+// kinds_test.go: a new constant that misses the mute list fails there.
 func everyRuleKind() []string {
-	return []string{
-		KindDiskUsage, KindPoolUsage, KindUPSOnBattery, KindUPSLowBattery,
-		KindUPSOverloaded, KindCPUTemperature, KindMemoryUsage, KindSMARTHealth,
-		KindServiceFailed, KindMDRAIDDegraded, KindMDRAIDFailed, KindCertificateExpiry,
-		KindZFSPoolDegraded, KindZFSPoolFailed, KindSecurityCritical, KindSecurityWarning,
-		KindSensorCritical, KindSensorWarning,
-		KindRebootRequired, KindKernelUpdatePending,
-	}
+	return alertKinds
 }
 
 // TestMuteKindsCoverEveryRuleKind is the regression test for the incomplete
