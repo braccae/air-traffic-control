@@ -9,6 +9,10 @@ import {
   parseStorageMounts,
   detectStorageEngine,
   formatScrubStatus,
+  parseSnapshotInventory,
+  formatBytes,
+  isRetentionDisabled,
+  retentionWindowLabel,
 } from './zfsParser.ts';
 
 const SAMPLE_ZPOOL_LIST = `tank\t7.27T\t4.22T\t3.05T\t-\t-\t18%\t58%\t1.00x\tONLINE\t-
@@ -814,3 +818,216 @@ test('parseStorageMounts leaves fstype empty when JSON omits it', () => {
   assert.equal(mounts.length, 1);
   assert.equal(mounts[0].fstype, '');
 });
+
+// ---------------------------------------------------------------------------
+// Snapshot inventory and advisory retention plan
+// ---------------------------------------------------------------------------
+
+const GO_ZERO_TIME = '0001-01-01T00:00:00Z';
+
+const SNAPSHOT_READ_PAYLOAD = {
+  findmnt: '',
+  zfsList: 'tank',
+  zpoolStatus: '',
+  zpoolList: '',
+  snapshots: [
+    { Dataset: 'tank/data', Name: 'auto-2026-12-21', FullName: 'tank/data@auto-2026-12-21',
+      UsedBytes: 1048576, ReferencedBytes: 2097152, CreatedAt: '2026-12-21T00:00:00Z', Auto: true },
+    { Dataset: 'tank/media', Name: 'manual-before-upgrade', FullName: 'tank/media@manual-before-upgrade',
+      UsedBytes: 524288, ReferencedBytes: 8388608, CreatedAt: '2026-06-01T12:30:00Z', Auto: false },
+  ],
+  snapshotSummary: {
+    Total: 42, TotalUsedBytes: 5368709120, Datasets: 3, AutoCount: 30, ManualCount: 12,
+    Oldest: '2025-01-01T00:00:00Z', Newest: '2026-12-21T00:00:00Z',
+    Last24h: 3, Days7: 8, Days30: 11, Older: 20, Malformed: 2,
+    TopDatasets: [
+      { Dataset: 'tank/media', Count: 20, UsedBytes: 3221225472 },
+      { Dataset: 'tank/data', Count: 14, UsedBytes: 2147483648 },
+    ],
+  },
+  snapshotRetention: {
+    Policy: { KeepLast: 10, KeepDaily: 7, KeepWeekly: 4, KeepMonthly: 6 },
+    Datasets: [{ Dataset: 'tank/media', Total: 20, Keep: 15, Prune: 5, UsedBytes: 3221225472, PruneBytes: 536870912 }],
+    Candidates: [{ Dataset: 'tank/media', Name: 'auto-2025-01-01', FullName: 'tank/media@auto-2025-01-01',
+      CreatedAt: '2025-01-01T00:00:00Z', UsedBytes: 536870912 }],
+    Total: 42, Keep: 30, Prune: 12, PruneBytes: 2147483648, PlanHash: '0123456789abcdef',
+  },
+};
+
+test('parseSnapshotInventory normalizes a full storage/zfs read payload', () => {
+  const inventory = parseSnapshotInventory(SNAPSHOT_READ_PAYLOAD);
+
+  assert.equal(inventory.snapshots.length, 2);
+  assert.deepEqual(inventory.snapshots[0], {
+    dataset: 'tank/data', name: 'auto-2026-12-21', fullName: 'tank/data@auto-2026-12-21',
+    usedBytes: 1048576, referencedBytes: 2097152, createdAt: '2026-12-21T00:00:00Z', auto: true,
+  });
+  assert.equal(inventory.snapshots[1].auto, false);
+
+  assert.equal(inventory.summary.total, 42);
+  assert.equal(inventory.summary.totalUsedBytes, 5368709120);
+  assert.equal(inventory.summary.datasets, 3);
+  assert.equal(inventory.summary.autoCount, 30);
+  assert.equal(inventory.summary.manualCount, 12);
+  assert.equal(inventory.summary.oldest, '2025-01-01T00:00:00Z');
+  assert.equal(inventory.summary.newest, '2026-12-21T00:00:00Z');
+  assert.equal(inventory.summary.last24h, 3);
+  assert.equal(inventory.summary.days7, 8);
+  assert.equal(inventory.summary.days30, 11);
+  assert.equal(inventory.summary.older, 20);
+  assert.equal(inventory.summary.malformed, 2);
+  assert.deepEqual(inventory.summary.topDatasets[0], {
+    dataset: 'tank/media', count: 20, usedBytes: 3221225472,
+  });
+
+  assert.ok(inventory.retention);
+  assert.deepEqual(inventory.retention!.policy, {
+    keepLast: 10, keepDaily: 7, keepWeekly: 4, keepMonthly: 6,
+  });
+  assert.equal(inventory.retention!.datasets[0].pruneBytes, 536870912);
+  assert.equal(inventory.retention!.candidates[0].fullName, 'tank/media@auto-2025-01-01');
+  assert.equal(inventory.retention!.total, 42);
+  assert.equal(inventory.retention!.keep, 30);
+  assert.equal(inventory.retention!.prune, 12);
+  assert.equal(inventory.retention!.pruneBytes, 2147483648);
+  assert.equal(inventory.retention!.planHash, '0123456789abcdef');
+});
+
+test('parseSnapshotInventory treats a host without ZFS as an empty inventory, not an error', () => {
+  const inventory = parseSnapshotInventory({
+    findmnt: '', zfsList: 'NO_ZFS', zpoolStatus: 'NO_ZPOOL', zpoolList: 'NO_ZPOOL_LIST',
+    snapshots: null,
+    snapshotSummary: {
+      Total: 0, TotalUsedBytes: 0, Datasets: 0, AutoCount: 0, ManualCount: 0,
+      Oldest: GO_ZERO_TIME, Newest: GO_ZERO_TIME, Last24h: 0, Days7: 0, Days30: 0,
+      Older: 0, Malformed: 0, TopDatasets: null,
+    },
+    snapshotRetention: {
+      Policy: { KeepLast: 10, KeepDaily: 7, KeepWeekly: 4, KeepMonthly: 6 },
+      Datasets: null, Candidates: null, Total: 0, Keep: 0, Prune: 0, PruneBytes: 0,
+      PlanHash: 'abcdef0123456789',
+    },
+  });
+
+  assert.deepEqual(inventory.snapshots, []);
+  assert.equal(inventory.summary.total, 0);
+  assert.equal(inventory.summary.totalUsedBytes, 0);
+  assert.equal(inventory.summary.oldest, null);
+  assert.equal(inventory.summary.newest, null);
+  assert.deepEqual(inventory.summary.topDatasets, []);
+  assert.ok(inventory.retention, 'The default-policy plan still parses on a host without ZFS');
+  assert.equal(inventory.retention!.policy.keepLast, 10);
+  assert.equal(inventory.retention!.prune, 0);
+});
+
+test('parseSnapshotInventory tolerates wrong types and numeric strings', () => {
+  const inventory = parseSnapshotInventory({
+    snapshots: [{ Dataset: 7, Name: null, FullName: 'tank@snap', UsedBytes: '2048',
+      ReferencedBytes: 'not-a-number', CreatedAt: 12345, Auto: 'true' }],
+    snapshotSummary: {
+      Total: '5', TotalUsedBytes: '4096', Datasets: '2', AutoCount: '3', ManualCount: '2',
+      Oldest: 42, Newest: {}, Last24h: '1', Days7: '2', Days30: '1', Older: '1',
+      Malformed: '1', TopDatasets: 'nope',
+    },
+    snapshotRetention: {
+      Policy: { KeepLast: '10', KeepDaily: -3, KeepWeekly: 'x', KeepMonthly: null },
+      Datasets: {}, Candidates: [null, 42], Total: '4', Keep: '3', Prune: '1',
+      PruneBytes: '1024', PlanHash: 99,
+    },
+  });
+
+  assert.deepEqual(inventory.snapshots[0], {
+    dataset: '7', name: '', fullName: 'tank@snap', usedBytes: 2048, referencedBytes: 0,
+    createdAt: null, auto: true,
+  });
+  assert.equal(inventory.summary.total, 5);
+  assert.equal(inventory.summary.totalUsedBytes, 4096);
+  assert.equal(inventory.summary.oldest, null);
+  assert.equal(inventory.summary.newest, null);
+  assert.deepEqual(inventory.summary.topDatasets, []);
+
+  assert.ok(inventory.retention);
+  assert.deepEqual(inventory.retention!.policy, {
+    keepLast: 10, keepDaily: 0, keepWeekly: 0, keepMonthly: 0,
+  });
+  assert.deepEqual(inventory.retention!.datasets, []);
+  assert.deepEqual(inventory.retention!.candidates, []);
+  assert.equal(inventory.retention!.pruneBytes, 1024);
+  assert.equal(inventory.retention!.planHash, '99');
+});
+
+test('parseSnapshotInventory maps Go zero times to null', () => {
+  const inventory = parseSnapshotInventory({
+    snapshots: [{ FullName: 'tank@old', CreatedAt: GO_ZERO_TIME }],
+    snapshotSummary: { Oldest: GO_ZERO_TIME, Newest: GO_ZERO_TIME },
+    snapshotRetention: {
+      Policy: { KeepLast: 0, KeepDaily: 0, KeepWeekly: 0, KeepMonthly: 0 },
+      Datasets: [{ Dataset: 'tank' }], Candidates: [{ FullName: 'tank@old', CreatedAt: GO_ZERO_TIME }],
+      PlanHash: 'x',
+    },
+  });
+
+  assert.equal(inventory.snapshots[0].createdAt, null);
+  assert.equal(inventory.summary.oldest, null);
+  assert.equal(inventory.summary.newest, null);
+  assert.equal(inventory.retention!.candidates[0].createdAt, null);
+});
+
+test('parseSnapshotInventory skips malformed entries instead of failing', () => {
+  const inventory = parseSnapshotInventory({
+    snapshots: [null, 42, 'tank@snap', {}, { FullName: '' }, { FullName: 'tank@good', UsedBytes: 10 }],
+  });
+
+  assert.deepEqual(inventory.snapshots.map(s => s.fullName), ['tank@good']);
+  assert.equal(inventory.snapshots[0].usedBytes, 10);
+});
+
+test('parseSnapshotInventory returns a null retention plan when snapshotRetention is missing', () => {
+  assert.equal(parseSnapshotInventory({ snapshots: [], snapshotSummary: {} }).retention, null);
+  assert.equal(parseSnapshotInventory({ snapshotRetention: null }).retention, null);
+  assert.equal(parseSnapshotInventory({ snapshotRetention: 'nope' }).retention, null);
+});
+
+test('parseSnapshotInventory never throws on non-object or partial input', () => {
+  for (const raw of [undefined, null, 0, 'nope', true, [], [1, 2], { snapshots: {} }]) {
+    const inventory = parseSnapshotInventory(raw);
+    assert.deepEqual(inventory.snapshots, []);
+    assert.equal(inventory.summary.total, 0);
+    assert.equal(inventory.retention, null);
+  }
+});
+
+test('formatBytes formats byte boundaries with one decimal above bytes', () => {
+  assert.equal(formatBytes(0), '0 B');
+  assert.equal(formatBytes(-1024), '0 B');
+  assert.equal(formatBytes(Number.NaN), '0 B');
+  assert.equal(formatBytes(1023), '1023 B');
+  assert.equal(formatBytes(1024), '1.0 KiB');
+  assert.equal(formatBytes(1536), '1.5 KiB');
+  assert.equal(formatBytes(1024 * 1024), '1.0 MiB');
+  assert.equal(formatBytes(1024 ** 3), '1.0 GiB');
+  assert.equal(formatBytes(1024 ** 4), '1.0 TiB');
+  assert.equal(formatBytes(1024 ** 5), '1024.0 TiB');
+});
+
+test('isRetentionDisabled is true only when every window is zero', () => {
+  assert.equal(isRetentionDisabled({ keepLast: 0, keepDaily: 0, keepWeekly: 0, keepMonthly: 0 }), true);
+  assert.equal(isRetentionDisabled({ keepLast: -1, keepDaily: 0, keepWeekly: 0, keepMonthly: 0 }), true);
+  for (const key of ['keepLast', 'keepDaily', 'keepWeekly', 'keepMonthly'] as const) {
+    const policy = { keepLast: 0, keepDaily: 0, keepWeekly: 0, keepMonthly: 0, [key]: 1 };
+    assert.equal(isRetentionDisabled(policy), false, `${key} alone must enable retention`);
+  }
+});
+
+test('retentionWindowLabel names only the enabled windows', () => {
+  assert.equal(
+    retentionWindowLabel({ keepLast: 10, keepDaily: 7, keepWeekly: 4, keepMonthly: 6 }),
+    'Last 10 · Daily 7 · Weekly 4 · Monthly 6'
+  );
+  assert.equal(retentionWindowLabel({ keepLast: 0, keepDaily: 3, keepWeekly: 0, keepMonthly: 0 }), 'Daily 3');
+  assert.equal(
+    retentionWindowLabel({ keepLast: 0, keepDaily: 0, keepWeekly: 0, keepMonthly: 0 }),
+    'Retention disabled'
+  );
+});
+

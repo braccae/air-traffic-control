@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import type { NodeItem } from '../types/index.ts';
 import {
   parseZfsPools,
@@ -6,11 +6,16 @@ import {
   parseBtrfsFilesystems,
   parseStorageMounts,
   detectStorageEngine,
+  parseSnapshotInventory,
+  formatBytes,
+  isRetentionDisabled,
+  retentionWindowLabel,
   type ZfsPoolItem,
   type ZfsDatasetItem,
   type BtrfsFilesystem,
   type StorageMountItem,
   type StorageEngineType,
+  type ZfsSnapshotInventory,
 } from '../utils/zfsParser.ts';
 import { safeFetchJson } from '../utils/apiDefensive.ts';
 
@@ -44,6 +49,185 @@ export interface LvmReport {
   message?: string;
   errors?: string[];
 }
+
+export interface ZfsSnapshotSectionProps {
+  inventory: ZfsSnapshotInventory | null;
+  loading: boolean;
+  error: string | null;
+  hostName?: string;
+}
+
+/** Collapses a plain-text HTTP error body into one short line. */
+function shortErrorLine(message: string): string {
+  const firstLine = (message || '').split('\n')[0].replace(/\s+/g, ' ').trim();
+  if (!firstLine) return 'Snapshot inventory could not be read from the host.';
+  return firstLine.length > 200 ? `${firstLine.slice(0, 197)}…` : firstLine;
+}
+
+const snapshotTile = 'bg-[#0a0d1f] border border-[#26293c] rounded p-2.5 flex flex-col gap-0.5 font-mono';
+const snapshotTileLabel = 'text-[10px] uppercase font-bold text-[#8d909b]';
+
+/**
+ * Presentational snapshot inventory card for the ZFS arm. It takes the parsed
+ * inventory plus explicit loading/error props so it can be rendered and
+ * asserted under react-dom/server without a DOM or effects.
+ *
+ * Everything it shows is advisory: `TotalUsedBytes` and `PruneBytes` are upper
+ * bounds because shared blocks are counted once per snapshot, and the retention
+ * plan never deletes anything.
+ */
+export const ZfsSnapshotSection: React.FC<ZfsSnapshotSectionProps> = ({
+  inventory,
+  loading,
+  error,
+  hostName,
+}) => {
+  if (loading) {
+    return (
+      <div className="bg-[#0a0d1f] p-3 rounded border border-[#26293c] font-mono text-[11px] text-[#8d909b]">
+        Reading snapshot inventory from the host (zfs list -t snapshot)…
+      </div>
+    );
+  }
+
+  if (error) {
+    return (
+      <div className="bg-[#311c1c] border border-[#ffb4ab]/30 rounded p-2.5 font-mono text-[11px] text-[#ffb4ab]">
+        <span className="font-bold block">Snapshot inventory unavailable</span>
+        <span className="break-all">{error}</span>
+      </div>
+    );
+  }
+
+  if (!inventory) return null;
+
+  const { summary, retention } = inventory;
+  if (summary.total === 0 && inventory.snapshots.length === 0) {
+    return (
+      <div className="bg-[#0a0d1f] p-4 rounded border border-[#26293c] text-center font-mono text-[11px] text-[#8d909b]">
+        No snapshots found on {hostName || 'this host'}.
+      </div>
+    );
+  }
+
+  const tiles: Array<{ key: string; label: string; value: string; tone: string }> = [
+    { key: 'total', label: 'Total snapshots', value: String(summary.total), tone: 'text-[#dfe1fa]' },
+    {
+      key: 'split',
+      label: 'Auto / manual',
+      value: `${summary.autoCount} / ${summary.manualCount}`,
+      tone: 'text-[#b0c9ff]',
+    },
+    { key: 'datasets', label: 'Datasets', value: String(summary.datasets), tone: 'text-[#dfe1fa]' },
+    {
+      key: 'used',
+      label: 'Total used (upper bound)',
+      value: formatBytes(summary.totalUsedBytes),
+      tone: 'text-[#8cd6cb]',
+    },
+  ];
+  if (summary.malformed > 0) {
+    tiles.push({
+      key: 'malformed',
+      label: 'Malformed rows skipped',
+      value: String(summary.malformed),
+      tone: 'text-[#ffd97d]',
+    });
+  }
+
+  const ageBuckets: Array<{ label: string; value: number }> = [
+    { label: 'Last 24h', value: summary.last24h },
+    { label: '1-7 days', value: summary.days7 },
+    { label: '7-30 days', value: summary.days30 },
+    { label: 'Older than 30d', value: summary.older },
+  ];
+
+  return (
+    <div className="space-y-3 font-mono" data-testid="zfs-snapshot-section">
+      {/* Summary tiles */}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+        {tiles.map(tile => (
+          <div key={tile.key} className={snapshotTile}>
+            <span className={snapshotTileLabel}>{tile.label}</span>
+            <span className={`text-sm font-bold ${tile.tone}`}>{tile.value}</span>
+          </div>
+        ))}
+      </div>
+
+      {/* Age buckets */}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+        {ageBuckets.map(bucket => (
+          <div key={bucket.label} className={snapshotTile}>
+            <span className={snapshotTileLabel}>{bucket.label}</span>
+            <span className="text-sm font-bold text-[#b0c9ff]">{bucket.value}</span>
+          </div>
+        ))}
+      </div>
+
+      {/* Top datasets */}
+      {summary.topDatasets.length > 0 && (
+        <div>
+          <h5 className="text-xs text-[#b0c9ff] font-semibold pb-1">
+            Top datasets by snapshot usage (upper bound)
+          </h5>
+          <div className="overflow-x-auto rounded border border-[#26293c]">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-[#0a0d1f] text-[#8d909b] text-[10px] uppercase border-b border-[#26293c]">
+                <tr className="h-7">
+                  <th className="px-3">Dataset</th>
+                  <th className="px-3">Snapshots</th>
+                  <th className="px-3">Used (upper bound)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#26293c]/60">
+                {summary.topDatasets.map(entry => (
+                  <tr key={entry.dataset} className="h-8">
+                    <td className="px-3 font-semibold text-[#dfe1fa]">{entry.dataset}</td>
+                    <td className="px-3 text-[#c3c6d2]">{entry.count}</td>
+                    <td className="px-3 text-[#8cd6cb]">{formatBytes(entry.usedBytes)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Advisory retention plan */}
+      {retention ? (
+        <div className="bg-[#0a0d1f] border border-[#26293c] rounded p-3 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h5 className="text-xs text-[#b0c9ff] font-semibold flex items-center gap-1.5">
+              <span className="material-symbols-outlined text-[15px] text-[#8cd6cb]">auto_delete</span>
+              <span>Advisory Retention Plan</span>
+            </h5>
+            <span className="text-[10px] text-[#8d909b]">
+              Plan hash: <span className="text-[#d9b9ff]">{retention.planHash || 'none'}</span>
+            </span>
+          </div>
+
+          <div className="text-[11px] text-[#c3c6d2]">
+            Policy: {retentionWindowLabel(retention.policy)}
+          </div>
+
+          <div className="text-[11px] text-[#c3c6d2]">
+            Keep {retention.keep} · Prune {retention.prune} of {retention.total} · Prune bytes
+            (upper bound) <span className="text-[#ffd97d]">{formatBytes(retention.pruneBytes)}</span>
+          </div>
+
+          {isRetentionDisabled(retention.policy) && (
+            <div className="text-[11px] text-[#8cd6cb]">Retention disabled - nothing would be pruned.</div>
+          )}
+
+          <div className="text-[10px] text-[#8d909b] leading-relaxed">
+            Used and prune bytes are upper bounds: shared blocks are counted once per snapshot, so
+            they are not reclaimable space. This plan is advisory only - nothing is deleted.
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+};
 
 interface ZfsManagementViewProps {
   node: NodeItem | null;
@@ -82,6 +266,55 @@ const ZfsManagementViewContent: React.FC<ZfsManagementViewProps & { node: NodeIt
   const [lvmData, setLvmData] = useState<LvmReport | null>(null);
   const [lvmError, setLvmError] = useState<string | null>(null);
   const [lvmLoading, setLvmLoading] = useState(false);
+  // Snapshot inventory comes from the storage/zfs plugin read, which is only
+  // fetched on demand: `zfs list -t snapshot` is slow on hosts with thousands
+  // of snapshots and the storage probe above already ran one ZFS read.
+  const [snapshotInventory, setSnapshotInventory] = useState<ZfsSnapshotInventory | null>(null);
+  const [snapshotError, setSnapshotError] = useState<string | null>(null);
+  const [snapshotLoading, setSnapshotLoading] = useState(false);
+  const [snapshotsLoaded, setSnapshotsLoaded] = useState(false);
+  const snapshotAbortRef = useRef<AbortController | null>(null);
+
+  const loadSnapshots = async () => {
+    snapshotAbortRef.current?.abort();
+    const controller = new AbortController();
+    snapshotAbortRef.current = controller;
+    setSnapshotLoading(true);
+    setSnapshotError(null);
+    try {
+      const res = await fetch(
+        `/api/nodes/${encodeURIComponent(node.id)}/plugins/storage/zfs`,
+        { signal: controller.signal }
+      );
+      if (!res.ok) {
+        const body = await res.text().catch(() => '');
+        throw new Error(body || `Snapshot inventory read failed (HTTP ${res.status})`);
+      }
+      const json = await res.json();
+      setSnapshotInventory(parseSnapshotInventory(json));
+      setSnapshotsLoaded(true);
+    } catch (err: any) {
+      if (err?.name === 'AbortError') return;
+      setSnapshotInventory(null);
+      setSnapshotError(shortErrorLine(err?.message || 'Snapshot inventory read failed'));
+    } finally {
+      if (snapshotAbortRef.current === controller) {
+        setSnapshotLoading(false);
+      }
+    }
+  };
+
+  // Reset the snapshot card when the node changes and abort an in-flight read
+  // on node change or unmount.
+  useEffect(() => {
+    setSnapshotInventory(null);
+    setSnapshotError(null);
+    setSnapshotLoading(false);
+    setSnapshotsLoaded(false);
+    return () => {
+      snapshotAbortRef.current?.abort();
+    };
+  }, [node.id]);
 
   const handleScrubPool = async (poolName: string) => {
     try {
@@ -205,6 +438,11 @@ const ZfsManagementViewContent: React.FC<ZfsManagementViewProps & { node: NodeIt
       setNotice(`Unable to load storage data for ${node.shortName}.`);
     } finally {
       setLoading(false);
+      // A storage refresh re-reads the snapshot inventory once it was loaded,
+      // so the card never shows stale data next to fresh pool/dataset rows.
+      if (refresh && snapshotsLoaded) {
+        loadSnapshots();
+      }
     }
   };
 
@@ -427,6 +665,38 @@ const ZfsManagementViewContent: React.FC<ZfsManagementViewProps & { node: NodeIt
               </tbody>
             </table>
           </div>
+        </div>
+      )}
+
+      {/* ZFS Snapshot Inventory (on demand) */}
+      {(targetType === 'zfs' || engine === 'zfs') && (
+        <div className="space-y-3" data-testid="zfs-snapshot-card">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h4 className="font-mono text-xs text-[#8d909b] font-bold uppercase flex items-center gap-1.5">
+              <span className="material-symbols-outlined text-[15px] text-[#8cd6cb]">photo_camera</span>
+              <span>ZFS Snapshot Inventory</span>
+            </h4>
+            <button
+              type="button"
+              onClick={() => loadSnapshots()}
+              disabled={snapshotLoading}
+              className="flex items-center gap-1 bg-[#26293c] hover:bg-[#35384c] text-[#dfe1fa] px-2.5 py-1 rounded transition-colors border border-[#434750]/40 cursor-pointer disabled:opacity-50"
+            >
+              <span className={`material-symbols-outlined text-[14px] ${snapshotLoading ? 'animate-spin' : ''}`}>sync</span>
+              <span>Load snapshots</span>
+            </button>
+          </div>
+          <p className="font-mono text-[10px] text-[#8d909b]">
+            Snapshot inventory and the advisory retention plan are read on demand; the plan never deletes anything.
+          </p>
+          {(snapshotLoading || snapshotError || snapshotsLoaded) && (
+            <ZfsSnapshotSection
+              inventory={snapshotInventory}
+              loading={snapshotLoading && !snapshotInventory}
+              error={snapshotError}
+              hostName={node.shortName}
+            />
+          )}
         </div>
       )}
 
