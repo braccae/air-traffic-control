@@ -761,6 +761,7 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 				return tailscale.GetLocalStatus()
 			},
 			EnsureLocalhost: nodeapi.EnsureLocalhostNode,
+			WinRMRunner:     winrmconn.New().NewRunner,
 			OnNodeUpdated: func(nodeID string) {
 				if pluginAPI != nil && pluginAPI.Cache() != nil {
 					pluginAPI.Cache().Invalidate(nodeID)

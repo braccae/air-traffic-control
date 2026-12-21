@@ -201,7 +201,15 @@ written into the task JSON.
   records a `windows` node. The test runs `$env:COMPUTERNAME` and `whoami` over
   the real WinRM transport and shows exactly what the host returned; a failure
   shows the transport error and creates nothing. No hardware specs are
-  invented, so the new node starts unmonitored with `Pending probe`.
+  invented, so the new node still starts unmonitored with `Pending probe`; a
+  follow-up can probe before save.
+- **Hardware probe on a saved Windows node** now runs over WinRM: "Probe
+  hardware" executes a read-only PowerShell script on the host and fills the
+  node's specs with the real OS caption/version, CPU name, logical processors,
+  RAM, baseboard, BIOS and Secure Boot state. IPMI, ECC and IOMMU are not probed
+  on Windows: the values stay "Unknown"/empty rather than being guessed (a
+  Windows host has no cheap, honest read for them). Fields the host does not
+  report are left untouched, never synthesized.
 - The interactive terminal is SSH-only; WinRM does not expose a PTY.
 - Windows event log collection is available through the read-only
   `logs/wineventlog` plugin page (`Get-WinEvent` over WinRM/OpenSSH); the service
