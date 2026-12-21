@@ -42,6 +42,7 @@ import (
 	"air-traffic-control/backend/pkg/ingressapi"
 	"air-traffic-control/backend/pkg/ipamapi"
 	"air-traffic-control/backend/pkg/kubernetesapi"
+	"air-traffic-control/backend/pkg/listenersapi"
 	"air-traffic-control/backend/pkg/mdraidapi"
 	"air-traffic-control/backend/pkg/metrics"
 	"air-traffic-control/backend/pkg/nodeapi"
@@ -612,6 +613,7 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 		ingressapi.NewAPI(ingressapi.Options{Cache: store}).Register(mux)
 		securityapi.NewAPI(securityapi.Options{Cache: store}).Register(mux)
 		sensorsapi.NewAPI(sensorsapi.Options{Cache: store}).Register(mux)
+		listenersapi.NewAPI(listenersapi.Options{Cache: store}).Register(mux)
 
 		// Mount the read-only UPS & power overview. It reads only the cached
 		// "ups" sections written by the system/ups plugin: no host is probed,
