@@ -851,17 +851,28 @@ selector requests 20, 50 or 100 entries; the daemon defaults to 50 and caps a
 response at 500. Transition and severity chips plus a free-text filter over
 host, datacenter, kind, source and message narrow the loaded rows client-side
 (without a refetch); a count line shows the filtered rows out of the loaded
-ones and a distinct state appears when nothing matches. The CSV/JSON export
-buttons download exactly the filtered rows and are disabled when nothing is
-shown; the panel never acknowledges, silences or deletes anything. A history
-failure (for example the `503` when the store is unavailable) is shown inside
-the panel and never blanks or breaks the active alerts above it.
+ones and a distinct state appears when nothing matches. The CSV button
+downloads the server export for the applied filters (every matching row, up to
+the retention window) while the JSON button downloads the loaded,
+client-filtered rows and stays disabled when nothing is loaded; the panel never
+acknowledges, silences or deletes anything. A history failure (for example the
+`503` when the store is unavailable) is shown inside the panel and never blanks
+or breaks the active alerts above it.
+
+A second filter row narrows the read on the daemon instead of the loaded page:
+the host select (one option per host seen in the loaded rows, plus the applied
+host), the rule kind and `since`/`until` bounds. The date inputs are **UTC** (a
+datetime-local value is sent as UTC RFC3339), and Apply only sends a parseable,
+ordered range - an invalid or inverted bound is shown inline instead. Severity
+and transition chips are sent too when they are not `all`; the free-text filter
+stays client-side. Applying refetches with the same 20/50/100 limit, and Clear
+resets both the draft and the applied filters.
 
 ## What it does not do
 
 This increment does not deliver email or Slack-native block formatting (the
 generic webhook above is the only delivery path), and the history panel only
-filters and exports what it displays (no delete). It adds no rule whose data
+reads and exports (no delete). It adds no rule whose data
 source is not already cached by the daemon. The Alerts view displays the
 snapshot and the persisted history and creates or deletes silences and
 acknowledgments; it adds no other mutation.
