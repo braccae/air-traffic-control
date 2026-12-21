@@ -5,16 +5,24 @@ import { renderToString } from 'react-dom/server';
 import { AlertHistoryPanel, type AlertHistoryPanelProps } from './AlertHistoryPanel.tsx';
 import {
   DEFAULT_ALERT_HISTORY_FILTERS,
+  DEFAULT_ALERT_HISTORY_SERVER_FILTERS,
   type AlertHistoryEntry,
   type AlertHistoryExportFormat,
   type AlertHistoryFilters,
+  type AlertHistoryServerFilters,
 } from '../utils/alertHistory.ts';
+
+// SSR ceiling: react-dom/server only renders - effects and event handlers never
+// run - so the fetch wiring and the view's Apply/Clear handlers are carried by
+// the pure helpers in alertHistory.test.ts. The tests here assert rendered
+// markup and the props the panel would invoke.
 
 const entry = (overrides: Partial<AlertHistoryEntry>): AlertHistoryEntry => ({
   id: 0,
   recordedAt: '',
   transition: 'unknown',
   severity: 'unknown',
+  hostId: '',
   hostname: '',
   datacenter: '',
   kind: '',
@@ -35,6 +43,12 @@ const panelProps = (overrides: Partial<AlertHistoryPanelProps> = {}): AlertHisto
   filters: DEFAULT_ALERT_HISTORY_FILTERS,
   onFiltersChange: () => {},
   onExport: () => {},
+  serverFilters: DEFAULT_ALERT_HISTORY_SERVER_FILTERS,
+  appliedServerFilters: DEFAULT_ALERT_HISTORY_SERVER_FILTERS,
+  hostOptions: [],
+  onServerFiltersChange: () => {},
+  onApplyServerFilters: () => {},
+  onClearServerFilters: () => {},
   ...overrides,
 });
 
@@ -174,20 +188,25 @@ test('panel distinguishes no history from no matches', () => {
   assert.equal(noMatch.includes('data-testid="alert-history-empty"'), false);
 });
 
-test('export buttons are disabled without filtered rows and call onExport otherwise', () => {
+test('the CSV server export stays enabled without rows while the JSON client export needs them', () => {
   const emptyTree = renderTree({ entries: [] });
-  assert.equal(findByTestId(emptyTree, 'alert-history-export-csv')?.props.disabled, true);
+  assert.equal(findByTestId(emptyTree, 'alert-history-export-csv')?.props.disabled, false);
   assert.equal(findByTestId(emptyTree, 'alert-history-export-json')?.props.disabled, true);
+
+  // An export in flight disables only the CSV button.
+  const busyTree = renderTree({ exporting: true });
+  assert.equal(findByTestId(busyTree, 'alert-history-export-csv')?.props.disabled, true);
+  assert.equal(findByTestId(busyTree, 'alert-history-export-json')?.props.disabled, false);
 
   const formats: AlertHistoryExportFormat[] = [];
   const tree = renderTree({ onExport: format => formats.push(format) });
-  const csv = findByTestId(tree, 'alert-history-export-csv');
-  const json = findByTestId(tree, 'alert-history-export-json');
-  assert.equal(csv?.props.disabled, false);
-  assert.equal(json?.props.disabled, false);
-  (csv?.props.onClick as () => void)();
-  (json?.props.onClick as () => void)();
+  (findByTestId(tree, 'alert-history-export-csv')?.props.onClick as () => void)();
+  (findByTestId(tree, 'alert-history-export-json')?.props.onClick as () => void)();
   assert.deepEqual(formats, ['csv', 'json']);
+
+  const html = renderPanel();
+  assert.ok(html.includes('CSV (all matching)'));
+  assert.ok(html.includes('JSON (loaded)'));
 });
 
 test('filter chips, query input and clear hand the next filters to onFiltersChange', () => {
@@ -208,4 +227,119 @@ test('filter chips, query input and clear hand the next filters to onFiltersChan
     { transition: 'fired', severity: 'warning', query: 'pve-2' },
     DEFAULT_ALERT_HISTORY_FILTERS,
   ]);
+});
+
+const draft = (overrides: Partial<AlertHistoryServerFilters> = {}): AlertHistoryServerFilters => ({
+  ...DEFAULT_ALERT_HISTORY_SERVER_FILTERS,
+  ...overrides,
+});
+
+test('the server filter row renders host options, UTC date inputs and the draft values', () => {
+  const hostOptions = [
+    { hostId: 'host-1', hostname: 'pve-1' },
+    { hostId: 'host-2', hostname: 'pve-2' },
+  ];
+  const serverFilters = draft({ hostId: 'host-2', kind: 'disk_usage', since: '2026-01-02T03:04', until: '2026-01-03T03:04' });
+  const html = renderPanel({ serverFilters, hostOptions });
+
+  assert.ok(html.includes('data-testid="alert-history-server-filters"'));
+  assert.ok(html.includes('>All hosts</option>'));
+  assert.ok(html.includes('value="host-1"'));
+  assert.ok(html.includes('>pve-2</option>'));
+  assert.ok(html.includes('Since (UTC)'));
+  assert.ok(html.includes('Until (UTC)'));
+
+  const tree = renderTree({ serverFilters, hostOptions });
+  assert.equal(findByTestId(tree, 'alert-history-server-host')?.props.value, 'host-2');
+  assert.equal(findByTestId(tree, 'alert-history-server-kind')?.props.value, 'disk_usage');
+  assert.equal(findByTestId(tree, 'alert-history-server-since')?.props.value, '2026-01-02T03:04');
+  assert.equal(findByTestId(tree, 'alert-history-server-until')?.props.value, '2026-01-03T03:04');
+  // The date inputs are the UTC-by-contract datetime-local ones.
+  assert.equal(findByTestId(tree, 'alert-history-server-since')?.props.type, 'datetime-local');
+  assert.equal(findByTestId(tree, 'alert-history-server-until')?.props.type, 'datetime-local');
+});
+
+test('the server inputs hand the edited draft to onServerFiltersChange', () => {
+  const changes: AlertHistoryServerFilters[] = [];
+  const tree = renderTree({ onServerFiltersChange: next => changes.push(next) });
+
+  (findByTestId(tree, 'alert-history-server-host')?.props.onChange as (event: { target: { value: string } }) => void)({
+    target: { value: 'host-1' },
+  });
+  (findByTestId(tree, 'alert-history-server-kind')?.props.onChange as (event: { target: { value: string } }) => void)({
+    target: { value: 'pool_usage' },
+  });
+  (findByTestId(tree, 'alert-history-server-since')?.props.onChange as (event: { target: { value: string } }) => void)({
+    target: { value: '2026-01-02T03:04' },
+  });
+  (findByTestId(tree, 'alert-history-server-until')?.props.onChange as (event: { target: { value: string } }) => void)({
+    target: { value: '2026-01-03T03:04' },
+  });
+
+  assert.deepEqual(changes, [
+    draft({ hostId: 'host-1' }),
+    draft({ kind: 'pool_usage' }),
+    draft({ since: '2026-01-02T03:04' }),
+    draft({ until: '2026-01-03T03:04' }),
+  ]);
+});
+
+test('Apply is disabled while the draft equals the applied filters and enabled once it differs', () => {
+  assert.equal(findByTestId(renderTree(), 'alert-history-server-apply')?.props.disabled, true);
+
+  // Whitespace is not a real change: the query trims it away.
+  const blanks = renderTree({ serverFilters: draft({ hostId: ' ', kind: '  ' }) });
+  assert.equal(findByTestId(blanks, 'alert-history-server-apply')?.props.disabled, true);
+
+  const changed = renderTree({ serverFilters: draft({ hostId: 'host-1' }) });
+  assert.equal(findByTestId(changed, 'alert-history-server-apply')?.props.disabled, false);
+
+  // Applied filters that differ from the draft also enable it.
+  const appliedDifferent = renderTree({ appliedServerFilters: draft({ kind: 'disk_usage' }) });
+  assert.equal(findByTestId(appliedDifferent, 'alert-history-server-apply')?.props.disabled, false);
+
+  const calls: string[] = [];
+  const wired = renderTree({
+    serverFilters: draft({ kind: 'disk_usage' }),
+    onApplyServerFilters: () => calls.push('apply'),
+  });
+  (findByTestId(wired, 'alert-history-server-apply')?.props.onClick as () => void)();
+  assert.deepEqual(calls, ['apply']);
+});
+
+test('an invalid or inverted range disables Apply and renders the message inline', () => {
+  const inverted = draft({ since: '2026-01-03T00:00', until: '2026-01-02T00:00' });
+  assert.equal(findByTestId(renderTree({ serverFilters: inverted }), 'alert-history-server-apply')?.props.disabled, true);
+  const invertedHtml = renderPanel({ serverFilters: inverted });
+  assert.ok(invertedHtml.includes('data-testid="alert-history-server-range-error"'));
+  assert.ok(invertedHtml.includes('Since must not be after until'));
+
+  const unparseable = renderPanel({ serverFilters: draft({ since: 'nope' }) });
+  assert.ok(unparseable.includes('Since is not a valid date/time'));
+
+  // Equal instants are allowed and render no error.
+  const equal = renderPanel({ serverFilters: draft({ since: '2026-01-02T03:04', until: '2026-01-02T03:04' }) });
+  assert.equal(equal.includes('alert-history-server-range-error'), false);
+});
+
+test('Clear appears with a draft or applied filter and calls onClearServerFilters', () => {
+  assert.equal(renderPanel().includes('alert-history-server-clear'), false);
+
+  const calls: string[] = [];
+  const tree = renderTree({
+    serverFilters: draft({ kind: 'disk_usage' }),
+    onClearServerFilters: () => calls.push('clear'),
+  });
+  (findByTestId(tree, 'alert-history-server-clear')?.props.onClick as () => void)();
+  assert.deepEqual(calls, ['clear']);
+
+  // Applied-only filters still offer Clear.
+  assert.ok(renderPanel({ appliedServerFilters: draft({ hostId: 'host-1' }) }).includes('alert-history-server-clear'));
+});
+
+test('a server export failure is shown in the panel', () => {
+  const html = renderPanel({ exportError: 'Alert history is unavailable on this daemon' });
+  assert.ok(html.includes('data-testid="alert-history-export-error"'));
+  assert.ok(html.includes('Alert history is unavailable on this daemon'));
+  assert.equal(renderPanel().includes('alert-history-export-error'), false);
 });

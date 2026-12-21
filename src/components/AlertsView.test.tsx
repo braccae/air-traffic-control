@@ -114,13 +114,27 @@ test('AlertsView is SSR-safe: it renders the loading shell without touching wind
   assert.ok(html.includes('data-testid="alert-history-loading"'));
   assert.ok(html.indexOf('data-testid="alerts-view"') < html.indexOf('data-testid="alert-history-panel"'));
   // Its client-side filter row and export buttons render with default filters
-  // (the export stays disabled until rows are loaded).
+  // (the JSON export stays disabled until rows are loaded; the server CSV one
+  // does not depend on the loaded page).
   assert.ok(html.includes('data-testid="alert-history-filter-transition"'));
   assert.ok(html.includes('data-testid="alert-history-filter-severity"'));
   assert.ok(html.includes('data-testid="alert-history-filter-query"'));
   assert.ok(html.includes('data-testid="alert-history-export-csv"'));
   assert.ok(html.includes('data-testid="alert-history-export-json"'));
   assert.equal(html.includes('data-testid="alert-history-filter-clear"'), false);
+  assert.ok(html.includes('CSV (all matching)'));
+  assert.ok(html.includes('JSON (loaded)'));
+  // The server filter row starts empty, with the applied-filter Apply disabled.
+  assert.ok(html.includes('data-testid="alert-history-server-filters"'));
+  assert.ok(html.includes('data-testid="alert-history-server-host"'));
+  assert.ok(html.includes('data-testid="alert-history-server-kind"'));
+  assert.ok(html.includes('data-testid="alert-history-server-since"'));
+  assert.ok(html.includes('data-testid="alert-history-server-until"'));
+  assert.ok(html.includes('data-testid="alert-history-server-apply"'));
+  assert.ok(html.includes('>All hosts</option>'));
+  assert.equal(html.includes('data-testid="alert-history-server-clear"'), false);
+  assert.equal(html.includes('data-testid="alert-history-server-range-error"'), false);
+  assert.equal(html.includes('data-testid="alert-history-export-error"'), false);
 });
 
 test('the digest preview is wired below the history panel with its default selectors', () => {

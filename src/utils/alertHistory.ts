@@ -31,6 +31,7 @@ export interface AlertHistoryEntry {
   recordedAt: string;
   transition: AlertHistoryTransition;
   severity: AlertDisplaySeverity;
+  hostId: string;
   hostname: string;
   datacenter: string;
   kind: string;
@@ -98,6 +99,7 @@ export function parseAlertHistoryEntry(raw: unknown): AlertHistoryEntry | null {
     recordedAt: toText(obj.recordedAt),
     transition: normalizeAlertHistoryTransition(obj.transition),
     severity: normalizeAlertHistorySeverity(obj.severity),
+    hostId: toText(obj.hostId),
     hostname: toText(obj.hostname),
     datacenter: toText(obj.datacenter),
     kind: toText(obj.kind),
@@ -186,6 +188,109 @@ export function hasActiveAlertHistoryFilters(filters: AlertHistoryFilters): bool
   );
 }
 
+/** Server-side narrowing of the persisted history: the query parameters both history endpoints accept. */
+export interface AlertHistoryServerFilters {
+  hostId: string;
+  kind: string;
+  since: string;
+  until: string;
+}
+
+export const DEFAULT_ALERT_HISTORY_SERVER_FILTERS: AlertHistoryServerFilters = {
+  hostId: '',
+  kind: '',
+  since: '',
+  until: '',
+};
+
+/** Datetime-local (no zone, seconds optional): read as UTC by contract. */
+const DATETIME_LOCAL_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/;
+/** Full RFC3339, always with a zone. */
+const RFC3339_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+/**
+ * Normalize a bound to UTC, seconds precision, `Z` (the daemon wire format).
+ * Datetime-local values are UTC by contract; RFC3339 `Z`/offsets convert.
+ * Empty or unparseable input is `null`, never sent raw. No DOM, no clock.
+ */
+export function toRfc3339Utc(value: string): string | null {
+  const raw = value.trim();
+  if (!raw) return null;
+  let date: Date;
+  const local = DATETIME_LOCAL_RE.exec(raw);
+  if (local) {
+    const parts = [local[1], local[2], local[3], local[4], local[5], local[6] ?? '0'].map(Number);
+    date = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2], parts[3], parts[4], parts[5]));
+    // Date.UTC rolls invalid components over (Feb 30 -> Mar 2): reject those.
+    const roundTrip = [date.getUTCFullYear(), date.getUTCMonth() + 1, date.getUTCDate(), date.getUTCHours(), date.getUTCMinutes(), date.getUTCSeconds()];
+    if (roundTrip.some((part, index) => part !== parts[index])) return null;
+  } else if (RFC3339_RE.test(raw)) {
+    date = new Date(raw);
+    if (Number.isNaN(date.getTime())) return null;
+  } else {
+    return null;
+  }
+  return date.toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
+/** Append the non-empty filters in their fixed wire order (no limit). */
+function appendHistoryFilterParams(params: URLSearchParams, filters: AlertHistoryServerFilters, chips?: Pick<AlertHistoryFilters, 'transition' | 'severity'>): void {
+  const hostId = filters.hostId.trim();
+  if (hostId) params.set('host_id', hostId);
+  const kind = filters.kind.trim();
+  if (kind) params.set('kind', kind);
+  if (chips && chips.severity !== 'all') params.set('severity', chips.severity);
+  if (chips && chips.transition !== 'all') params.set('transition', chips.transition);
+  const since = toRfc3339Utc(filters.since);
+  if (since) params.set('since', since);
+  const until = toRfc3339Utc(filters.until);
+  if (until) params.set('until', until);
+}
+
+/** `limit` first, then the non-empty filters in the fixed order (see {@link appendHistoryFilterParams}). */
+export function buildAlertHistoryQuery(limit: number, filters: AlertHistoryServerFilters, chips?: Pick<AlertHistoryFilters, 'transition' | 'severity'>): string {
+  const params = new URLSearchParams({ limit: String(limit) });
+  appendHistoryFilterParams(params, filters, chips);
+  return params.toString();
+}
+
+/** `''` when both bounds are empty or valid and ordered; equal instants are allowed (inclusive bounds). */
+export function alertHistoryRangeError(since: string, until: string): string {
+  const sinceRaw = since.trim();
+  const untilRaw = until.trim();
+  const sinceUtc = toRfc3339Utc(sinceRaw);
+  const untilUtc = toRfc3339Utc(untilRaw);
+  if (sinceRaw && !sinceUtc) return 'Since is not a valid date/time';
+  if (untilRaw && !untilUtc) return 'Until is not a valid date/time';
+  if (sinceUtc && untilUtc && sinceUtc > untilUtc) return 'Since must not be after until';
+  return '';
+}
+
+/** True when at least one server filter is non-empty. */
+export function hasActiveServerFilters(filters: AlertHistoryServerFilters): boolean {
+  return Boolean(filters.hostId.trim() || filters.kind.trim() || filters.since.trim() || filters.until.trim());
+}
+
+/**
+ * Unique host choices sorted by hostname then id; the first non-empty hostname
+ * wins and the applied host is kept even when no loaded row carries it.
+ */
+export function alertHistoryHostOptions(
+  entries: AlertHistoryEntry[],
+  appliedHostId: string,
+): { hostId: string; hostname: string }[] {
+  const byId = new Map<string, string>();
+  for (const entry of entries) {
+    if (!entry.hostId) continue;
+    if (!byId.has(entry.hostId)) byId.set(entry.hostId, entry.hostname);
+    else if (!byId.get(entry.hostId) && entry.hostname) byId.set(entry.hostId, entry.hostname);
+  }
+  const applied = appliedHostId.trim();
+  if (applied && !byId.has(applied)) byId.set(applied, '');
+  return Array.from(byId, ([hostId, hostname]) => ({ hostId, hostname: hostname || hostId }))
+    .sort((a, b) => a.hostname.localeCompare(b.hostname) || a.hostId.localeCompare(b.hostId));
+}
+
 export type AlertHistoryExportFormat = 'csv' | 'json';
 
 /** Fixed export column order shared by the CSV header and the JSON rows. */
@@ -245,26 +350,18 @@ export function alertHistoryExportFilename(format: AlertHistoryExportFormat, now
 }
 
 /**
- * Trigger a browser download of the entries. Returns `false` without touching
- * anything during SSR (no `document`) or when the DOM work fails; the view
- * decides what the operator sees, so this never throws.
+ * Trigger a browser download of arbitrary text; `false` (never a throw) during
+ * SSR or when the DOM work fails, so the caller decides what to show.
  */
-export function downloadAlertHistory(
-  entries: AlertHistoryEntry[],
-  format: AlertHistoryExportFormat,
-  now: Date = new Date(),
-): boolean {
+export function downloadTextFile(content: string, mime: string, filename: string): boolean {
   if (typeof document === 'undefined') return false;
   try {
-    const content = formatAlertHistoryExport(entries, format);
-    const blob = new Blob([content], {
-      type: format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8',
-    });
+    const blob = new Blob([content], { type: mime });
     const url = URL.createObjectURL(blob);
     try {
       const anchor = document.createElement('a');
       anchor.href = url;
-      anchor.download = alertHistoryExportFilename(format, now);
+      anchor.download = filename;
       document.body.appendChild(anchor);
       anchor.click();
       anchor.remove();
@@ -278,12 +375,82 @@ export function downloadAlertHistory(
 }
 
 /**
- * Fetch the newest `limit` transitions once. Never throws: HTTP and network
- * failures come back as a plain error line, a `503` as "history unavailable".
+ * Trigger a browser download of the entries; `false` (never a throw) during
+ * SSR or when the DOM work fails.
  */
-export async function loadAlertHistory(limit: number): Promise<AlertHistoryLoadResult> {
-  const params = new URLSearchParams({ limit: String(limit) });
-  const res = await safeFetchJson<unknown>(`${ALERT_HISTORY_ENDPOINT}?${params.toString()}`, {
+export function downloadAlertHistory(
+  entries: AlertHistoryEntry[],
+  format: AlertHistoryExportFormat,
+  now: Date = new Date(),
+): boolean {
+  const content = formatAlertHistoryExport(entries, format);
+  const mime = format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8';
+  return downloadTextFile(content, mime, alertHistoryExportFilename(format, now));
+}
+
+/** Download one server-rendered CSV export (see {@link exportAlertHistoryCsv}). */
+export function downloadAlertHistoryCsv(csv: string, now: Date): boolean {
+  return downloadTextFile(csv, 'text/csv;charset=utf-8', alertHistoryExportFilename('csv', now));
+}
+
+/** The CSV export endpoint, the text twin of the JSON history read. */
+export const ALERT_HISTORY_EXPORT_ENDPOINT = '/api/alerts/history/export';
+
+export type AlertHistoryCsvExportResult = { ok: true; csv: string } | { ok: false; error: string };
+
+/**
+ * Fetch the server-rendered CSV for the applied filters (and chips). Never
+ * throws: a `503` means no history store, another non-2xx keeps the daemon's
+ * JSON `error` when there is one, and a network failure is its message.
+ */export async function exportAlertHistoryCsv(
+  serverFilters: AlertHistoryServerFilters,
+  chips?: Pick<AlertHistoryFilters, 'transition' | 'severity'>,
+): Promise<AlertHistoryCsvExportResult> {
+  const params = new URLSearchParams();
+  appendHistoryFilterParams(params, serverFilters, chips);
+  const query = params.toString();
+  const url = `${ALERT_HISTORY_EXPORT_ENDPOINT}${query ? `?${query}` : ''}`;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    const body = await res.text();
+    if (res.ok) return { ok: true, csv: body };
+    if (res.status === 503) return { ok: false, error: 'Alert history is unavailable on this daemon' };
+
+    let daemonError = '';
+    try {
+      const parsed: unknown = JSON.parse(body);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const error = (parsed as Record<string, unknown>).error;
+        if (typeof error === 'string') daemonError = error.trim();
+      }
+    } catch {
+      // Not JSON: fall through to the plain line.
+    }
+    return { ok: false, error: daemonError || `Failed to export alert history (HTTP ${res.status})` };
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      return { ok: false, error: 'Request timed out after 15000ms' };
+    }
+    return { ok: false, error: err instanceof Error ? err.message : 'Network error communicating with server' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Fetch the newest `limit` transitions once, narrowed by the server filters.
+ * Never throws: HTTP and network failures come back as a plain error line, a
+ * `503` as "history unavailable".
+ */
+export async function loadAlertHistory(
+  limit: number,
+  serverFilters: AlertHistoryServerFilters = DEFAULT_ALERT_HISTORY_SERVER_FILTERS,
+): Promise<AlertHistoryLoadResult> {
+  const query = buildAlertHistoryQuery(limit, serverFilters);
+  const res = await safeFetchJson<unknown>(`${ALERT_HISTORY_ENDPOINT}?${query}`, {
     timeoutMs: 15000,
   });
   if (!res.success) {

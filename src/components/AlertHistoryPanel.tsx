@@ -2,12 +2,15 @@ import React from 'react';
 import {
   ALERT_HISTORY_LIMITS,
   DEFAULT_ALERT_HISTORY_FILTERS,
+  alertHistoryRangeError,
   formatAlertHistoryTime,
   hasActiveAlertHistoryFilters,
+  hasActiveServerFilters,
   type AlertDisplaySeverity,
   type AlertHistoryEntry,
   type AlertHistoryExportFormat,
   type AlertHistoryFilters,
+  type AlertHistoryServerFilters,
   type AlertHistorySeverityFilter,
   type AlertHistoryTransition,
   type AlertHistoryTransitionFilter,
@@ -48,6 +51,12 @@ function chipClass(active: boolean): string {
   }`;
 }
 
+const LABEL_CLASS = 'flex items-center gap-1.5 text-[10px] font-mono text-[#8d909b]';
+const INPUT_CLASS =
+  'bg-[#0a0d1f] border border-[#26293c] rounded px-2 py-1 text-[11px] font-mono text-[#dfe1fa] focus:border-[#b0c9ff] outline-none';
+const ACTION_CLASS =
+  'px-2 py-0.5 rounded text-[10px] font-mono uppercase tracking-wider border border-[#26293c] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed';
+
 export interface AlertHistoryPanelProps {
   /** Rows to display; the view already applied the filters. */
   entries: AlertHistoryEntry[];
@@ -60,6 +69,29 @@ export interface AlertHistoryPanelProps {
   onExport: (format: AlertHistoryExportFormat) => void;
   /** Loaded rows before filtering, for the "Showing X of Y" line; defaults to entries.length. */
   loadedCount?: number;
+  /** Draft server filters, edited in the second row. */
+  serverFilters: AlertHistoryServerFilters;
+  /** Server filters the loaded rows were fetched with. */
+  appliedServerFilters: AlertHistoryServerFilters;
+  /** Host choices for the server host select, already deduplicated and sorted. */
+  hostOptions: { hostId: string; hostname: string }[];
+  onServerFiltersChange: (filters: AlertHistoryServerFilters) => void;
+  onApplyServerFilters: () => void;
+  onClearServerFilters: () => void;
+  /** A server CSV export is in flight. */
+  exporting?: boolean;
+  /** Last server CSV export failure. */
+  exportError?: string;
+}
+
+/** Compare server filters by their trimmed values, what the query actually sends. */
+function sameServerFilters(a: AlertHistoryServerFilters, b: AlertHistoryServerFilters): boolean {
+  return (
+    a.hostId.trim() === b.hostId.trim() &&
+    a.kind.trim() === b.kind.trim() &&
+    a.since.trim() === b.since.trim() &&
+    a.until.trim() === b.until.trim()
+  );
 }
 
 /**
@@ -78,9 +110,19 @@ export const AlertHistoryPanel: React.FC<AlertHistoryPanelProps> = ({
   onFiltersChange,
   onExport,
   loadedCount,
+  serverFilters,
+  appliedServerFilters,
+  hostOptions,
+  onServerFiltersChange,
+  onApplyServerFilters,
+  onClearServerFilters,
+  exporting = false,
+  exportError = '',
 }) => {
   const loaded = loadedCount ?? entries.length;
-  const exportDisabled = entries.length === 0;
+  const jsonExportDisabled = entries.length === 0;
+  const rangeError = alertHistoryRangeError(serverFilters.since, serverFilters.until);
+  const applyDisabled = sameServerFilters(serverFilters, appliedServerFilters) || rangeError !== '';
 
   return (
     <div
@@ -180,26 +222,54 @@ export const AlertHistoryPanel: React.FC<AlertHistoryPanelProps> = ({
 
         <div className="flex items-center gap-1 ml-auto">
           <span className="text-[10px] font-mono text-[#8d909b] uppercase tracking-wider">Export</span>
-          <button
-            type="button"
-            data-testid="alert-history-export-csv"
-            disabled={exportDisabled}
-            onClick={() => onExport('csv')}
-            className="px-2 py-0.5 rounded text-[10px] font-mono uppercase tracking-wider border border-[#26293c] text-[#8cd6cb] hover:border-[#8cd6cb]/40 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-          >
-            CSV
+          <button type="button" data-testid="alert-history-export-csv" disabled={exporting} onClick={() => onExport('csv')} className={`${ACTION_CLASS} text-[#8cd6cb] hover:border-[#8cd6cb]/40`}>
+            CSV (all matching)
           </button>
-          <button
-            type="button"
-            data-testid="alert-history-export-json"
-            disabled={exportDisabled}
-            onClick={() => onExport('json')}
-            className="px-2 py-0.5 rounded text-[10px] font-mono uppercase tracking-wider border border-[#26293c] text-[#8cd6cb] hover:border-[#8cd6cb]/40 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-          >
-            JSON
+          <button type="button" data-testid="alert-history-export-json" disabled={jsonExportDisabled} onClick={() => onExport('json')} className={`${ACTION_CLASS} text-[#8cd6cb] hover:border-[#8cd6cb]/40`}>
+            JSON (loaded)
           </button>
         </div>
       </div>
+
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2" data-testid="alert-history-server-filters">
+        <label className={LABEL_CLASS}>
+          <span>Host</span>
+          <select value={serverFilters.hostId} onChange={event => onServerFiltersChange({ ...serverFilters, hostId: event.target.value })} data-testid="alert-history-server-host" aria-label="Filter alert history by host" className={`${INPUT_CLASS} cursor-pointer`}>
+            <option value="">All hosts</option>
+            {hostOptions.map(option => <option key={option.hostId} value={option.hostId}>{option.hostname}</option>)}
+          </select>
+        </label>
+
+        <label className={LABEL_CLASS}>
+          <span>Kind</span>
+          <input type="text" value={serverFilters.kind} onChange={event => onServerFiltersChange({ ...serverFilters, kind: event.target.value })} placeholder="e.g. disk_usage" data-testid="alert-history-server-kind" aria-label="Filter alert history by rule kind" className={`${INPUT_CLASS} w-[120px]`} />
+        </label>
+
+        {(['since', 'until'] as const).map(field => (
+          <label key={field} className={LABEL_CLASS}>
+            <span>{field === 'since' ? 'Since' : 'Until'} (UTC)</span>
+            <input type="datetime-local" value={serverFilters[field]} onChange={event => onServerFiltersChange({ ...serverFilters, [field]: event.target.value })} data-testid={`alert-history-server-${field}`} aria-label={`${field === 'since' ? 'Since' : 'Until'} (UTC)`} className={`${INPUT_CLASS} [color-scheme:dark]`} />
+          </label>
+        ))}
+
+        <button type="button" data-testid="alert-history-server-apply" disabled={applyDisabled} onClick={onApplyServerFilters} className={`${ACTION_CLASS} text-[#8cd6cb] hover:border-[#8cd6cb]/40`}>
+          Apply
+        </button>
+
+        {(hasActiveServerFilters(serverFilters) || hasActiveServerFilters(appliedServerFilters)) && (
+          <button type="button" data-testid="alert-history-server-clear" onClick={onClearServerFilters} className={`${ACTION_CLASS} text-[#8d909b] hover:text-[#dfe1fa]`}>
+            Clear
+          </button>
+        )}
+
+        {rangeError && (
+          <span data-testid="alert-history-server-range-error" role="alert" className="text-[10px] font-mono text-[#ffb4ab]">{rangeError}</span>
+        )}
+      </div>
+
+      {exportError && (
+        <div data-testid="alert-history-export-error" role="alert" className="text-[10px] font-mono text-[#ffb4ab]">{exportError}</div>
+      )}
 
       {!loading && (
         <div data-testid="alert-history-count" className="text-[10px] font-mono text-[#8d909b]">

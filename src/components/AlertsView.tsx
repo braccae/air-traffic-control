@@ -27,10 +27,16 @@ import {
 import {
   DEFAULT_ALERT_HISTORY_FILTERS,
   DEFAULT_ALERT_HISTORY_LIMIT,
+  DEFAULT_ALERT_HISTORY_SERVER_FILTERS,
+  alertHistoryHostOptions,
+  alertHistoryRangeError,
   downloadAlertHistory,
+  downloadAlertHistoryCsv,
+  exportAlertHistoryCsv,
   filterAlertHistoryEntries,
   loadAlertHistory,
   type AlertHistoryEntry,
+  type AlertHistoryExportFormat,
 } from '../utils/alertHistory.ts';
 import {
   ALERT_ACKNOWLEDGMENT_DEFAULT_MINUTES,
@@ -797,6 +803,11 @@ export const AlertsView: React.FC = () => {
   const [historyLoading, setHistoryLoading] = useState(true);
   const [historyError, setHistoryError] = useState('');
   const [historyFilters, setHistoryFilters] = useState(DEFAULT_ALERT_HISTORY_FILTERS);
+  // Draft server filters are edited in the panel; applied ones drive the fetch.
+  const [historyServerFilters, setHistoryServerFilters] = useState(DEFAULT_ALERT_HISTORY_SERVER_FILTERS);
+  const [historyServerDraft, setHistoryServerDraft] = useState(DEFAULT_ALERT_HISTORY_SERVER_FILTERS);
+  const [historyExporting, setHistoryExporting] = useState(false);
+  const [historyExportError, setHistoryExportError] = useState('');
   const [digestSinceHours, setDigestSinceHours] = useState<number>(DEFAULT_DIGEST_SINCE_HOURS);
   const [digestLimit, setDigestLimit] = useState<number>(DEFAULT_DIGEST_LIMIT);
   const [digestReport, setDigestReport] = useState<DigestReport>(() => decodeDigest(null));
@@ -858,7 +869,7 @@ export const AlertsView: React.FC = () => {
     let cancelled = false;
     setHistoryLoading(true);
 
-    loadAlertHistory(historyLimit).then(result => {
+    loadAlertHistory(historyLimit, historyServerFilters).then(result => {
       if (cancelled) return;
       if (result.ok) {
         setHistoryEntries(result.entries);
@@ -872,11 +883,47 @@ export const AlertsView: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [historyLimit]);
+  }, [historyLimit, historyServerFilters]);
 
   // Client-side only: changing a filter never refetches, it just narrows the
   // rows already loaded above.
   const filteredHistory = filterAlertHistoryEntries(historyEntries, historyFilters);
+
+  // Host choices come from the loaded rows plus the applied host, which may not be on this page.
+  const historyHostOptions = useMemo(
+    () => alertHistoryHostOptions(historyEntries, historyServerFilters.hostId),
+    [historyEntries, historyServerFilters.hostId],
+  );
+
+  // Apply validates the draft first: the daemon rejects a malformed or inverted range.
+  const applyHistoryServerFilters = () => {
+    if (alertHistoryRangeError(historyServerDraft.since, historyServerDraft.until)) return;
+    setHistoryServerFilters({ ...historyServerDraft });
+  };
+
+  const clearHistoryServerFilters = () => {
+    setHistoryServerDraft(DEFAULT_ALERT_HISTORY_SERVER_FILTERS);
+    setHistoryServerFilters(DEFAULT_ALERT_HISTORY_SERVER_FILTERS);
+  };
+
+  // CSV is the daemon's export of every matching row (free text and the loaded
+  // page do not apply); JSON stays the client-side export of the loaded rows.
+  const handleHistoryExport = (format: AlertHistoryExportFormat) => {
+    if (format === 'json') {
+      downloadAlertHistory(filteredHistory, 'json');
+      return;
+    }
+    setHistoryExporting(true);
+    setHistoryExportError('');
+    void exportAlertHistoryCsv(historyServerFilters, {
+      transition: historyFilters.transition,
+      severity: historyFilters.severity,
+    }).then(result => {
+      setHistoryExporting(false);
+      if (!result.ok) setHistoryExportError(result.error);
+      else if (!downloadAlertHistoryCsv(result.csv, new Date())) setHistoryExportError('Could not start the download');
+    });
+  };
 
   // The digest preview is independent of the alert snapshot: its failure is
   // shown inside the digest panel and never blanks the alert list above. The
@@ -1095,7 +1142,15 @@ export const AlertsView: React.FC = () => {
         onLimitChange={setHistoryLimit}
         filters={historyFilters}
         onFiltersChange={setHistoryFilters}
-        onExport={format => downloadAlertHistory(filteredHistory, format)}
+        serverFilters={historyServerDraft}
+        appliedServerFilters={historyServerFilters}
+        hostOptions={historyHostOptions}
+        onServerFiltersChange={setHistoryServerDraft}
+        onApplyServerFilters={applyHistoryServerFilters}
+        onClearServerFilters={clearHistoryServerFilters}
+        exporting={historyExporting}
+        exportError={historyExportError}
+        onExport={handleHistoryExport}
       />
       <DigestPanel
         report={digestReport}
