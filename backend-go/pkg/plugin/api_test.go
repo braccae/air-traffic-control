@@ -21,6 +21,7 @@ import (
 	"air-traffic-control/backend/plugins/network/ingress"
 	"air-traffic-control/backend/plugins/storage/mdraid"
 	"air-traffic-control/backend/plugins/storage/zfs"
+	"air-traffic-control/backend/plugins/system/kernel"
 	"air-traffic-control/backend/plugins/system/sensors"
 )
 
@@ -887,5 +888,60 @@ func TestAPI_PluginReadCachesSensorsSection(t *testing.T) {
 	}
 	if len(state.Chips) != 1 || state.Chips[0].Name != "coretemp" || state.Summary.Sensors != 1 {
 		t.Fatalf("unexpected cached sensors state: %+v", state)
+	}
+}
+
+// kernelCommandRunner answers the system/kernel read with an older running
+// release, a pending reboot with one package and a newer kernel in /boot.
+func kernelCommandRunner() *fakeRunner {
+	return &fakeRunner{cmdHandler: func(cmd string) (string, error) {
+		switch {
+		case cmd == "uname -r":
+			return "6.8.0-44-generic\n", nil
+		case cmd == "uname -m":
+			return "x86_64\n", nil
+		case cmd == "cat /var/run/reboot-required 2>/dev/null || true":
+			return "*** System restart required ***\n", nil
+		case cmd == "cat /var/run/reboot-required.pkgs 2>/dev/null || true":
+			return "linux-image-6.8.0-45-generic\n", nil
+		case strings.HasPrefix(cmd, "ls -1 /boot/vmlinuz-"):
+			return "/boot/vmlinuz-6.8.0-44-generic\n/boot/vmlinuz-6.8.0-45-generic\n", nil
+		}
+		return "", nil
+	}}
+}
+
+// TestAPI_PluginReadCachesKernelSection pins system/kernel as a section writer:
+// a successful read is cached under the canonical host ID as the "kernel"
+// section the reboot and kernel-update alert rules read.
+func TestAPI_PluginReadCachesKernelSection(t *testing.T) {
+	store := newSectionCacheStore(t)
+	const hostID = "host-kernel-1"
+	seedSectionHost(t, store, hostID)
+
+	reg := plugin.NewRegistry()
+	mustRegisterPlugin(t, reg, kernel.New())
+	api := newSectionCacheAPI(t, reg, plugin.NewStoreNodeResolver(store), kernelCommandRunner(), store)
+
+	if rec := getPluginRead(t, api, "/api/nodes/"+hostID+"/plugins/system/kernel"); rec.Code != http.StatusOK {
+		t.Fatalf("kernel read = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+
+	entry, ok, err := store.GetHostSection(hostID, "kernel")
+	if err != nil {
+		t.Fatalf("GetHostSection: %v", err)
+	}
+	if !ok {
+		t.Fatal("kernel section was not cached after a successful read")
+	}
+	var state kernel.State
+	if err := json.Unmarshal(entry.DataJSON, &state); err != nil {
+		t.Fatalf("decode cached kernel section: %v", err)
+	}
+	if state.Release != "6.8.0-44-generic" || !state.RebootRequired || !state.KernelUpdatePending {
+		t.Fatalf("unexpected cached kernel state: %+v", state)
+	}
+	if state.NewestInstalledKernel != "6.8.0-45-generic" || !state.Summary.RebootRequired || !state.Summary.KernelUpdatePending {
+		t.Fatalf("cached kernel summary = %+v newest = %q, want the pending markers", state.Summary, state.NewestInstalledKernel)
 	}
 }

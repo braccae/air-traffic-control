@@ -9,6 +9,7 @@ export const ALERT_SILENCE_KINDS = [
   'memory_usage', 'smart_health', 'service_failed', 'mdraid_degraded', 'mdraid_failed', 'certificate_expiry',
   'zfs_pool_degraded', 'zfs_pool_failed', 'security_critical', 'security_warning',
   'sensor_critical', 'sensor_warning', 'clock_unsynchronized',
+  'reboot_required', 'kernel_update_pending',
 ] as const;
 
 export const ALERT_SILENCE_DURATION_PRESETS = [60, 240, 1440, 10080] as const;
@@ -34,6 +35,7 @@ const KIND_LABELS: Record<string, string> = {
   security_critical: 'Security critical', security_warning: 'Security warning',
   sensor_critical: 'Sensor critical', sensor_warning: 'Sensor warning',
   clock_unsynchronized: 'Clock not synchronized',
+  reboot_required: 'Reboot required', kernel_update_pending: 'Kernel update pending',
 };
 
 /** Short human label for a rule kind; unknown kinds stay visible as-is. */
@@ -156,6 +158,7 @@ export const ALERT_ACKNOWLEDGMENT_KINDS = [
   'smart_health', 'service_failed', 'mdraid_degraded', 'mdraid_failed', 'certificate_expiry',
   'zfs_pool_degraded', 'zfs_pool_failed', 'security_critical', 'security_warning',
   'sensor_critical', 'sensor_warning', 'clock_unsynchronized',
+  'reboot_required', 'kernel_update_pending',
 ] as const;
 
 export const ALERT_ACKNOWLEDGMENT_DURATION_PRESETS = [60, 240, 1440, 10080] as const;
