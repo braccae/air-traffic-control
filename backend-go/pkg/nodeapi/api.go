@@ -900,6 +900,10 @@ type probeHostRequest struct {
 	// HTTPS is a pointer so an absent field never overrides the scheme the
 	// WinRM plugin infers from the port; when present it is authoritative.
 	HTTPS *bool `json:"https"`
+	// PasswordEnv names the environment variable holding the WinRM password
+	// (never the password itself). It is only read for a Windows target and is
+	// never persisted.
+	PasswordEnv string `json:"passwordEnv"`
 }
 
 func (a *API) handleProbeHostUnbound(w http.ResponseWriter, r *http.Request) {
@@ -1011,7 +1015,7 @@ func (a *API) handleProbeHostUnbound(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if isWindowsNode(targetNode) {
-		a.probeWindowsHostUnbound(w, r, host, targetNode, req.HTTPS)
+		a.probeWindowsHostUnbound(w, r, host, targetNode, req.HTTPS, req.PasswordEnv)
 		return
 	}
 
