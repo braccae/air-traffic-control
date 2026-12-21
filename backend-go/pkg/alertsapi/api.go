@@ -43,8 +43,19 @@ const sectionZFS = "zfs"
 // every host.
 const sectionSecurity = "security"
 
+// sectionClock is the cached system/clock Read payload (the plugin's
+// ClockState: the NTP enabled/synchronized flags and the detected NTP client).
+// It is declared here because the snapshot loop below reads it for every host.
+const sectionClock = "clock"
+
+// sectionKernel is the cached system/kernel Read payload (the plugin's State:
+// the running release, the installed /boot kernels, the pending-reboot markers
+// and their summary). It is declared here because the snapshot loop below reads
+// it for every host.
+const sectionKernel = "kernel"
+
 // evaluatedSections are the cached sections read for every host, in order.
-var evaluatedSections = []string{sectionStorage, sectionUPS, sectionDisks, sectionService, sectionMDRAID, sectionIngress, sectionZFS, sectionSecurity, sectionSensors}
+var evaluatedSections = []string{sectionStorage, sectionUPS, sectionDisks, sectionService, sectionMDRAID, sectionIngress, sectionZFS, sectionSecurity, sectionSensors, sectionClock, sectionKernel}
 
 // Totals aggregates one snapshot. Critical and Warning count alerts; Hosts
 // counts the distinct hosts with at least one alert.

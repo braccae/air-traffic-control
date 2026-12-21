@@ -147,3 +147,14 @@ host, opens SSH, runs a command or writes to the cache.
   `hottestHost` / `hottestSensor` identify that row (ties keep the first row).
 - Only `GET` is allowed (`405` otherwise). A cache read error returns `500`
   with `{"success": false, "error": "..."}`.
+
+## Sensors fleet view
+
+The datacenter **Sensors** page (`src/components/SensorsView.tsx`, listed under
+*System & Clock*) renders `GET /api/sensors`. It shows the fleet totals (hosts,
+hosts with alerts, per-kind counts, critical/warning, the maximum temperature and
+the hottest host and sensor), any top-level warnings, and one card per host with
+its per-kind counts, critical/warning badges, maximum temperature, hottest
+sensor, per-host warnings and a truncation marker when the plugin's 512-row cap
+cut the cached list. The page is read-only: it only displays cached host
+sections and never probes a host or changes anything.

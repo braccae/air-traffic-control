@@ -150,7 +150,31 @@ If the collection is missing, the existing Galaxy collection guard asks the
 operator to install it (`POST /api/ansible/collections/install`) before the task
 runs.
 
-## 4. Queue behaviour for Windows tasks
+## 4. Event logs (`logs/wineventlog`)
+
+The plugin is compatible with Windows hosts only and is strictly read-only: it
+queries `Get-WinEvent` through the node's Windows transport (WinRM or OpenSSH)
+via `pkg/winshell`, so operator text is never spliced into a shell command.
+
+- Read options come from the node's plugin overrides, falling back to the
+  datacenter defaults on the **Windows Event Log Defaults** settings page:
+
+| Override | Default | Accepted |
+|---|---|---|
+| `log` | `System` | `^[A-Za-z][A-Za-z0-9 ._/-]{0,64}$` |
+| `level` | all | comma list of `critical`, `error`, `warning`, `information`, `verbose` (max 5) |
+| `provider` | all | `^[A-Za-z0-9][A-Za-z0-9 ._/-]{0,120}$` |
+| `lines` | `100` | 1-500 |
+
+- Invalid values are rejected before any script reaches the host.
+- The payload carries `entries` (newest first, `[]` never `null`), `log`,
+  `levels`, `provider`, `count` and `truncated`; messages are capped at 2000
+  runes and the list at 500 entries, and `truncated` is set when either cap is
+  hit.
+- `WindowsEventLogView` renders the entries with a client-side level filter.
+  Nothing is written, cleared, started or stopped.
+
+## 5. Queue behaviour for Windows tasks
 
 `ansqueue` emits `ansible_connection: winrm` for WinRM tasks plus:
 
@@ -169,23 +193,25 @@ queue runner materialises the coordinator vault variables to an ephemeral file
 optionally, `ansible_winrm_transport`) is picked up by Ansible. No secret is
 written into the task JSON.
 
-## 5. Current limitations
+## 6. Current limitations
 
 - The **Add Node → WinRM** tab is still disabled: there is no end-to-end
   verify/save flow for a Windows host yet, so the form refuses to record one
   (no fake success). Windows nodes can be registered through the node API /
   *Edit Node* by setting `nodeType: windows`.
 - The interactive terminal is SSH-only; WinRM does not expose a PTY.
-- Windows event log collection is not implemented (the service detail drawer
-  says so instead of querying systemd endpoints).
+- Windows event log collection is available through the read-only
+  `logs/wineventlog` plugin page (`Get-WinEvent` over WinRM/OpenSSH); the service
+  detail drawer still links to the Linux-only systemd log endpoints.
 - Live validation on real Windows hardware is a later phase; the unit tests are
   offline with fake runners.
 
-## 6. Verification
+## 7. Verification
 
 ```bash
 cd backend-go
 go test ./plugins/connection/winrm ./plugins/vm/hyperv ./plugins/system/service \
+        ./plugins/logs/wineventlog \
         ./pkg/winshell ./pkg/ansqueue ./pkg/plugin ./pkg/readonlyapi ./pkg/nodeapi ./pkg/ssh
 ```
 

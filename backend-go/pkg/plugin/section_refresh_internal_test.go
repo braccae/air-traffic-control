@@ -1,11 +1,15 @@
 package plugin
 
 import (
+	"context"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
 	"testing"
+
+	"air-traffic-control/backend/pkg/hostcache"
 )
 
 // TestKnownSectionNamesTracksSectionWriters guards the known-section list and
@@ -53,11 +57,69 @@ func TestKnownSectionNamesTracksSectionWriters(t *testing.T) {
 	}
 }
 
-// TestSectionWritersIncludeSecurity pins system/security as a section writer.
-// The drift test above derives its list from the map, so removing the entry
-// would silently stop caching the security section without failing it.
-func TestSectionWritersIncludeSecurity(t *testing.T) {
-	if got := pluginSectionWriters["system/security"]; got != "security" {
-		t.Fatalf("pluginSectionWriters[system/security] = %q, want %q", got, "security")
+// TestSectionWritersIncludeSecurityAndClock pins system/security and
+// system/clock as section writers. The drift test above derives its list from
+// the map, so removing an entry would silently stop caching that section
+// without failing it.
+func TestSectionWritersIncludeSecurityAndClock(t *testing.T) {
+	for pluginID, section := range map[string]string{
+		"system/security": "security",
+		"system/clock":    "clock",
+	} {
+		if got := pluginSectionWriters[pluginID]; got != section {
+			t.Fatalf("pluginSectionWriters[%s] = %q, want %q", pluginID, got, section)
+		}
+	}
+}
+
+// listenersReaderPlugin is a minimal Reader registered as network/listeners so
+// the section-cache path can be exercised without importing the real plugin
+// (which would be an import cycle from the internal test package).
+type listenersReaderPlugin struct{ unitPlugin }
+
+func (listenersReaderPlugin) Read(context.Context, Runner, HostFacts) (any, error) {
+	return map[string]any{
+		"source":    "ss",
+		"listeners": []map[string]any{{"protocol": "tcp", "port": 22, "exposed": true}},
+	}, nil
+}
+
+// TestSectionWritersIncludeListeners pins network/listeners as a section writer
+// and proves its read lands in the "listeners" host-cache row. The drift test
+// above derives its list from the map, so removing the entry would silently
+// stop caching listening sockets without failing it.
+func TestSectionWritersIncludeListeners(t *testing.T) {
+	if got := pluginSectionWriters["network/listeners"]; got != "listeners" {
+		t.Fatalf("pluginSectionWriters[network/listeners] = %q, want %q", got, "listeners")
+	}
+
+	store, err := hostcache.Open(filepath.Join(t.TempDir(), "hosts-cache.sqlite"))
+	if err != nil {
+		t.Fatalf("hostcache.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	reg := NewRegistry()
+	if err := reg.Register(&listenersReaderPlugin{
+		unitPlugin: unitPlugin{meta: Meta{ID: "network/listeners", Kind: KindNetwork, Name: "listeners"}},
+	}); err != nil {
+		t.Fatalf("register network/listeners: %v", err)
+	}
+
+	api := &API{registry: reg, store: store}
+	stored, err := api.CacheSectionRead(context.Background(), HostFacts{NodeID: "host-listeners-1"}, unitRunner{}, "network/listeners")
+	if err != nil {
+		t.Fatalf("CacheSectionRead: %v", err)
+	}
+	if !stored {
+		t.Fatal("CacheSectionRead = false, want true for an absent listeners section")
+	}
+
+	entry, ok, err := store.GetHostSection("host-listeners-1", "listeners")
+	if err != nil || !ok {
+		t.Fatalf("listeners section not cached: ok=%v err=%v", ok, err)
+	}
+	if !strings.Contains(string(entry.DataJSON), `"port":22`) {
+		t.Fatalf("cached listeners payload = %s, want the read payload", entry.DataJSON)
 	}
 }

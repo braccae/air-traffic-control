@@ -312,3 +312,83 @@ scripts/hwtest-fleet/recreate.sh verify win
 scripts/hwtest-fleet/recreate.sh down 125    # full reinstall: down + install win
 scripts/hwtest-fleet/recreate.sh install win
 ```
+
+## Recurring sweep
+
+[`sweep.sh`](../scripts/hwtest-fleet/sweep.sh) runs the current checkout's ATC
+daemon against the fleet and records pass/fail per host and plugin, so a merge
+gets a real-host signal without a manual kick-off (item 446). It builds the
+daemon, starts its own ssh-agent and a daemon on a loopback port, registers every
+fleet VM over SSH, reads every readable plugin and diffs the result against
+`baseline.json`. Plugin reads are read-only: the sweep never changes a VM. The
+daemon build runs under both shared build locks (main checkout first, then the
+workspace) with a bounded wait, so it serializes with every ATC worker build.
+
+```bash
+scripts/hwtest-fleet/sweep.sh                     # full fleet, all readable plugins
+scripts/hwtest-fleet/sweep.sh --pr 440            # only plugins that PR touched
+scripts/hwtest-fleet/sweep.sh --hosts debian1,alpine1 --plugins system/kernel
+scripts/hwtest-fleet/sweep.sh --allow-down windows1  # host is intentionally stopped
+scripts/hwtest-fleet/sweep.sh --update-baseline   # record the current run
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--hosts a,b,...` | only these `fleet.tsv` entries (default: all) |
+| `--plugins kind/name,...` | only these plugin ids (default: all readable) |
+| `--pr N` | label the report with PR N and narrow the plugin set to the plugin packages its diff touches (all readable when it touches none) |
+| `--allow-down HOST` | treat HOST as intentionally stopped: unreachable is reported but does not fail the run (repeatable) |
+| `--port N` | daemon port (default 18090, or the next free port in 18090-18100) |
+| `--baseline FILE` | baseline to compare with (default `scripts/hwtest-fleet/baseline.json`) |
+| `--report FILE` | report path (default `results/<UTC timestamp>[-prN].md`) |
+| `--update-baseline` | write the current run as the new baseline (full sweep only) |
+| `--keep` | keep the temp dir (daemon binary, DB, logs) and print its path |
+| `--timeout SEC` | per-request curl timeout (default 60) |
+
+`SWEEP_LOCK_WAIT` (environment, seconds, default `3600`) bounds the wait for each
+shared build lock; on timeout the sweep exits `2` naming the lock and the wait.
+
+Statuses: `pass` = HTTP 200, `fail` = HTTP 500 or a transport error/timeout,
+`n/a` = HTTP 400/404 (recorded, never a regression). A host that fails the SSH
+preflight is reported `UNREACHABLE` as a whole host and its plugin reads are
+skipped; it reads `UNREACHABLE (was up before)` when the host is in the baseline.
+`--allow-down` marks such a host as intentionally stopped (`allowed down`)
+instead of a failure.
+
+Exit codes: `0` clean (no regression and no unreachable host), `1` at least one
+regression or unreachable host, `2` setup error (build, daemon, baseline or
+fleet, including a build-lock timeout). A regression is a plugin that fails now
+but did not fail in the baseline. A selected host that is unreachable is a
+failure even when it is absent from the baseline (a brand-new fleet host that
+never came up); a pass where the baseline had a fail is an improvement and still
+exits 0. A missing baseline makes every failure a regression, so the first run is
+`--update-baseline`.
+
+`baseline.json` stores failures only, plus one key per reachable host:
+
+```json
+{"debian1": {"package/apk": {"status": "fail", "detail": "HTTP 500: ..."}}}
+```
+
+Keeping every reachable host as a key (even with no failures) means a later
+unreachability is flagged as "was up before". `--update-baseline` is the only
+writer: it prints how many entries were added and removed and skips the
+regression gate. An unreachable host's previous entries are carried over
+unchanged instead of being dropped; the run exits `1` afterwards unless that host
+is `--allow-down`.
+
+Reports land in `results/` (git-ignored; only `.gitignore` is tracked) and carry
+the header (date, commit, PR, port, fleet size, plugin set), a per-host summary,
+regressions, improvements, the failure bodies and the full matrix.
+
+Requirements: `bash`, `go`, `curl`, `jq`, `flock`, `ssh`, `ssh-agent`/`ssh-add`
+and the fleet SSH key (default `~/.ssh/id_ed25519`, override with `FLEET_KEY`).
+The script is non-interactive and cleans up daemon, agent and temp dir in a trap.
+`FLEET_FILE`, `FLEET_SUBNET` and `FLEET_SSH_USER` work like in `recreate.sh`.
+
+`iso` entries are skipped (`sweep: skipping win (kind iso: no SSH)`): the sweep
+reads hosts over SSH and the Windows VM is WinRM-only.
+
+The baseline is triaged by hand: every recorded `fail` needs a one-line reason
+(host limitation, missing package) in the PR that records it, and a real product
+defect is filed as a finding instead of being baselined.

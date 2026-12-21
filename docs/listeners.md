@@ -116,3 +116,34 @@ is a clean `UNAVAILABLE`. The plugin is compatible with every OS family except
   plugins); `exposed` is an address classification, not a connectivity probe.
 - Non-listening sockets (established connections, UNIX domain sockets) and
   per-socket buffer or backlog tuning.
+
+## Cross-host overview API
+
+`GET /api/listeners` (`backend-go/pkg/listenersapi`) aggregates the cached
+`listeners` section of every host into one read-only fleet overview: one row per
+host with a cached section (`host`, `source`, `summary`, `listeners`, optional
+`warnings`), plus fleet `totals` and a top-level `warnings` list. It reads only
+state already written by the background section sweep: it never probes a host,
+opens SSH, runs a command or writes to the cache. A host without a cached
+section is skipped, a malformed cached entry becomes a per-host warning instead
+of failing the overview, and rows are sorted by host display name, then host id.
+
+`totals` counts the served listener rows (`tcp`/`tcp6` as `tcp`, `udp`/`udp6` as
+`udp`, and `exposed` only for rows flagged exposed), never the cached summary,
+so it always agrees with the payload. A truncated host keeps the plugin's
+truncation warning on its row, so the overview never claims completeness it
+does not have. Only `GET` is served; any other method returns `405`. A cache
+read error returns `500` with `{"success": false, "error": "..."}`.
+
+## Datacenter page: Listening Sockets
+
+**Datacenter → Network & Addressing → Listening Sockets** (`src/components/ListenersView.tsx`)
+is the read-only UI over `GET /api/listeners`. It shows the fleet counts
+(hosts, listeners, TCP, UDP, exposed), the top-level warnings, and one card per
+host with its source, summary counts (total, TCP, UDP, exposed, loopback) and a
+socket table (protocol, state, `address:port`, process with PID when visible,
+and an exposed badge). The card counts come from the plugin's summary, which is
+counted before its 256-row cap, so a capped host shows
+`showing <rows> of <summary.total>` instead of implying its table is complete.
+Hosts are sorted case-insensitively by name; nothing is probed or changed from
+this page.

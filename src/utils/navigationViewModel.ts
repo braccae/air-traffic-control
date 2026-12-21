@@ -374,6 +374,7 @@ export type DatacenterSettingPageId =
   | 'ipam'
   | 'ingress'
   | 'topology'
+  | 'listeners'
   | 'kubernetes'
   | 'proxmox'
   | 'hardware'
@@ -383,6 +384,7 @@ export type DatacenterSettingPageId =
   | 'system/clock'
   | 'system/ups'
   | 'system/metrics'
+  | 'sensors'
   | 'auth/oidc'
   | 'security-posture'
   | 'assistant-provider'
@@ -600,6 +602,14 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         description: 'Read-only host, VM, container and network-link graph',
         slug: 'topology',
       },
+      {
+        id: 'listeners',
+        category: 'network',
+        title: 'Listening Sockets',
+        icon: 'settings_ethernet',
+        description: 'Read-only cross-host listening TCP/UDP sockets and exposed ports from cached host sections',
+        slug: 'listeners',
+      },
     ],
   },
   {
@@ -679,6 +689,14 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'show_chart',
         description: 'Read-only time-series history of cached host telemetry with a per-metric chart',
         slug: 'metrics',
+      },
+      {
+        id: 'sensors',
+        category: 'system',
+        title: 'Sensors',
+        icon: 'device_thermostat',
+        description: 'Read-only cross-host hwmon temperatures, fans, voltages and power from cached host sections',
+        slug: 'sensors',
       },
     ],
   },

@@ -149,6 +149,7 @@ func everyRuleKind() []string {
 		KindServiceFailed, KindMDRAIDDegraded, KindMDRAIDFailed, KindCertificateExpiry,
 		KindZFSPoolDegraded, KindZFSPoolFailed, KindSecurityCritical, KindSecurityWarning,
 		KindSensorCritical, KindSensorWarning,
+		KindRebootRequired, KindKernelUpdatePending,
 	}
 }
 
