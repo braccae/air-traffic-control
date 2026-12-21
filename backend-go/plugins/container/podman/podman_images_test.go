@@ -105,6 +105,30 @@ func TestPodmanPlugin_ReadIncludesImagesAndSummary(t *testing.T) {
 	}
 }
 
+func TestPodmanPlugin_ReadIncludesImagePrunePlan(t *testing.T) {
+	runner := &orderedRunner{rules: []imageRule{
+		{cmdMatches("/run/podman/podman.sock", "/v4.0.0/libpod/images/json"), pluginImage, nil},
+		{cmdMatches("/v4.0.0/libpod/containers/json?all=true"), pluginCont, nil},
+		{cmdMatches("/v4.0.0/libpod/pods/json"), `[]`, nil},
+		{cmdMatches("ps -eo"), "", nil},
+	}}
+
+	raw, err := podmanReader(t).Read(context.Background(), runner, plugin.HostFacts{NodeID: "node-1", OSFamily: "linux"})
+	if err != nil {
+		t.Fatalf("Read failed: %v", err)
+	}
+	plan, ok := raw.(map[string]any)["imagePrunePlan"].(pkgpodman.PrunePlan)
+	if !ok {
+		t.Fatalf("expected a PrunePlan payload, got %T", raw.(map[string]any)["imagePrunePlan"])
+	}
+	if plan.Policy != "dangling-only" {
+		t.Errorf("Policy = %q, want dangling-only", plan.Policy)
+	}
+	if plan.PlanHash == "" {
+		t.Error("expected a non-empty PlanHash")
+	}
+}
+
 // twelveImagesJSON returns 12 distinct images with increasing sizes.
 func twelveImagesJSON() string {
 	rows := make([]string, 0, 12)

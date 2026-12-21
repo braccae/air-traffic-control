@@ -9,6 +9,7 @@ import type {
   PodmanImageLayer,
   PodmanImageUsage,
   PodmanImageSummary,
+  PodmanPrunePlan,
 } from '../types/index.ts';
 import {
   countPodmanStatuses,
@@ -22,6 +23,7 @@ import { safeFetchJson } from '../utils/apiDefensive.ts';
 import {
   parsePodmanImages,
   parsePodmanImageLayers,
+  parsePodmanImagePrunePlan,
   parsePodmanImageUsages,
   parsePodmanImageSummary,
 } from '../utils/podmanImages.ts';
@@ -96,6 +98,7 @@ export const PodmanManager: React.FC<PodmanManagerProps> = ({
   const [imageUsages, setImageUsages] = useState<PodmanImageUsage[]>([]);
   const [imageSummary, setImageSummary] = useState<PodmanImageSummary | null>(null);
   const [imageLayers, setImageLayers] = useState<Record<string, PodmanImageLayer[]>>({});
+  const [imagePrunePlan, setImagePrunePlan] = useState<PodmanPrunePlan | null>(null);
   const [imagesLoading, setImagesLoading] = useState(false);
   const [imagesError, setImagesError] = useState<string | null>(null);
 
@@ -177,7 +180,7 @@ export const PodmanManager: React.FC<PodmanManagerProps> = ({
 
   useEffect(() => {
     if (!selectedNode?.id || isDockerMode) {
-      setImages([]); setImageUsages([]); setImageSummary(null); setImageLayers({}); setImagesError(null);
+      setImages([]); setImageUsages([]); setImageSummary(null); setImageLayers({}); setImagePrunePlan(null); setImagesError(null);
       return;
     }
     const controller = new AbortController();
@@ -194,7 +197,7 @@ export const PodmanManager: React.FC<PodmanManagerProps> = ({
         if (cancelled) return;
         if (!res.success) {
           setImagesError(timedOut ? 'Timed out after 15s reading Podman images from the host' : res.error || 'Failed to read Podman images from the host');
-          setImages([]); setImageUsages([]); setImageSummary(null); setImageLayers({});
+          setImages([]); setImageUsages([]); setImageSummary(null); setImageLayers({}); setImagePrunePlan(null);
           return;
         }
         const data = res.data && typeof res.data === 'object' && !Array.isArray(res.data) ? res.data : {};
@@ -202,6 +205,7 @@ export const PodmanManager: React.FC<PodmanManagerProps> = ({
         setImageUsages(parsePodmanImageUsages(data.imageUsages));
         setImageSummary(parsePodmanImageSummary(data.imageSummary));
         setImageLayers(parsePodmanImageLayers(data.imageLayers));
+        setImagePrunePlan(parsePodmanImagePrunePlan(data.imagePrunePlan));
       })
       .catch((err: unknown) => { if (!cancelled) setImagesError(err instanceof Error ? err.message : 'Failed to read Podman images from the host'); })
       .finally(() => { clearTimeout(timer); if (!cancelled) setImagesLoading(false); });
@@ -878,6 +882,7 @@ export const PodmanManager: React.FC<PodmanManagerProps> = ({
             usages={imageUsages}
             summary={imageSummary}
             layers={imageLayers}
+            plan={imagePrunePlan}
             error={imagesError}
             loading={imagesLoading}
           />

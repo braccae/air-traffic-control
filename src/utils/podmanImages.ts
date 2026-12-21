@@ -1,4 +1,4 @@
-import type { PodmanImage, PodmanImageLayer, PodmanImageSummary, PodmanImageUsage } from '../types/index.ts';
+import type { PodmanImage, PodmanImageLayer, PodmanImageSummary, PodmanImageUsage, PodmanPrunePlan } from '../types/index.ts';
 import { getContainerSecurityBadge } from './podmanViewModel.ts';
 
 // Tolerant helpers for the image inventory in the `container/podman` Read payload.
@@ -68,6 +68,19 @@ export function parsePodmanImageSummary(raw: unknown): PodmanImageSummary {
     dangling: toWhole(obj.dangling),
     totalBytes: toWhole(obj.totalBytes),
     reclaimableBytes: toWhole(obj.reclaimableBytes),
+  };
+}
+
+export function parsePodmanImagePrunePlan(raw: unknown): PodmanPrunePlan | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  return {
+    policy: toText(pick(obj, 'policy', 'Policy')) || 'dangling-only',
+    candidates: parsePodmanImages(pick(obj, 'candidates', 'Candidates')),
+    candidateBytes: toBytes(pick(obj, 'candidateBytes', 'CandidateBytes')),
+    inUseSkipped: toWhole(pick(obj, 'inUseSkipped', 'InUseSkipped')),
+    taggedSkipped: toWhole(pick(obj, 'taggedSkipped', 'TaggedSkipped')),
+    planHash: toText(pick(obj, 'planHash', 'PlanHash')),
   };
 }
 

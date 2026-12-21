@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { PodmanImagesSection, type PodmanImagesSectionProps } from './PodmanImagesSection.tsx';
-import type { PodmanImage, PodmanImageLayer, PodmanImageSummary, PodmanImageUsage } from '../types/index.ts';
+import type { PodmanImage, PodmanImageLayer, PodmanImageSummary, PodmanImageUsage, PodmanPrunePlan } from '../types/index.ts';
 
 /**
  * SSR-only render matrix for the presentational image inventory. There is no
@@ -292,6 +292,101 @@ test('omits summary chips when the summary is missing', () => {
 
   assert.strictEqual(text.includes('Total:'), false, 'No invented summary numbers');
   assert.ok(text.includes('docker.io/library/nginx:1.27'), 'The image table still renders');
+});
+
+// --- Prune plan -----------------------------------------------------------
+
+const image = (overrides: Partial<PodmanImage> = {}): PodmanImage => ({
+  id: 'aaaaaaaaaaaa1111',
+  repoTags: [],
+  repoDigests: [],
+  digest: '',
+  registry: '',
+  size: 0,
+  dangling: false,
+  user: 'root',
+  uid: 0,
+  rootless: false,
+  ...overrides,
+});
+
+const pruneCandidate = (index: number, rootless = false): PodmanImage =>
+  image({
+    id: `img-${index}-${'a'.repeat(20)}`,
+    repoTags: [],
+    size: 100 * (index + 1),
+    dangling: true,
+    user: rootless ? 'alice' : 'root',
+    uid: rootless ? 1000 : 0,
+    rootless,
+  });
+
+const prunePlan = (overrides: Partial<PodmanPrunePlan> = {}): PodmanPrunePlan => ({
+  policy: 'dangling-only',
+  candidates: [pruneCandidate(0)],
+  candidateBytes: 100,
+  inUseSkipped: 1,
+  taggedSkipped: 2,
+  planHash: 'e3b0c44298fc1c14',
+  ...overrides,
+});
+
+test('renders the prune plan card with counts, bytes and hash', () => {
+  const html = render({ plan: prunePlan() });
+  const text = textOf(html);
+
+  assert.ok(html.includes('data-testid="podman-prune-plan"'), 'Prune plan card is rendered');
+  assert.ok(text.includes('Prune plan (dangling-only)'), 'Header names the policy');
+  assert.ok(text.includes('Candidates: 1 · 100 B'), 'Candidate count and bytes');
+  assert.ok(text.includes('Skipped in use: 1'), 'In-use skip count');
+  assert.ok(text.includes('Skipped tagged: 2'), 'Tagged skip count');
+  assert.ok(text.includes('Plan hash: e3b0c44298fc1c14'), 'Plan hash is shown');
+  assert.ok(html.includes('title="e3b0c44298fc1c14"'), 'Full hash is kept in title');
+  assert.ok(html.includes('<code'), 'Hash is rendered as code');
+});
+
+test('renders at most ten candidate rows and a +N more line', () => {
+  const candidates = Array.from({ length: 12 }, (_, i) => pruneCandidate(i, i === 11));
+  const html = render({ plan: prunePlan({ candidates, candidateBytes: 7800 }) });
+  const text = textOf(html);
+
+  assert.strictEqual((html.match(/podman-prune-candidate/g) || []).length, 10, 'Rows are capped at ten');
+  assert.ok(text.includes('+2 more'), 'Remainder is reported');
+  assert.ok(text.includes('img-0-aaaaaa'), 'First candidate short id');
+  assert.ok(text.includes('Rootful'), 'Rootful store badge');
+  assert.strictEqual(text.includes('img-11-'), false, 'Capped candidate is not rendered');
+});
+
+test('renders the rootless store badge with the owning user', () => {
+  const text = textOf(render({ plan: prunePlan({ candidates: [pruneCandidate(0, true)], candidateBytes: 100 }) }));
+
+  assert.ok(text.includes('Rootless alice'), 'Rootless badge names the user');
+});
+
+test('renders the honest empty state for an empty plan', () => {
+  const html = render({ plan: prunePlan({ candidates: [], candidateBytes: 0 }) });
+  const text = textOf(html);
+
+  assert.ok(html.includes('data-testid="podman-prune-plan-empty"'), 'Empty plan state is rendered');
+  assert.ok(text.includes('Nothing to prune under the dangling-only policy'), 'Empty state explains the policy');
+  assert.strictEqual(html.includes('podman-prune-candidate'), false, 'No candidate row is invented');
+});
+
+test('renders no prune plan card when the plan is missing', () => {
+  for (const html of [render(), render({ plan: null })]) {
+    assert.strictEqual(html.includes('podman-prune-plan'), false, 'No plan card without a plan');
+  }
+});
+
+test('renders no prune action in the prune plan card', () => {
+  const html = render({ plan: prunePlan({ candidates: Array.from({ length: 12 }, (_, i) => pruneCandidate(i)) }) });
+  const card = html.slice(html.indexOf('podman-prune-plan'));
+  const lower = card.toLowerCase();
+
+  assert.strictEqual(card.includes('<button'), false, 'The plan card has no buttons');
+  assert.strictEqual(lower.includes('onclick'), false, 'The plan card has no click handler');
+  assert.strictEqual(lower.includes('>prune<'), false, 'No prune action is rendered');
+  assert.strictEqual(lower.includes('>remove<'), false, 'No remove action is rendered');
 });
 
 // --- Provenance -----------------------------------------------------------

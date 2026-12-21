@@ -11,6 +11,7 @@ import {
   parsePodmanImageLayer,
   parsePodmanImageLayers,
   parsePodmanImages,
+  parsePodmanImagePrunePlan,
   parsePodmanImageSummary,
   parsePodmanImageUsages,
   shortImageId,
@@ -186,6 +187,58 @@ test('parsePodmanImageSummary keeps byte totals as whole numbers', () => {
   const summary = parsePodmanImageSummary({ totalBytes: 1536.9, reclaimableBytes: '2048' });
   assert.equal(summary.totalBytes, 1536);
   assert.equal(summary.reclaimableBytes, 2048);
+});
+
+// --- parsePodmanImagePrunePlan --------------------------------------------
+
+test('parsePodmanImagePrunePlan normalizes a full payload', () => {
+  const plan = parsePodmanImagePrunePlan({
+    policy: ' dangling-only ',
+    candidates: [{ id: 'a', size: 10 }],
+    candidateBytes: 10,
+    inUseSkipped: 2,
+    taggedSkipped: 3,
+    planHash: ' abcdef0123456789 ',
+  });
+  assert.deepEqual(plan, {
+    policy: 'dangling-only',
+    candidates: [image({ id: 'a', size: 10 })],
+    candidateBytes: 10,
+    inUseSkipped: 2,
+    taggedSkipped: 3,
+    planHash: 'abcdef0123456789',
+  });
+});
+
+test('parsePodmanImagePrunePlan defaults every missing field', () => {
+  assert.deepEqual(parsePodmanImagePrunePlan({}), {
+    policy: 'dangling-only',
+    candidates: [],
+    candidateBytes: 0,
+    inUseSkipped: 0,
+    taggedSkipped: 0,
+    planHash: '',
+  });
+});
+
+test('parsePodmanImagePrunePlan clamps negative numbers to zero', () => {
+  const plan = parsePodmanImagePrunePlan({ candidateBytes: -1, inUseSkipped: -2.5, taggedSkipped: 'NaN' });
+  assert.equal(plan?.candidateBytes, 0);
+  assert.equal(plan?.inUseSkipped, 0);
+  assert.equal(plan?.taggedSkipped, 0);
+});
+
+test('parsePodmanImagePrunePlan treats a non-array candidates value as empty', () => {
+  assert.deepEqual(parsePodmanImagePrunePlan({ candidates: 'nope' })?.candidates, []);
+  assert.deepEqual(parsePodmanImagePrunePlan({ candidates: [null, { size: 1 }] })?.candidates, []);
+});
+
+test('parsePodmanImagePrunePlan returns null for a non-object', () => {
+  assert.equal(parsePodmanImagePrunePlan(null), null);
+  assert.equal(parsePodmanImagePrunePlan(undefined), null);
+  assert.equal(parsePodmanImagePrunePlan('nope'), null);
+  assert.equal(parsePodmanImagePrunePlan(42), null);
+  assert.equal(parsePodmanImagePrunePlan([]), null);
 });
 
 // --- parsePodmanImageLayer / parsePodmanImageLayers ------------------------

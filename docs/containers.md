@@ -135,6 +135,43 @@ to that image's history entries (`id`, `created`, `createdBy`, `size`,
 - **Nothing is pruned.** Layer browsing is read-only. No image is removed,
   pruned, pulled or tagged from this view.
 
+## Prune planning
+
+Next to the inventory, `Read` returns `imagePrunePlan`: an exact, read-only
+description of what a conservative prune policy would remove on this host.
+
+- **Policy `dangling-only`.** A candidate must be dangling (no repository
+  tags) *and* not referenced by any container of its own store. A tagged image
+  is never a candidate, even when unused: a tag is a name a user can depend on.
+  A dangling image that a container (running or stopped) still references is
+  never a candidate either, and an image from another user's store is never
+  matched by a shared ID. This is deliberately narrower than
+  `reclaimableBytes`, which counts every unused image.
+- **The plan.** `candidates` (the images the policy would remove, ordered by
+  size descending, then ID, then store identity), `candidateBytes` (their
+  summed sizes), `inUseSkipped` (dangling but referenced by a container) and
+  `taggedSkipped` (unused but tagged). `candidates` is `[]`, never null.
+- **The plan hash.** `planHash` is the first 16 lowercase hex characters of
+  `sha256` over the candidate lines
+  `<rootless>|<user>|<uid>|<id>|<size>`, sorted and joined with newlines. A
+  future approval-gated removal action must echo it back so the plan the user
+  saw is the plan being confirmed. It is **not a secret and does not
+  authenticate anything**: anyone can recompute it from the same plan, so it
+  proves agreement, not identity or permission.
+- **Nothing is removed in this build.** There is no prune button and no
+  removal action: the plan is informational only.
+
+Until an owner-approved action exists, an owner can prune manually on the host:
+
+```bash
+podman image prune      # only dangling images (the dangling-only policy)
+podman image prune -a   # every image no container uses - also drops tagged images
+```
+
+`-a` is wider than this plan: it removes tagged images too, so they would have
+to be pulled again. Prefer the plain `podman image prune` unless you really
+mean it.
+
 ## Not implemented yet
 
 Pruning is a write action and is deliberately absent from this increment.
