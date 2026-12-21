@@ -101,6 +101,7 @@ export const PodmanManager: React.FC<PodmanManagerProps> = ({
   const [imagePrunePlan, setImagePrunePlan] = useState<PodmanPrunePlan | null>(null);
   const [imagesLoading, setImagesLoading] = useState(false);
   const [imagesError, setImagesError] = useState<string | null>(null);
+  const [imagesRefresh, setImagesRefresh] = useState(0);
 
   // Inline Create Pod / Run Container forms
   const [showCreatePodForm, setShowCreatePodForm] = useState(false);
@@ -210,7 +211,24 @@ export const PodmanManager: React.FC<PodmanManagerProps> = ({
       .catch((err: unknown) => { if (!cancelled) setImagesError(err instanceof Error ? err.message : 'Failed to read Podman images from the host'); })
       .finally(() => { clearTimeout(timer); if (!cancelled) setImagesLoading(false); });
     return () => { cancelled = true; clearTimeout(timer); controller.abort(); };
-  }, [selectedNode?.id, isDockerMode]);
+  }, [selectedNode?.id, isDockerMode, imagesRefresh]);
+
+  // Runs one confirmed prune, then re-reads the images so the card, summary and
+  // plan reflect the host. A failure keeps the old data and rejects upward so
+  // the section can show the message (including a 409 plan-changed).
+  const handlePrune = async (planHash: string): Promise<void> => {
+    const res = await safeFetchJson<{ planHash?: string }>('/api/podman/prune', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host: hostParam, planHash }),
+      timeoutMs: 120000,
+    });
+    if (!res.success) {
+      const current = typeof res.data?.planHash === 'string' ? ` (current plan ${res.data.planHash})` : '';
+      throw new Error(`${res.error || 'Prune failed'}${current}`);
+    }
+    setImagesRefresh(n => n + 1);
+  };
 
   const handleContainerAction = async (container: ContainerItem, action: 'restart' | 'stop' | 'start') => {
     await safeFetchJson('/api/podman/action', {
@@ -885,6 +903,7 @@ export const PodmanManager: React.FC<PodmanManagerProps> = ({
             plan={imagePrunePlan}
             error={imagesError}
             loading={imagesLoading}
+            onPrune={handlePrune}
           />
         )}
 

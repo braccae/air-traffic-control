@@ -1,4 +1,4 @@
-import type { PodmanImage, PodmanImageLayer, PodmanImageSummary, PodmanImageUsage, PodmanPrunePlan } from '../types/index.ts';
+import type { PodmanImage, PodmanImageLayer, PodmanImageSummary, PodmanImageUsage, PodmanPruneFailure, PodmanPrunePlan, PodmanPruneRemoval, PodmanPruneReport } from '../types/index.ts';
 import { getContainerSecurityBadge } from './podmanViewModel.ts';
 
 // Tolerant helpers for the image inventory in the `container/podman` Read payload.
@@ -81,6 +81,51 @@ export function parsePodmanImagePrunePlan(raw: unknown): PodmanPrunePlan | null 
     inUseSkipped: toWhole(pick(obj, 'inUseSkipped', 'InUseSkipped')),
     taggedSkipped: toWhole(pick(obj, 'taggedSkipped', 'TaggedSkipped')),
     planHash: toText(pick(obj, 'planHash', 'PlanHash')),
+  };
+}
+
+/** Exactly 16 lowercase hex characters: the shape of a prune plan hash. */
+export function isValidPrunePlanHash(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{16}$/.test(value);
+}
+
+const parsePruneRemoval = (raw: unknown): PodmanPruneRemoval | null => {
+  const obj = asRecord(raw);
+  const id = toText(pick(obj, 'id', 'Id', 'ID'));
+  if (!id) return null;
+  return {
+    id,
+    user: toText(pick(obj, 'user', 'User')),
+    uid: toWhole(pick(obj, 'uid', 'UID')),
+    rootless: pick(obj, 'rootless', 'Rootless') === true,
+    size: toBytes(pick(obj, 'size', 'Size')),
+  };
+};
+
+const parsePruneFailure = (raw: unknown): PodmanPruneFailure | null => {
+  const obj = asRecord(raw);
+  const id = toText(pick(obj, 'id', 'Id', 'ID'));
+  if (!id) return null;
+  return {
+    id,
+    user: toText(pick(obj, 'user', 'User')),
+    uid: toWhole(pick(obj, 'uid', 'UID')),
+    rootless: pick(obj, 'rootless', 'Rootless') === true,
+    error: toText(pick(obj, 'error', 'Error')),
+  };
+};
+
+/** Tolerant parser for the prune report: non-objects are null, missing arrays empty, numbers clamped. */
+export function parsePodmanPruneReport(raw: unknown): PodmanPruneReport | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const removed = Array.isArray(obj.removed) ? obj.removed : [];
+  const failed = Array.isArray(obj.failed) ? obj.failed : [];
+  return {
+    planHash: toText(pick(obj, 'planHash', 'PlanHash')),
+    removed: removed.map(parsePruneRemoval).filter((row): row is PodmanPruneRemoval => row !== null),
+    failed: failed.map(parsePruneFailure).filter((row): row is PodmanPruneFailure => row !== null),
+    freedBytes: toBytes(pick(obj, 'freedBytes', 'FreedBytes')),
   };
 }
 

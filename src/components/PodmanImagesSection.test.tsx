@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { PodmanImagesSection, type PodmanImagesSectionProps } from './PodmanImagesSection.tsx';
+import { PodmanImagesSection, PruneConfirmDialog, runPruneConfirmation, type PodmanImagesSectionProps } from './PodmanImagesSection.tsx';
 import type { PodmanImage, PodmanImageLayer, PodmanImageSummary, PodmanImageUsage, PodmanPrunePlan } from '../types/index.ts';
 
 /**
@@ -86,6 +86,21 @@ const render = (props: Partial<PodmanImagesSectionProps> = {}): string =>
       ...props,
     })
   );
+
+type ElementLike = React.ReactElement<Record<string, any>>;
+
+/** Finds the first element with a test id in a rendered element tree. */
+function findTestId(node: React.ReactNode, testId: string): ElementLike | null {
+  if (!React.isValidElement(node)) return null;
+  const element = node as ElementLike;
+  if (element.props['data-testid'] === testId) return element;
+  const children = element.props.children;
+  for (const child of Array.isArray(children) ? children : [children]) {
+    const found = findTestId(child, testId);
+    if (found) return found;
+  }
+  return null;
+}
 
 // --- States ---------------------------------------------------------------
 
@@ -378,15 +393,98 @@ test('renders no prune plan card when the plan is missing', () => {
   }
 });
 
-test('renders no prune action in the prune plan card', () => {
-  const html = render({ plan: prunePlan({ candidates: Array.from({ length: 12 }, (_, i) => pruneCandidate(i)) }) });
-  const card = html.slice(html.indexOf('podman-prune-plan'));
-  const lower = card.toLowerCase();
+test('disables the prune button when the plan has no candidates', () => {
+  const hasDisabled = (html: string): boolean => /data-testid="podman-prune-button"[^>]*\sdisabled=""/.test(html);
+  const empty = render({ plan: prunePlan({ candidates: [], candidateBytes: 0 }), onPrune: () => {} });
+  const filled = render({ plan: prunePlan(), onPrune: () => {} });
 
-  assert.strictEqual(card.includes('<button'), false, 'The plan card has no buttons');
-  assert.strictEqual(lower.includes('onclick'), false, 'The plan card has no click handler');
-  assert.strictEqual(lower.includes('>prune<'), false, 'No prune action is rendered');
-  assert.strictEqual(lower.includes('>remove<'), false, 'No remove action is rendered');
+  assert.ok(empty.includes('data-testid="podman-prune-button"'), 'The plan card has a prune button');
+  assert.ok(hasDisabled(empty), 'An empty plan disables the button');
+  assert.strictEqual(hasDisabled(filled), false, 'A non-empty plan enables the button');
+});
+
+test('never runs a prune without a click', () => {
+  const calls: string[] = [];
+  render({ plan: prunePlan(), onPrune: hash => { calls.push(hash); } });
+
+  assert.deepEqual(calls, [], 'Rendering the plan must not prune anything');
+});
+
+// --- Prune confirmation dialog -------------------------------------------
+
+const dialogPlan = prunePlan({
+  candidates: [pruneCandidate(0), pruneCandidate(1, true)],
+  candidateBytes: 300,
+  planHash: 'abcdef0123456789',
+});
+
+const renderDialog = (error: string | null = null): string =>
+  renderToStaticMarkup(
+    React.createElement(PruneConfirmDialog, {
+      plan: dialogPlan,
+      error,
+      onCancel: () => {},
+      onConfirm: () => {},
+    })
+  );
+
+test('the confirmation dialog shows the candidate count, bytes and full plan hash', () => {
+  const text = textOf(renderDialog());
+
+  assert.ok(text.includes('Remove 2 dangling image(s)?'), 'Count is shown');
+  assert.ok(text.includes('300 B'), 'Total bytes are shown');
+  assert.ok(text.includes('abcdef0123456789'), 'Full plan hash is shown');
+});
+
+test('the confirmation dialog states that removal is permanent and tagged images are safe', () => {
+  const text = textOf(renderDialog());
+
+  assert.ok(text.includes('permanently removes'), 'Permanence is stated');
+  assert.ok(text.includes('Tagged images are never touched'), 'Tagged images are excluded');
+});
+
+test('the confirmation dialog shows an inline error, including a 409 plan change', () => {
+  const html = renderDialog('prune plan changed since preview: current plan hash is 0123456789abcdef');
+  const text = textOf(html);
+
+  assert.ok(html.includes('data-testid="podman-prune-confirm-error"'), 'Inline error is rendered');
+  assert.ok(text.includes('prune plan changed since preview'), 'Plan-changed message is shown');
+  assert.ok(text.includes('0123456789abcdef'), 'Current hash is shown');
+});
+
+test('the confirm button calls the handler and cancel does not', () => {
+  let confirms = 0;
+  let cancels = 0;
+  const tree = PruneConfirmDialog({
+    plan: dialogPlan,
+    onCancel: () => { cancels++; },
+    onConfirm: () => { confirms++; },
+  });
+
+  findTestId(tree, 'podman-prune-confirm-button')?.props.onClick();
+  assert.equal(confirms, 1, 'Confirm calls the handler');
+  assert.equal(cancels, 0, 'Confirm does not cancel');
+
+  findTestId(tree, 'podman-prune-cancel')?.props.onClick();
+  assert.equal(cancels, 1, 'Cancel calls its handler');
+  assert.equal(confirms, 1, 'Cancel never confirms');
+});
+
+test('runPruneConfirmation passes the hash on and reports success', async () => {
+  const seen: string[] = [];
+  const result = await runPruneConfirmation('abcdef0123456789', async hash => { seen.push(hash); });
+
+  assert.deepEqual(seen, ['abcdef0123456789']);
+  assert.deepEqual(result, { ok: true });
+});
+
+test('runPruneConfirmation reports the failure message instead of closing', async () => {
+  const result = await runPruneConfirmation('abcdef0123456789', async () => {
+    throw new Error('prune plan changed since preview');
+  });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'prune plan changed since preview');
 });
 
 // --- Provenance -----------------------------------------------------------

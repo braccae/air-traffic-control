@@ -7,6 +7,7 @@ import {
   imageDigest,
   imageDisplayName,
   imageRegistry,
+  isValidPrunePlanHash,
   parsePodmanImage,
   parsePodmanImageLayer,
   parsePodmanImageLayers,
@@ -14,6 +15,7 @@ import {
   parsePodmanImagePrunePlan,
   parsePodmanImageSummary,
   parsePodmanImageUsages,
+  parsePodmanPruneReport,
   shortImageId,
 } from './podmanImages.ts';
 import type { PodmanImage } from '../types/index.ts';
@@ -239,6 +241,57 @@ test('parsePodmanImagePrunePlan returns null for a non-object', () => {
   assert.equal(parsePodmanImagePrunePlan('nope'), null);
   assert.equal(parsePodmanImagePrunePlan(42), null);
   assert.equal(parsePodmanImagePrunePlan([]), null);
+});
+
+// --- isValidPrunePlanHash / parsePodmanPruneReport ------------------------
+
+test('isValidPrunePlanHash accepts exactly 16 lowercase hex characters', () => {
+  assert.equal(isValidPrunePlanHash('e3b0c44298fc1c14'), true);
+  for (const bad of ['', 'E3B0C44298FC1C14', 'e3b0c44298fc1c1', 'e3b0c44298fc1c144', 'zzzzzzzzzzzzzzzz', ' e3b0c44298fc1c14 ', null, undefined, 42]) {
+    assert.equal(isValidPrunePlanHash(bad), false, `${String(bad)} must be rejected`);
+  }
+});
+
+test('parsePodmanPruneReport normalizes a full payload and ignores unknown fields', () => {
+  const report = parsePodmanPruneReport({
+    planHash: ' abc ',
+    removed: [{ id: 'a', user: 'alice', uid: 1000, rootless: true, size: 10 }],
+    failed: [{ id: 'b', user: 'root', uid: 0, rootless: false, error: ' image in use ' }],
+    freedBytes: 10,
+    extra: 'ignored',
+  });
+  assert.deepEqual(report, {
+    planHash: 'abc',
+    removed: [{ id: 'a', user: 'alice', uid: 1000, rootless: true, size: 10 }],
+    failed: [{ id: 'b', user: 'root', uid: 0, rootless: false, error: 'image in use' }],
+    freedBytes: 10,
+  });
+});
+
+test('parsePodmanPruneReport defaults missing fields and clamps numbers', () => {
+  assert.deepEqual(parsePodmanPruneReport({}), { planHash: '', removed: [], failed: [], freedBytes: 0 });
+  const clamped = parsePodmanPruneReport({ removed: [{ id: 'a', size: -5, uid: -1 }], freedBytes: -10 });
+  assert.equal(clamped?.removed[0].size, 0);
+  assert.equal(clamped?.removed[0].uid, 0);
+  assert.equal(clamped?.freedBytes, 0);
+});
+
+test('parsePodmanPruneReport treats non-arrays as empty and drops junk rows', () => {
+  assert.deepEqual(parsePodmanPruneReport({ removed: 'nope', failed: {} }), {
+    planHash: '',
+    removed: [],
+    failed: [],
+    freedBytes: 0,
+  });
+  const rows = parsePodmanPruneReport({ removed: [null, 1, {}, { id: 'ok' }], failed: [{ error: 'no id' }, { id: 'f' }] });
+  assert.deepEqual(rows?.removed.map(row => row.id), ['ok']);
+  assert.deepEqual(rows?.failed.map(row => row.id), ['f']);
+});
+
+test('parsePodmanPruneReport returns null for a non-object', () => {
+  for (const raw of [null, undefined, 'nope', 42, []]) {
+    assert.equal(parsePodmanPruneReport(raw), null);
+  }
 });
 
 // --- parsePodmanImageLayer / parsePodmanImageLayers ------------------------

@@ -116,10 +116,12 @@ func New(opts Options) (*API, error) {
 	return api, nil
 }
 
-// Register mounts the /api/nodes/ subtree and /api/podman/action on mux.
+// Register mounts the /api/nodes/ subtree, /api/podman/action and the
+// hash-confirmed /api/podman/prune on mux.
 func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/api/nodes/", a.handleNodesSubtree)
 	mux.HandleFunc("/api/podman/action", a.HandlePodmanAction)
+	mux.HandleFunc("/api/podman/prune", a.HandlePodmanPrune)
 }
 
 func (a *API) emit(event map[string]any) {
