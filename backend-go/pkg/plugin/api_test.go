@@ -836,11 +836,11 @@ func TestAPI_PluginReadZFSWithoutStoreDoesNotPanic(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("zfs read without a store = %d, want 200: %s", rec.Code, rec.Body.String())
 	}
-	var payload map[string]string
+	var payload map[string]any
 	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("decode zfs read response: %v", err)
 	}
-	if !strings.Contains(payload["zpoolStatus"], "state: ONLINE") {
+	if status, _ := payload["zpoolStatus"].(string); !strings.Contains(status, "state: ONLINE") {
 		t.Fatalf("unexpected zfs read response: %s", rec.Body.String())
 	}
 }

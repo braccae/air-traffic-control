@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"air-traffic-control/backend/pkg/plugin"
 	"air-traffic-control/backend/pkg/plugin/newapi"
@@ -89,7 +90,7 @@ func (p *Plugin) CollectionSchedule() newapi.CollectionSchedule {
 // CollectionSchema documents the payload structure returned by Read.
 func (p *Plugin) CollectionSchema() newapi.CollectionSchema {
 	return newapi.CollectionSchema{
-		Version:     "v2",
+		Version:     "v3",
 		RootKey:     "zfsList",
 		Description: p.Meta().Description,
 	}
@@ -212,33 +213,45 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 		return nil, fmt.Errorf("runner is nil")
 	}
 
-	cmd := "findmnt -J -l -t zfs 2>/dev/null || true; echo '===ZFS==='; (sudo -n zfs list 2>/dev/null || zfs list 2>/dev/null || echo 'NO_ZFS'); echo '===ZPOOL==='; (sudo -n zpool status 2>/dev/null || zpool status 2>/dev/null || echo 'NO_ZPOOL'); echo '===ZPOOL_LIST==='; (sudo -n zpool list -H 2>/dev/null || zpool list -H 2>/dev/null || echo 'NO_ZPOOL_LIST')"
+	cmd := "findmnt -J -l -t zfs 2>/dev/null || true; echo '===ZFS==='; (sudo -n zfs list 2>/dev/null || zfs list 2>/dev/null || echo 'NO_ZFS'); echo '===ZPOOL==='; (sudo -n zpool status 2>/dev/null || zpool status 2>/dev/null || echo 'NO_ZPOOL'); echo '===ZPOOL_LIST==='; (sudo -n zpool list -H 2>/dev/null || zpool list -H 2>/dev/null || echo 'NO_ZPOOL_LIST'); echo '===SNAPSHOTS==='; (sudo -n zfs list -H -p -t snapshot -o name,used,refer,creation 2>/dev/null || zfs list -H -p -t snapshot -o name,used,refer,creation 2>/dev/null || echo 'NO_SNAPSHOTS')"
 	out, err := r.RunCommand(ctx, cmd)
 	if err != nil {
 		return nil, err
 	}
 
-	parts := strings.Split(out, "===ZFS===")
-	findmntRaw := strings.TrimSpace(parts[0])
-
-	var zfsRaw, zpoolRaw, zpoolListRaw string
+	// Split the marker chain sequentially so a section never swallows the
+	// markers (and payload) of the sections that follow it.
+	parts := strings.SplitN(out, "===ZFS===", 2)
+	sections := make(map[string]string, 5)
+	sections["findmnt"] = strings.TrimSpace(parts[0])
+	rest := ""
 	if len(parts) > 1 {
-		rest1 := strings.Split(parts[1], "===ZPOOL===")
-		zfsRaw = strings.TrimSpace(rest1[0])
-		if len(rest1) > 1 {
-			rest2 := strings.Split(rest1[1], "===ZPOOL_LIST===")
-			zpoolRaw = strings.TrimSpace(rest2[0])
-			if len(rest2) > 1 {
-				zpoolListRaw = strings.TrimSpace(rest2[1])
-			}
-		}
+		rest = parts[1]
 	}
+	segment := func(marker string) string {
+		split := strings.SplitN(rest, marker, 2)
+		rest = ""
+		if len(split) > 1 {
+			rest = split[1]
+		}
+		return strings.TrimSpace(split[0])
+	}
+	sections["zfsList"] = segment("===ZPOOL===")
+	sections["zpoolStatus"] = segment("===ZPOOL_LIST===")
+	sections["zpoolList"] = segment("===SNAPSHOTS===")
+	sections["snapshots"] = strings.TrimSpace(rest)
+
+	snaps, malformed := ParseSnapshots(sections["snapshots"])
+	summary := SummarizeSnapshots(snaps, time.Now())
+	summary.Malformed = malformed
 
 	return map[string]any{
-		"findmnt":     findmntRaw,
-		"zfsList":     zfsRaw,
-		"zpoolStatus": zpoolRaw,
-		"zpoolList":   zpoolListRaw,
+		"findmnt":         sections["findmnt"],
+		"zfsList":         sections["zfsList"],
+		"zpoolStatus":     sections["zpoolStatus"],
+		"zpoolList":       sections["zpoolList"],
+		"snapshots":       CapSnapshots(snaps, 200), // newest first, 200 max
+		"snapshotSummary": summary,
 	}, nil
 }
 
