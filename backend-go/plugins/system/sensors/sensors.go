@@ -74,7 +74,9 @@ type Chip struct {
 }
 
 // Summary aggregates every sensor seen before the visible-list cap, so it
-// stays meaningful when the list is truncated.
+// stays meaningful when the list is truncated. Critical and Warning count the
+// sensors whose status is critical or warning, over the whole host, so a
+// truncated list still yields an honest severity count.
 type Summary struct {
 	Chips          int     `json:"chips"`
 	Sensors        int     `json:"sensors"`
@@ -83,6 +85,8 @@ type Summary struct {
 	Voltages       int     `json:"voltages"`
 	Powers         int     `json:"powers"`
 	Currents       int     `json:"currents"`
+	Critical       int     `json:"critical"`
+	Warning        int     `json:"warning"`
 	MaxTemperature float64 `json:"maxTemperature"`
 	HottestSensor  string  `json:"hottestSensor,omitempty"`
 	Truncated      bool    `json:"truncated"`

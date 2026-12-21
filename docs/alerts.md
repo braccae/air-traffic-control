@@ -23,6 +23,7 @@ Rules read only state the daemon has already cached. Most read
 | `certificate_expiry` | `ingress` | per-certificate `path`, `subjectCn`, `notAfter` |
 | `zfs_pool_degraded`, `zfs_pool_failed` | `zfs` | `zpoolStatus` text: per-pool `pool:`, `state:` and `errors:` lines |
 | `security_critical`, `security_warning` | `security` | per-host `summary` counts and `findings` titles |
+| `sensor_critical`, `sensor_warning` | `sensors` | per-chip `name`, per-sensor `label`, `path`, `value`, `unit`, `status`, and the `summary` severity counts / `truncated` flag |
 | `cpu_temperature` | `host_telemetry_cache` | the cached telemetry blob's `cpuTempC` (only while the row is fresh) |
 | `memory_usage` | `host_telemetry_cache` | the cached telemetry blob's `memoryUsedGiB` / `memoryTotalGiB` (only while the row is fresh) |
 
@@ -39,7 +40,9 @@ exists for a host after an operator has opened the service plugin page for it
 (a background collector is a follow-up); its units are decoded tolerantly, the
 same way the `ups` section is. The `zfs` section is written by the `storage/zfs`
 plugin's read (and refreshed by the background section sweep; see
-[zfs.md](zfs.md)).
+[zfs.md](zfs.md)). The `sensors` section is written by the `system/sensors`
+plugin's read (and refreshed by the background section sweep; see
+[sensors.md](sensors.md)).
 `cpu_temperature` and `memory_usage` are the only rules that do not read a
 `host_section_cache` row: they read the telemetry blob written on every
 telemetry read, and only while that row is fresh (see [CPU
@@ -66,6 +69,8 @@ if a section is absent, no alert is produced for it.
 | `zfs_pool_failed` | pool state is `FAULTED`, `UNAVAIL`, `REMOVED` or `SUSPENDED`, or the pool reports data errors | `critical` |
 | `security_critical` | `summary.critical` > 0 | `critical` |
 | `security_warning` | `summary.warning` > 0 | `warning` |
+| `sensor_critical` | a sensor's `status` is `critical` | `critical` |
+| `sensor_warning` | a sensor's `status` is `warning` | `warning` |
 | `cpu_temperature` | CPU temperature >= 85°C (default)                  | `warning`  |
 | `cpu_temperature` | CPU temperature >= 95°C (default)                  | `critical` |
 | `memory_usage`    | memory used / total >= 90% (fixed)                 | `warning`  |
@@ -219,7 +224,8 @@ A silence is one JSON object:
   `pool_usage`, `ups_on_battery`, `ups_low_battery`, `ups_overloaded`,
   `cpu_temperature`, `memory_usage`, `smart_health`, `service_failed`,
   `mdraid_degraded`, `mdraid_failed`, `certificate_expiry`, `zfs_pool_degraded`,
-  `zfs_pool_failed`, `security_critical`, `security_warning`.
+  `zfs_pool_failed`, `security_critical`, `security_warning`, `sensor_critical`,
+  `sensor_warning`.
 - `hostId` is optional. Empty means every host; otherwise only alerts of that
   host are muted.
 - `until` is the deadline (RFC 3339, UTC on the wire), `created` when the
@@ -457,6 +463,46 @@ nothing, and the plugin's own `warnings` list is not turned into alerts. The
 payload is decoded tolerantly: invalid JSON or anything that is not a JSON
 object is one per-host warning, `security: cannot decode cached payload`, and
 never an alert.
+
+## Hardware sensors
+
+The `sensor_critical` and `sensor_warning` rules read the cached `sensors`
+section (the `system/sensors` plugin's Read payload, refreshed by the background
+section sweep) and turn the plugin's per-sensor status into at most two alerts
+per host, with source `hwmon`:
+
+| Condition | Kind | Severity |
+| --------- | ---- | -------- |
+| a sensor's `status` is `critical` | `sensor_critical` | `critical` |
+| a sensor's `status` is `warning` | `sensor_warning` | `warning` |
+
+The severity comes from the hwmon chip's own published thresholds (`crit`,
+`max`, `alarm`), applied by the plugin - not from engine thresholds - so these
+rules take no threshold and have no override. `status` is matched
+case-insensitively; `ok`, an empty status and anything unrecognized never alert,
+and an `ok`-only or empty chip list is quiet.
+
+The message shape is `<n> sensor[s] <critical|warning>: <name> <value> <unit>;
+...; and <m> more[ (list truncated)]`:
+
+- At most one alert per severity per host: one critical and one warning, no
+  matter how many sensors tripped.
+- The count comes from `summary.critical` / `summary.warning` when the summary
+  is present, because it is counted over every sensor before the plugin's
+  512-row cap; without a summary it is the number of matching listed rows.
+- A name is `chip.name + " " + sensor.label` trimmed, falling back to the
+  sensor's `path` and then to `sensor[<i>]`. The first three distinct names are
+  shown with their value and unit, and `; and <m> more` appears when the count
+  exceeds them.
+- ` (list truncated)` is appended only when the payload's `summary.truncated`
+  flag is set, so a capped list is never mistaken for the whole host.
+
+The payload is decoded tolerantly, never as an error: an empty blob is one
+warning, `null` is quiet, and anything that is not a JSON object is one warning
+(`sensors section is not a JSON object`). A one-level `{"data":{...}}` envelope
+is unwrapped; a non-list `chips`, a chip that is not an object, and a sensor
+with a wrong-typed field are each skipped with a deterministic warning naming
+the chip (and sensor) index, while the other sensors are still judged.
 
 ## CPU temperature
 

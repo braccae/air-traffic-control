@@ -627,6 +627,15 @@ func TestCapKeepsHottest(t *testing.T) {
 			value = 100000 // the numerically last chip is the hottest
 		}
 		lines = append(lines, attr(fmt.Sprintf("/sys/class/hwmon/hwmon%d/temp1_input", i), fmt.Sprintf("%d", value)))
+		// Every chip from 500 on is at/above its crit threshold and every
+		// chip from 300 to 499 at/above its max, so the summary's severity
+		// counts cover rows both kept and dropped by the cap.
+		switch {
+		case i >= 500:
+			lines = append(lines, attr(fmt.Sprintf("/sys/class/hwmon/hwmon%d/temp1_crit", i), fmt.Sprintf("%d", value-1)))
+		case i >= 300:
+			lines = append(lines, attr(fmt.Sprintf("/sys/class/hwmon/hwmon%d/temp1_max", i), fmt.Sprintf("%d", value-1)))
+		}
 	}
 	r := newFakeRunner(map[string]fakeResult{wantRead: {out: strings.Join(lines, "\n")}})
 	state := readState(t, r)
@@ -640,6 +649,11 @@ func TestCapKeepsHottest(t *testing.T) {
 	}
 	if !state.Summary.Truncated || state.Summary.Sensors != 600 || state.Summary.Temperatures != 600 || state.Summary.Chips != 600 {
 		t.Errorf("summary = %+v, want 600 rows over 600 chips and truncated", state.Summary)
+	}
+	// 100 critical rows (500-599) and 200 warning rows (300-499), counted
+	// before the cap even though only some of them are visible.
+	if state.Summary.Critical != 100 || state.Summary.Warning != 200 {
+		t.Errorf("summary = %+v, want 100 critical and 200 warning", state.Summary)
 	}
 	if state.Summary.MaxTemperature != 100 {
 		t.Errorf("maxTemperature = %v, want 100 (summary over all rows)", state.Summary.MaxTemperature)
@@ -677,7 +691,7 @@ func TestReadJSONShape(t *testing.T) {
 		t.Fatalf("marshal: %v", err)
 	}
 	text := string(payload)
-	for _, want := range []string{`"source":"hwmon"`, `"chips":[`, `"sensors":[`, `"summary":`, `"unit":"°C"`} {
+	for _, want := range []string{`"source":"hwmon"`, `"chips":[`, `"sensors":[`, `"summary":`, `"critical":0`, `"warning":0`, `"unit":"°C"`} {
 		if !strings.Contains(text, want) {
 			t.Errorf("payload = %s, want %s", text, want)
 		}

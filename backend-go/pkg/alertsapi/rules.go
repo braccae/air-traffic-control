@@ -39,6 +39,8 @@ const (
 	KindZFSPoolFailed     = "zfs_pool_failed"
 	KindSecurityCritical  = "security_critical"
 	KindSecurityWarning   = "security_warning"
+	KindSensorCritical    = "sensor_critical"
+	KindSensorWarning     = "sensor_warning"
 )
 
 // Default usage thresholds shared by the disk and pool rules: a resource at or
@@ -146,6 +148,7 @@ const (
 	sectionService = "service"
 	sectionMDRAID  = "mdraid"
 	sectionIngress = "ingress"
+	sectionSensors = "sensors"
 )
 
 // sectionTelemetry is a pseudo-section key, not a host_section_cache row: the
@@ -256,6 +259,11 @@ func EvaluateWithThresholds(host hostcache.NodeRecord, sections map[string]json.
 	}
 	if raw, ok := sections[sectionSecurity]; ok {
 		a, w := evaluateSecurity(meta, raw)
+		alerts = append(alerts, a...)
+		warnings = append(warnings, w...)
+	}
+	if raw, ok := sections[sectionSensors]; ok {
+		a, w := evaluateSensors(meta, raw)
 		alerts = append(alerts, a...)
 		warnings = append(warnings, w...)
 	}
@@ -1952,6 +1960,219 @@ func securityTitles(findings []securityFinding, severity string) []string {
 		titles = append(titles, title)
 	}
 	return titles
+}
+
+// ---------------------------------------------------------------------------
+// sensors section
+// ---------------------------------------------------------------------------
+
+// maxSensorNames caps the sensor readings named in one sensor message.
+const maxSensorNames = 3
+
+// Sensor status values the rule recognizes, matched case-insensitively.
+const (
+	sensorStatusCritical = "critical"
+	sensorStatusWarning  = "warning"
+)
+
+// sensorSummary is the optional pre-cap summary of the cached sensors
+// section. The counts cover every sensor on the host, the rows the plugin
+// dropped at its visible-list cap included, so they stay authoritative.
+type sensorSummary struct {
+	Critical  int  `json:"critical"`
+	Warning   int  `json:"warning"`
+	Truncated bool `json:"truncated"`
+}
+
+// sensorReading is the subset of one cached sensor row the rule needs.
+type sensorReading struct {
+	Label  string  `json:"label"`
+	Path   string  `json:"path"`
+	Value  float64 `json:"value"`
+	Unit   string  `json:"unit"`
+	Status string  `json:"status"`
+}
+
+// sensorChip is one hwmon chip and its decoded sensor rows.
+type sensorChip struct {
+	name    string
+	sensors []sensorReading
+}
+
+// evaluateSensors judges one cached sensors section (the system/sensors Read
+// payload): at most one critical alert when a sensor reports critical and at
+// most one warning when one reports warning. It takes no thresholds: the hwmon
+// chip publishes them and the plugin already applied them. A payload that
+// cannot be decoded is a warning, never a fake alert.
+func evaluateSensors(meta hostMeta, raw json.RawMessage) ([]Alert, []string) {
+	chips, summary, warnings := decodeSensorsPayload(raw)
+
+	criticalNames := []string{}
+	warningNames := []string{}
+	criticalRows, warningRows := 0, 0
+	seenCritical := make(map[string]struct{})
+	seenWarning := make(map[string]struct{})
+	for _, chip := range chips {
+		for i, sensor := range chip.sensors {
+			name := sensorDisplayName(chip, sensor, i)
+			switch strings.ToLower(strings.TrimSpace(sensor.Status)) {
+			case sensorStatusCritical:
+				criticalRows++
+				criticalNames = appendSensorName(criticalNames, seenCritical, name, sensor)
+			case sensorStatusWarning:
+				warningRows++
+				warningNames = appendSensorName(warningNames, seenWarning, name, sensor)
+			}
+		}
+	}
+
+	// The summary covers the capped rows, so it wins over the visible list
+	// when it is present; the names still come from the rows we can see.
+	criticalCount, warningCount, truncated := criticalRows, warningRows, false
+	if summary != nil {
+		criticalCount = summary.Critical
+		warningCount = summary.Warning
+		truncated = summary.Truncated
+	}
+
+	alerts := []Alert{}
+	if criticalCount > 0 {
+		alerts = append(alerts, meta.alert(SeverityCritical, KindSensorCritical, "hwmon",
+			sensorMessage(criticalCount, sensorStatusCritical, criticalNames, truncated)))
+	}
+	if warningCount > 0 {
+		alerts = append(alerts, meta.alert(SeverityWarning, KindSensorWarning, "hwmon",
+			sensorMessage(warningCount, sensorStatusWarning, warningNames, truncated)))
+	}
+	return alerts, warnings
+}
+
+// appendSensorName adds one distinct reading, rendered as "<name> <value>
+// <unit>", while there is room for it. A repeated name is counted by the
+// message's remainder but named only once.
+func appendSensorName(names []string, seen map[string]struct{}, name string, sensor sensorReading) []string {
+	if len(names) >= maxSensorNames {
+		return names
+	}
+	if _, ok := seen[name]; ok {
+		return names
+	}
+	seen[name] = struct{}{}
+	return append(names, strings.TrimSpace(fmt.Sprintf("%s %s %s", name, formatThreshold(sensor.Value), sensor.Unit)))
+}
+
+// sensorDisplayName names one sensor: the chip and label, falling back to the
+// sensor path and then to its index.
+func sensorDisplayName(chip sensorChip, sensor sensorReading, index int) string {
+	if name := strings.TrimSpace(chip.name + " " + sensor.Label); name != "" {
+		return name
+	}
+	if path := strings.TrimSpace(sensor.Path); path != "" {
+		return path
+	}
+	return fmt.Sprintf("sensor[%d]", index)
+}
+
+// sensorMessage renders one sensor alert: the count, the severity, the first
+// distinct readings and, when the count is larger, how many are left. The
+// truncated marker is appended only when the plugin capped its list.
+func sensorMessage(count int, severity string, names []string, truncated bool) string {
+	noun := "sensors"
+	if count == 1 {
+		noun = "sensor"
+	}
+	message := fmt.Sprintf("%d %s %s", count, noun, severity)
+	if len(names) > 0 {
+		message += ": " + strings.Join(names, "; ")
+		if more := count - len(names); more > 0 {
+			message += fmt.Sprintf("; and %d more", more)
+		}
+	}
+	if truncated {
+		message += " (list truncated)"
+	}
+	return message
+}
+
+// decodeSensorsPayload tolerantly decodes a cached sensors section. It accepts
+// the system/sensors State and a one-level {"data":{...}} envelope. An empty
+// blob is one warning and null is quiet; anything that is not a JSON object is
+// one warning. A malformed list, chip or sensor costs only that list, chip or
+// sensor with a deterministic warning, never the whole payload. The summary is
+// optional: nil means the caller counts the listed sensors.
+func decodeSensorsPayload(raw json.RawMessage) ([]sensorChip, *sensorSummary, []string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, nil, []string{"sensors section is empty"}
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil, nil
+	}
+	if trimmed[0] != '{' {
+		return nil, nil, []string{"sensors section is not a JSON object"}
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &fields); err != nil {
+		return nil, nil, []string{fmt.Sprintf("sensors section: %v", err)}
+	}
+	// Unwrap a {"data":{...}} envelope one level only.
+	if inner, ok := fields["data"]; ok {
+		inner = bytes.TrimSpace(inner)
+		if len(inner) > 0 && inner[0] == '{' {
+			var innerFields map[string]json.RawMessage
+			if err := json.Unmarshal(inner, &innerFields); err == nil {
+				fields = innerFields
+			}
+		}
+	}
+
+	warnings := []string{}
+	chips := []sensorChip{}
+	if chipsRaw, ok := fields["chips"]; ok {
+		var entries []json.RawMessage
+		if err := json.Unmarshal(chipsRaw, &entries); err != nil {
+			warnings = append(warnings, "sensors chips: not a list")
+		}
+		for i, entryRaw := range entries {
+			chip, chipWarnings := decodeSensorChip(i, entryRaw)
+			warnings = append(warnings, chipWarnings...)
+			chips = append(chips, chip)
+		}
+	}
+	var summary *sensorSummary
+	if summaryRaw, ok := fields["summary"]; ok {
+		var decoded sensorSummary
+		if err := json.Unmarshal(summaryRaw, &decoded); err != nil {
+			warnings = append(warnings, "sensors summary: not a JSON object")
+		} else {
+			summary = &decoded
+		}
+	}
+	return chips, summary, warnings
+}
+
+// decodeSensorChip decodes one chip entry. A non-object entry is a warning for
+// that chip; its sensors are decoded one by one so a bad sensor does not cost
+// the others.
+func decodeSensorChip(index int, raw json.RawMessage) (sensorChip, []string) {
+	var entry struct {
+		Name    string            `json:"name"`
+		Sensors []json.RawMessage `json:"sensors"`
+	}
+	if err := json.Unmarshal(raw, &entry); err != nil {
+		return sensorChip{}, []string{fmt.Sprintf("sensors chip %d: %v", index, err)}
+	}
+	chip := sensorChip{name: entry.Name}
+	warnings := []string{}
+	for i, sensorRaw := range entry.Sensors {
+		var sensor sensorReading
+		if err := json.Unmarshal(sensorRaw, &sensor); err != nil {
+			warnings = append(warnings, fmt.Sprintf("sensors chip %d sensor %d: %v", index, i, err))
+			continue
+		}
+		chip.sensors = append(chip.sensors, sensor)
+	}
+	return chip, warnings
 }
 
 // ---------------------------------------------------------------------------

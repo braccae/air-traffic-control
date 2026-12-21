@@ -38,7 +38,7 @@ host is ever interpolated into a command; the strings above are constants.
       ]
     }
   ],
-  "summary": {"chips": 1, "sensors": 1, "temperatures": 1, "fans": 0, "voltages": 0, "powers": 0, "currents": 0, "maxTemperature": 45, "hottestSensor": "coretemp Package id 0", "truncated": false}
+  "summary": {"chips": 1, "sensors": 1, "temperatures": 1, "fans": 0, "voltages": 0, "powers": 0, "currents": 0, "critical": 0, "warning": 0, "maxTemperature": 45, "hottestSensor": "coretemp Package id 0", "truncated": false}
 }
 ```
 
@@ -82,8 +82,8 @@ are ignored silently rather than invented into a reading.
   descending, then chip, label and path.
 - At most 512 sensors are returned, with one truncation warning when more were
   found. `summary` is counted over every sensor before the cap, so
-  `summary.truncated`, `maxTemperature` and `hottestSensor` still describe the
-  whole host.
+  `summary.truncated`, `maxTemperature`, `hottestSensor` and the `critical` /
+  `warning` severity counts still describe the whole host.
 - `hottestSensor` is the highest temperature's `chip label`, or its path when
   the sensor has no label.
 

@@ -21,6 +21,7 @@ import (
 	"air-traffic-control/backend/plugins/network/ingress"
 	"air-traffic-control/backend/plugins/storage/mdraid"
 	"air-traffic-control/backend/plugins/storage/zfs"
+	"air-traffic-control/backend/plugins/system/sensors"
 )
 
 type dummyRunner struct {
@@ -840,5 +841,51 @@ func TestAPI_PluginReadZFSWithoutStoreDoesNotPanic(t *testing.T) {
 	}
 	if !strings.Contains(payload["zpoolStatus"], "state: ONLINE") {
 		t.Fatalf("unexpected zfs read response: %s", rec.Body.String())
+	}
+}
+
+// sensorsCommandRunner answers the system/sensors read with one chip and one
+// sensor, matching on the fixed hwmon command.
+func sensorsCommandRunner() *fakeRunner {
+	return &fakeRunner{cmdHandler: func(cmd string) (string, error) {
+		if !strings.Contains(cmd, "/sys/class/hwmon") {
+			return "", nil
+		}
+		return strings.Join([]string{
+			"/sys/class/hwmon/hwmon0/name\tcoretemp",
+			"/sys/class/hwmon/hwmon0/temp1_input\t45000",
+		}, "\n"), nil
+	}}
+}
+
+// TestAPI_PluginReadCachesSensorsSection pins system/sensors as a section
+// writer: a successful read is cached under the canonical host ID as the
+// "sensors" section the sensor alert rules read.
+func TestAPI_PluginReadCachesSensorsSection(t *testing.T) {
+	store := newSectionCacheStore(t)
+	const hostID = "host-sensors-1"
+	seedSectionHost(t, store, hostID)
+
+	reg := plugin.NewRegistry()
+	mustRegisterPlugin(t, reg, sensors.New())
+	api := newSectionCacheAPI(t, reg, plugin.NewStoreNodeResolver(store), sensorsCommandRunner(), store)
+
+	if rec := getPluginRead(t, api, "/api/nodes/"+hostID+"/plugins/system/sensors"); rec.Code != http.StatusOK {
+		t.Fatalf("sensors read = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+
+	entry, ok, err := store.GetHostSection(hostID, "sensors")
+	if err != nil {
+		t.Fatalf("GetHostSection: %v", err)
+	}
+	if !ok {
+		t.Fatal("sensors section was not cached after a successful read")
+	}
+	var state sensors.State
+	if err := json.Unmarshal(entry.DataJSON, &state); err != nil {
+		t.Fatalf("decode cached sensors section: %v", err)
+	}
+	if len(state.Chips) != 1 || state.Chips[0].Name != "coretemp" || state.Summary.Sensors != 1 {
+		t.Fatalf("unexpected cached sensors state: %+v", state)
 	}
 }
