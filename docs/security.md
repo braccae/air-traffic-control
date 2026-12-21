@@ -146,3 +146,15 @@ sum each row's `summary` (authoritative, since it covers findings dropped by the
 plugin's list caps); `hosts` counts every returned row and `withFindings` counts
 rows with a critical or warning count above zero. Only `GET` is served; any
 other method returns `405`.
+
+## Security posture page
+
+The Datacenter settings page **Security & Access → Security Posture**
+(`src/components/SecurityView.tsx`, slug `security-posture`) renders the
+`GET /api/security` overview read-only: fleet totals (hosts, hosts with
+findings, findings, critical, warning, info), top-level warnings, and one card
+per host with its summary severity badges, AppArmor/SELinux state (and SELinux
+policy when reported), collection time, per-host warnings, a truncation marker
+whenever the listed findings are fewer than the summary counted, and the
+findings table (severity, category, title, detail, source). It never probes a
+host or changes anything, and an empty cache shows an honest empty state.
