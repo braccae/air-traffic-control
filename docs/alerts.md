@@ -24,6 +24,7 @@ Rules read only state the daemon has already cached. Most read
 | `zfs_pool_degraded`, `zfs_pool_failed` | `zfs` | `zpoolStatus` text: per-pool `pool:`, `state:` and `errors:` lines |
 | `security_critical`, `security_warning` | `security` | per-host `summary` counts and `findings` titles |
 | `cpu_temperature` | `host_telemetry_cache` | the cached telemetry blob's `cpuTempC` (only while the row is fresh) |
+| `memory_usage` | `host_telemetry_cache` | the cached telemetry blob's `memoryUsedGiB` / `memoryTotalGiB` (only while the row is fresh) |
 
 The `disks` section (written by `GET /api/nodes/:id/disks` and `disk/smart`)
 carries device identity and mount metadata only - no used/free capacity - so it
@@ -39,9 +40,10 @@ exists for a host after an operator has opened the service plugin page for it
 same way the `ups` section is. The `zfs` section is written by the `storage/zfs`
 plugin's read (and refreshed by the background section sweep; see
 [zfs.md](zfs.md)).
-`cpu_temperature` is the only rule that does not read a `host_section_cache`
-row: it reads the telemetry blob written on every telemetry read, and only
-while that row is fresh (see [CPU temperature](#cpu-temperature)).
+`cpu_temperature` and `memory_usage` are the only rules that do not read a
+`host_section_cache` row: they read the telemetry blob written on every
+telemetry read, and only while that row is fresh (see [CPU
+temperature](#cpu-temperature) and [Memory usage](#memory-usage)).
 
 A host with no cached section is skipped silently. Nothing is ever fabricated:
 if a section is absent, no alert is produced for it.
@@ -66,6 +68,8 @@ if a section is absent, no alert is produced for it.
 | `security_warning` | `summary.warning` > 0 | `warning` |
 | `cpu_temperature` | CPU temperature >= 85°C (default)                  | `warning`  |
 | `cpu_temperature` | CPU temperature >= 95°C (default)                  | `critical` |
+| `memory_usage`    | memory used / total >= 90% (fixed)                 | `warning`  |
+| `memory_usage`    | memory used / total >= 95% (fixed)                 | `critical` |
 
 Thresholds are inclusive: exactly 90% is a warning and exactly 95% is critical.
 Percentages are rounded to two decimals before comparison so a value at the
@@ -75,7 +79,8 @@ inclusive too: exactly 85°C is a warning and exactly 95°C is critical.
 The 90%/95% and 85°C/95°C values above are the **defaults** for the disk, pool
 and CPU temperature rules. They can be overridden per request (see
 [Threshold overrides](#threshold-overrides)); the UPS and service rules have no
-thresholds.
+thresholds, and the memory usage thresholds are **fixed** at 90% warning / 95%
+critical with no setting or per-host override.
 Each warning threshold must be strictly below its critical threshold, disk and
 pool values must be finite numbers in `(0, 100]`, CPU temperatures finite
 numbers in `(0, 150]`, and an invalid set is rejected with `400`.
@@ -212,9 +217,9 @@ A silence is one JSON object:
 
 - `kind` is one of the rule kinds the engine can emit: `disk_usage`,
   `pool_usage`, `ups_on_battery`, `ups_low_battery`, `ups_overloaded`,
-  `cpu_temperature`, `smart_health`, `service_failed`, `mdraid_degraded`,
-  `mdraid_failed`, `certificate_expiry`, `zfs_pool_degraded`, `zfs_pool_failed`,
-  `security_critical`, `security_warning`.
+  `cpu_temperature`, `memory_usage`, `smart_health`, `service_failed`,
+  `mdraid_degraded`, `mdraid_failed`, `certificate_expiry`, `zfs_pool_degraded`,
+  `zfs_pool_failed`, `security_critical`, `security_warning`.
 - `hostId` is optional. Empty means every host; otherwise only alerts of that
   host are muted.
 - `until` is the deadline (RFC 3339, UTC on the wire), `created` when the
@@ -480,6 +485,30 @@ Telemetry is only evaluated while it is fresh: a row older than **five
 minutes** is ignored silently. The default Glances poll is 45 seconds, so five
 minutes tolerates a few missed polls, but a host that stopped reporting cannot
 keep alerting from minutes-old data.
+
+## Memory usage
+
+The `memory_usage` rule reads `memoryUsedGiB` and `memoryTotalGiB` from the same
+cached telemetry blob as the CPU temperature rule. Both come from `free -m`:
+used is total minus free, buffers and cache, and total is the physical memory.
+It produces at most one alert per host with source `memory`:
+
+| Condition              | Severity   | Message                                                        |
+| ---------------------- | ---------- | -------------------------------------------------------------- |
+| `used / total >= 95%`  | `critical` | `memory usage is 95% (critical threshold 95%)`                  |
+| `90% <= used/total < 95%` | `warning` | `memory usage is 93.5% (warning threshold 90%)`                |
+
+The thresholds are **fixed** at 90% warning / 95% critical in this increment:
+unlike the disk, pool and CPU temperature thresholds they are not in the
+settings store and have no per-host override. Percentages are clamped to
+`[0, 100]` and rounded to two decimals before comparison, like the disk and pool
+rules. Both fields accept a JSON number or a numeric string; any other type is a
+per-host warning (`telemetry section: memoryUsedGiB is not a number`) and never
+an alert. A zero or negative used or total reading is treated as **not
+measured** and skipped: zero is the default when the probe failed. An absent
+field is skipped silently. The rule shares the five-minute freshness bound with
+the CPU temperature rule, and the two run independently on the same blob: one
+host can produce both alerts.
 
 ## Endpoint
 

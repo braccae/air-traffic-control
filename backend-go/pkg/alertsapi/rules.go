@@ -29,6 +29,7 @@ const (
 	KindUPSLowBattery     = "ups_low_battery"
 	KindUPSOverloaded     = "ups_overloaded"
 	KindCPUTemperature    = "cpu_temperature"
+	KindMemoryUsage       = "memory_usage"
 	KindSMARTHealth       = "smart_health"
 	KindServiceFailed     = "service_failed"
 	KindMDRAIDDegraded    = "mdraid_degraded"
@@ -54,6 +55,15 @@ const (
 const (
 	CPUTempWarningC  = 85.0
 	CPUTempCriticalC = 95.0
+)
+
+// Fixed memory usage thresholds: at or above the warning threshold is a
+// warning, at or above the critical one critical. Unlike the disk, pool and CPU
+// temperature rules they are not configurable in this increment: no setting and
+// no per-host override.
+const (
+	MemoryWarningPercent  = 90.0
+	MemoryCriticalPercent = 95.0
 )
 
 // telemetryMaxAge bounds how old a cached telemetry row may be before it is
@@ -1949,15 +1959,20 @@ func securityTitles(findings []securityFinding, severity string) []string {
 // ---------------------------------------------------------------------------
 
 // telemetryPayload is the subset of the cached telemetry blob the rules read.
-// The field stays raw so a wrong type only costs that reading.
+// Every field stays raw so a wrong type only costs that reading.
 type telemetryPayload struct {
-	CPUTempC json.RawMessage `json:"cpuTempC"`
+	CPUTempC       json.RawMessage `json:"cpuTempC"`
+	MemoryUsedGiB  json.RawMessage `json:"memoryUsedGiB"`
+	MemoryTotalGiB json.RawMessage `json:"memoryTotalGiB"`
 }
 
 // evaluateTelemetry evaluates the cached telemetry blob passed under
-// sectionTelemetry with the effective CPU temperature thresholds. The API has
-// already dropped absent and stale rows, so the rule only judges the values it
-// is given: an unknown reading (zero, negative or absent) never alerts.
+// sectionTelemetry: the CPU temperature rule with the effective thresholds and
+// the memory usage rule with the fixed ones. The API has already dropped absent
+// and stale rows, so the rules only judge the values they are given: an unknown
+// reading (zero, negative or absent) never alerts. The two rules are
+// independent, so one host can produce both alerts; a malformed field costs
+// only its own rule with one warning.
 func evaluateTelemetry(meta hostMeta, raw json.RawMessage, thresholds Thresholds) ([]Alert, []string) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
@@ -1971,7 +1986,24 @@ func evaluateTelemetry(meta hostMeta, raw json.RawMessage, thresholds Thresholds
 		return nil, []string{fmt.Sprintf("telemetry section: %v", err)}
 	}
 
-	text, present, warning := decodeScalarText(payload.CPUTempC)
+	alerts := []Alert{}
+	warnings := []string{}
+
+	a, w := evaluateCPUTemperature(meta, payload.CPUTempC, thresholds)
+	alerts = append(alerts, a...)
+	warnings = append(warnings, w...)
+
+	a, w = evaluateMemoryUsage(meta, payload.MemoryUsedGiB, payload.MemoryTotalGiB)
+	alerts = append(alerts, a...)
+	warnings = append(warnings, w...)
+
+	return alerts, warnings
+}
+
+// evaluateCPUTemperature judges cpuTempC against the effective CPU temperature
+// thresholds: at most one alert per host, source cpu.
+func evaluateCPUTemperature(meta hostMeta, raw json.RawMessage, thresholds Thresholds) ([]Alert, []string) {
+	text, present, warning := decodeScalarText(raw)
 	if warning != "" {
 		return nil, []string{"telemetry section: cpuTempC is not a number"}
 	}
@@ -1988,17 +2020,58 @@ func evaluateTelemetry(meta hostMeta, raw json.RawMessage, thresholds Thresholds
 		return nil, nil
 	}
 
-	severity := ""
-	threshold := thresholds.CPUWarning
-	switch {
-	case temp >= thresholds.CPUCritical:
-		severity, threshold = SeverityCritical, thresholds.CPUCritical
-	case temp >= thresholds.CPUWarning:
-		severity = SeverityWarning
-	}
+	severity := usageSeverity(temp, thresholds.CPUWarning, thresholds.CPUCritical)
 	if severity == "" {
 		return nil, nil
 	}
+	threshold := thresholdFor(severity, thresholds.CPUWarning, thresholds.CPUCritical)
 	return []Alert{meta.alert(severity, KindCPUTemperature, "cpu",
 		fmt.Sprintf("CPU temperature %.1f°C is at or above the %s threshold (%s°C)", temp, severity, formatThreshold(threshold)))}, nil
+}
+
+// evaluateMemoryUsage judges memoryUsedGiB over memoryTotalGiB against the
+// fixed memory thresholds: at most one alert per host, source memory. Zero or
+// negative values are the baseTelemetry default when the probe failed, so they
+// count as not measured instead of alerting.
+func evaluateMemoryUsage(meta hostMeta, usedRaw, totalRaw json.RawMessage) ([]Alert, []string) {
+	used, usedOK, usedWarning := decodeGiBField(usedRaw, "memoryUsedGiB")
+	total, totalOK, totalWarning := decodeGiBField(totalRaw, "memoryTotalGiB")
+
+	warnings := []string{}
+	if usedWarning != "" {
+		warnings = append(warnings, usedWarning)
+	}
+	if totalWarning != "" {
+		warnings = append(warnings, totalWarning)
+	}
+	if len(warnings) > 0 || !usedOK || !totalOK || used <= 0 || total <= 0 {
+		return nil, warnings
+	}
+
+	percent := percentOf(used, total)
+	severity := usageSeverity(percent, MemoryWarningPercent, MemoryCriticalPercent)
+	if severity == "" {
+		return nil, nil
+	}
+	threshold := thresholdFor(severity, MemoryWarningPercent, MemoryCriticalPercent)
+	return []Alert{meta.alert(severity, KindMemoryUsage, "memory",
+		fmt.Sprintf("memory usage is %s%% (%s threshold %s%%)", formatThreshold(percent), severity, formatThreshold(threshold)))}, nil
+}
+
+// decodeGiBField decodes one telemetry memory field into GiB. It reports
+// whether the field was present, and a warning naming it when it was present
+// but not a number.
+func decodeGiBField(raw json.RawMessage, field string) (value float64, present bool, warning string) {
+	text, ok, decodeWarning := decodeScalarText(raw)
+	if decodeWarning != "" {
+		return 0, false, fmt.Sprintf("telemetry section: %s is not a number", field)
+	}
+	if !ok {
+		return 0, false, ""
+	}
+	value, err := strconv.ParseFloat(strings.TrimSpace(text), 64)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0, false, fmt.Sprintf("telemetry section: %s is not a number", field)
+	}
+	return value, true, ""
 }
