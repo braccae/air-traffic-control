@@ -1,6 +1,14 @@
 import React from 'react';
 import type { PodmanImage, PodmanImageLayer, PodmanImageSummary, PodmanImageUsage } from '../types/index.ts';
-import { formatImageBytes, groupImagesByStore, imageDisplayName, shortImageId } from '../utils/podmanImages.ts';
+import {
+  formatImageBytes,
+  groupImagesByRegistry,
+  groupImagesByStore,
+  imageDigest,
+  imageDisplayName,
+  imageRegistry,
+  shortImageId,
+} from '../utils/podmanImages.ts';
 
 export interface PodmanImagesSectionProps {
   images: PodmanImage[];
@@ -39,6 +47,7 @@ export const PodmanImagesSection: React.FC<PodmanImagesSectionProps> = ({
 }) => {
   const usageById = new Map(usages.map(usage => [usage.image.id, usage]));
   const groups = groupImagesByStore(images);
+  const registryGroups = groupImagesByRegistry(images);
   const layerEntries = images
     .map(img => ({ image: img, layers: layers?.[img.id] ?? [] }))
     .filter(entry => entry.layers.length > 0);
@@ -92,6 +101,16 @@ export const PodmanImagesSection: React.FC<PodmanImagesSectionProps> = ({
         </div>
       )}
 
+      {images.length > 0 && (
+        <div data-testid="podman-registry-summary" className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+          {registryGroups.map(group => (
+            <span key={group.registry} className="px-1.5 py-0.5 rounded border bg-[#26293c] text-[#dfe1fa] border-[#434750]/40">
+              {group.registry}: <strong>{group.images.length}</strong> · <strong>{formatImageBytes(group.totalBytes)}</strong>
+            </span>
+          ))}
+        </div>
+      )}
+
       {groups.map(group => (
         <div key={`${group.user}:${group.uid}:${group.rootless}`} data-testid="podman-image-store-group" className="bg-[#1b1e31] rounded p-2.5 border border-[#26293c]">
           <div className="flex items-center justify-between pb-2 border-b border-[#26293c]/40 flex-wrap gap-2">
@@ -112,6 +131,7 @@ export const PodmanImagesSection: React.FC<PodmanImagesSectionProps> = ({
               <thead className="bg-[#0a0d1f]/70 text-[#8d909b] text-[10px]">
                 <tr className="h-6">
                   <th className="px-2">Image</th>
+                  <th className="px-2">Registry</th>
                   <th className="px-2">ID</th>
                   <th className="px-2">Size</th>
                   <th className="px-2">State</th>
@@ -123,18 +143,31 @@ export const PodmanImagesSection: React.FC<PodmanImagesSectionProps> = ({
                 {group.images.map(img => {
                   const usage = usageById.get(img.id);
                   const name = imageDisplayName(img);
+                  const digest = imageDigest(img);
                   const usedBy = usage?.usedBy.join(', ') || '-';
                   const inUse = usage?.inUse === true;
                   return (
                     <tr key={img.id} data-testid="podman-image-row" className="h-7 hover:bg-[#26293c]/40 transition-colors">
                       <td className="px-2 text-[#dfe1fa] font-medium">
-                        <div className="flex items-center gap-1 min-w-0">
-                          <span className="truncate max-w-[16rem]" title={name}>{name}</span>
-                          {img.dangling && (
-                            <span className="shrink-0 px-1 py-0.2 rounded text-[9px] bg-[#ffb4ab]/15 text-[#ffb4ab] border border-[#ffb4ab]/30">dangling</span>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1 min-w-0">
+                            <span className="truncate max-w-[16rem]" title={name}>{name}</span>
+                            {img.dangling && (
+                              <span className="shrink-0 px-1 py-0.2 rounded text-[9px] bg-[#ffb4ab]/15 text-[#ffb4ab] border border-[#ffb4ab]/30">dangling</span>
+                            )}
+                          </div>
+                          {digest && (
+                            <span
+                              data-testid="podman-image-digest"
+                              className="block truncate max-w-[16rem] text-[10px] text-[#8d909b]"
+                              title={digest}
+                            >
+                              {shortImageId(digest)}
+                            </span>
                           )}
                         </div>
                       </td>
+                      <td className="px-2 text-[#b0c9ff]">{imageRegistry(img) || 'unknown'}</td>
                       <td className="px-2 text-[#8d909b]" title={img.id}>{shortImageId(img.id)}</td>
                       <td className="px-2 text-[#dfe1fa]">{formatImageBytes(img.size)}</td>
                       <td className="px-2">

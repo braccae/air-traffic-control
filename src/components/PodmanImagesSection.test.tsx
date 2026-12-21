@@ -26,6 +26,9 @@ function textOf(html: string): string {
 const rootImage: PodmanImage = {
   id: 'sha256:aaaa1111bbbb2222',
   repoTags: ['docker.io/library/nginx:1.27'],
+  repoDigests: ['docker.io/library/nginx@sha256:1111222233334444'],
+  digest: 'sha256:1111222233334444',
+  registry: 'docker.io',
   size: 1536,
   dangling: false,
   user: 'root',
@@ -36,6 +39,9 @@ const rootImage: PodmanImage = {
 const aliceImage: PodmanImage = {
   id: 'cccc3333dddd4444',
   repoTags: ['localhost/app:dev'],
+  repoDigests: ['localhost/app@sha256:5555666677778888'],
+  digest: 'sha256:5555666677778888',
+  registry: 'localhost',
   size: 2 * 1024 * 1024,
   dangling: false,
   user: 'alice',
@@ -46,6 +52,9 @@ const aliceImage: PodmanImage = {
 const danglingImage: PodmanImage = {
   id: 'eeee5555ffff6666',
   repoTags: [],
+  repoDigests: [],
+  digest: '',
+  registry: '',
   size: 512,
   dangling: true,
   user: 'root',
@@ -283,4 +292,48 @@ test('omits summary chips when the summary is missing', () => {
 
   assert.strictEqual(text.includes('Total:'), false, 'No invented summary numbers');
   assert.ok(text.includes('docker.io/library/nginx:1.27'), 'The image table still renders');
+});
+
+// --- Provenance -----------------------------------------------------------
+
+test('renders a registry summary chip per group with count and bytes', () => {
+  const html = render({ images: [rootImage, aliceImage], usages, summary });
+  const text = textOf(html);
+
+  assert.ok(html.includes('data-testid="podman-registry-summary"'), 'Registry summary is rendered');
+  assert.ok(text.includes('docker.io: 1 · 1.5 KiB'), 'Docker registry chip carries count and bytes');
+  assert.ok(text.includes('localhost: 1 · 2.0 MiB'), 'Local registry chip carries count and bytes');
+});
+
+test('renders no registry summary when there are no images', () => {
+  assert.strictEqual(render().includes('podman-registry-summary'), false, 'Empty inventory has no registry summary');
+  assert.strictEqual(
+    render({ summary }).includes('podman-registry-summary'),
+    false,
+    'A summary alone does not invent a registry summary'
+  );
+});
+
+test('renders the Registry column per row including the unknown fallback', () => {
+  const html = render({ images: [rootImage, danglingImage], usages, summary });
+  const text = textOf(html);
+
+  assert.ok(text.includes('Registry'), 'Registry header is rendered');
+  assert.ok(text.includes('docker.io'), 'Parsed registry is shown');
+  assert.ok(text.includes('unknown'), 'Missing registry falls back to unknown');
+});
+
+test('renders the short digest with the full digest kept in title', () => {
+  const html = render({ images: [rootImage], usages: [usages[0]], summary });
+  const text = textOf(html);
+
+  assert.ok(text.includes('sha256:11112'), 'Short digest is shown');
+  assert.ok(html.includes('title="sha256:1111222233334444"'), 'Full digest is kept in title');
+  assert.strictEqual((html.match(/podman-image-digest/g) || []).length, 1, 'One digest line per image');
+});
+
+test('omits the digest line when the image has no digest', () => {
+  const html = render({ images: [danglingImage], usages: [usages[2]], summary });
+
+  assert.strictEqual(html.includes('podman-image-digest'), false, 'No digest line is invented');
 });

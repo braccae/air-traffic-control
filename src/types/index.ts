@@ -139,6 +139,7 @@ export interface ContainerItem {
 export interface PodmanImage {
   id: string; repoTags: string[]; size: number; dangling: boolean;
   user: string; uid: number; rootless: boolean;
+  repoDigests: string[]; digest: string; registry: string;
 }
 
 export interface PodmanImageLayer {

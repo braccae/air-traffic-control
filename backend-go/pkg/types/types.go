@@ -90,13 +90,16 @@ type PodmanContainer struct {
 
 // PodmanImage represents a container image stored in a Podman image store
 type PodmanImage struct {
-	ID       string   `json:"id"`
-	RepoTags []string `json:"repoTags,omitempty"`
-	Size     int64    `json:"size"`
-	Dangling bool     `json:"dangling"`
-	User     string   `json:"user,omitempty"`
-	UID      int      `json:"uid,omitempty"`
-	Rootless bool     `json:"rootless"`
+	ID          string   `json:"id"`
+	RepoTags    []string `json:"repoTags,omitempty"`
+	RepoDigests []string `json:"repoDigests,omitempty"`
+	Digest      string   `json:"digest,omitempty"`
+	Registry    string   `json:"registry,omitempty"`
+	Size        int64    `json:"size"`
+	Dangling    bool     `json:"dangling"`
+	User        string   `json:"user,omitempty"`
+	UID         int      `json:"uid,omitempty"`
+	Rootless    bool     `json:"rootless"`
 }
 
 // PodmanImageLayer is one entry of a Podman image's history.
