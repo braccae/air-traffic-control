@@ -59,6 +59,17 @@ test('constants mirror the daemon route, kinds, presets, cap and reason limit', 
     'ups_overloaded',
     'cpu_temperature',
     'memory_usage',
+    'smart_health',
+    'service_failed',
+    'mdraid_degraded',
+    'mdraid_failed',
+    'certificate_expiry',
+    'zfs_pool_degraded',
+    'zfs_pool_failed',
+    'security_critical',
+    'security_warning',
+    'sensor_critical',
+    'sensor_warning',
   ]);
   assert.deepEqual([...ALERT_SILENCE_DURATION_PRESETS], [60, 240, 1440, 10080]);
   assert.equal(MAX_ALERT_SILENCES, 100);
@@ -287,7 +298,7 @@ const wireAcknowledgment = {
 
 test('acknowledgment constants mirror the daemon route, kinds, presets, default and cap', () => {
   assert.equal(ALERT_ACKNOWLEDGMENTS_ENDPOINT, '/api/alerts/acknowledgments');
-  // Same 16 kinds and order as alertKinds in backend-go/pkg/alertsapi/silences.go.
+  // Same 18 kinds and order as alertKinds in backend-go/pkg/alertsapi/silences.go.
   assert.deepEqual([...ALERT_ACKNOWLEDGMENT_KINDS], [
     'disk_usage',
     'pool_usage',
@@ -305,6 +316,8 @@ test('acknowledgment constants mirror the daemon route, kinds, presets, default 
     'zfs_pool_failed',
     'security_critical',
     'security_warning',
+    'sensor_critical',
+    'sensor_warning',
   ]);
   assert.deepEqual([...ALERT_ACKNOWLEDGMENT_DURATION_PRESETS], [60, 240, 1440, 10080]);
   assert.equal(ALERT_ACKNOWLEDGMENT_DEFAULT_MINUTES, 240);
@@ -316,6 +329,8 @@ test('acknowledgment constants mirror the daemon route, kinds, presets, default 
   assert.equal(silenceKindLabel('zfs_pool_failed'), 'ZFS pool failed');
   assert.equal(silenceKindLabel('security_critical'), 'Security critical');
   assert.equal(silenceKindLabel('security_warning'), 'Security warning');
+  assert.equal(silenceKindLabel('sensor_critical'), 'Sensor critical');
+  assert.equal(silenceKindLabel('sensor_warning'), 'Sensor warning');
 });
 
 test('parseAcknowledgment drops non-objects and entries without id or kind, and trims the rest', () => {

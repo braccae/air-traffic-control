@@ -212,6 +212,12 @@ func parseHwmon(out string) ([]Chip, Summary, []string) {
 		s := row.sensor
 		summary.Sensors++
 		chipsSeen[row.chipPath] = true
+		switch strings.ToLower(strings.TrimSpace(s.Status)) {
+		case statusCritical:
+			summary.Critical++
+		case statusWarning:
+			summary.Warning++
+		}
 		switch s.Kind {
 		case kindTemperature:
 			summary.Temperatures++

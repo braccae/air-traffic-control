@@ -148,6 +148,7 @@ func everyRuleKind() []string {
 		KindUPSOverloaded, KindCPUTemperature, KindMemoryUsage, KindSMARTHealth,
 		KindServiceFailed, KindMDRAIDDegraded, KindMDRAIDFailed, KindCertificateExpiry,
 		KindZFSPoolDegraded, KindZFSPoolFailed, KindSecurityCritical, KindSecurityWarning,
+		KindSensorCritical, KindSensorWarning,
 	}
 }
 
