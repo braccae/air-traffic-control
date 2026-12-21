@@ -30,10 +30,11 @@ type Options struct {
 	HTTPClient *http.Client
 	// Now overrides the clock in tests.
 	Now func() time.Time
-	// Sessions and Users override the stores (tests). When nil they are
-	// derived from DB, or an in-memory store when DB is nil.
+	// Sessions, Users and Tokens override the stores (tests). When nil they
+	// are derived from DB, or an in-memory store when DB is nil.
 	Sessions SessionStore
 	Users    UserStore
+	Tokens   TokenStore
 	// HashPassword and CheckPassword override bcrypt in tests.
 	HashPassword  func(string) (string, error)
 	CheckPassword func(hash, password string) bool
@@ -43,6 +44,7 @@ type Options struct {
 type API struct {
 	sessions      SessionStore
 	users         UserStore
+	tokens        TokenStore
 	settings      *settingsframework.StoreAdapter
 	resolveSecret SecretResolver
 	oidc          *oidcClient
@@ -74,7 +76,8 @@ func New(opts Options) (*API, error) {
 
 	sessions := opts.Sessions
 	users := opts.Users
-	if sessions == nil || users == nil {
+	tokens := opts.Tokens
+	if sessions == nil || users == nil || tokens == nil {
 		if opts.DB != nil {
 			if err := EnsureSchema(opts.DB); err != nil {
 				return nil, err
@@ -85,6 +88,9 @@ func New(opts Options) (*API, error) {
 			if users == nil {
 				users = &SQLUserStore{DB: opts.DB}
 			}
+			if tokens == nil {
+				tokens = &SQLTokenStore{DB: opts.DB}
+			}
 		} else {
 			mem := NewMemoryStore()
 			if sessions == nil {
@@ -92,6 +98,9 @@ func New(opts Options) (*API, error) {
 			}
 			if users == nil {
 				users = mem
+			}
+			if tokens == nil {
+				tokens = NewMemoryTokenStore()
 			}
 		}
 	}
@@ -109,6 +118,7 @@ func New(opts Options) (*API, error) {
 	return &API{
 		sessions:      sessions,
 		users:         users,
+		tokens:        tokens,
 		settings:      settings,
 		resolveSecret: opts.ResolveSecret,
 		oidc:          newOIDCClient(client, now),
@@ -213,6 +223,9 @@ func (a *API) Start(ctx context.Context) {
 				if n, err := a.sessions.DeleteExpiredSessions(ctx, a.now()); err == nil && n > 0 {
 					log.Printf("auth: removed %d expired session(s)", n)
 				}
+				if n, err := a.tokens.DeleteExpiredTokens(ctx, a.now()); err == nil && n > 0 {
+					log.Printf("auth: removed %d expired API token(s)", n)
+				}
 				a.limiter.cleanup()
 			}
 		}
@@ -230,6 +243,8 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/api/auth/oidc/callback", a.handleOIDCCallback)
 	mux.HandleFunc("/api/auth/users", a.handleUsers)
 	mux.HandleFunc("/api/auth/users/", a.handleUserRoutes)
+	mux.HandleFunc("/api/auth/tokens", a.handleTokens)
+	mux.HandleFunc("/api/auth/tokens/", a.handleTokenRoutes)
 	mux.HandleFunc("/api/auth/password", a.handleChangePassword)
 }
 

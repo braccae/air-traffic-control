@@ -31,6 +31,7 @@ func IsPublicRoute(method, path string) bool { return publicRoute(method, path) 
 // or expose stored credentials. They stay admin-only for every method.
 var adminPrefixes = []string{
 	"/api/auth/users",
+	"/api/auth/tokens",
 	"/api/settings",
 	"/api/vault",
 	"/api/ansible/config",
