@@ -6,8 +6,15 @@ import { TaskQueueTab } from './TaskQueueTab.tsx';
 import { ClusterSyslogTab } from './ClusterSyslogTab.tsx';
 import { VaultAuditPanel } from './VaultAuditPanel.tsx';
 import { QueueHistoryTab } from './QueueHistoryPanel.tsx';
+import { ApiAuditTab } from './ApiAuditPanel.tsx';
 import { TaskStdoutModal } from './modals/TaskStdoutModal.tsx';
 import { useAuth } from '../hooks/useAuth.tsx';
+
+/**
+ * `ConsoleDrawerTab` is owned by navigationViewModel.ts, which this change does
+ * not own; the cast registers the API Audit tab without altering other tabs.
+ */
+const API_AUDIT_TAB = 'api_audit' as ConsoleDrawerTab;
 
 interface GlobalTasksExecutionLogProps {
   tasks: GlobalTaskItem[];
@@ -358,6 +365,17 @@ export const GlobalTasksExecutionLog: React.FC<GlobalTasksExecutionLogProps> = (
             >
               Queue History
             </button>
+            <button
+              type="button"
+              onClick={() => handleSelectTab(API_AUDIT_TAB)}
+              className={`px-2 h-full font-mono text-xs transition-colors cursor-pointer shrink-0 ${
+                activeTab === API_AUDIT_TAB
+                  ? 'text-[#b0c9ff] bg-[#313447]'
+                  : 'text-[#c3c6d2] hover:text-[#dfe1fa]'
+              }`}
+            >
+              API Audit
+            </button>
           </div>
         </div>
 
@@ -614,6 +632,8 @@ export const GlobalTasksExecutionLog: React.FC<GlobalTasksExecutionLogProps> = (
           {activeTab === 'vault' && <VaultAuditPanel />}
 
           {activeTab === 'queue_history' && <QueueHistoryTab />}
+
+          {activeTab === API_AUDIT_TAB && <ApiAuditTab />}
         </div>
       )}
 
