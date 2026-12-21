@@ -195,10 +195,13 @@ written into the task JSON.
 
 ## 6. Current limitations
 
-- The **Add Node → WinRM** tab is still disabled: there is no end-to-end
-  verify/save flow for a Windows host yet, so the form refuses to record one
-  (no fake success). Windows nodes can be registered through the node API /
-  *Edit Node* by setting `nodeType: windows`.
+- **Add Node → WinRM** verifies before it saves: the form resolves the
+  credential (an existing Ansible Vault variable, or a new one encrypted via
+  `ansible-vault encrypt_string`), calls `POST /api/winrm/test`, and only then
+  records a `windows` node. The test runs `$env:COMPUTERNAME` and `whoami` over
+  the real WinRM transport and shows exactly what the host returned; a failure
+  shows the transport error and creates nothing. No hardware specs are
+  invented, so the new node starts unmonitored with `Pending probe`.
 - The interactive terminal is SSH-only; WinRM does not expose a PTY.
 - Windows event log collection is available through the read-only
   `logs/wineventlog` plugin page (`Get-WinEvent` over WinRM/OpenSSH); the service
