@@ -16,6 +16,11 @@ import (
 
 const SettingsPageID = "container/podman"
 
+// maxImageHistoryImages bounds layer history collection: at most this many
+// images are queried, so a host with hundreds of images costs a handful of
+// commands instead of one per image.
+const maxImageHistoryImages = 10
+
 var (
 	_ plugin.Plugin                      = (*Plugin)(nil)
 	_ plugin.Reader                      = (*Plugin)(nil)
@@ -216,6 +221,7 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 	// the whole Read, it just yields empty image data.
 	images, _ := mgr.ListAllImages()
 	imageUsages, imageSummary := pkgpodman.ClassifyImages(images, containers)
+	imageLayers := collectImageLayers(ctx, mgr, images)
 
 	return map[string]any{
 		"containers":     containers,
@@ -226,7 +232,27 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 		"images":         images,
 		"imageUsages":    imageUsages,
 		"imageSummary":   imageSummary,
+		"imageLayers":    imageLayers,
 	}, nil
+}
+
+// collectImageLayers reads the layer history of the largest images from their
+// own stores. History is optional detail: a failing or empty history is
+// skipped, and the context is checked before every command so a cancelled Read
+// stops early instead of walking the whole selection.
+func collectImageLayers(ctx context.Context, mgr *pkgpodman.Manager, images []types.PodmanImage) map[string][]types.PodmanImageLayer {
+	layers := make(map[string][]types.PodmanImageLayer)
+	for _, img := range pkgpodman.SelectImagesForHistory(images, maxImageHistoryImages) {
+		if ctx.Err() != nil {
+			break
+		}
+		history, err := mgr.ListImageHistoryFor(img)
+		if err != nil || len(history) == 0 {
+			continue
+		}
+		layers[img.ID] = history
+	}
+	return layers
 }
 
 // ManagementActions returns rich action specifications for Podman container and pod lifecycle mutations.

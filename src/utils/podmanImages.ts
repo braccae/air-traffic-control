@@ -1,4 +1,4 @@
-import type { PodmanImage, PodmanImageSummary, PodmanImageUsage } from '../types/index.ts';
+import type { PodmanImage, PodmanImageLayer, PodmanImageSummary, PodmanImageUsage } from '../types/index.ts';
 import { getContainerSecurityBadge } from './podmanViewModel.ts';
 
 // Tolerant helpers for the image inventory in the `container/podman` Read payload.
@@ -65,6 +65,33 @@ export function parsePodmanImageSummary(raw: unknown): PodmanImageSummary {
     totalBytes: toWhole(obj.totalBytes),
     reclaimableBytes: toWhole(obj.reclaimableBytes),
   };
+}
+
+const toText = (value: unknown): string => (typeof value === 'string' ? value.trim() : '');
+
+export function parsePodmanImageLayer(raw: unknown): PodmanImageLayer | null {
+  const obj = asRecord(raw);
+  const id = pick(obj, 'id', 'Id', 'ID');
+  if (typeof id !== 'string' || !id.trim()) return null;
+  return {
+    id: id.trim(),
+    created: toText(pick(obj, 'created', 'Created')),
+    createdBy: toText(pick(obj, 'createdBy', 'CreatedBy')),
+    size: Math.max(0, toNumber(pick(obj, 'size', 'Size')) || 0),
+    comment: toText(pick(obj, 'comment', 'Comment')),
+  };
+}
+
+export function parsePodmanImageLayers(raw: unknown): Record<string, PodmanImageLayer[]> {
+  const obj = asRecord(raw);
+  const layers: Record<string, PodmanImageLayer[]> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    const imageId = key.trim();
+    if (!imageId || !Array.isArray(value)) continue;
+    const parsed = value.map(parsePodmanImageLayer).filter((layer): layer is PodmanImageLayer => layer !== null);
+    if (parsed.length > 0) layers[imageId] = parsed;
+  }
+  return layers;
 }
 
 const BYTE_UNITS = ['KiB', 'MiB', 'GiB', 'TiB', 'PiB'] as const;

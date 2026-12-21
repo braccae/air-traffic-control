@@ -3,6 +3,7 @@ package podman
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -721,6 +722,110 @@ func parseImageSize(raw json.RawMessage) int64 {
 	return 0
 }
 
+// parseHistoryCreated decodes a history `Created` value: Podman's CLI emits a
+// timestamp string while Docker-compatible payloads use a numeric Unix time.
+func parseHistoryCreated(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var str string
+	if err := json.Unmarshal(raw, &str); err == nil {
+		return strings.TrimSpace(str)
+	}
+	var num json.Number
+	if err := json.Unmarshal(raw, &num); err == nil {
+		return num.String()
+	}
+	return ""
+}
+
+// imageRefPattern is the only shape allowed into an image history command:
+// image IDs (hex), names/tags and sha256: digests. Anything else is rejected
+// before it can reach a shell string.
+var imageRefPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9:._/@-]*$`)
+
+// validateImageRef trims and validates an image reference for command use.
+func validateImageRef(ref string) (string, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return "", fmt.Errorf("image reference is required")
+	}
+	if !imageRefPattern.MatchString(ref) {
+		return "", fmt.Errorf("invalid image reference %q", ref)
+	}
+	return ref, nil
+}
+
+// parseImageHistoryJSON parses the Podman image history payload (Libpod socket
+// `/v4.0.0/libpod/images/<id>/history` or CLI `podman image history --format
+// json`) for one image. It accepts the Id/ID/id field variants, trims strings,
+// decodes Size through parseImageSize and skips rows without an ID, preserving
+// input order.
+func parseImageHistoryJSON(out string) ([]types.PodmanImageLayer, error) {
+	out = strings.TrimSpace(out)
+	if out == "" || out == "null" {
+		return nil, nil
+	}
+
+	var rawLayers []struct {
+		ID        string          `json:"Id"`
+		IDAlt     string          `json:"ID"`
+		IDAlt2    string          `json:"id"`
+		Created   json.RawMessage `json:"Created"`
+		CreatedBy string          `json:"CreatedBy"`
+		Size      json.RawMessage `json:"Size"`
+		Comment   string          `json:"Comment"`
+	}
+
+	if err := json.Unmarshal([]byte(out), &rawLayers); err != nil {
+		return nil, fmt.Errorf("failed to parse image history json: %w", err)
+	}
+
+	var layers []types.PodmanImageLayer
+	for _, rl := range rawLayers {
+		id := rl.ID
+		if id == "" {
+			id = rl.IDAlt
+		}
+		if id == "" {
+			id = rl.IDAlt2
+		}
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		layers = append(layers, types.PodmanImageLayer{
+			ID:        id,
+			Created:   parseHistoryCreated(rl.Created),
+			CreatedBy: strings.TrimSpace(rl.CreatedBy),
+			Size:      parseImageSize(rl.Size),
+			Comment:   strings.TrimSpace(rl.Comment),
+		})
+	}
+	return layers, nil
+}
+
+// SelectImagesForHistory returns at most max images for layer collection,
+// ordered by size descending then ID ascending. The input slice is not
+// modified, and max <= 0 (or no images) returns nil.
+func SelectImagesForHistory(images []types.PodmanImage, max int) []types.PodmanImage {
+	if max <= 0 || len(images) == 0 {
+		return nil
+	}
+	ordered := make([]types.PodmanImage, len(images))
+	copy(ordered, images)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if ordered[i].Size != ordered[j].Size {
+			return ordered[i].Size > ordered[j].Size
+		}
+		return ordered[i].ID < ordered[j].ID
+	})
+	if len(ordered) > max {
+		ordered = ordered[:max]
+	}
+	return ordered
+}
+
 func matchesPod(c types.PodmanContainer, p types.PodmanPod) bool {
 	podID := strings.TrimSpace(c.PodID)
 	podName := strings.TrimSpace(c.PodName)
@@ -915,6 +1020,61 @@ func (m *Manager) listUserImages(user string, uid int) ([]types.PodmanImage, err
 		}
 	}
 	return parseImagesJSON(out, user, uid)
+}
+
+// imageHistoryCommands returns the Libpod socket endpoint and the CLI fallback
+// for one image's history. ref must already be validated.
+func imageHistoryCommands(ref string) (string, string) {
+	return "/v4.0.0/libpod/images/" + ref + "/history", "podman image history " + ref + " --format json"
+}
+
+// ListImageHistory reads the layer history of one image from the rootful store
+// via the Libpod socket endpoint, falling back to the `podman image history`
+// CLI. The reference is validated before it enters a command.
+func (m *Manager) ListImageHistory(ref string) ([]types.PodmanImageLayer, error) {
+	validated, err := validateImageRef(ref)
+	if err != nil {
+		return nil, err
+	}
+	endpoint, cli := imageHistoryCommands(validated)
+	out, err := m.sshMgr.RunCommand(m.cfg, RootSocketOrCLICommand(endpoint, cli))
+	if err != nil {
+		return nil, err
+	}
+	return parseImageHistoryJSON(out)
+}
+
+// ListImageHistoryFor reads the layer history of an image from its own store:
+// the rootful store for root images and the owning user store for rootless ones.
+func (m *Manager) ListImageHistoryFor(img types.PodmanImage) ([]types.PodmanImageLayer, error) {
+	if img.Rootless || img.UID != 0 || (img.User != "" && img.User != "root") {
+		return m.listUserImageHistory(img.User, img.UID, img.ID)
+	}
+	return m.ListImageHistory(img.ID)
+}
+
+// listUserImageHistory reads one image's history from an unprivileged user's
+// rootless store, with the same su and XDG_RUNTIME_DIR fallbacks listUserImages
+// uses.
+func (m *Manager) listUserImageHistory(user string, uid int, ref string) ([]types.PodmanImageLayer, error) {
+	validated, err := validateImageRef(ref)
+	if err != nil {
+		return nil, err
+	}
+	endpoint, cli := imageHistoryCommands(validated)
+	out, err := m.sshMgr.RunCommand(m.cfg, UserSocketOrCLICommand(user, uid, endpoint, cli))
+	if err != nil {
+		suCmd := fmt.Sprintf("su - %s -s /bin/sh -c \"XDG_RUNTIME_DIR=/run/user/%d %s\"", user, uid, cli)
+		out, err = m.sshMgr.RunCommand(m.cfg, suCmd)
+		if err != nil {
+			directCmd := fmt.Sprintf("XDG_RUNTIME_DIR=/run/user/%d %s", uid, cli)
+			out, err = m.sshMgr.RunCommand(m.cfg, directCmd)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return parseImageHistoryJSON(out)
 }
 
 // ListAllContainers returns all containers across both root and unprivileged users
