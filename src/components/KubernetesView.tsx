@@ -332,10 +332,28 @@ export function hostHasIssues(host: KubernetesHost): boolean {
   );
 }
 
+/**
+ * Cluster identity of a host: its kubeconfig context when non-blank, else its
+ * hostname, else its host id. Values are trimmed so a whitespace-only context
+ * falls through to the next identity instead of grouping hosts under " ".
+ */
+export function clusterKey(host: KubernetesHost): string {
+  const context = (host.context || '').trim();
+  if (context) return context;
+  const hostname = (host.hostname || '').trim();
+  if (hostname) return hostname;
+  return host.hostId;
+}
+
 export interface KubernetesFilters {
   query?: string;
   /** Keep only hosts with a not-ready node, a degraded workload or a warning. */
   notReadyOnly?: boolean;
+  /**
+   * Keep only hosts whose {@link clusterKey} is listed. Undefined or empty
+   * means every cluster, so callers that do not filter pass nothing.
+   */
+  selectedClusters?: string[];
 }
 
 function hostSearchText(host: KubernetesHost): string {
@@ -370,7 +388,11 @@ export function filterKubernetesHosts(
   filters: KubernetesFilters = {},
 ): KubernetesHost[] {
   const query = (filters.query || '').trim().toLowerCase();
+  const selected = new Set(
+    (filters.selectedClusters || []).map(key => key.trim()).filter(Boolean),
+  );
   return hosts.filter(host => {
+    if (selected.size > 0 && !selected.has(clusterKey(host))) return false;
     if (filters.notReadyOnly && !hostHasIssues(host)) return false;
     if (!query) return true;
     return hostSearchText(host).includes(query);
@@ -398,44 +420,97 @@ export const KubernetesOverview: React.FC<{
   error?: string;
   initialQuery?: string;
   initialNotReadyOnly?: boolean;
-}> = ({ data, loading = false, error = '', initialQuery = '', initialNotReadyOnly = false }) => {
+  initialSelectedClusters?: string[];
+}> = ({
+  data,
+  loading = false,
+  error = '',
+  initialQuery = '',
+  initialNotReadyOnly = false,
+  initialSelectedClusters,
+}) => {
   const [query, setQuery] = useState(initialQuery);
   const [notReadyOnly, setNotReadyOnly] = useState(initialNotReadyOnly);
+  const [selectedClusters, setSelectedClusters] = useState<string[]>(() => initialSelectedClusters ?? []);
+
+  const clusterCounts = new Map<string, number>();
+  for (const host of data.hosts) {
+    const key = clusterKey(host);
+    clusterCounts.set(key, (clusterCounts.get(key) || 0) + 1);
+  }
+  const clusterKeys = [...clusterCounts.keys()].sort((a, b) => a.localeCompare(b));
+  const multiCluster = clusterKeys.length > 1;
+  // An empty selection means "all clusters" to the filter, so the chips and the
+  // summary read it the same way instead of showing nothing selected.
+  const isClusterSelected = (key: string) =>
+    selectedClusters.length === 0 || selectedClusters.includes(key);
+  const activeClusterKeys = selectedClusters.length === 0 ? clusterKeys : selectedClusters;
 
   const visible = useMemo(
-    () => filterKubernetesHosts(data.hosts, { query, notReadyOnly }),
-    [data.hosts, query, notReadyOnly],
+    () => filterKubernetesHosts(data.hosts, { query, notReadyOnly, selectedClusters }),
+    [data.hosts, query, notReadyOnly, selectedClusters],
   );
 
-  const summary = data.totals;
+  const toggleCluster = (key: string) => {
+    setSelectedClusters(prev => {
+      const base = prev.length === 0 ? clusterKeys : prev;
+      const next = base.includes(key) ? base.filter(entry => entry !== key) : [...base, key];
+      // Keep at least one cluster selected: an empty selection means "all".
+      return next.length > 0 ? next : prev;
+    });
+  };
+
+  const clearFilters = () => {
+    setQuery('');
+    setSelectedClusters(clusterKeys);
+  };
+
+  const queryActive = query.trim() !== '';
+  const selectionActive = selectedClusters.length > 0 && selectedClusters.length < clusterKeys.length;
+  const noMatchMessage = selectionActive
+    ? queryActive
+      ? 'No hosts match the selected clusters and query.'
+      : 'No hosts match the selected clusters.'
+    : 'No hosts match the current filters.';
+
+  // With one cluster the daemon totals are the selection; with several the
+  // cards must follow the selected cluster set instead of the whole inventory.
+  const summary = multiCluster
+    ? computeKubernetesTotals(data.hosts.filter(host => activeClusterKeys.includes(clusterKey(host))))
+    : data.totals;
   const stats = [
     {
+      id: 'hosts',
       label: 'Hosts reporting',
       value: summary.hostsWithCluster,
-      hint: `${summary.hosts} cached`,
+      hint: `${data.hosts.length} cached`,
       color: 'text-[#b0c9ff]',
     },
-    { label: 'Nodes', value: summary.nodes, hint: '', color: 'text-[#dfe1fa]' },
+    { id: 'nodes', label: 'Nodes', value: summary.nodes, hint: '', color: 'text-[#dfe1fa]' },
     {
+      id: 'nodes-ready',
       label: 'Nodes ready',
       value: summary.nodesReady,
       hint: `${Math.max(0, summary.nodes - summary.nodesReady)} not ready`,
       color: summary.nodesReady < summary.nodes ? 'text-[#ffd580]' : 'text-[#8cd6cb]',
     },
-    { label: 'Workloads', value: summary.workloads, hint: '', color: 'text-[#dfe1fa]' },
+    { id: 'workloads', label: 'Workloads', value: summary.workloads, hint: '', color: 'text-[#dfe1fa]' },
     {
+      id: 'workloads-ready',
       label: 'Workloads ready',
       value: summary.workloadsReady,
       hint: `${Math.max(0, summary.workloads - summary.workloadsReady)} degraded`,
       color: summary.workloadsReady < summary.workloads ? 'text-[#ffd580]' : 'text-[#8cd6cb]',
     },
     {
+      id: 'unavailable',
       label: 'Unavailable replicas',
       value: summary.workloadsUnavailable,
       hint: '',
       color: summary.workloadsUnavailable > 0 ? 'text-[#ffb4ab]' : 'text-[#8cd6cb]',
     },
     {
+      id: 'outdated',
       label: 'Nodes outdated',
       value: summary.nodesOutdated,
       hint: 'behind, ahead or unknown',
@@ -473,7 +548,12 @@ export const KubernetesOverview: React.FC<{
             >
               <span className="text-[10px] font-mono text-[#8d909b] uppercase tracking-wide">{stat.label}</span>
               <div className="flex items-baseline gap-1.5">
-                <span className={`text-sm font-mono font-bold ${stat.color}`}>{stat.value}</span>
+                <span
+                  data-testid={`kubernetes-summary-${stat.id}`}
+                  className={`text-sm font-mono font-bold ${stat.color}`}
+                >
+                  {stat.value}
+                </span>
                 {stat.hint && <span className="text-[9px] font-mono text-[#575a68]">{stat.hint}</span>}
               </div>
             </div>
@@ -526,6 +606,45 @@ export const KubernetesOverview: React.FC<{
           </button>
         </div>
 
+        {!loading && !error && multiCluster && (
+          <div
+            className="flex flex-wrap items-center gap-1.5"
+            data-testid="kubernetes-cluster-selector"
+          >
+            <span className="text-[10px] font-mono text-[#8d909b] uppercase tracking-wide">Clusters</span>
+            <button
+              type="button"
+              onClick={() => setSelectedClusters(clusterKeys)}
+              aria-pressed={selectedClusters.length === 0 || selectedClusters.length === clusterKeys.length}
+              data-testid="kubernetes-cluster-all"
+              className="px-2 py-0.5 rounded text-[10px] font-mono border bg-[#171a2d] text-[#b0c9ff] border-[#b0c9ff]/30 hover:bg-[#182030] transition-colors cursor-pointer"
+            >
+              All
+            </button>
+            {clusterKeys.map(key => {
+              const pressed = isClusterSelected(key);
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => toggleCluster(key)}
+                  aria-pressed={pressed}
+                  data-testid="kubernetes-cluster-chip"
+                  data-cluster-key={key}
+                  data-host-count={clusterCounts.get(key) || 0}
+                  className={`px-2 py-0.5 rounded text-[10px] font-mono border transition-colors cursor-pointer ${
+                    pressed
+                      ? 'bg-[#1b2a38] text-[#8cd6cb] border-[#8cd6cb]/40'
+                      : 'bg-[#171a2d] text-[#8d909b] border-[#26293c] hover:text-[#dfe1fa]'
+                  }`}
+                >
+                  {key} <span className="text-[#575a68]">{clusterCounts.get(key) || 0}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         {loading ? (
           <div
             data-testid="kubernetes-loading"
@@ -553,9 +672,17 @@ export const KubernetesOverview: React.FC<{
         ) : visible.length === 0 ? (
           <div
             data-testid="kubernetes-no-matches"
-            className="p-6 text-center text-xs font-mono text-[#8d909b] bg-[#171a2d] rounded border border-[#26293c]"
+            className="p-6 text-center text-xs font-mono text-[#8d909b] bg-[#171a2d] rounded border border-[#26293c] flex flex-col items-center gap-2"
           >
-            No hosts match the current filters.
+            <span>{noMatchMessage}</span>
+            <button
+              type="button"
+              onClick={clearFilters}
+              data-testid="kubernetes-clear-filters"
+              className="px-2.5 py-1.5 rounded text-[11px] font-mono border bg-[#171a2d] text-[#b0c9ff] border-[#b0c9ff]/30 hover:bg-[#182030] transition-colors cursor-pointer"
+            >
+              Clear selection and query
+            </button>
           </div>
         ) : (
           <div className="flex flex-col gap-3">

@@ -8,6 +8,7 @@ import {
   EMPTY_KUBERNETES_UPGRADE,
   KubernetesOverview,
   KubernetesView,
+  clusterKey,
   computeKubernetesTotals,
   filterKubernetesHosts,
   parseKubernetesHost,
@@ -471,4 +472,123 @@ test('summary shows the nodes outdated total with its hint', () => {
   assert.ok(html.includes('Nodes outdated'));
   assert.ok(html.includes('behind, ahead or unknown'));
   assert.ok(html.includes('>7<'));
+});
+
+// --- multi-cluster selection ------------------------------------------------
+
+const clusterAHost = host({
+  hostId: 'a-1',
+  hostname: 'a-one',
+  context: 'k3s-a',
+  nodes: [
+    { name: 'alpha-cp', ready: true, roles: ['control-plane'], conditions: [] },
+    { name: 'alpha-worker', ready: false, roles: ['worker'], conditions: [] },
+  ],
+});
+const clusterAHost2 = host({
+  hostId: 'a-2',
+  hostname: 'a-two',
+  context: 'k3s-a',
+  nodes: [{ name: 'beta-worker', ready: true, roles: ['worker'], conditions: [] }],
+});
+const clusterBHost = host({
+  hostId: 'b-1',
+  hostname: 'b-one',
+  context: 'k3s-b',
+  nodes: [{ name: 'gamma-cp', ready: true, roles: ['control-plane'], conditions: [] }],
+});
+const multiClusterHosts = [clusterAHost, clusterAHost2, clusterBHost];
+const multiClusterData: KubernetesData = {
+  hosts: multiClusterHosts,
+  totals: computeKubernetesTotals(multiClusterHosts),
+  warnings: [],
+};
+
+const hostIds = (hosts: KubernetesHost[]): string[] => hosts.map(entry => entry.hostId);
+
+test('clusterKey prefers the trimmed context, then hostname, then host id', () => {
+  assert.equal(clusterKey(host({ hostId: 'h1', hostname: 'alpha', context: ' k3s-a ' })), 'k3s-a');
+  assert.equal(clusterKey(host({ hostId: 'h1', hostname: ' alpha ', context: '   ' })), 'alpha');
+  assert.equal(clusterKey(host({ hostId: 'h-9', hostname: '  ', context: '' })), 'h-9');
+});
+
+test('filterKubernetesHosts ANDs the selected clusters with query and not-ready', () => {
+  // Two hosts in A, one in B.
+  assert.deepEqual(hostIds(filterKubernetesHosts(multiClusterHosts, { selectedClusters: ['k3s-a'] })), [
+    'a-1',
+    'a-2',
+  ]);
+  // The query matches only one of the two A hosts.
+  assert.deepEqual(
+    hostIds(filterKubernetesHosts(multiClusterHosts, { selectedClusters: ['k3s-a'], query: 'a-one' })),
+    ['a-1'],
+  );
+  // notReadyOnly still excludes ready hosts (a-1 has a not-ready node).
+  assert.deepEqual(
+    hostIds(filterKubernetesHosts(multiClusterHosts, { selectedClusters: ['k3s-a'], notReadyOnly: true })),
+    ['a-1'],
+  );
+  // An empty or absent selection means every cluster.
+  assert.equal(filterKubernetesHosts(multiClusterHosts, { selectedClusters: [] }).length, 3);
+  assert.equal(filterKubernetesHosts(multiClusterHosts).length, 3);
+});
+
+test('renders one chip per distinct cluster plus All when there are several', () => {
+  const html = text(renderToString(<KubernetesOverview data={multiClusterData} />));
+
+  assert.ok(html.includes('data-testid="kubernetes-cluster-selector"'));
+  assert.equal(occurrences(html, 'data-testid="kubernetes-cluster-chip"'), 2);
+  assert.equal(occurrences(html, 'data-testid="kubernetes-cluster-all"'), 1);
+  assert.ok(html.includes('data-cluster-key="k3s-a"'));
+  assert.ok(html.includes('data-cluster-key="k3s-b"'));
+  assert.ok(html.includes('data-host-count="2"'));
+  assert.ok(html.includes('data-host-count="1"'));
+});
+
+test('renders no cluster selector when there is a single cluster', () => {
+  const data: KubernetesData = {
+    hosts: [host({ hostId: 's-1', hostname: 'solo', context: 'k3s-solo' })],
+    totals: EMPTY_KUBERNETES_TOTALS,
+    warnings: [],
+  };
+  const html = text(renderToString(<KubernetesOverview data={data} />));
+
+  assert.ok(!html.includes('data-testid="kubernetes-cluster-selector"'));
+  assert.ok(!html.includes('data-testid="kubernetes-cluster-chip"'));
+});
+
+test('selecting one cluster narrows the host cards and the summary but not the footer', () => {
+  const html = text(
+    renderToString(<KubernetesOverview data={multiClusterData} initialSelectedClusters={['k3s-a']} />),
+  );
+
+  assert.equal(occurrences(html, 'data-testid="kubernetes-host-card"'), 2);
+  assert.ok(html.includes('data-host-id="a-1"'));
+  assert.ok(html.includes('data-host-id="a-2"'));
+  assert.ok(!html.includes('data-host-id="b-1"'));
+
+  // A has three nodes (two on a-1, one on a-2), the full inventory has four.
+  const nodes = html.match(/data-testid="kubernetes-summary-nodes"[^>]*>(\d+)</);
+  assert.ok(nodes, 'missing nodes summary');
+  assert.equal(nodes[1], '3');
+  assert.ok(html.includes('Showing 2 of 3 hosts'));
+});
+
+test('renders a distinct empty state with a clear action when selection and query hide everything', () => {
+  const html = text(
+    renderToString(
+      <KubernetesOverview
+        data={multiClusterData}
+        initialSelectedClusters={['k3s-a']}
+        initialQuery="b-one"
+      />,
+    ),
+  );
+
+  assert.ok(html.includes('data-testid="kubernetes-no-matches"'));
+  assert.ok(html.includes('data-testid="kubernetes-clear-filters"'));
+  assert.ok(html.includes('Clear selection and query'));
+  assert.ok(html.includes('No hosts match the selected clusters and query.'));
+  assert.ok(!html.includes('data-testid="kubernetes-host-card"'));
+  assert.ok(!html.includes('data-testid="kubernetes-empty"'));
 });
