@@ -21,7 +21,10 @@ Each image row is normalized to:
 | Field | Meaning |
 | --- | --- |
 | `id` | Full image ID (`Id`, `ID` or `id` from Podman JSON) |
-| `repoTags` | Repository tags, omitted when there are none |
+| `repoTags` | Repository tags, from `RepoTags`, `Names` or `Repository`+`Tag`; omitted when there are none |
+| `repoDigests` | Repository digests (`registry/repository@sha256:...`), omitted when there are none |
+| `digest` | Bare image digest, omitted when empty |
+| `registry` | Registry host derived from the first repo digest or tag, omitted when unknown |
 | `size` | Image size in bytes (JSON number or numeric string) |
 | `dangling` | `true` when the image has no repository tags |
 | `user`, `uid`, `rootless` | Owning store identity |
@@ -29,6 +32,29 @@ Each image row is normalized to:
 Rows without an ID are skipped instead of failing the whole store, and a
 failing user store is skipped. A store that cannot be read leaves the image
 list empty; image collection errors never fail the plugin `Read`.
+
+## Provenance
+
+Each row also records where the image came from, entirely from local JSON:
+
+- **Names fallback.** The Libpod socket API emits `RepoTags`, while
+  `podman images --format json` on the CLI path emits `Names` (and no
+  `RepoTags`); a `Repository`+`Tag` pair is accepted when both are present.
+  Every source is trimmed, deduplicated in first-seen order and `<none>`
+  entries are dropped, so an image known only through `Names` is no longer
+  marked dangling.
+- **Repo digests and digest are display-only.** `repoDigests` keeps the
+  `registry/repository@sha256:...` references in order and `digest` keeps the
+  bare digest. The UI shows them; they are never used to pull, verify or prune
+  anything.
+- **The registry is derived locally.** `registry` is the host part of the first
+  repo digest, else of the first tag (`RegistryFromReference`): a reference
+  without a slash is a repository on `docker.io`, `index.docker.io` is
+  normalized to `docker.io`, and `localhost`, a dotted host or a host with a
+  port is kept as-is (lowercased). The bare `digest` field is never used for
+  this because `sha256:...` carries no repository.
+- **No registry is ever contacted.** Deriving provenance is pure string
+  parsing: no registry login, API call or manifest lookup happens here.
 
 `Read` returns `images` (all stores), `imageUsages` (one entry per image) and
 `imageSummary` (`total`, `inUse`, `unused`, `dangling`, `totalBytes`,
@@ -78,6 +104,9 @@ through the tolerant parsers in `src/utils/podmanImages.ts`.
 - The summary chips (total, in use, unused, dangling, total size,
   reclaimable) come from the plugin's `imageSummary`; nothing is recomputed or
   invented in the browser.
+- A registry summary chip line groups the images by registry (count and bytes),
+  each row has a `Registry` column (`unknown` when no reference yields one),
+  and the image cell shows the short digest with the full value in its title.
 - **Reclaimable is an upper bound**, labelled as such in the chip, for the
   layer-sharing reason above.
 - The view is strictly read-only: there is no prune, remove, pull or tag

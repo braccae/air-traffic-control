@@ -644,10 +644,63 @@ func parseContainersJSON(out string, user string, uid int) ([]types.PodmanContai
 	return containers, nil
 }
 
+// RegistryFromReference derives the registry host from a repository reference
+// such as a repo tag or a repo digest. It is only ever fed those - never the
+// bare `Digest` field, whose `sha256:...` form has no repository.
+//
+// A reference with no slash is a bare repository name (`nginx:latest`) and
+// belongs to docker.io. A first component containing a dot or a colon (or the
+// literal `localhost`) is the registry host; `index.docker.io` is normalized to
+// `docker.io`. Everything else (`library/nginx`, `a/b/c`) is docker.io.
+func RegistryFromReference(ref string) string {
+	ref = strings.TrimSpace(ref)
+	if ref == "" || ref == "<none>" {
+		return ""
+	}
+	if at := strings.Index(ref, "@"); at >= 0 {
+		ref = strings.TrimSpace(ref[:at])
+		if ref == "" {
+			return ""
+		}
+	}
+	first, _, hasSlash := strings.Cut(ref, "/")
+	if !hasSlash {
+		return "docker.io"
+	}
+	first = strings.ToLower(first)
+	if first == "localhost" || strings.Contains(first, ".") || strings.Contains(first, ":") {
+		if first == "index.docker.io" {
+			return "docker.io"
+		}
+		return first
+	}
+	return "docker.io"
+}
+
+// normalizeImageRefs trims each reference, drops empty and `<none>` entries and
+// removes duplicates while preserving first-seen order.
+func normalizeImageRefs(refs ...string) []string {
+	var out []string
+	seen := make(map[string]bool, len(refs))
+	for _, ref := range refs {
+		trimmed := strings.TrimSpace(ref)
+		if trimmed == "" || trimmed == "<none>" || seen[trimmed] {
+			continue
+		}
+		seen[trimmed] = true
+		out = append(out, trimmed)
+	}
+	return out
+}
+
 // parseImagesJSON parses the Podman images JSON payload (Libpod socket
 // `/v4.0.0/libpod/images/json` or CLI `podman images --format json`) for a
 // single image store. It is tolerant of the field name variants and of
 // numeric-string sizes, and skips rows without an ID instead of failing.
+//
+// The socket API emits RepoTags while the CLI emits Names (and no RepoTags), so
+// all three tag sources are accepted; a Repository+Tag pair is used when both
+// are present. Repo digests are kept for provenance display.
 func parseImagesJSON(out string, user string, uid int) ([]types.PodmanImage, error) {
 	out = strings.TrimSpace(out)
 	if out == "" || out == "null" {
@@ -655,11 +708,16 @@ func parseImagesJSON(out string, user string, uid int) ([]types.PodmanImage, err
 	}
 
 	var rawImages []struct {
-		ID       string          `json:"Id"`
-		IdAlt    string          `json:"ID"`
-		IdAlt2   string          `json:"id"`
-		RepoTags []string        `json:"RepoTags"`
-		Size     json.RawMessage `json:"Size"`
+		ID          string          `json:"Id"`
+		IdAlt       string          `json:"ID"`
+		IdAlt2      string          `json:"id"`
+		RepoTags    []string        `json:"RepoTags"`
+		Names       []string        `json:"Names"`
+		Repository  string          `json:"Repository"`
+		Tag         string          `json:"Tag"`
+		RepoDigests []string        `json:"RepoDigests"`
+		Digest      string          `json:"Digest"`
+		Size        json.RawMessage `json:"Size"`
 	}
 
 	if err := json.Unmarshal([]byte(out), &rawImages); err != nil {
@@ -679,21 +737,41 @@ func parseImagesJSON(out string, user string, uid int) ([]types.PodmanImage, err
 			continue
 		}
 
-		var tags []string
-		for _, tag := range ri.RepoTags {
-			if trimmed := strings.TrimSpace(tag); trimmed != "" {
-				tags = append(tags, trimmed)
-			}
+		refs := make([]string, 0, len(ri.RepoTags)+len(ri.Names)+1)
+		refs = append(refs, ri.RepoTags...)
+		refs = append(refs, ri.Names...)
+		repository := strings.TrimSpace(ri.Repository)
+		tag := strings.TrimSpace(ri.Tag)
+		if repository != "" && repository != "<none>" && tag != "" && tag != "<none>" {
+			refs = append(refs, repository+":"+tag)
+		}
+		tags := normalizeImageRefs(refs...)
+		repoDigests := normalizeImageRefs(ri.RepoDigests...)
+
+		digest := strings.TrimSpace(ri.Digest)
+		if digest == "<none>" {
+			digest = ""
+		}
+
+		registry := ""
+		if len(repoDigests) > 0 {
+			registry = RegistryFromReference(repoDigests[0])
+		}
+		if registry == "" && len(tags) > 0 {
+			registry = RegistryFromReference(tags[0])
 		}
 
 		images = append(images, types.PodmanImage{
-			ID:       id,
-			RepoTags: tags,
-			Size:     parseImageSize(ri.Size),
-			Dangling: len(tags) == 0,
-			User:     user,
-			UID:      uid,
-			Rootless: uid != 0,
+			ID:          id,
+			RepoTags:    tags,
+			RepoDigests: repoDigests,
+			Digest:      digest,
+			Registry:    registry,
+			Size:        parseImageSize(ri.Size),
+			Dangling:    len(tags) == 0,
+			User:        user,
+			UID:         uid,
+			Rootless:    uid != 0,
 		})
 	}
 	return images, nil

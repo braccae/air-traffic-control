@@ -2,8 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   formatImageBytes,
+  groupImagesByRegistry,
   groupImagesByStore,
+  imageDigest,
   imageDisplayName,
+  imageRegistry,
   parsePodmanImage,
   parsePodmanImageLayer,
   parsePodmanImageLayers,
@@ -17,6 +20,9 @@ import type { PodmanImage } from '../types/index.ts';
 const image = (overrides: Partial<PodmanImage> = {}): PodmanImage => ({
   id: 'aaaaaaaaaaaa1111',
   repoTags: [],
+  repoDigests: [],
+  digest: '',
+  registry: '',
   size: 0,
   dangling: false,
   user: 'root',
@@ -40,12 +46,42 @@ test('parsePodmanImage normalizes the lowercase wire payload', () => {
   assert.deepEqual(parsed, {
     id: 'aaaa',
     repoTags: ['nginx:1.27'],
+    repoDigests: [],
+    digest: '',
+    registry: '',
     size: 456,
     dangling: false,
     user: 'alice',
     uid: 1000,
     rootless: true,
   });
+});
+
+test('parsePodmanImage defaults the provenance fields for an old payload', () => {
+  const parsed = parsePodmanImage({ id: 'a' });
+  assert.deepEqual(parsed?.repoDigests, []);
+  assert.equal(parsed?.digest, '');
+  assert.equal(parsed?.registry, '');
+});
+
+test('parsePodmanImage accepts camelCase and PascalCase provenance fields', () => {
+  const lower = parsePodmanImage({ id: 'a', repoDigests: ['ghcr.io/x@sha256:1'], digest: 'sha256:d', registry: 'ghcr.io' });
+  assert.deepEqual(lower?.repoDigests, ['ghcr.io/x@sha256:1']);
+  assert.equal(lower?.digest, 'sha256:d');
+  assert.equal(lower?.registry, 'ghcr.io');
+
+  const upper = parsePodmanImage({ Id: 'b', RepoDigests: ['quay.io/y@sha256:2'], Digest: 'sha256:e', Registry: 'quay.io' });
+  assert.deepEqual(upper?.repoDigests, ['quay.io/y@sha256:2']);
+  assert.equal(upper?.digest, 'sha256:e');
+  assert.equal(upper?.registry, 'quay.io');
+});
+
+test('parsePodmanImage tolerates junk provenance values', () => {
+  const parsed = parsePodmanImage({ id: 'a', repoDigests: 'nope', digest: 7, registry: null });
+  assert.deepEqual(parsed?.repoDigests, []);
+  assert.equal(parsed?.digest, '');
+  assert.equal(parsed?.registry, '');
+  assert.deepEqual(parsePodmanImage({ id: 'b', repoDigests: [' x ', 3, '', '  '] })?.repoDigests, ['x']);
 });
 
 test('parsePodmanImage accepts the Podman JSON spellings and a numeric size string', () => {
@@ -278,4 +314,46 @@ test('groupImagesByStore separates the same user by uid and rootless flag', () =
   ]);
   assert.equal(groups.length, 3);
   assert.deepEqual(groups.map(g => g.uid).sort(), [1000, 1000, 1001]);
+});
+
+// --- imageRegistry / imageDigest / groupImagesByRegistry -------------------
+
+test('imageRegistry prefers the parsed registry and derives it otherwise', () => {
+  assert.equal(imageRegistry(image({ registry: 'quay.io', repoTags: ['docker.io/a:1'] })), 'quay.io');
+  assert.equal(imageRegistry(image({ repoDigests: ['ghcr.io/a@sha256:x'], repoTags: ['docker.io/b:1'] })), 'ghcr.io');
+  assert.equal(imageRegistry(image({ repoTags: ['localhost:5000/app:dev'] })), 'localhost:5000');
+  assert.equal(imageRegistry(image({ repoTags: ['nginx:latest'] })), 'docker.io');
+  assert.equal(imageRegistry(image({ repoTags: ['index.docker.io/library/nginx'] })), 'docker.io');
+  assert.equal(imageRegistry(image({ repoTags: ['GHCR.IO/a'] })), 'ghcr.io');
+  assert.equal(imageRegistry(image({ repoTags: ['a/b/c'] })), 'docker.io');
+  assert.equal(imageRegistry(image()), '');
+});
+
+test('imageDigest takes the part after @ or falls back to the bare digest', () => {
+  assert.equal(imageDigest(image({ repoDigests: ['ghcr.io/a@sha256:feed'] })), 'sha256:feed');
+  assert.equal(imageDigest(image({ digest: 'sha256:beef' })), 'sha256:beef');
+  assert.equal(imageDigest(image({ repoDigests: ['ghcr.io/a'], digest: 'sha256:beef' })), 'sha256:beef');
+  assert.equal(imageDigest(image({ repoDigests: [], digest: '' })), '');
+});
+
+test('groupImagesByRegistry keys by registry or unknown and sorts by bytes then registry', () => {
+  const groups = groupImagesByRegistry([
+    image({ id: 'a', size: 10, repoTags: ['docker.io/a:1'] }),
+    image({ id: 'b', size: 30, repoTags: ['ghcr.io/b:1'] }),
+    image({ id: 'c', size: 5 }),
+    image({ id: 'd', size: 10, repoTags: ['docker.io/d:1'] }),
+  ]);
+  assert.deepEqual(groups.map(g => g.registry), ['ghcr.io', 'docker.io', 'unknown']);
+  assert.deepEqual(groups[0].images.map(i => i.id), ['b']);
+  assert.deepEqual(groups[1].images.map(i => i.id), ['a', 'd']);
+  assert.equal(groups[1].totalBytes, 20);
+  assert.equal(groups[2].totalBytes, 5);
+});
+
+test('groupImagesByRegistry breaks byte ties by registry name', () => {
+  const groups = groupImagesByRegistry([
+    image({ id: 'z', size: 10, repoTags: ['quay.io/z:1'] }),
+    image({ id: 'a', size: 10, repoTags: ['ghcr.io/a:1'] }),
+  ]);
+  assert.deepEqual(groups.map(g => g.registry), ['ghcr.io', 'quay.io']);
 });
