@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { ZfsManagementView, ZfsSnapshotSection } from './ZfsManagementView.tsx';
-import type { ZfsSnapshotInventory } from '../utils/zfsParser.ts';
+import { ZfsManagementView, ZfsSnapshotSection, ZfsPoolStatusSection } from './ZfsManagementView.tsx';
+import type { ZfsSnapshotInventory, ZfsPoolStatusView } from '../utils/zfsParser.ts';
 import type { NodeItem } from '../types/index.ts';
 
 /**
@@ -304,4 +304,122 @@ test('the zfs arm renders the snapshot load control and the btrfs/lvm arms do no
       `${arm} arm must not offer the snapshot read`
     );
   }
+});
+
+// ---------------------------------------------------------------------------
+// Pool status card
+// ---------------------------------------------------------------------------
+
+const HEALTHY_POOL_VIEW: ZfsPoolStatusView = {
+  pools: [
+    { pool: 'tank', state: 'ONLINE', scanKind: 'scrub', scanInProgress: false, scanCanceled: false,
+      percentDone: -1, lastScan: '2026-10-11T04:36:31Z', repairedBytes: 0, scanErrors: 0,
+      readErrors: 0, writeErrors: 0, checksumErrors: 0, knownDataErrors: false, dataErrors: 0 },
+  ],
+  summary: {
+    pools: 1, byState: [{ state: 'ONLINE', count: 1 }], scrubbing: 0, resilvering: 0,
+    withErrors: 0, neverScrubbed: [], lastScan: '2026-10-11T04:36:31Z', malformed: 0,
+  },
+};
+
+const ERROR_POOL_VIEW: ZfsPoolStatusView = {
+  pools: [
+    { pool: 'tank', state: 'DEGRADED', scanKind: 'scrub', scanInProgress: true, scanCanceled: false,
+      percentDone: 45.2, lastScan: '2026-12-20T01:00:00Z', repairedBytes: 1024, scanErrors: 2,
+      readErrors: 1, writeErrors: 0, checksumErrors: 3, knownDataErrors: true, dataErrors: 4 },
+    { pool: 'backup', state: 'ONLINE', scanKind: 'none', scanInProgress: false, scanCanceled: false,
+      percentDone: -1, lastScan: null, repairedBytes: 0, scanErrors: 0,
+      readErrors: 0, writeErrors: 0, checksumErrors: 0, knownDataErrors: false, dataErrors: 0 },
+  ],
+  summary: {
+    pools: 2, byState: [{ state: 'DEGRADED', count: 1 }, { state: 'ONLINE', count: 1 }],
+    scrubbing: 1, resilvering: 0, withErrors: 1, neverScrubbed: ['backup'],
+    lastScan: '2026-12-20T01:00:00Z', malformed: 2,
+  },
+};
+
+const EMPTY_POOL_VIEW: ZfsPoolStatusView = {
+  pools: [],
+  summary: {
+    pools: 0, byState: [], scrubbing: 0, resilvering: 0, withErrors: 0,
+    neverScrubbed: [], lastScan: null, malformed: 0,
+  },
+};
+
+function renderPoolStatus(view: ZfsPoolStatusView | null): string {
+  return renderToStaticMarkup(React.createElement(ZfsPoolStatusSection, { view }));
+}
+
+test('ZfsPoolStatusSection renders a healthy summary and pool row', () => {
+  const html = renderPoolStatus(HEALTHY_POOL_VIEW);
+  const text = textOf(html);
+
+  assert.ok(html.includes('data-testid="zfs-pool-status-section"'));
+  assert.ok(text.includes('Pool Status Summary'));
+  assert.ok(text.includes('Pools 1'));
+  assert.ok(text.includes('Scrubbing 0'));
+  assert.ok(text.includes('Resilvering 0'));
+  assert.ok(text.includes('Pools with errors 0'));
+  assert.strictEqual(text.includes('Malformed rows skipped'), false, 'Malformed tile is hidden at zero');
+  assert.ok(text.includes('ONLINE 1'));
+  assert.ok(text.includes('Every pool has been scrubbed.'));
+  assert.ok(text.includes('Newest scan: 2026-10-11T04:36:31Z'));
+  assert.ok(text.includes('tank'));
+  assert.ok(text.includes('Scrub finished'));
+  assert.ok(text.includes('clean'));
+  assert.strictEqual(html.includes('<button'), false, 'The card has no actions');
+});
+
+test('ZfsPoolStatusSection renders errors, never-scrubbed pools and malformed rows', () => {
+  const text = textOf(renderPoolStatus(ERROR_POOL_VIEW));
+
+  assert.ok(text.includes('Pools 2'));
+  assert.ok(text.includes('Scrubbing 1'));
+  assert.ok(text.includes('Pools with errors 1'));
+  assert.ok(text.includes('Malformed rows skipped 2'));
+  assert.ok(text.includes('DEGRADED 1'));
+  assert.ok(text.includes('ONLINE 1'));
+  assert.ok(text.includes('Never scrubbed:'));
+  assert.ok(text.includes('backup'));
+  assert.strictEqual(text.includes('Every pool has been scrubbed.'), false);
+  assert.ok(text.includes('Scrub 45.2% (in progress)'));
+  assert.ok(text.includes('No scan requested'));
+  assert.ok(text.includes('data errors (4)'));
+  assert.ok(text.includes('Never'), 'A never-scanned pool shows "Never" instead of a date');
+});
+
+test('ZfsPoolStatusSection renders an empty view without inventing pools', () => {
+  const text = textOf(renderPoolStatus(EMPTY_POOL_VIEW));
+
+  assert.ok(text.includes('No pool status records reported by the host.'));
+  assert.strictEqual(text.includes('Every pool has been scrubbed.'), false);
+  assert.strictEqual(text.includes('By state:'), false);
+  assert.strictEqual(renderPoolStatus(null), renderPoolStatus(EMPTY_POOL_VIEW));
+});
+
+test('ZfsPoolStatusSection implies no destructive action', () => {
+  for (const view of [HEALTHY_POOL_VIEW, ERROR_POOL_VIEW, EMPTY_POOL_VIEW]) {
+    const html = renderPoolStatus(view);
+    const text = textOf(html).toLowerCase();
+    for (const word of ['delete', 'destroy', 'remove', 'prune', 'wipe', 'start scrub', 'stop scrub']) {
+      assert.strictEqual(text.includes(word), false, `must not imply "${word}"`);
+    }
+    assert.strictEqual(html.includes('<button'), false);
+    assert.strictEqual(html.includes('onclick'), false);
+  }
+});
+
+test('the pool status card stays hidden until the on-demand read loads', () => {
+  for (const arm of ARMS) {
+    assert.strictEqual(
+      render(arm.targetType).includes('zfs-pool-status-section'),
+      false,
+      `${arm.label}: the card needs loaded state`
+    );
+  }
+});
+
+test('ZfsPoolStatusSection markup is deterministic for identical props', () => {
+  assert.strictEqual(renderPoolStatus(ERROR_POOL_VIEW), renderPoolStatus(ERROR_POOL_VIEW));
+  assert.strictEqual(renderPoolStatus(null), renderPoolStatus(null));
 });

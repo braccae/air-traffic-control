@@ -7,15 +7,21 @@ import {
   parseStorageMounts,
   detectStorageEngine,
   parseSnapshotInventory,
+  parsePoolStatus,
   formatBytes,
   isRetentionDisabled,
   retentionWindowLabel,
+  formatPoolScan,
+  poolStateTone,
+  poolErrorTotal,
   type ZfsPoolItem,
   type ZfsDatasetItem,
   type BtrfsFilesystem,
   type StorageMountItem,
   type StorageEngineType,
   type ZfsSnapshotInventory,
+  type ZfsPoolStatusView,
+  type PoolStateTone,
 } from '../utils/zfsParser.ts';
 import { safeFetchJson } from '../utils/apiDefensive.ts';
 
@@ -229,6 +235,177 @@ export const ZfsSnapshotSection: React.FC<ZfsSnapshotSectionProps> = ({
   );
 };
 
+export interface ZfsPoolStatusSectionProps {
+  view: ZfsPoolStatusView | null;
+}
+
+const poolToneChip: Record<PoolStateTone, string> = {
+  ok: 'bg-[#8cd6cb]/15 text-[#8cd6cb] border-[#8cd6cb]/30',
+  warn: 'bg-[#ffd97d]/15 text-[#ffd97d] border-[#ffd97d]/30',
+  bad: 'bg-[#ffb4ab]/15 text-[#ffb4ab] border-[#ffb4ab]/30',
+  neutral: 'bg-[#26293c]/60 text-[#c3c6d2] border-[#434750]/40',
+};
+
+/**
+ * Presentational card for the typed pool/scrub status records of the
+ * storage/zfs read payload. It takes the parsed view as a prop and holds no
+ * fetch, state or click handler: the data is display-only and nothing here
+ * changes, stops or starts a pool operation.
+ */
+export const ZfsPoolStatusSection: React.FC<ZfsPoolStatusSectionProps> = ({ view }) => {
+  const pools = view?.pools ?? [];
+  const summary = view?.summary;
+
+  const tiles: Array<{ key: string; label: string; value: string; tone: string }> = [];
+  if (summary) {
+    tiles.push(
+      { key: 'pools', label: 'Pools', value: String(summary.pools), tone: 'text-[#dfe1fa]' },
+      { key: 'scrubbing', label: 'Scrubbing', value: String(summary.scrubbing), tone: 'text-[#8cd6cb]' },
+      { key: 'resilvering', label: 'Resilvering', value: String(summary.resilvering), tone: 'text-[#b0c9ff]' },
+      {
+        key: 'errors',
+        label: 'Pools with errors',
+        value: String(summary.withErrors),
+        tone: summary.withErrors > 0 ? 'text-[#ffb4ab]' : 'text-[#8cd6cb]',
+      }
+    );
+    if (summary.malformed > 0) {
+      tiles.push({
+        key: 'malformed',
+        label: 'Malformed rows skipped',
+        value: String(summary.malformed),
+        tone: 'text-[#ffd97d]',
+      });
+    }
+  }
+
+  return (
+    <div className="space-y-3 font-mono" data-testid="zfs-pool-status-section">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h5 className="text-xs text-[#b0c9ff] font-semibold flex items-center gap-1.5">
+          <span className="material-symbols-outlined text-[15px] text-[#8cd6cb]">health_and_safety</span>
+          <span>Pool Status Summary</span>
+        </h5>
+        <span className="text-[10px] text-[#8d909b]">Read-only: it never changes pool state.</span>
+      </div>
+
+      {pools.length === 0 ? (
+        <div className="bg-[#0a0d1f] p-4 rounded border border-[#26293c] text-center text-[11px] text-[#8d909b]">
+          No pool status records reported by the host.
+        </div>
+      ) : (
+        <>
+          {tiles.length > 0 && (
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+              {tiles.map(tile => (
+                <div key={tile.key} className={snapshotTile}>
+                  <span className={snapshotTileLabel}>{tile.label}</span>
+                  <span className={`text-sm font-bold ${tile.tone}`}>{tile.value}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {summary && summary.byState.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[10px] uppercase text-[#8d909b]">By state:</span>
+              {summary.byState.map(entry => (
+                <span
+                  key={entry.state}
+                  className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${poolToneChip[poolStateTone(entry.state)]}`}
+                >
+                  {entry.state} {entry.count}
+                </span>
+              ))}
+            </div>
+          )}
+
+          {summary && (
+            <div className="text-[11px] text-[#c3c6d2]">
+              {summary.neverScrubbed.length > 0 ? (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[10px] uppercase text-[#8d909b]">Never scrubbed:</span>
+                  {summary.neverScrubbed.map(name => (
+                    <span
+                      key={name}
+                      className="px-1.5 py-0.5 rounded bg-[#ffd97d]/10 text-[#ffd97d] border border-[#ffd97d]/20 text-[10px]"
+                    >
+                      {name}
+                    </span>
+                  ))}
+                </div>
+              ) : (
+                <span className="text-[#8cd6cb]">Every pool has been scrubbed.</span>
+              )}
+            </div>
+          )}
+
+          <div className="text-[11px] text-[#c3c6d2]">
+            Newest scan: <span className="text-[#b0c9ff]">{summary?.lastScan ?? 'none recorded'}</span>
+          </div>
+
+          <div className="overflow-x-auto rounded border border-[#26293c]">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-[#0a0d1f] text-[#8d909b] text-[10px] uppercase border-b border-[#26293c]">
+                <tr className="h-7">
+                  <th className="px-3">Pool</th>
+                  <th className="px-3">State</th>
+                  <th className="px-3">Scan</th>
+                  <th className="px-3">Last scan</th>
+                  <th className="px-3">Scan err</th>
+                  <th className="px-3">Read</th>
+                  <th className="px-3">Write</th>
+                  <th className="px-3">Cksum</th>
+                  <th className="px-3">Data</th>
+                  <th className="px-3">Total</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#26293c]/60">
+                {pools.map(pool => {
+                  const total = poolErrorTotal(pool);
+                  const hasDataErrors = pool.knownDataErrors || pool.dataErrors > 0;
+                  return (
+                    <tr key={pool.pool} className="h-8" data-testid={`zfs-pool-row-${pool.pool}`}>
+                      <td className="px-3 font-semibold text-[#dfe1fa]">{pool.pool}</td>
+                      <td className="px-3">
+                        <span
+                          className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${
+                            poolToneChip[poolStateTone(pool.state)]
+                          }`}
+                        >
+                          {pool.state || 'UNKNOWN'}
+                        </span>
+                      </td>
+                      <td className="px-3 text-[#c3c6d2]">{formatPoolScan(pool)}</td>
+                      <td className="px-3 text-[#8d909b]">{pool.lastScan ?? 'Never'}</td>
+                      <td className="px-3 text-[#c3c6d2]">{pool.scanErrors}</td>
+                      <td className="px-3 text-[#c3c6d2]">{pool.readErrors}</td>
+                      <td className="px-3 text-[#c3c6d2]">{pool.writeErrors}</td>
+                      <td className="px-3 text-[#c3c6d2]">{pool.checksumErrors}</td>
+                      <td className="px-3">
+                        {hasDataErrors ? (
+                          <span className="px-1.5 py-0.5 rounded bg-[#ffb4ab]/15 text-[#ffb4ab] border border-[#ffb4ab]/30 text-[10px] font-bold">
+                            data errors{pool.dataErrors > 0 ? ` (${pool.dataErrors})` : ''}
+                          </span>
+                        ) : (
+                          <span className="text-[#8cd6cb]">clean</span>
+                        )}
+                      </td>
+                      <td className={`px-3 font-bold ${total > 0 ? 'text-[#ffb4ab]' : 'text-[#8cd6cb]'}`}>
+                        {total}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+    </div>
+  );
+};
+
 interface ZfsManagementViewProps {
   node: NodeItem | null;
   onEngineDetected?: (engine: StorageEngineType) => void;
@@ -270,6 +447,9 @@ const ZfsManagementViewContent: React.FC<ZfsManagementViewProps & { node: NodeIt
   // fetched on demand: `zfs list -t snapshot` is slow on hosts with thousands
   // of snapshots and the storage probe above already ran one ZFS read.
   const [snapshotInventory, setSnapshotInventory] = useState<ZfsSnapshotInventory | null>(null);
+  // The typed pool/scrub records come from the same on-demand read, so they
+  // share its loading, error and reset lifecycle with the snapshot card.
+  const [poolStatus, setPoolStatus] = useState<ZfsPoolStatusView | null>(null);
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
   const [snapshotLoading, setSnapshotLoading] = useState(false);
   const [snapshotsLoaded, setSnapshotsLoaded] = useState(false);
@@ -292,10 +472,12 @@ const ZfsManagementViewContent: React.FC<ZfsManagementViewProps & { node: NodeIt
       }
       const json = await res.json();
       setSnapshotInventory(parseSnapshotInventory(json));
+      setPoolStatus(parsePoolStatus(json));
       setSnapshotsLoaded(true);
     } catch (err: any) {
       if (err?.name === 'AbortError') return;
       setSnapshotInventory(null);
+      setPoolStatus(null);
       setSnapshotError(shortErrorLine(err?.message || 'Snapshot inventory read failed'));
     } finally {
       if (snapshotAbortRef.current === controller) {
@@ -308,6 +490,7 @@ const ZfsManagementViewContent: React.FC<ZfsManagementViewProps & { node: NodeIt
   // on node change or unmount.
   useEffect(() => {
     setSnapshotInventory(null);
+    setPoolStatus(null);
     setSnapshotError(null);
     setSnapshotLoading(false);
     setSnapshotsLoaded(false);
@@ -697,6 +880,7 @@ const ZfsManagementViewContent: React.FC<ZfsManagementViewProps & { node: NodeIt
               hostName={node.shortName}
             />
           )}
+          {snapshotsLoaded && poolStatus && <ZfsPoolStatusSection view={poolStatus} />}
         </div>
       )}
 

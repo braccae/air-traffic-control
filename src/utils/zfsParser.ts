@@ -977,3 +977,191 @@ export function retentionWindowLabel(policy: ZfsRetentionPolicy): string {
   return parts.join(' · ');
 }
 
+// ---------------------------------------------------------------------------
+// Typed pool and scrub status (storage/zfs collection v5). Same contract as
+// the snapshot section above: Go field names are the payload keys, and every
+// parser stays tolerant of missing keys, null arrays, wrong types and numeric
+// strings and never throws. This data is display-only: nothing here mutates a
+// pool.
+// ---------------------------------------------------------------------------
+
+export interface ZfsPoolStatus {
+  pool: string;
+  state: string;
+  scanKind: string;
+  scanInProgress: boolean;
+  scanCanceled: boolean;
+  /** 0..100, fractions kept; -1 when the source text had no percentage. */
+  percentDone: number;
+  /** RFC3339 scan time, or null when never scanned / the Go zero time. */
+  lastScan: string | null;
+  repairedBytes: number;
+  scanErrors: number;
+  readErrors: number;
+  writeErrors: number;
+  checksumErrors: number;
+  knownDataErrors: boolean;
+  dataErrors: number;
+}
+
+export interface ZfsPoolStateCount {
+  state: string;
+  count: number;
+}
+
+export interface ZfsPoolStatusSummary {
+  pools: number;
+  byState: ZfsPoolStateCount[];
+  scrubbing: number;
+  resilvering: number;
+  withErrors: number;
+  neverScrubbed: string[];
+  lastScan: string | null;
+  malformed: number;
+}
+
+export interface ZfsPoolStatusView {
+  pools: ZfsPoolStatus[];
+  summary: ZfsPoolStatusSummary;
+}
+
+export type PoolStateTone = 'ok' | 'warn' | 'bad' | 'neutral';
+
+/**
+ * Percentage with fractions kept: absent -> -1 (the daemon's "no percentage"
+ * sentinel), a numeric string is accepted, non-finite degrades to 0 and the
+ * result is clamped to [-1, 100].
+ */
+function poolPercent(value: unknown): number {
+  if (value === undefined || value === null) return -1;
+  const n = snapshotNumber(value);
+  return Math.min(100, Math.max(-1, n));
+}
+
+function parsePoolEntry(raw: unknown): ZfsPoolStatus | null {
+  const obj = snapshotRecord(raw);
+  const pool = obj ? snapshotText(obj.Pool) : '';
+  if (!obj || !pool) return null;
+  return {
+    pool,
+    state: snapshotText(obj.State),
+    scanKind: snapshotText(obj.ScanKind),
+    scanInProgress: snapshotBool(obj.ScanInProgress),
+    scanCanceled: snapshotBool(obj.ScanCanceled),
+    percentDone: poolPercent(obj.PercentDone),
+    lastScan: snapshotTime(obj.LastScan),
+    repairedBytes: snapshotCount(obj.RepairedBytes),
+    scanErrors: snapshotCount(obj.ScanErrors),
+    readErrors: snapshotCount(obj.ReadErrors),
+    writeErrors: snapshotCount(obj.WriteErrors),
+    checksumErrors: snapshotCount(obj.ChecksumErrors),
+    knownDataErrors: snapshotBool(obj.KnownDataErrors),
+    dataErrors: snapshotCount(obj.DataErrors),
+  };
+}
+
+function parsePoolStateCount(raw: unknown): ZfsPoolStateCount | null {
+  const obj = snapshotRecord(raw);
+  if (!obj) return null;
+  const state = snapshotText(obj.State);
+  if (!state) return null;
+  return { state, count: snapshotCount(obj.Count) };
+}
+
+function parsePoolStatusSummary(raw: unknown): ZfsPoolStatusSummary {
+  const obj = snapshotRecord(raw) ?? {};
+  const byState = Array.isArray(obj.ByState)
+    ? obj.ByState
+        .map(parsePoolStateCount)
+        .filter((entry): entry is ZfsPoolStateCount => entry !== null)
+    : [];
+  // The daemon already sorts by state; re-sorting keeps the display stable
+  // for an older or hand-written payload too.
+  byState.sort((a, b) => (a.state < b.state ? -1 : a.state > b.state ? 1 : 0));
+
+  const neverScrubbed: string[] = [];
+  if (Array.isArray(obj.NeverScrubbed)) {
+    for (const entry of obj.NeverScrubbed) {
+      // Only real strings are pool names: a number or object coerced to text
+      // would invent a pool that does not exist.
+      const name = typeof entry === 'string' ? entry.trim() : '';
+      if (name && !neverScrubbed.includes(name)) neverScrubbed.push(name);
+    }
+  }
+
+  return {
+    pools: snapshotCount(obj.Pools),
+    byState,
+    scrubbing: snapshotCount(obj.Scrubbing),
+    resilvering: snapshotCount(obj.Resilvering),
+    withErrors: snapshotCount(obj.WithErrors),
+    neverScrubbed,
+    lastScan: snapshotTime(obj.LastScan),
+    malformed: snapshotCount(obj.Malformed),
+  };
+}
+
+/**
+ * Normalizes the typed `poolStatus` / `poolStatusSummary` part of the
+ * `storage/zfs` read payload. Never throws: null, arrays, non-objects, missing
+ * keys, null arrays and wrong-typed fields all degrade to empty values, and
+ * list entries without a pool name are skipped. Both keys may be absent on an
+ * older cached section, which yields an empty view with a zeroed summary.
+ */
+export function parsePoolStatus(raw: unknown): ZfsPoolStatusView {
+  const obj = snapshotRecord(raw) ?? {};
+  return {
+    pools: Array.isArray(obj.poolStatus)
+      ? obj.poolStatus.map(parsePoolEntry).filter((entry): entry is ZfsPoolStatus => entry !== null)
+      : [],
+    summary: parsePoolStatusSummary(obj.poolStatusSummary),
+  };
+}
+
+/** One-line scan description for a pool, e.g. `Scrub 45.2% (in progress)`. */
+export function formatPoolScan(pool: ZfsPoolStatus): string {
+  const kind = (pool.scanKind || '').trim().toLowerCase();
+  if (kind !== 'scrub' && kind !== 'resilver') return 'No scan requested';
+  const label = kind === 'scrub' ? 'Scrub' : 'Resilver';
+  if (pool.scanCanceled) return `${label} canceled`;
+  if (pool.scanInProgress) {
+    return pool.percentDone >= 0
+      ? `${label} ${pool.percentDone.toFixed(1)}% (in progress)`
+      : `${label} (in progress)`;
+  }
+  return `${label} finished`;
+}
+
+/** Health bucket for one pool state word; the UI maps it to colors. */
+export function poolStateTone(state: string): PoolStateTone {
+  switch ((state || '').trim().toUpperCase()) {
+    case 'ONLINE':
+      return 'ok';
+    case 'DEGRADED':
+    case 'OFFLINE':
+      return 'warn';
+    case 'FAULTED':
+    case 'UNAVAIL':
+    case 'REMOVED':
+    case 'SUSPENDED':
+      return 'bad';
+    default:
+      return 'neutral';
+  }
+}
+
+/**
+ * Sum of every error counter a pool reports. A known data-error flag counts
+ * as at least one error even when the parsed count is zero, so a pool with an
+ * unrecognized errors line is never shown as clean.
+ */
+export function poolErrorTotal(pool: ZfsPoolStatus): number {
+  const total =
+    pool.scanErrors +
+    pool.readErrors +
+    pool.writeErrors +
+    pool.checksumErrors +
+    pool.dataErrors;
+  return pool.knownDataErrors ? Math.max(total, 1) : total;
+}
+

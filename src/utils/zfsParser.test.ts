@@ -10,6 +10,10 @@ import {
   detectStorageEngine,
   formatScrubStatus,
   parseSnapshotInventory,
+  parsePoolStatus,
+  formatPoolScan,
+  poolStateTone,
+  poolErrorTotal,
   formatBytes,
   isRetentionDisabled,
   retentionWindowLabel,
@@ -1029,5 +1033,301 @@ test('retentionWindowLabel names only the enabled windows', () => {
     retentionWindowLabel({ keepLast: 0, keepDaily: 0, keepWeekly: 0, keepMonthly: 0 }),
     'Retention disabled'
   );
+});
+
+// ---------------------------------------------------------------------------
+// Typed pool and scrub status
+// ---------------------------------------------------------------------------
+
+/** One Go-shaped poolStatus record, overridable per test. */
+function poolRecord(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    Pool: 'tank',
+    State: 'ONLINE',
+    ScanKind: 'scrub',
+    ScanInProgress: false,
+    ScanCanceled: false,
+    PercentDone: -1,
+    LastScan: '2026-10-11T04:36:31Z',
+    RepairedBytes: 0,
+    ScanErrors: 0,
+    ReadErrors: 0,
+    WriteErrors: 0,
+    ChecksumErrors: 0,
+    KnownDataErrors: false,
+    DataErrors: 0,
+    ...overrides,
+  };
+}
+
+/** One Go-shaped poolStatusSummary, overridable per test. */
+function poolSummary(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    Pools: 1,
+    ByState: [{ State: 'ONLINE', Count: 1 }],
+    Scrubbing: 0,
+    Resilvering: 0,
+    WithErrors: 0,
+    NeverScrubbed: [],
+    LastScan: '2026-10-11T04:36:31Z',
+    Malformed: 0,
+    ...overrides,
+  };
+}
+
+test('parsePoolStatus normalizes a healthy online pool', () => {
+  const view = parsePoolStatus({ poolStatus: [poolRecord()], poolStatusSummary: poolSummary() });
+
+  assert.equal(view.pools.length, 1);
+  assert.deepEqual(view.pools[0], {
+    pool: 'tank',
+    state: 'ONLINE',
+    scanKind: 'scrub',
+    scanInProgress: false,
+    scanCanceled: false,
+    percentDone: -1,
+    lastScan: '2026-10-11T04:36:31Z',
+    repairedBytes: 0,
+    scanErrors: 0,
+    readErrors: 0,
+    writeErrors: 0,
+    checksumErrors: 0,
+    knownDataErrors: false,
+    dataErrors: 0,
+  });
+  assert.deepEqual(view.summary, {
+    pools: 1,
+    byState: [{ state: 'ONLINE', count: 1 }],
+    scrubbing: 0,
+    resilvering: 0,
+    withErrors: 0,
+    neverScrubbed: [],
+    lastScan: '2026-10-11T04:36:31Z',
+    malformed: 0,
+  });
+});
+
+test('parsePoolStatus keeps a fractional scrub percentage in progress', () => {
+  const view = parsePoolStatus({
+    poolStatus: [poolRecord({ ScanKind: 'scrub', ScanInProgress: true, PercentDone: 45.2 })],
+  });
+
+  assert.equal(view.pools[0].percentDone, 45.2);
+  assert.equal(view.pools[0].scanInProgress, true);
+  assert.equal(formatPoolScan(view.pools[0]), 'Scrub 45.2% (in progress)');
+});
+
+test('parsePoolStatus reads a finished resilver and its scan time', () => {
+  const view = parsePoolStatus({
+    poolStatus: [
+      poolRecord({ ScanKind: 'resilver', ScanInProgress: false, PercentDone: -1, LastScan: '2026-12-01T10:00:00Z' }),
+    ],
+  });
+
+  assert.equal(formatPoolScan(view.pools[0]), 'Resilver finished');
+  assert.equal(view.pools[0].lastScan, '2026-12-01T10:00:00Z');
+});
+
+test('parsePoolStatus maps a never-scanned pool to a null scan time and -1 percent', () => {
+  const view = parsePoolStatus({
+    poolStatus: [poolRecord({ ScanKind: 'none', PercentDone: -1, LastScan: GO_ZERO_TIME })],
+  });
+
+  assert.equal(view.pools[0].lastScan, null);
+  assert.equal(view.pools[0].percentDone, -1);
+  assert.equal(formatPoolScan(view.pools[0]), 'No scan requested');
+});
+
+test('parsePoolStatus keeps data errors and counts the known flag as at least one', () => {
+  const view = parsePoolStatus({
+    poolStatus: [
+      poolRecord({ Pool: 'tank', State: 'DEGRADED', DataErrors: 3, KnownDataErrors: true }),
+      poolRecord({ Pool: 'boot', State: 'ONLINE', DataErrors: 0, KnownDataErrors: true }),
+      poolRecord({ Pool: 'spare', State: 'ONLINE' }),
+    ],
+  });
+
+  assert.equal(view.pools[0].dataErrors, 3);
+  assert.equal(view.pools[0].knownDataErrors, true);
+  assert.equal(poolErrorTotal(view.pools[0]), 3);
+  assert.equal(poolErrorTotal(view.pools[1]), 1);
+  assert.equal(poolErrorTotal(view.pools[2]), 0);
+});
+
+test('parsePoolStatus sorts multi-pool by-state counts', () => {
+  const view = parsePoolStatus({
+    poolStatus: [
+      poolRecord({ Pool: 'alpha' }),
+      poolRecord({ Pool: 'beta', State: 'DEGRADED' }),
+      poolRecord({ Pool: 'gamma' }),
+    ],
+    poolStatusSummary: poolSummary({
+      Pools: 3,
+      ByState: [
+        { State: 'ONLINE', Count: 2 },
+        { State: 'DEGRADED', Count: 1 },
+      ],
+    }),
+  });
+
+  assert.equal(view.pools.length, 3);
+  assert.deepEqual(view.summary.byState, [
+    { state: 'DEGRADED', count: 1 },
+    { state: 'ONLINE', count: 2 },
+  ]);
+});
+
+test('parsePoolStatus carries the malformed row count', () => {
+  const view = parsePoolStatus({ poolStatusSummary: poolSummary({ Malformed: 2 }) });
+
+  assert.equal(view.summary.malformed, 2);
+  assert.deepEqual(view.pools, []);
+});
+
+test('parsePoolStatus accepts numeric strings for counters and percentages', () => {
+  const view = parsePoolStatus({
+    poolStatus: [
+      poolRecord({
+        PercentDone: '45.2',
+        RepairedBytes: '2048',
+        ScanErrors: '1',
+        ReadErrors: '2',
+        WriteErrors: '3',
+        ChecksumErrors: '4',
+        DataErrors: '5',
+      }),
+    ],
+    poolStatusSummary: poolSummary({
+      Pools: '2',
+      Scrubbing: '1',
+      Resilvering: '1',
+      WithErrors: '2',
+      Malformed: '1',
+    }),
+  });
+
+  const pool = view.pools[0];
+  assert.equal(pool.percentDone, 45.2);
+  assert.equal(pool.repairedBytes, 2048);
+  assert.equal(pool.scanErrors, 1);
+  assert.equal(pool.readErrors, 2);
+  assert.equal(pool.writeErrors, 3);
+  assert.equal(pool.checksumErrors, 4);
+  assert.equal(pool.dataErrors, 5);
+  assert.equal(view.summary.pools, 2);
+  assert.equal(view.summary.scrubbing, 1);
+  assert.equal(view.summary.resilvering, 1);
+  assert.equal(view.summary.withErrors, 2);
+  assert.equal(view.summary.malformed, 1);
+});
+
+test('parsePoolStatus clamps percentages to [-1, 100] and keeps fractions', () => {
+  const view = parsePoolStatus({
+    poolStatus: [
+      poolRecord({ Pool: 'over', ScanInProgress: true, PercentDone: 150 }),
+      poolRecord({ Pool: 'under', ScanInProgress: true, PercentDone: -5 }),
+      poolRecord({ Pool: 'fraction', ScanInProgress: true, PercentDone: 33.75 }),
+      poolRecord({ Pool: 'absent', PercentDone: undefined }),
+      poolRecord({ Pool: 'garbage', PercentDone: 'not-a-number' }),
+    ],
+  });
+
+  assert.equal(view.pools[0].percentDone, 100);
+  assert.equal(view.pools[1].percentDone, -1);
+  assert.equal(view.pools[2].percentDone, 33.75);
+  assert.equal(view.pools[3].percentDone, -1);
+  assert.equal(view.pools[4].percentDone, 0);
+});
+
+test('parsePoolStatus never throws on null, non-object or array input', () => {
+  for (const raw of [undefined, null, 0, 'nope', true, [], [1, 2], { poolStatus: {} }]) {
+    const view = parsePoolStatus(raw);
+    assert.deepEqual(view.pools, []);
+    assert.equal(view.summary.pools, 0);
+    assert.deepEqual(view.summary.byState, []);
+    assert.deepEqual(view.summary.neverScrubbed, []);
+    assert.equal(view.summary.lastScan, null);
+    assert.equal(view.summary.malformed, 0);
+  }
+
+  // Null arrays and a zero time inside a real object degrade the same way.
+  const view = parsePoolStatus({
+    poolStatus: null,
+    poolStatusSummary: { ByState: null, NeverScrubbed: null, LastScan: GO_ZERO_TIME },
+  });
+  assert.deepEqual(view.pools, []);
+  assert.deepEqual(view.summary.byState, []);
+  assert.deepEqual(view.summary.neverScrubbed, []);
+  assert.equal(view.summary.lastScan, null);
+});
+
+test('parsePoolStatus skips by-state entries with an empty state', () => {
+  const view = parsePoolStatus({
+    poolStatusSummary: {
+      ByState: [{ State: '', Count: 9 }, { State: 'ONLINE', Count: 1 }, null, 'nope'],
+    },
+  });
+
+  assert.deepEqual(view.summary.byState, [{ state: 'ONLINE', count: 1 }]);
+});
+
+test('parsePoolStatus filters non-string never-scrubbed entries and drops duplicates', () => {
+  const view = parsePoolStatus({
+    poolStatusSummary: { NeverScrubbed: ['tank', '', 42, null, 'tank', '  boot  ', 'boot'] },
+  });
+
+  assert.deepEqual(view.summary.neverScrubbed, ['tank', 'boot']);
+});
+
+test('parsePoolStatus skips pool entries without a name', () => {
+  const view = parsePoolStatus({
+    poolStatus: [null, 42, {}, { Pool: '' }, poolRecord({ Pool: 'tank' })],
+  });
+
+  assert.deepEqual(view.pools.map(pool => pool.pool), ['tank']);
+});
+
+test('formatPoolScan covers in-progress, finished, canceled and absent scans', () => {
+  const view = parsePoolStatus({
+    poolStatus: [
+      poolRecord({ Pool: 'a', ScanKind: 'scrub', ScanInProgress: true, PercentDone: 12.5 }),
+      poolRecord({ Pool: 'b', ScanKind: 'scrub', ScanInProgress: true, PercentDone: -1 }),
+      poolRecord({ Pool: 'c', ScanKind: 'resilver', ScanInProgress: false }),
+      poolRecord({ Pool: 'd', ScanKind: 'scrub', ScanCanceled: true, ScanInProgress: false }),
+      poolRecord({ Pool: 'e', ScanKind: 'none' }),
+    ],
+  });
+
+  assert.equal(formatPoolScan(view.pools[0]), 'Scrub 12.5% (in progress)');
+  assert.equal(formatPoolScan(view.pools[1]), 'Scrub (in progress)');
+  assert.equal(formatPoolScan(view.pools[2]), 'Resilver finished');
+  assert.equal(formatPoolScan(view.pools[3]), 'Scrub canceled');
+  assert.equal(formatPoolScan(view.pools[4]), 'No scan requested');
+});
+
+test('poolStateTone buckets every known pool state', () => {
+  assert.equal(poolStateTone('ONLINE'), 'ok');
+  assert.equal(poolStateTone('online'), 'ok');
+  assert.equal(poolStateTone('DEGRADED'), 'warn');
+  assert.equal(poolStateTone('OFFLINE'), 'warn');
+  for (const bad of ['FAULTED', 'UNAVAIL', 'REMOVED', 'SUSPENDED']) {
+    assert.equal(poolStateTone(bad), 'bad', `${bad} must be a bad state`);
+  }
+  assert.equal(poolStateTone(''), 'neutral');
+  assert.equal(poolStateTone('WHATEVER'), 'neutral');
+});
+
+test('poolErrorTotal sums every counter and floors a known data-error flag at 1', () => {
+  const view = parsePoolStatus({
+    poolStatus: [
+      poolRecord({ ScanErrors: 1, ReadErrors: 2, WriteErrors: 3, ChecksumErrors: 4, DataErrors: 5 }),
+      poolRecord({ KnownDataErrors: true }),
+      poolRecord({}),
+    ],
+  });
+
+  assert.equal(poolErrorTotal(view.pools[0]), 15);
+  assert.equal(poolErrorTotal(view.pools[1]), 1);
+  assert.equal(poolErrorTotal(view.pools[2]), 0);
 });
 
