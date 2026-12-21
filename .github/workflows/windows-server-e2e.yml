@@ -1,0 +1,150 @@
+name: Windows Server E2E
+
+# Boots a real Windows Server Core guest under QEMU/KVM and validates the WinRM
+# path end to end (connection, service inventory and start/stop, plugin reads,
+# Hyper-V probe). Deliberately separate from ci.yml: it takes up to 90 minutes,
+# depends on a cached installed image, and must never run on a pull request.
+#
+#   schedule        nightly at 03:17 UTC
+#   workflow_dispatch  manual run, optionally with an ISO URL
+#
+# Without a cached disk and without WINDOWS_ISO_URL the job skips (green) with
+# a notice: the evaluation ISO cannot be redistributed. See docs/ci.md.
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      windows_iso_url:
+        description: Windows Server LTSC evaluation ISO URL (optional when the disk cache exists)
+        required: false
+        type: string
+      windows_iso_sha256:
+        description: Expected SHA-256 of the ISO (optional)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-server-e2e
+  cancel-in-progress: false
+
+env:
+  # Bump to invalidate the installed-disk cache: actions/cache keys are
+  # immutable, so a new key is how a fresh unattended install is forced.
+  WINDOWS_CACHE_VERSION: v1
+  WINDOWS_ISO_URL: ${{ inputs.windows_iso_url || vars.WINDOWS_ISO_URL }}
+  WINDOWS_ISO_SHA256: ${{ inputs.windows_iso_sha256 || vars.WINDOWS_ISO_SHA256 }}
+  VIRTIO_WIN_URL: https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso
+  # Throwaway credential for the ephemeral guest: the VM is discarded after the
+  # run and only port 5985 is forwarded to 127.0.0.1. Never a real secret.
+  ATC_WIN_PASSWORD: Atc-E2E-Passw0rd!
+
+jobs:
+  windows-server-e2e:
+    name: Windows Server Core E2E (WinRM)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore the installed Windows disk
+        id: restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/windows-e2e-cache/disk.qcow2
+          key: windows-server-core-${{ env.WINDOWS_CACHE_VERSION }}
+
+      - name: Decide whether the Windows guest can be provisioned
+        id: preflight
+        env:
+          CACHE_DIR: ${{ runner.temp }}/windows-e2e-cache
+        run: |
+          mkdir -p "$CACHE_DIR"
+          if [[ -f "$CACHE_DIR/disk.qcow2" ]]; then
+            echo "Installed Windows disk restored from cache."
+            exit 0
+          fi
+          if [[ -z "${WINDOWS_ISO_URL:-}" ]]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::No cached Windows disk and no WINDOWS_ISO_URL - skipping the Windows E2E. Set the repository variable WINDOWS_ISO_URL or pass windows_iso_url on workflow_dispatch. See docs/ci.md."
+          fi
+
+      - name: Free disk space
+        if: steps.preflight.outputs.skip != 'true'
+        run: bash scripts/ci/free-disk-space.sh
+
+      - name: Enable KVM
+        if: steps.preflight.outputs.skip != 'true'
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Install QEMU, OVMF and ISO tooling
+        if: steps.preflight.outputs.skip != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 qemu-utils genisoimage ovmf cloud-image-utils
+
+      - name: Fail fast if KVM is unavailable
+        if: steps.preflight.outputs.skip != 'true'
+        run: test -c /dev/kvm
+
+      - name: Set up Go
+        if: steps.preflight.outputs.skip != 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: backend-go/go.mod
+          cache-dependency-path: backend-go/go.sum
+
+      - name: Boot the Windows guest and smoke the WinRM path
+        if: steps.preflight.outputs.skip != 'true'
+        env:
+          WORK_DIR: ${{ runner.temp }}/windows-e2e
+          CACHE_DIR: ${{ runner.temp }}/windows-e2e-cache
+          # Keep the work dir around for the log artifact below; the Teardown
+          # step removes it afterwards.
+          KEEP_WORK: '1'
+        run: bash scripts/ci/windows-server-e2e.sh
+
+      - name: Check whether the installed disk is cacheable
+        id: cacheable
+        if: steps.restore.outputs.cache-hit != 'true' && steps.preflight.outputs.skip != 'true'
+        env:
+          CACHE_DIR: ${{ runner.temp }}/windows-e2e-cache
+        run: |
+          if [[ -f "$CACHE_DIR/disk.qcow2" ]]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save the installed Windows disk
+        if: steps.cacheable.outputs.ready == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/windows-e2e-cache/disk.qcow2
+          key: windows-server-core-${{ env.WINDOWS_CACHE_VERSION }}
+
+      - name: Upload guest logs and screen dump
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-server-e2e-logs
+          path: |
+            ${{ runner.temp }}/windows-e2e/*.log
+            ${{ runner.temp }}/windows-e2e/*.json
+            ${{ runner.temp }}/windows-e2e/screen.ppm
+          if-no-files-found: ignore
+
+      - name: Teardown
+        if: always()
+        run: |
+          # Belt and braces: the script has its own trap, this guarantees no
+          # qemu or daemon outlives the job even when the script was killed.
+          pkill -x qemu-system-x86_64 || true
+          pkill -x atc-daemon || true
+          rm -rf "$RUNNER_TEMP/windows-e2e" "$RUNNER_TEMP/windows-e2e-cache"
