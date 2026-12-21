@@ -15,6 +15,7 @@ package alertsapi
 import (
 	"bytes"
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -123,6 +124,7 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/api/alerts/silences", a.handleSilences)
 	mux.HandleFunc("/api/alerts/acknowledgments", a.handleAcknowledgments)
 	mux.HandleFunc("/api/alerts/history", a.handleAlertHistory)
+	mux.HandleFunc("/api/alerts/history/export", a.handleAlertHistoryExport)
 }
 
 // Snapshot evaluates every host's cached sections with the effective
@@ -314,13 +316,14 @@ type alertHistoryResponse struct {
 	Entries []HistoryEntry `json:"entries"`
 }
 
-// handleAlertHistory serves the persisted alert transitions, newest first.
+// handleAlertHistory serves the persisted alert transitions, newest first,
+// narrowed by the optional filter parameters.
 func (a *API) handleAlertHistory(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "error": "Method not allowed"})
 		return
 	}
-	limit, err := requestHistoryLimit(r.URL.Query())
+	filter, err := requestHistoryFilter(r.URL.Query())
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
 		return
@@ -330,7 +333,7 @@ func (a *API) handleAlertHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	entries, err := a.history.List(limit)
+	entries, err := a.history.List(filter)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 		return
@@ -341,13 +344,136 @@ func (a *API) handleAlertHistory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, alertHistoryResponse{Success: true, Entries: entries})
 }
 
-// requestHistoryLimit parses the optional limit query parameter: absent means
+// alertHistoryExportColumns is the CSV header of GET /api/alerts/history/export,
+// in the order of the exported entry fields.
+var alertHistoryExportColumns = []string{
+	"id", "recordedAt", "transition", "hostId", "hostname", "datacenter",
+	"severity", "kind", "source", "message",
+}
+
+// handleAlertHistoryExport serves the same filtered history as
+// GET /api/alerts/history as a CSV attachment, with the limit bounded by the
+// retention window instead of the read endpoint's 500 so offline analysis can
+// see everything kept.
+func (a *API) handleAlertHistoryExport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "error": "Method not allowed"})
+		return
+	}
+	filter, err := requestHistoryExportFilter(r.URL.Query())
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+	if a.history == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"success": false, "error": "history store unavailable"})
+		return
+	}
+
+	entries, err := a.history.List(filter)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="alert-history.csv"`)
+	w.WriteHeader(http.StatusOK)
+
+	writer := csv.NewWriter(w)
+	_ = writer.Write(alertHistoryExportColumns)
+	for _, entry := range entries {
+		if err := writer.Write([]string{
+			strconv.FormatInt(entry.ID, 10),
+			entry.RecordedAt,
+			entry.Transition,
+			entry.HostID,
+			entry.Hostname,
+			entry.Datacenter,
+			entry.Severity,
+			entry.Kind,
+			entry.Source,
+			entry.Message,
+		}); err != nil {
+			// The status and headers are already on the wire, so a write
+			// error can only stop the stream.
+			return
+		}
+	}
+	writer.Flush()
+}
+
+// requestHistoryFilter parses the read endpoint's optional parameters: the
+// limit plus the exact-match host_id, kind, severity and transition strings and
+// the inclusive RFC3339 since/until bounds.
+func requestHistoryFilter(query url.Values) (HistoryFilter, error) {
+	return parseHistoryFilter(query, requestHistoryLimit)
+}
+
+// requestHistoryExportFilter parses the export's parameters with the same
+// filter fields but the retention-bounded limit.
+func requestHistoryExportFilter(query url.Values) (HistoryFilter, error) {
+	return parseHistoryFilter(query, requestHistoryExportLimit)
+}
+
+// parseHistoryFilter applies one limit parser and the shared filter fields.
+func parseHistoryFilter(query url.Values, limit func(url.Values) (int, error)) (HistoryFilter, error) {
+	value, err := limit(query)
+	if err != nil {
+		return HistoryFilter{}, err
+	}
+	filter := HistoryFilter{
+		Limit:      value,
+		HostID:     strings.TrimSpace(query.Get("host_id")),
+		Kind:       strings.TrimSpace(query.Get("kind")),
+		Severity:   strings.TrimSpace(query.Get("severity")),
+		Transition: strings.TrimSpace(query.Get("transition")),
+	}
+	if filter.Since, err = requestHistoryTime(query, "since"); err != nil {
+		return HistoryFilter{}, err
+	}
+	if filter.Until, err = requestHistoryTime(query, "until"); err != nil {
+		return HistoryFilter{}, err
+	}
+	if !filter.Since.IsZero() && !filter.Until.IsZero() && filter.Since.After(filter.Until) {
+		return HistoryFilter{}, fmt.Errorf("since: must not be after until")
+	}
+	return filter, nil
+}
+
+// requestHistoryTime parses one optional RFC3339 timestamp parameter.
+func requestHistoryTime(query url.Values, param string) (time.Time, error) {
+	raw := strings.TrimSpace(query.Get(param))
+	if raw == "" {
+		return time.Time{}, nil
+	}
+	value, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%s: %q is not an RFC3339 timestamp", param, raw)
+	}
+	return value, nil
+}
+
+// requestHistoryLimit parses the read endpoint's optional limit: absent means
 // defaultHistoryLimit, values above maxHistoryLimit are clamped, and a
 // non-integer or below-one value is rejected.
 func requestHistoryLimit(query url.Values) (int, error) {
+	return parseHistoryLimit(query, defaultHistoryLimit, maxHistoryLimit)
+}
+
+// requestHistoryExportLimit parses the export's optional limit: absent means
+// the whole retention window, values above it are clamped, and a non-integer
+// or below-one value is rejected.
+func requestHistoryExportLimit(query url.Values) (int, error) {
+	return parseHistoryLimit(query, historyRetention, historyRetention)
+}
+
+// parseHistoryLimit applies the shared limit rules with one default and cap.
+func parseHistoryLimit(query url.Values, fallback, maximum int) (int, error) {
 	raw := strings.TrimSpace(query.Get("limit"))
 	if raw == "" {
-		return defaultHistoryLimit, nil
+		return fallback, nil
 	}
 	value, err := strconv.Atoi(raw)
 	if err != nil {
@@ -356,8 +482,8 @@ func requestHistoryLimit(query url.Values) (int, error) {
 	if value < 1 {
 		return 0, fmt.Errorf("limit: must be at least 1")
 	}
-	if value > maxHistoryLimit {
-		return maxHistoryLimit, nil
+	if value > maximum {
+		return maximum, nil
 	}
 	return value, nil
 }

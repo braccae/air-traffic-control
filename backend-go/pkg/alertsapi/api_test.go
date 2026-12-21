@@ -2,6 +2,7 @@ package alertsapi
 
 import (
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -542,13 +543,22 @@ type fakeHistory struct {
 	entries []HistoryEntry
 	err     error
 	calls   int
-	limit   int
+	filters []HistoryFilter
 }
 
-func (f *fakeHistory) List(limit int) ([]HistoryEntry, error) {
+func (f *fakeHistory) List(filter HistoryFilter) ([]HistoryEntry, error) {
 	f.calls++
-	f.limit = limit
+	f.filters = append(f.filters, filter)
 	return f.entries, f.err
+}
+
+// lastFilter returns the filter of the newest call.
+func (f *fakeHistory) lastFilter(t *testing.T) HistoryFilter {
+	t.Helper()
+	if len(f.filters) == 0 {
+		t.Fatal("history store was not called")
+	}
+	return f.filters[len(f.filters)-1]
 }
 
 type historyResponseBody struct {
@@ -557,7 +567,8 @@ type historyResponseBody struct {
 	Error   string         `json:"error"`
 }
 
-func getHistory(t *testing.T, history HistoryQuery, method, target string) (*httptest.ResponseRecorder, historyResponseBody) {
+// serveHistory mounts the alerts routes and serves one request against history.
+func serveHistory(t *testing.T, history HistoryQuery, method, target string) *httptest.ResponseRecorder {
 	t.Helper()
 	api, _ := newTestAPI(t)
 	api.history = history
@@ -566,6 +577,12 @@ func getHistory(t *testing.T, history HistoryQuery, method, target string) (*htt
 	req := httptest.NewRequest(method, target, nil)
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
+	return rec
+}
+
+func getHistory(t *testing.T, history HistoryQuery, method, target string) (*httptest.ResponseRecorder, historyResponseBody) {
+	t.Helper()
+	rec := serveHistory(t, history, method, target)
 
 	var body historyResponseBody
 	_ = json.Unmarshal(rec.Body.Bytes(), &body)
@@ -659,11 +676,293 @@ func TestAlertHistoryEndpoint(t *testing.T) {
 				if fake.calls != tc.wantCalls {
 					t.Fatalf("store called %d times, want %d", fake.calls, tc.wantCalls)
 				}
-				if tc.wantCalls > 0 && fake.limit != tc.wantLimit {
-					t.Fatalf("store asked for limit %d, want %d", fake.limit, tc.wantLimit)
+				if tc.wantCalls > 0 {
+					if got := fake.lastFilter(t).Limit; got != tc.wantLimit {
+						t.Fatalf("store asked for limit %d, want %d", got, tc.wantLimit)
+					}
 				}
 			}
 		})
+	}
+}
+
+// sameHistoryFilter compares every field, treating the timestamps by instant
+// so a parsed UTC value equals a constructed one.
+func sameHistoryFilter(a, b HistoryFilter) bool {
+	return a.Limit == b.Limit && a.HostID == b.HostID && a.Kind == b.Kind &&
+		a.Severity == b.Severity && a.Transition == b.Transition &&
+		a.Since.Equal(b.Since) && a.Until.Equal(b.Until)
+}
+
+func TestAlertHistoryFilterParameters(t *testing.T) {
+	since := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	until := time.Date(2026, 1, 2, 5, 4, 5, 0, time.UTC)
+
+	cases := []struct {
+		name    string
+		target  string
+		want    HistoryFilter
+		wantErr string
+	}{
+		{
+			name:   "all parameters",
+			target: "/api/alerts/history?limit=7&host_id=h1&kind=disk_usage&severity=critical&transition=fired&since=2026-01-02T03:04:05Z&until=2026-01-02T05:04:05Z",
+			want:   HistoryFilter{Limit: 7, HostID: "h1", Kind: "disk_usage", Severity: "critical", Transition: "fired", Since: since, Until: until},
+		},
+		{
+			name:   "blank values are absent",
+			target: "/api/alerts/history?host_id=%20&kind=&severity=%20%20&transition=",
+			want:   HistoryFilter{Limit: 50},
+		},
+		{
+			name:   "values are trimmed",
+			target: "/api/alerts/history?host_id=%20h1%20&kind=%20disk_usage",
+			want:   HistoryFilter{Limit: 50, HostID: "h1", Kind: "disk_usage"},
+		},
+		{
+			name:   "unknown sets are accepted",
+			target: "/api/alerts/history?kind=no_such_kind&severity=info&transition=acknowledged",
+			want:   HistoryFilter{Limit: 50, Kind: "no_such_kind", Severity: "info", Transition: "acknowledged"},
+		},
+		{
+			name:    "invalid since",
+			target:  "/api/alerts/history?since=yesterday",
+			wantErr: "since",
+		},
+		{
+			name:    "invalid until",
+			target:  "/api/alerts/history?until=2026-01-02",
+			wantErr: "until",
+		},
+		{
+			name:    "since after until",
+			target:  "/api/alerts/history?since=2026-01-02T05:04:05Z&until=2026-01-02T03:04:05Z",
+			wantErr: "since",
+		},
+		{
+			name:    "non-integer limit",
+			target:  "/api/alerts/history?limit=abc",
+			wantErr: "limit",
+		},
+		{
+			name:    "zero limit",
+			target:  "/api/alerts/history?limit=0",
+			wantErr: "limit",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			history := &fakeHistory{}
+			rec, body := getHistory(t, history, http.MethodGet, tc.target)
+			if tc.wantErr != "" {
+				if rec.Code != http.StatusBadRequest {
+					t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+				}
+				if !strings.Contains(body.Error, tc.wantErr) {
+					t.Fatalf("error = %q, want it to name %q", body.Error, tc.wantErr)
+				}
+				if history.calls != 0 {
+					t.Fatalf("store called %d times on an invalid filter, want 0", history.calls)
+				}
+				return
+			}
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+			}
+			if got := history.lastFilter(t); !sameHistoryFilter(got, tc.want) {
+				t.Fatalf("filter = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAlertHistoryExportCSV(t *testing.T) {
+	entries := []HistoryEntry{
+		{ID: 3, RecordedAt: "2026-01-02T05:04:05Z", Transition: TransitionFired, HostID: "h2", Hostname: "host-2", Datacenter: "dc-2", Severity: "critical", Kind: "pool_usage", Source: "tank", Message: "new critical fired"},
+		{ID: 2, RecordedAt: "2026-01-02T04:04:05Z", Transition: TransitionResolved, HostID: "h1", Hostname: "host-1", Datacenter: "dc-1", Severity: "warning", Kind: "pool_usage", Source: "tank", Message: "middle warning resolved"},
+	}
+	history := &fakeHistory{entries: entries}
+	rec := serveHistory(t, history, http.MethodGet, "/api/alerts/history/export")
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Content-Type"); got != "text/csv; charset=utf-8" {
+		t.Fatalf("Content-Type = %q, want text/csv", got)
+	}
+	if got := rec.Header().Get("Content-Disposition"); got != `attachment; filename="alert-history.csv"` {
+		t.Fatalf("Content-Disposition = %q", got)
+	}
+
+	rows, err := csv.NewReader(strings.NewReader(rec.Body.String())).ReadAll()
+	if err != nil {
+		t.Fatalf("parse export CSV: %v", err)
+	}
+	wantHeader := []string{"id", "recordedAt", "transition", "hostId", "hostname", "datacenter", "severity", "kind", "source", "message"}
+	if strings.Join(rows[0], ",") != strings.Join(wantHeader, ",") {
+		t.Fatalf("header = %v, want %v", rows[0], wantHeader)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("export has %d rows, want header + 2: %v", len(rows), rows)
+	}
+	wantRows := [][]string{
+		{"3", "2026-01-02T05:04:05Z", "fired", "h2", "host-2", "dc-2", "critical", "pool_usage", "tank", "new critical fired"},
+		{"2", "2026-01-02T04:04:05Z", "resolved", "h1", "host-1", "dc-1", "warning", "pool_usage", "tank", "middle warning resolved"},
+	}
+	for i, want := range wantRows {
+		if strings.Join(rows[i+1], ",") != strings.Join(want, ",") {
+			t.Fatalf("row %d = %v, want %v", i+1, rows[i+1], want)
+		}
+	}
+
+	// The export defaults to the whole retention window, not the read
+	// endpoint's 50.
+	if got := history.lastFilter(t).Limit; got != historyRetention {
+		t.Fatalf("default export limit = %d, want %d", got, historyRetention)
+	}
+}
+
+func TestAlertHistoryExportLimitsAndFilters(t *testing.T) {
+	since := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	cases := []struct {
+		name      string
+		target    string
+		wantLimit int
+		wantErr   string
+	}{
+		{name: "explicit", target: "/api/alerts/history/export?limit=2", wantLimit: 2},
+		{name: "clamped to retention", target: "/api/alerts/history/export?limit=99999", wantLimit: historyRetention},
+		{name: "filters", target: "/api/alerts/history/export?host_id=h1&kind=disk_usage&severity=critical&transition=fired&since=2026-01-02T03:04:05Z", wantLimit: historyRetention},
+		{name: "zero limit", target: "/api/alerts/history/export?limit=0", wantErr: "limit"},
+		{name: "negative limit", target: "/api/alerts/history/export?limit=-1", wantErr: "limit"},
+		{name: "non-integer limit", target: "/api/alerts/history/export?limit=abc", wantErr: "limit"},
+		{name: "invalid since", target: "/api/alerts/history/export?since=nope", wantErr: "since"},
+		{name: "invalid until", target: "/api/alerts/history/export?until=nope", wantErr: "until"},
+		{name: "since after until", target: "/api/alerts/history/export?since=2026-01-02T05:04:05Z&until=2026-01-02T03:04:05Z", wantErr: "since"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			history := &fakeHistory{}
+			rec := serveHistory(t, history, http.MethodGet, tc.target)
+			if tc.wantErr != "" {
+				if rec.Code != http.StatusBadRequest {
+					t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+				}
+				if !strings.Contains(rec.Body.String(), tc.wantErr) {
+					t.Fatalf("body %q does not name %q", rec.Body.String(), tc.wantErr)
+				}
+				return
+			}
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+			}
+			filter := history.lastFilter(t)
+			if filter.Limit != tc.wantLimit {
+				t.Fatalf("limit = %d, want %d", filter.Limit, tc.wantLimit)
+			}
+			if tc.name == "filters" {
+				want := HistoryFilter{Limit: historyRetention, HostID: "h1", Kind: "disk_usage", Severity: "critical", Transition: "fired", Since: since}
+				if !sameHistoryFilter(filter, want) {
+					t.Fatalf("filter = %+v, want %+v", filter, want)
+				}
+			}
+		})
+	}
+}
+
+func TestAlertHistoryExportQuotesSpecialCharacters(t *testing.T) {
+	message := "comma, double \"quote\" and\nnewline"
+	history := &fakeHistory{entries: []HistoryEntry{{ID: 1, Message: message}}}
+	rec := serveHistory(t, history, http.MethodGet, "/api/alerts/history/export")
+
+	rows, err := csv.NewReader(strings.NewReader(rec.Body.String())).ReadAll()
+	if err != nil {
+		t.Fatalf("parse export CSV: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("export has %d rows, want header + 1: %v", len(rows), rows)
+	}
+	if rows[1][9] != message {
+		t.Fatalf("message = %q, want %q", rows[1][9], message)
+	}
+}
+
+func TestAlertHistoryExportErrors(t *testing.T) {
+	cases := []struct {
+		name       string
+		history    HistoryQuery
+		method     string
+		target     string
+		wantStatus int
+		wantAllow  bool
+		wantBody   string
+	}{
+		{name: "nil store", target: "/api/alerts/history/export", wantStatus: http.StatusServiceUnavailable, wantBody: "history store unavailable"},
+		{name: "store error", history: &fakeHistory{err: errors.New("history exploded")}, target: "/api/alerts/history/export", wantStatus: http.StatusInternalServerError, wantBody: "history exploded"},
+		{name: "invalid filter", history: &fakeHistory{}, target: "/api/alerts/history/export?since=nope", wantStatus: http.StatusBadRequest, wantBody: "since"},
+		{name: "non-GET", history: &fakeHistory{}, method: http.MethodPost, target: "/api/alerts/history/export", wantStatus: http.StatusMethodNotAllowed, wantAllow: true, wantBody: "Method not allowed"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			method := tc.method
+			if method == "" {
+				method = http.MethodGet
+			}
+			rec := serveHistory(t, tc.history, method, tc.target)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("%s %s = %d, want %d: %s", method, tc.target, rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), tc.wantBody) {
+				t.Fatalf("body %q does not contain %q", rec.Body.String(), tc.wantBody)
+			}
+			if got := rec.Header().Get("Allow"); (got == http.MethodGet) != tc.wantAllow {
+				t.Fatalf("Allow = %q, wantAllowed = %v", got, tc.wantAllow)
+			}
+		})
+	}
+}
+
+// TestAlertHistoryEndpointsClosedStore pins that a store error is a 500 on
+// both the read and the export route.
+func TestAlertHistoryEndpointsClosedStore(t *testing.T) {
+	store := openTestHistory(t)
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	for _, target := range []string{"/api/alerts/history", "/api/alerts/history/export"} {
+		t.Run(target, func(t *testing.T) {
+			rec := serveHistory(t, store, http.MethodGet, target)
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("status = %d, want 500: %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+// failingWriter is a ResponseWriter whose body writes always fail, like a
+// client that disconnects mid-export.
+type failingWriter struct{ header http.Header }
+
+func (w *failingWriter) Header() http.Header       { return w.header }
+func (w *failingWriter) WriteHeader(int)           {}
+func (w *failingWriter) Write([]byte) (int, error) { return 0, errors.New("write failed") }
+
+func TestAlertHistoryExportStopsOnWriteError(t *testing.T) {
+	api, _ := newTestAPI(t)
+	// A message larger than csv's buffer forces a flush inside Write, so the
+	// handler sees the write error and stops the stream instead of writing
+	// the rest.
+	api.history = &fakeHistory{entries: []HistoryEntry{{ID: 1, Message: strings.Repeat("x", 8192)}}}
+	writer := &failingWriter{header: http.Header{}}
+	api.handleAlertHistoryExport(writer, httptest.NewRequest(http.MethodGet, "/api/alerts/history/export", nil))
+
+	// The headers were already committed before the failed body write.
+	if got := writer.header.Get("Content-Type"); got != "text/csv; charset=utf-8" {
+		t.Fatalf("Content-Type = %q, want text/csv", got)
 	}
 }
 

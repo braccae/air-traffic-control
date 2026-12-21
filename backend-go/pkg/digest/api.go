@@ -105,7 +105,7 @@ func readPersisted(store *hostcache.Store, history alertsapi.HistoryQuery) (host
 
 	var entries []alertsapi.HistoryEntry
 	if history != nil {
-		entries, err = history.List(historyLimit)
+		entries, err = history.List(alertsapi.HistoryFilter{Limit: historyLimit})
 		if err != nil {
 			return nil, nil, nil, err
 		}

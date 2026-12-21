@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -39,10 +40,24 @@ type HistoryEntry struct {
 	Message    string `json:"message"`
 }
 
-// HistoryQuery is the read side the history endpoint serves. *HistoryStore
+// HistoryFilter narrows one history read. Every zero field is ignored, so the
+// zero value lists the newest entries up to Limit. Since and Until are
+// inclusive bounds on recorded_at, compared as UTC RFC3339 strings - the exact
+// format the notifier writes - so the comparison is lexicographic and correct.
+type HistoryFilter struct {
+	Limit      int
+	HostID     string
+	Kind       string
+	Severity   string
+	Transition string
+	Since      time.Time
+	Until      time.Time
+}
+
+// HistoryQuery is the read side the history endpoints serve. *HistoryStore
 // implements it; handler tests use a fake.
 type HistoryQuery interface {
-	List(limit int) ([]HistoryEntry, error)
+	List(filter HistoryFilter) ([]HistoryEntry, error)
 }
 
 // HistoryStore persists alert transitions in the shared hosts-cache SQLite
@@ -141,20 +156,52 @@ func (s *HistoryStore) Record(entries []HistoryEntry) error {
 	return tx.Commit()
 }
 
-// List returns the newest entries first. The result is always a non-nil slice.
-func (s *HistoryStore) List(limit int) ([]HistoryEntry, error) {
+// List returns the newest entries first, narrowed by filter. The result is
+// always a non-nil slice.
+func (s *HistoryStore) List(filter HistoryFilter) ([]HistoryEntry, error) {
 	entries := []HistoryEntry{}
 	if s == nil || s.db == nil {
 		return entries, fmt.Errorf("alert history store unavailable")
 	}
+	limit := filter.Limit
 	if limit < 0 {
 		limit = 0
 	}
 
-	rows, err := s.db.Query(
-		`SELECT id, recorded_at, transition, host_id, hostname, datacenter, severity, kind, source, message
-		 FROM alert_history ORDER BY id DESC LIMIT ?`, limit,
-	)
+	query := `SELECT id, recorded_at, transition, host_id, hostname, datacenter, severity, kind, source, message
+		FROM alert_history`
+	conditions := []string{}
+	args := []any{}
+	for _, match := range []struct {
+		column string
+		value  string
+	}{
+		{"host_id", filter.HostID},
+		{"kind", filter.Kind},
+		{"severity", filter.Severity},
+		{"transition", filter.Transition},
+	} {
+		if match.value == "" {
+			continue
+		}
+		conditions = append(conditions, match.column+" = ?")
+		args = append(args, match.value)
+	}
+	if !filter.Since.IsZero() {
+		conditions = append(conditions, "recorded_at >= ?")
+		args = append(args, filter.Since.UTC().Format(time.RFC3339))
+	}
+	if !filter.Until.IsZero() {
+		conditions = append(conditions, "recorded_at <= ?")
+		args = append(args, filter.Until.UTC().Format(time.RFC3339))
+	}
+	if len(conditions) > 0 {
+		query += " WHERE " + strings.Join(conditions, " AND ")
+	}
+	query += " ORDER BY id DESC LIMIT ?"
+	args = append(args, limit)
+
+	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return entries, fmt.Errorf("list alert history: %w", err)
 	}

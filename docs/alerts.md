@@ -760,7 +760,7 @@ Every alert transition the notifier sees is persisted in the shared
 `hosts-cache.sqlite` file, in its own `alert_history` table (the host cache
 schema and `global_settings` are untouched), and served read-only:
 
-`GET /api/alerts/history[?limit=N]` returns `200` with:
+`GET /api/alerts/history[?filters]` returns `200` with:
 
 ```json
 {
@@ -789,12 +789,49 @@ schema and `global_settings` are untouched), and served read-only:
   known severity and message). Reminder re-sends are not transitions and are
   not recorded.
 - `recordedAt` is the notifier clock in UTC, RFC 3339.
-- `limit` defaults to 50, is clamped to 1..500, and a non-integer or a value
-  below 1 is a `400`. Without a history store the route answers `503`
+- Without a history store the route answers `503`
   `{"success": false, "error": "history store unavailable"}`; a store failure
   is a `500`. Only `GET` is allowed (`405` otherwise).
 - At most 5000 transitions are kept: each write prunes the oldest rows beyond
   that cap, so the file cannot grow without bound.
+
+Both history endpoints accept the same optional filter parameters:
+
+| Parameter | Meaning |
+| --------- | ------- |
+| `limit` | Read: defaults to 50, clamped to 1..500. Export: defaults to the retention window (5000), clamped to 1..5000. A non-integer or a value below 1 is a `400`. |
+| `host_id` | Exact host match. |
+| `kind` | Exact rule-kind match. |
+| `severity` | Exact severity match (`critical` or `warning`). |
+| `transition` | Exact transition match (`fired` or `resolved`). |
+| `since` | Inclusive lower bound on `recordedAt`. |
+| `until` | Inclusive upper bound on `recordedAt`. |
+
+Filter values are trimmed and an empty value means "no filter". The
+host/kind/severity/transition sets are open: any value is accepted and an
+unknown one simply matches nothing (it is not a `400`). `since` and `until` are
+RFC 3339 timestamps only - the same format `recordedAt` uses, UTC on the wire -
+and are converted to UTC before the lexicographic comparison; a malformed
+timestamp, or a `since` after `until`, is a `400` naming the parameter.
+
+### CSV export
+
+`GET /api/alerts/history/export[?filters]` serves the same filtered rows as a
+CSV attachment for offline analysis:
+
+- `Content-Type: text/csv; charset=utf-8` and
+  `Content-Disposition: attachment; filename="alert-history.csv"`.
+- The header is
+  `id,recordedAt,transition,hostId,hostname,datacenter,severity,kind,source,message`
+  and each entry follows as one row, newest first, quoted by `encoding/csv`
+  (RFC 4180) when a field contains a comma, a quote or a newline.
+- The limit is bounded by the retention window instead of the read endpoint's
+  500: absent means 5000, values above are clamped, so an export can cover
+  every kept transition.
+- A non-`GET` method is a `405` with `Allow: GET`; an invalid filter is a
+  `400`, a missing store a `503` and a store failure a `500`. Once the CSV
+  headers are sent a write error can only stop the stream, not change the
+  status.
 
 The notifier records each transition once, before delivery, so a webhook that
 fails and is retried on a later tick does not duplicate the entry. A history
