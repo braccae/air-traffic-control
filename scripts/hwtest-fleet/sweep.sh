@@ -4,10 +4,14 @@
 #
 # Usage:
 #   sweep.sh [--hosts a,b,...] [--plugins kind/name,...] [--pr N]
-#            [--port N] [--baseline FILE] [--report FILE] [--update-baseline]
-#            [--keep] [--timeout SEC] [--help]
+#            [--allow-down HOST]... [--port N] [--baseline FILE] [--report FILE]
+#            [--update-baseline] [--keep] [--timeout SEC] [--help]
 #
-# Exit codes: 0 no regressions, 1 at least one regression, 2 setup error.
+# Environment:
+#   SWEEP_LOCK_WAIT  seconds to wait for the shared build locks (default 3600)
+#
+# Exit codes: 0 no regressions, 1 at least one regression or unreachable host,
+# 2 setup error.
 # See docs/hardware-test-fleet.md ("Recurring sweep").
 set -euo pipefail
 
@@ -18,6 +22,12 @@ FLEET_FILE=${FLEET_FILE:-$SCRIPT_DIR/fleet.tsv}
 FLEET_SUBNET=${FLEET_SUBNET:-10.8.10}
 FLEET_SSH_USER=${FLEET_SSH_USER:-atc-test}
 FLEET_KEY=${FLEET_KEY:-$HOME/.ssh/id_ed25519}
+
+# Shared build locks, held in the same order as every gate: main checkout
+# first, then this workspace. Overridable only so tests can use temp locks.
+BUILD_LOCK_MAIN=${BUILD_LOCK_MAIN:-/home/developer/Projects/go_projects/air-traffic-control/.agent/build.lock}
+BUILD_LOCK_WS=${BUILD_LOCK_WS:-/home/developer/orca/workspaces/air-traffic-control/.agent/build.lock}
+SWEEP_LOCK_WAIT=${SWEEP_LOCK_WAIT:-3600}
 
 HOST_RE='^[a-z0-9-]+$'
 PLUGIN_RE='^[a-z0-9_]+/[a-z0-9_-]+$'
@@ -45,8 +55,10 @@ BASELINE_MISSING=0
 HOST_NAMES=()
 HOSTS=()
 PLUGINS=()
+ALLOW_DOWN=()
+UNREACHABLE=()
 declare -A HOST_IP=() HOST_REACH=() HOST_ERR=() STATUS=() DETAIL=()
-declare -A BASE_STATUS=() BASE_HOSTS=()
+declare -A BASE_STATUS=() BASE_HOSTS=() ALLOW_DOWN_SET=()
 REGRESSIONS=()
 IMPROVEMENTS=()
 
@@ -92,6 +104,7 @@ while (( $# )); do
   case $1 in
     --hosts) need_arg "$@"; HOSTS_ARG=$2; shift 2 ;;
     --plugins) need_arg "$@"; PLUGINS_ARG=$2; shift 2 ;;
+    --allow-down) need_arg "$@"; ALLOW_DOWN+=("$2"); shift 2 ;;
     --pr) need_arg "$@"; PR=$2; shift 2 ;;
     --port) need_arg "$@"; PORT=$2; PORT_GIVEN=1; shift 2 ;;
     --baseline) need_arg "$@"; BASELINE=$2; shift 2 ;;
@@ -107,6 +120,12 @@ done
 [[ $PORT =~ ^[0-9]+$ ]] && (( PORT >= 1 && PORT <= 65535 )) || die "invalid --port: $PORT"
 [[ $TIMEOUT =~ ^[0-9]+$ ]] && (( TIMEOUT >= 1 )) || die "invalid --timeout: $TIMEOUT"
 [[ -z $PR || $PR =~ ^[0-9]+$ ]] || die "invalid --pr: $PR"
+[[ $SWEEP_LOCK_WAIT =~ ^[0-9]+$ ]] && (( SWEEP_LOCK_WAIT >= 1 )) ||
+  die "invalid SWEEP_LOCK_WAIT: $SWEEP_LOCK_WAIT (need a positive integer of seconds)"
+for h in "${ALLOW_DOWN[@]}"; do
+  [[ $h =~ $HOST_RE ]] || die "--allow-down: invalid host name: $h"
+  ALLOW_DOWN_SET[$h]=1
+done
 
 # ---------------------------------------------------------------- cleanup
 cleanup() {
@@ -188,12 +207,39 @@ choose_port() {
   die "no free port in 18090-18100; pass --port"
 }
 
+# Both shared build locks, main checkout first (the order every gate uses).
+# FDs 9 and 8 are closed again right after the build; see release_build_locks.
+acquire_build_locks() {
+  local lock
+  for lock in "$BUILD_LOCK_MAIN" "$BUILD_LOCK_WS"; do
+    mkdir -p -- "$(dirname -- "$lock")" || die "cannot create the directory for build lock: $lock"
+  done
+  exec 9>"$BUILD_LOCK_MAIN" || die "cannot open build lock: $BUILD_LOCK_MAIN"
+  flock -w "$SWEEP_LOCK_WAIT" 9 ||
+    die "timed out after ${SWEEP_LOCK_WAIT}s waiting for build lock: $BUILD_LOCK_MAIN (raise SWEEP_LOCK_WAIT)"
+  exec 8>"$BUILD_LOCK_WS" || die "cannot open build lock: $BUILD_LOCK_WS"
+  flock -w "$SWEEP_LOCK_WAIT" 8 ||
+    die "timed out after ${SWEEP_LOCK_WAIT}s waiting for build lock: $BUILD_LOCK_WS (raise SWEEP_LOCK_WAIT)"
+}
+
+release_build_locks() {
+  # The daemon and its agent children are started from $TMP/atc later in this
+  # same process and would inherit these fds, holding the shared locks for the
+  # whole sweep. The locks only guard the build, so close both before that.
+  exec 9>&- 8>&-
+}
+
 start_stack() {
   TMP=$(mktemp -d "${TMPDIR:-/tmp}/atc-hwtest-sweep.XXXXXX")
   [[ -r $FLEET_KEY ]] || die "SSH key not readable: $FLEET_KEY (set FLEET_KEY)"
 
-  echo "building daemon from $REPO_ROOT/backend-go ..." >&2
-  (cd "$REPO_ROOT/backend-go" && go build -o "$TMP/atc" .) || die "go build failed"
+  echo "building daemon from $REPO_ROOT/backend-go (shared build locks, wait ${SWEEP_LOCK_WAIT}s) ..." >&2
+  acquire_build_locks
+  if ! (cd "$REPO_ROOT/backend-go" && go build -o "$TMP/atc" .); then
+    release_build_locks
+    die "go build failed"
+  fi
+  release_build_locks
 
   eval "$(ssh-agent -s)" >/dev/null
   AGENT_STARTED=1
@@ -359,13 +405,23 @@ load_baseline() {
   done < <(jq -r 'to_entries[] | .key as $h | .value | to_entries[] | [$h, .key, (.value.status // "")] | @tsv' "$BASELINE")
 }
 
+unreachable_note() {
+  local h=$1
+  if [[ -n ${BASE_HOSTS[$h]:-} ]]; then
+    printf 'UNREACHABLE (was up before): %s' "${HOST_ERR[$h]}"
+  else
+    printf 'UNREACHABLE: %s' "${HOST_ERR[$h]}"
+  fi
+}
+
 diff_baseline() {
   local h p s b
   for h in "${HOSTS[@]}"; do
     if (( ! HOST_REACH[$h] )); then
-      if [[ -n ${BASE_HOSTS[$h]:-} ]]; then
-        REGRESSIONS+=("$h: host unreachable (present in baseline): ${HOST_ERR[$h]}")
-      fi
+      # An intentionally stopped host is not a failure; any other unreachable
+      # host is, whether or not it appears in the baseline.
+      [[ -z ${ALLOW_DOWN_SET[$h]:-} ]] || continue
+      UNREACHABLE+=("$h")
       continue
     fi
     for p in "${PLUGINS[@]}"; do
@@ -385,7 +441,14 @@ diff_baseline() {
 current_fail_entries() {
   local h p
   for h in "${HOSTS[@]}"; do
-    (( HOST_REACH[$h] )) || continue
+    if (( ! HOST_REACH[$h] )); then
+      # write_baseline carries an unreachable host's previous entries over, so
+      # count them as current here and the added/removed summary stays honest.
+      [[ -e $BASELINE ]] || continue
+      jq -r --arg h "$h" '.[$h] // {} | to_entries[]
+             | select(.value.status == "fail") | [$h, .key] | @tsv' "$BASELINE"
+      continue
+    fi
     for p in "${PLUGINS[@]}"; do
       [[ ${STATUS[$h|$p]:-} == fail ]] && printf '%s\t%s\n' "$h" "$p"
     done
@@ -399,12 +462,25 @@ baseline_fail_entries() {
 }
 
 write_baseline() {
-  local h p first_host=1 first
+  local h p first_host=1 first merged
   mkdir -p -- "$(dirname -- "$BASELINE")"
   {
     printf '{\n'
     for h in "${HOSTS[@]}"; do
-      (( HOST_REACH[$h] )) || continue
+      if (( ! HOST_REACH[$h] )); then
+        # Never drop a baseline host's entries because it is unreachable:
+        # carry its previous object over unchanged.
+        merged=""
+        if [[ -e $BASELINE ]]; then
+          merged=$(jq -c --arg h "$h" '.[$h] // empty' "$BASELINE") ||
+            die "cannot read baseline entries for $h"
+        fi
+        [[ -n $merged ]] || continue
+        (( first_host )) || printf ',\n'
+        first_host=0
+        printf '  %s: %s' "$(json_str "$h")" "$merged"
+        continue
+      fi
       (( first_host )) || printf ',\n'
       first_host=0
       printf '  %s: {' "$(json_str "$h")"
@@ -471,10 +547,15 @@ print_summary() {
   for h in "${HOSTS[@]}"; do
     if (( HOST_REACH[$h] )); then
       printf '  %-12s %-13s %s\n' "$h" "${HOST_IP[$h]}" "$(host_counts "$h")"
+    elif [[ -n ${ALLOW_DOWN_SET[$h]:-} ]]; then
+      printf '  %-12s %-13s allowed down: %s\n' "$h" "${HOST_IP[$h]}" "${HOST_ERR[$h]}"
     else
-      printf '  %-12s %-13s FAIL unreachable: %s\n' "$h" "${HOST_IP[$h]}" "${HOST_ERR[$h]}"
+      printf '  %-12s %-13s %s\n' "$h" "${HOST_IP[$h]}" "$(unreachable_note "$h")"
     fi
   done
+  if (( ${#UNREACHABLE[@]} )); then
+    printf 'unreachable hosts (%d): %s\n' "${#UNREACHABLE[@]}" "$(join_by ', ' "${UNREACHABLE[@]}")"
+  fi
   if (( ${#REGRESSIONS[@]} )); then
     printf 'regressions (%d):\n' "${#REGRESSIONS[@]}"
     printf '  %s\n' "${REGRESSIONS[@]:0:20}"
@@ -513,8 +594,10 @@ write_report() {
     for h in "${HOSTS[@]}"; do
       if (( HOST_REACH[$h] )); then
         printf -- '- %s (%s): %s\n' "$h" "${HOST_IP[$h]}" "$(host_counts "$h")"
+      elif [[ -n ${ALLOW_DOWN_SET[$h]:-} ]]; then
+        printf -- '- %s (%s): allowed down - %s\n' "$h" "${HOST_IP[$h]}" "${HOST_ERR[$h]}"
       else
-        printf -- '- %s (%s): FAIL unreachable - %s\n' "$h" "${HOST_IP[$h]}" "${HOST_ERR[$h]}"
+        printf -- '- %s (%s): %s\n' "$h" "${HOST_IP[$h]}" "$(unreachable_note "$h")"
       fi
     done
 
@@ -563,6 +646,7 @@ main() {
   command -v go >/dev/null || die "go is required"
   command -v curl >/dev/null || die "curl is required"
   command -v jq >/dev/null || die "jq is required"
+  command -v flock >/dev/null || die "flock is required"
   command -v ssh-agent >/dev/null || die "ssh-agent is required"
   command -v ssh-add >/dev/null || die "ssh-add is required"
   COMMIT=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null) || die "cannot read the git commit of $REPO_ROOT"
@@ -598,7 +682,11 @@ main() {
       sweep_host "$name"
     else
       HOST_REACH[$name]=0
-      echo "host $name (${HOST_IP[$name]}) is unreachable: ${HOST_ERR[$name]}" >&2
+      if [[ -n ${ALLOW_DOWN_SET[$name]:-} ]]; then
+        echo "host $name (${HOST_IP[$name]}) is unreachable (allowed down): ${HOST_ERR[$name]}" >&2
+      else
+        echo "host $name (${HOST_IP[$name]}) is unreachable: ${HOST_ERR[$name]}" >&2
+      fi
     fi
   done
 
@@ -612,13 +700,17 @@ main() {
     write_baseline
     print_summary
     echo "report: $REPORT"
+    if (( ${#UNREACHABLE[@]} )); then
+      echo "baseline updated, but ${#UNREACHABLE[@]} host(s) unreachable: their entries were kept; exit 1" >&2
+      return 1
+    fi
     echo "baseline updated; regression gate skipped"
     return 0
   fi
 
   print_summary
   echo "report: $REPORT"
-  if (( ${#REGRESSIONS[@]} )); then
+  if (( ${#REGRESSIONS[@]} || ${#UNREACHABLE[@]} )); then
     return 1
   fi
   return 0
