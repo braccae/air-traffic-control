@@ -2,8 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { SearchModal } from './SearchModal.tsx';
+import { SearchModal, SearchModalResults } from './SearchModal.tsx';
 import type { NodeItem } from '../../types/index.ts';
+import type { GlobalSearchResult } from '../../utils/searchApi.ts';
 
 /**
  * SSR-only render matrix for SearchModal.
@@ -19,6 +20,10 @@ import type { NodeItem } from '../../types/index.ts';
  *   `playbooks.length > 0` / `actions.length > 0` false arms, which require
  *   the query state to change,
  * - the module prologue (imports/type-only interface).
+ *
+ * The non-empty-query arms are still covered: `SearchModalResults` is the pure
+ * body the modal renders, so tests render it directly with a typed query and
+ * remote hits instead of trying to type into an input that has no DOM.
  */
 
 const baseNode: NodeItem = {
@@ -68,6 +73,20 @@ const renderModal = (props: Partial<React.ComponentProps<typeof SearchModal>> = 
   );
 
 const countButtons = (html: string) => (html.match(/<button type="button"/g) ?? []).length;
+
+const renderResults = (props: Partial<React.ComponentProps<typeof SearchModalResults>> = {}) =>
+  renderToStaticMarkup(
+    React.createElement(SearchModalResults, {
+      query: '',
+      nodes: [],
+      remoteResults: [],
+      onSelectNode: () => {},
+      onClose: () => {},
+      onOpenPlaybook: () => {},
+      onOpenTerminal: () => {},
+      ...props,
+    })
+  );
 
 test('renders nothing when closed, regardless of nodes', () => {
   assert.strictEqual(renderModal({ isOpen: false }), '');
@@ -161,4 +180,49 @@ test('every rendered button is an explicit type="button"', () => {
 
   assert.strictEqual(allButtons, 9);
   assert.strictEqual(countButtons(html), allButtons);
+});
+
+test('closed renders null and open renders the overlay', () => {
+  assert.strictEqual(renderModal({ isOpen: false, nodes: [makeNode()] }), '');
+  assert.ok(renderModal({ nodes: [makeNode()] }).includes('fixed inset-0 z-50'));
+});
+
+test('a typed query still renders the locally filtered nodes', () => {
+  const nodes = [
+    makeNode({ id: 'node-a', name: 'alpha-host' }),
+    makeNode({ id: 'node-b', name: 'beta-host' }),
+  ];
+  const html = renderResults({ query: 'alpha', nodes });
+
+  assert.ok(html.includes('Hosts &amp; Nodes (1)'));
+  assert.ok(html.includes('alpha-host'));
+  assert.ok(!html.includes('beta-host'));
+  // The playbook and quick-action sections keep filtering on the same query.
+  assert.ok(!html.includes('site.yml'));
+  assert.ok(!html.includes('Open Floating Ghostty Terminal'));
+  assert.strictEqual(countButtons(html), 1, 'only the matching node button remains');
+});
+
+test('global results render grouped above the local sections and only known hosts are clickable', () => {
+  const remoteResults: GlobalSearchResult[] = [
+    { kind: 'ip', hostId: 'node-a', hostName: 'alpha-host', title: '10.0.0.5', subtitle: 'eth0' },
+    { kind: 'host', hostId: 'node-a', hostName: 'alpha-host', title: 'alpha-host', subtitle: '' },
+    { kind: 'container', hostId: 'node-missing', hostName: 'ghost-host', title: 'nginx', subtitle: '' },
+  ];
+  const html = renderResults({
+    query: 'zzz',
+    nodes: [makeNode({ id: 'node-a', name: 'alpha-host' })],
+    remoteResults,
+  });
+
+  assert.ok(html.includes('Global results (3)'));
+  assert.ok(html.indexOf('Global results (3)') < html.indexOf('Hosts &amp; Nodes'));
+  assert.ok(html.indexOf('>Hosts<') < html.indexOf('Containers'), 'host group comes first');
+  assert.ok(html.indexOf('Containers') < html.indexOf('IP addresses'), 'ip group comes last');
+  assert.ok(html.includes('eth0'), 'the subtitle is shown when present');
+  assert.ok(html.includes('ghost-host'), 'a hit for an unloaded host falls back to its host name');
+  assert.ok(html.includes('Hosts &amp; Nodes (0)'));
+  assert.ok(html.includes('No matching nodes found.'));
+  // Only the two hits whose host is loaded are buttons; the ghost host is not.
+  assert.strictEqual(countButtons(html), 2);
 });
