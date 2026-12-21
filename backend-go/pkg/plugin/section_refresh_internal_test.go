@@ -57,12 +57,18 @@ func TestKnownSectionNamesTracksSectionWriters(t *testing.T) {
 	}
 }
 
-// TestSectionWritersIncludeSecurity pins system/security as a section writer.
-// The drift test above derives its list from the map, so removing the entry
-// would silently stop caching the security section without failing it.
-func TestSectionWritersIncludeSecurity(t *testing.T) {
-	if got := pluginSectionWriters["system/security"]; got != "security" {
-		t.Fatalf("pluginSectionWriters[system/security] = %q, want %q", got, "security")
+// TestSectionWritersIncludeSecurityAndClock pins system/security and
+// system/clock as section writers. The drift test above derives its list from
+// the map, so removing an entry would silently stop caching that section
+// without failing it.
+func TestSectionWritersIncludeSecurityAndClock(t *testing.T) {
+	for pluginID, section := range map[string]string{
+		"system/security": "security",
+		"system/clock":    "clock",
+	} {
+		if got := pluginSectionWriters[pluginID]; got != section {
+			t.Fatalf("pluginSectionWriters[%s] = %q, want %q", pluginID, got, section)
+		}
 	}
 }
 
