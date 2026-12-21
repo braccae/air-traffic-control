@@ -45,6 +45,153 @@ export interface VaultVariable {
   maskedValue: string;
 }
 
+export interface WinRMTestPayload {
+  host: string;
+  port: number;
+  https: boolean;
+  transport: string;
+  user: string;
+  vaultSecretId?: string;
+}
+
+export interface WinRMTestHttpResult {
+  httpOk: boolean;
+  status: number;
+  data: {
+    success?: boolean;
+    output?: string;
+    error?: string;
+    latencyMs?: number;
+  };
+}
+
+export interface WinRMTestResult {
+  ok: boolean;
+  message: string;
+  output?: string;
+}
+
+export interface WinRMConnectionDeps {
+  host: string;
+  port: number;
+  https: boolean;
+  transport: string;
+  user: string;
+  resolveVaultSecret: () => Promise<string | undefined>;
+  testConnection: (payload: WinRMTestPayload) => Promise<WinRMTestHttpResult>;
+}
+
+export interface WinRMConnectionOutcome extends WinRMTestResult {
+  vaultSecretId?: string;
+}
+
+// Formats the daemon's real response: identity output on success, the server's
+// error text on failure. Nothing is synthesized.
+export function formatWinRMTestResult(result: WinRMTestHttpResult): WinRMTestResult {
+  const { httpOk, status, data } = result;
+  if (httpOk && data.success) {
+    return {
+      ok: true,
+      message: `Connected (${data.latencyMs ?? 0} ms)`,
+      output: String(data.output || '').trim(),
+    };
+  }
+  return { ok: false, message: data.error || `WinRM test failed (HTTP ${status})` };
+}
+
+// Resolves the credential reference and verifies the host through
+// POST /api/winrm/test. Returns the server's real result.
+export async function testWinRMConnection(deps: WinRMConnectionDeps): Promise<WinRMConnectionOutcome> {
+  const host = deps.host.trim();
+  if (!host) return { ok: false, message: 'Enter a host address first' };
+  const user = deps.user.trim();
+  if (!user) return { ok: false, message: 'WinRM user is required' };
+
+  let vaultSecretId: string | undefined;
+  try {
+    vaultSecretId = await deps.resolveVaultSecret();
+  } catch (err: any) {
+    return { ok: false, message: err?.message || 'Credential resolution failed' };
+  }
+
+  try {
+    const result = await deps.testConnection({
+      host,
+      port: deps.port,
+      https: deps.https,
+      transport: deps.transport,
+      user,
+      vaultSecretId,
+    });
+    return { ...formatWinRMTestResult(result), vaultSecretId };
+  } catch (err: any) {
+    return { ok: false, message: err?.message || 'WinRM test failed', vaultSecretId };
+  }
+}
+
+export interface WinRMProvisionDeps extends WinRMConnectionDeps {
+  name: string;
+  group: string;
+  datacenter: string;
+  ip: string;
+  tailscaleIp: string;
+  tailscaleHost: string;
+  addNode: (node: Partial<NodeItem>) => void;
+  close: () => void;
+}
+
+// Verify-then-save: the node is created only after a real WinRM test succeeded.
+export async function verifyAndAddWinRMNode(deps: WinRMProvisionDeps): Promise<WinRMConnectionOutcome> {
+  const outcome = await testWinRMConnection(deps);
+  if (!outcome.ok) return outcome;
+
+  const host = deps.host.trim();
+  deps.addNode(
+    buildProvisionedNode({
+      name: deps.name.trim() || host,
+      group: deps.group,
+      datacenter: deps.datacenter,
+      nodeType: 'windows',
+      ip: deps.ip.trim() || deps.tailscaleIp || host,
+      port: deps.port,
+      sshUser: deps.user.trim(),
+      authMethod: deps.transport,
+      connectionProtocol: 'winrm',
+      vaultSecretId: outcome.vaultSecretId,
+      winrmPort: deps.port,
+      tailscaleIp: deps.tailscaleIp,
+      tailscaleHost: deps.tailscaleHost,
+    })
+  );
+  deps.close();
+  return outcome;
+}
+
+// Renders the daemon's real WinRM test result. The identity output is shown
+// verbatim on success; failures show the server's error text.
+export const WinRMTestResultBox: React.FC<{ result: WinRMTestResult | null }> = ({ result }) => {
+  if (!result) return null;
+  return (
+    <div
+      className={`p-2.5 rounded border text-[10px] font-mono space-y-1 ${
+        result.ok
+          ? 'text-[#8cd6cb] bg-[#121528] border-[#8cd6cb]/30'
+          : 'text-[#ffb4ab] bg-[#2d161a] border-[#ffb4ab]/30'
+      }`}
+    >
+      <div className="flex items-center gap-1.5">
+        <span className="material-symbols-outlined text-[14px]">
+          {result.ok ? 'check_circle' : 'error'}
+        </span>
+        <span>{result.message}</span>
+      </div>
+      {result.ok && result.output && (
+        <pre className="whitespace-pre-wrap break-all text-[10px] text-[#dfe1fa]">{result.output}</pre>
+      )}
+    </div>
+  );
+};
+
 export const AddNodeModal: React.FC<AddNodeModalProps> = ({
   isOpen,
   isMinimized = false,
@@ -94,6 +241,8 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
   const [winrmHttps, setWinrmHttps] = useState(false);
   const [winrmTransport, setWinrmTransport] = useState<'ntlm' | 'basic' | 'kerberos'>('ntlm');
   const [winrmUser, setWinrmUser] = useState('Administrator');
+  const [winrmTesting, setWinrmTesting] = useState(false);
+  const [winrmTestResult, setWinrmTestResult] = useState<WinRMTestResult | null>(null);
 
   // Follow Tag state
   const [followTag, setFollowTag] = useState('');
@@ -252,6 +401,198 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
     return createVaultSecret(name, value, opts.password.trim() || undefined);
   };
 
+  // Shared WinRM target resolution, mirroring the manual SSH tab.
+  const winrmHostAddress = (ip || tailscaleIp || tailscaleHost || name).trim();
+
+  const resolveWinRMCredential = () =>
+    ensureVaultSecret({
+      mode: credentialMode,
+      existingName: selectedVaultSecretId,
+      newName: newSecretName,
+      value: secretText,
+      password: masterVaultPassword,
+    });
+
+  const postWinRMTest = async (payload: WinRMTestPayload): Promise<WinRMTestHttpResult> => {
+    const resp = await fetch('/api/winrm/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json().catch(() => ({}));
+    return { httpOk: resp.ok, status: resp.status, data };
+  };
+
+  // Real WinRM connectivity check against the host: POST /api/winrm/test.
+  const handleWinRMTest = async () => {
+    setWinrmTestResult(null);
+    setWinrmTesting(true);
+    try {
+      const outcome = await testWinRMConnection({
+        host: winrmHostAddress,
+        port: winrmPort,
+        https: winrmHttps,
+        transport: winrmTransport,
+        user: winrmUser,
+        resolveVaultSecret: resolveWinRMCredential,
+        testConnection: postWinRMTest,
+      });
+      setWinrmTestResult(outcome);
+    } finally {
+      setWinrmTesting(false);
+    }
+  };
+
+  // Vault credential editor shared by the manual SSH and WinRM tabs. It keeps
+  // one set of credential state/helpers; only the labels and the SSH-key option
+  // differ between the tabs.
+  const renderCredentialEditor = (opts: {
+    title: string;
+    secretPlaceholder: string;
+    secretNamePlaceholder: string;
+    allowSshKey: boolean;
+  }) => (
+    <div className="p-3 rounded bg-[#121528] border border-[#26293c] space-y-2.5">
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-1.5">
+          <span className="material-symbols-outlined text-[#8cd6cb] text-[16px]">lock</span>
+          <span className="text-[#dfe1fa] font-bold text-[11px]">{opts.title}</span>
+        </div>
+        <div className="flex gap-2">
+          <label className="flex items-center gap-1 cursor-pointer text-[10px] text-[#c3c6d2]">
+            <input
+              type="radio"
+              name="credentialMode"
+              checked={credentialMode === 'existing'}
+              onChange={() => setCredentialMode('existing')}
+            />
+            <span>Existing secret</span>
+          </label>
+          <label className="flex items-center gap-1 cursor-pointer text-[10px] text-[#c3c6d2]">
+            <input
+              type="radio"
+              name="credentialMode"
+              checked={credentialMode === 'new'}
+              onChange={() => setCredentialMode('new')}
+            />
+            <span>New secret</span>
+          </label>
+        </div>
+      </div>
+
+      {credentialMode === 'existing' ? (
+        <div>
+          <label className="block text-[#8d909b] text-[10px] mb-1">
+            SELECT AN EXISTING VAULT VARIABLE
+          </label>
+          <select
+            value={selectedVaultSecretId}
+            onChange={e => setSelectedVaultSecretId(e.target.value)}
+            className="w-full bg-[#1b1e31] border border-[#26293c] rounded px-2.5 py-1.5 text-[#dfe1fa] focus:border-[#b0c9ff] outline-none"
+          >
+            <option value="">
+              {vaultVariables.length === 0
+                ? '-- No vault variables yet: switch to New secret --'
+                : '-- Choose a vault variable --'}
+            </option>
+            {vaultVariables.map(v => (
+              <option key={v.name} value={v.name}>
+                {v.name} {v.maskedValue ? `(${v.maskedValue})` : ''}
+              </option>
+            ))}
+          </select>
+          <p className="text-[9px] text-[#8d909b] mt-1">
+            Only the variable name is stored on the node. The value is decrypted on the
+            coordinator at connection time.
+          </p>
+        </div>
+      ) : (
+        <div className="space-y-2">
+          <div>
+            <label className="block text-[#8d909b] text-[10px] mb-1">
+              SECRET NAME (E.G. {opts.secretNamePlaceholder})
+            </label>
+            <input
+              type="text"
+              value={newSecretName}
+              onChange={e => setNewSecretName(e.target.value)}
+              placeholder={opts.secretNamePlaceholder}
+              className="w-full bg-[#1b1e31] border border-[#26293c] rounded px-2.5 py-1.5 text-[#8cd6cb] font-bold focus:border-[#b0c9ff] outline-none"
+            />
+            <p className="text-[9px] text-[#8d909b] mt-1">
+              Letters, digits and underscores.{' '}
+              {opts.allowSshKey ? 'SSH keys are secrets too — this name is yours to choose.' : 'This name is yours to choose.'}
+            </p>
+          </div>
+
+          <div className="flex items-center justify-between">
+            <label className="block text-[#8d909b] text-[10px]">SECRET VALUE</label>
+            {opts.allowSshKey && (
+              <div className="flex gap-2">
+                <label className="flex items-center gap-1 cursor-pointer text-[10px] text-[#c3c6d2]">
+                  <input
+                    type="radio"
+                    name="secretType"
+                    checked={secretType === 'password'}
+                    onChange={() => setSecretType('password')}
+                  />
+                  <span>Password</span>
+                </label>
+                <label className="flex items-center gap-1 cursor-pointer text-[10px] text-[#c3c6d2]">
+                  <input
+                    type="radio"
+                    name="secretType"
+                    checked={secretType === 'sshkey'}
+                    onChange={() => setSecretType('sshkey')}
+                  />
+                  <span>Private SSH Key</span>
+                </label>
+              </div>
+            )}
+          </div>
+          {opts.allowSshKey && secretType === 'sshkey' ? (
+            <textarea
+              rows={3}
+              value={secretText}
+              onChange={e => setSecretText(e.target.value)}
+              placeholder="-----BEGIN OPENSSH PRIVATE KEY-----..."
+              className="w-full bg-[#1b1e31] border border-[#26293c] rounded px-2.5 py-1.5 text-[#dfe1fa] focus:border-[#b0c9ff] outline-none font-mono text-[10px]"
+            />
+          ) : (
+            <input
+              type="password"
+              value={secretText}
+              onChange={e => setSecretText(e.target.value)}
+              placeholder={opts.secretPlaceholder}
+              className="w-full bg-[#1b1e31] border border-[#26293c] rounded px-2.5 py-1.5 text-[#dfe1fa] focus:border-[#b0c9ff] outline-none"
+            />
+          )}
+        </div>
+      )}
+
+      {/* Master Vault Password when ask_password is required */}
+      {vaultStatus?.source === 'ask_password' && credentialMode === 'new' && (
+        <div>
+          <label className="block text-[#ffd580] text-[10px] mb-1">
+            MASTER VAULT PASSWORD (REQUIRED FOR ENCRYPTION)
+          </label>
+          <input
+            type="password"
+            value={masterVaultPassword}
+            onChange={e => setMasterVaultPassword(e.target.value)}
+            placeholder="Enter master vault password..."
+            className="w-full bg-[#1b1e31] border border-[#ffd580]/40 rounded px-2.5 py-1.5 text-[#dfe1fa] outline-none"
+          />
+        </div>
+      )}
+
+      <div className="text-[10px] text-[#8d909b]">
+        Credentials are encrypted with <code className="text-[#8cd6cb]">ansible-vault encrypt_string</code> on
+        the coordinator. Plaintext is never written to SQLite or sent to the node.
+      </div>
+    </div>
+  );
+
   // Real connectivity check against the host using POST /api/ssh/test. The
   // response comes from the remote shell; nothing is simulated.
   const handleTestConnection = async () => {
@@ -322,10 +663,34 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
     setVaultError(null);
     setProbeError(null);
 
-    // WinRM onboarding is not implemented. Refuse to write a node that would
-    // look managed while no WinRM transport exists.
+    // WinRM: verify the Windows host over POST /api/winrm/test first and only
+    // save the node when that real test succeeded.
     if (activeTab === 'winrm') {
-      setVaultError('WinRM onboarding is not implemented yet. No node was created.');
+      setWinrmTestResult(null);
+      setWinrmTesting(true);
+      try {
+        const outcome = await verifyAndAddWinRMNode({
+          name,
+          host: winrmHostAddress,
+          port: winrmPort,
+          https: winrmHttps,
+          transport: winrmTransport,
+          user: winrmUser,
+          group,
+          datacenter:
+            nodes.find(n => n.tailscaleHost)?.tailscaleHost?.split('.').slice(1).join('.') || '',
+          ip,
+          tailscaleIp,
+          tailscaleHost,
+          resolveVaultSecret: resolveWinRMCredential,
+          testConnection: postWinRMTest,
+          addNode: onAddNode,
+          close: onClose,
+        });
+        setWinrmTestResult(outcome);
+      } finally {
+        setWinrmTesting(false);
+      }
       return;
     }
 
@@ -768,145 +1133,13 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
                   </label>
                 </div>
 
-                {!useSshAgent && (
-                  <div className="p-3 rounded bg-[#121528] border border-[#26293c] space-y-2.5">
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-1.5">
-                        <span className="material-symbols-outlined text-[#8cd6cb] text-[16px]">lock</span>
-                        <span className="text-[#dfe1fa] font-bold text-[11px]">SSH Vault Secrets</span>
-                      </div>
-                      <div className="flex gap-2">
-                        <label className="flex items-center gap-1 cursor-pointer text-[10px] text-[#c3c6d2]">
-                          <input
-                            type="radio"
-                            name="credentialMode"
-                            checked={credentialMode === 'existing'}
-                            onChange={() => setCredentialMode('existing')}
-                          />
-                          <span>Existing secret</span>
-                        </label>
-                        <label className="flex items-center gap-1 cursor-pointer text-[10px] text-[#c3c6d2]">
-                          <input
-                            type="radio"
-                            name="credentialMode"
-                            checked={credentialMode === 'new'}
-                            onChange={() => setCredentialMode('new')}
-                          />
-                          <span>New secret</span>
-                        </label>
-                      </div>
-                    </div>
-
-                    {credentialMode === 'existing' ? (
-                      <div>
-                        <label className="block text-[#8d909b] text-[10px] mb-1">
-                          SELECT AN EXISTING VAULT VARIABLE
-                        </label>
-                        <select
-                          value={selectedVaultSecretId}
-                          onChange={e => setSelectedVaultSecretId(e.target.value)}
-                          className="w-full bg-[#1b1e31] border border-[#26293c] rounded px-2.5 py-1.5 text-[#dfe1fa] focus:border-[#b0c9ff] outline-none"
-                        >
-                          <option value="">
-                            {vaultVariables.length === 0
-                              ? '-- No vault variables yet: switch to New secret --'
-                              : '-- Choose a vault variable --'}
-                          </option>
-                          {vaultVariables.map(v => (
-                            <option key={v.name} value={v.name}>
-                              {v.name} {v.maskedValue ? `(${v.maskedValue})` : ''}
-                            </option>
-                          ))}
-                        </select>
-                        <p className="text-[9px] text-[#8d909b] mt-1">
-                          Only the variable name is stored on the node. The value is decrypted on the
-                          coordinator at connection time.
-                        </p>
-                      </div>
-                    ) : (
-                      <div className="space-y-2">
-                        <div>
-                          <label className="block text-[#8d909b] text-[10px] mb-1">
-                            SECRET NAME (E.G. ssh_key)
-                          </label>
-                          <input
-                            type="text"
-                            value={newSecretName}
-                            onChange={e => setNewSecretName(e.target.value)}
-                            placeholder="ssh_key"
-                            className="w-full bg-[#1b1e31] border border-[#26293c] rounded px-2.5 py-1.5 text-[#8cd6cb] font-bold focus:border-[#b0c9ff] outline-none"
-                          />
-                          <p className="text-[9px] text-[#8d909b] mt-1">
-                            Letters, digits and underscores. SSH keys are secrets too — this name is
-                            yours to choose.
-                          </p>
-                        </div>
-
-                        <div className="flex items-center justify-between">
-                          <label className="block text-[#8d909b] text-[10px]">SECRET VALUE</label>
-                          <div className="flex gap-2">
-                            <label className="flex items-center gap-1 cursor-pointer text-[10px] text-[#c3c6d2]">
-                              <input
-                                type="radio"
-                                name="secretType"
-                                checked={secretType === 'password'}
-                                onChange={() => setSecretType('password')}
-                              />
-                              <span>Password</span>
-                            </label>
-                            <label className="flex items-center gap-1 cursor-pointer text-[10px] text-[#c3c6d2]">
-                              <input
-                                type="radio"
-                                name="secretType"
-                                checked={secretType === 'sshkey'}
-                                onChange={() => setSecretType('sshkey')}
-                              />
-                              <span>Private SSH Key</span>
-                            </label>
-                          </div>
-                        </div>
-                        {secretType === 'password' ? (
-                          <input
-                            type="password"
-                            value={secretText}
-                            onChange={e => setSecretText(e.target.value)}
-                            placeholder="Host SSH password..."
-                            className="w-full bg-[#1b1e31] border border-[#26293c] rounded px-2.5 py-1.5 text-[#dfe1fa] focus:border-[#b0c9ff] outline-none"
-                          />
-                        ) : (
-                          <textarea
-                            rows={3}
-                            value={secretText}
-                            onChange={e => setSecretText(e.target.value)}
-                            placeholder="-----BEGIN OPENSSH PRIVATE KEY-----..."
-                            className="w-full bg-[#1b1e31] border border-[#26293c] rounded px-2.5 py-1.5 text-[#dfe1fa] focus:border-[#b0c9ff] outline-none font-mono text-[10px]"
-                          />
-                        )}
-                      </div>
-                    )}
-
-                    {/* Master Vault Password when ask_password is required */}
-                    {vaultStatus?.source === 'ask_password' && credentialMode === 'new' && (
-                      <div>
-                        <label className="block text-[#ffd580] text-[10px] mb-1">
-                          MASTER VAULT PASSWORD (REQUIRED FOR ENCRYPTION)
-                        </label>
-                        <input
-                          type="password"
-                          value={masterVaultPassword}
-                          onChange={e => setMasterVaultPassword(e.target.value)}
-                          placeholder="Enter master vault password..."
-                          className="w-full bg-[#1b1e31] border border-[#ffd580]/40 rounded px-2.5 py-1.5 text-[#dfe1fa] outline-none"
-                        />
-                      </div>
-                    )}
-
-                    <div className="text-[10px] text-[#8d909b]">
-                      Credentials are encrypted with <code className="text-[#8cd6cb]">ansible-vault encrypt_string</code> on
-                      the coordinator. Plaintext is never written to SQLite or sent to the node.
-                    </div>
-                  </div>
-                )}
+                {!useSshAgent &&
+                  renderCredentialEditor({
+                    title: 'SSH Vault Secrets',
+                    secretPlaceholder: 'Host SSH password...',
+                    secretNamePlaceholder: 'ssh_key',
+                    allowSshKey: true,
+                  })}
 
                 <div className="flex items-center gap-2">
                   <button
@@ -1014,17 +1247,33 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
                   </div>
                 </div>
 
-                <div className="p-3 rounded bg-[#2d281b] border border-[#ffd580]/40 space-y-1.5">
-                  <div className="flex items-center gap-1.5">
-                    <span className="material-symbols-outlined text-[#ffd580] text-[16px]">construction</span>
-                    <span className="text-[#ffd580] font-bold text-[11px]">WinRM onboarding is not implemented</span>
-                  </div>
-                  <p className="text-[10px] text-[#c3c6d2]">
-                    The daemon can reach Windows hosts over WinRM, but this form still cannot verify or
-                    save a Windows host end-to-end. Add Node is disabled for this tab so no metadata is
-                    recorded for a host that was not actually probed.
-                  </p>
+                {renderCredentialEditor({
+                  title: 'WinRM Vault Secrets',
+                  secretPlaceholder: 'Windows account password...',
+                  secretNamePlaceholder: 'win_admin_password',
+                  allowSshKey: false,
+                })}
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleWinRMTest}
+                    disabled={winrmTesting || !name.trim()}
+                    className="px-3 py-1.5 bg-[#1b1e31] hover:bg-[#26293c] text-[#ffd580] border border-[#ffd580]/30 rounded cursor-pointer flex items-center gap-1 disabled:opacity-50"
+                  >
+                    <span className={`material-symbols-outlined text-[15px] ${winrmTesting ? 'animate-spin' : ''}`}>
+                      {winrmTesting ? 'sync' : 'network_check'}
+                    </span>
+                    <span>{winrmTesting ? 'Testing...' : 'Test Connection'}</span>
+                  </button>
+                  {winrmTesting && (
+                    <span className="text-[10px] font-mono text-[#8d909b]">
+                      Verifying WinRM against {winrmHostAddress || 'the host'}...
+                    </span>
+                  )}
                 </div>
+
+                <WinRMTestResultBox result={winrmTestResult} />
               </div>
             )}
 
@@ -1062,8 +1311,7 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
               </button>
               <button
                 type="submit"
-                disabled={probing || !name.trim() || activeTab === 'winrm'}
-                title={activeTab === 'winrm' ? 'WinRM onboarding is not implemented' : undefined}
+                disabled={probing || winrmTesting || !name.trim()}
                 className="px-3 py-1.5 bg-[#b0c9ff] hover:bg-[#d8e2ff] text-[#002e68] font-bold rounded cursor-pointer flex items-center gap-1 shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <span className="material-symbols-outlined text-[15px]">

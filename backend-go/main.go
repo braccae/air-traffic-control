@@ -70,6 +70,7 @@ import (
 	_ "air-traffic-control/backend/plugins/all"
 	agentconn "air-traffic-control/backend/plugins/connection/agent"
 	tsconn "air-traffic-control/backend/plugins/connection/tailscale"
+	winrmconn "air-traffic-control/backend/plugins/connection/winrm"
 	"air-traffic-control/backend/webui"
 )
 
@@ -816,6 +817,9 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 	// Credential connectivity test: resolves a vaultSecretId reference and runs
 	// an identity command on the real host (no fabricated success).
 	mux.HandleFunc("/api/ssh/test", nodeapi.NewSSHTestHandler(sshManager.Pool()))
+	// WinRM credential test for Windows Add Node: verifies the host and account
+	// before the UI saves a `windows` node.
+	mux.HandleFunc("/api/winrm/test", nodeapi.NewWinRMTestHandler(winrmconn.New().NewRunner))
 
 	// Wire global & categorized settings pages
 	pluginAPI.RegisterSettingsRoutes(mux)

@@ -4,9 +4,14 @@ import React from 'react';
 import { renderToString } from 'react-dom/server';
 import {
   AddNodeModal,
+  WinRMTestResultBox,
+  formatWinRMTestResult,
+  testWinRMConnection,
+  verifyAndAddWinRMNode,
   matchesTailscaleTag,
   type AddNodeModalProps,
   type TailscalePeerOption,
+  type WinRMTestHttpResult,
 } from './AddNodeModal.tsx';
 
 const samplePeers: TailscalePeerOption[] = [
@@ -103,9 +108,11 @@ test('AddNodeModal WinRM tab renders WinRM port 5985, transport NTLM, and Admini
   assert.ok(html.includes('NTLM') || html.includes('ntlm'), 'Default WinRM transport should be NTLM');
   assert.ok(html.includes('WinRM'), 'Must mention WinRM');
   assert.ok(
-    html.includes('WinRM onboarding is not implemented'),
-    'WinRM must be honestly marked as not implemented'
+    !html.includes('WinRM onboarding is not implemented'),
+    'WinRM onboarding is implemented: the old notice must be gone'
   );
+  assert.ok(html.includes('WinRM Vault Secrets'), 'WinRM tab must render the vault credential editor');
+  assert.ok(html.includes('Test Connection'), 'WinRM tab must offer a real connection test');
   assert.ok(html.includes('GROUP / TAG') || html.includes('tag:host'), 'WinRM tab must include group / tag selector');
 });
 
@@ -189,3 +196,183 @@ test('AddNodeModal Follow Tag tab offers all 4 shared authentication mechanisms'
   assert.ok(html.includes('ssh-agent'), 'Must offer ssh-agent option');
 });
 
+
+const winrmBaseDeps = () => ({
+  host: 'win-server-01',
+  port: 5986,
+  https: true,
+  transport: 'basic',
+  user: 'Administrator',
+  resolveVaultSecret: async () => 'win_admin_password',
+});
+
+test('WinRMTestResultBox renders the identity output the host returned', () => {
+  const html = renderToString(
+    React.createElement(WinRMTestResultBox, {
+      result: {
+        ok: true,
+        message: 'Connected (12 ms)',
+        output: 'host=WIN-SERVER-01\nuser=WIN-SERVER-01\\Administrator',
+      },
+    })
+  );
+  assert.ok(html.includes('Connected (12 ms)'));
+  assert.ok(html.includes('host=WIN-SERVER-01'));
+  assert.ok(html.includes('WIN-SERVER-01\\Administrator'));
+});
+
+test('WinRMTestResultBox renders the server error text on failure', () => {
+  const html = renderToString(
+    React.createElement(WinRMTestResultBox, {
+      result: { ok: false, message: 'winrm command failed: connection refused' },
+    })
+  );
+  assert.ok(html.includes('winrm command failed: connection refused'));
+});
+
+test('formatWinRMTestResult passes real output through and never invents success', () => {
+  const ok = formatWinRMTestResult({
+    httpOk: true,
+    status: 200,
+    data: {
+      success: true,
+      output: ' host=WIN-SERVER-01\r\nuser=WIN-SERVER-01\\Administrator ',
+      latencyMs: 7,
+    },
+  });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.message, 'Connected (7 ms)');
+  assert.equal(ok.output, 'host=WIN-SERVER-01\r\nuser=WIN-SERVER-01\\Administrator');
+
+  const failed = formatWinRMTestResult({
+    httpOk: false,
+    status: 502,
+    data: { success: false, error: 'winrm command failed: connection refused' },
+  });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.message, 'winrm command failed: connection refused');
+  assert.equal(failed.output, undefined);
+
+  const noText = formatWinRMTestResult({ httpOk: false, status: 502, data: { success: false } });
+  assert.equal(noText.message, 'WinRM test failed (HTTP 502)');
+});
+
+test('testWinRMConnection refuses to guess a host or user', async () => {
+  const deps = {
+    ...winrmBaseDeps(),
+    host: '   ',
+    resolveVaultSecret: async () => undefined,
+    testConnection: async () => {
+      throw new Error('must not be called');
+    },
+  };
+  const missingHost = await testWinRMConnection(deps);
+  assert.equal(missingHost.ok, false);
+  assert.match(missingHost.message, /host address/);
+
+  const missingUser = await testWinRMConnection({ ...deps, host: 'win-server-01', user: '  ' });
+  assert.equal(missingUser.ok, false);
+  assert.match(missingUser.message, /user is required/);
+});
+
+test('verifyAndAddWinRMNode never adds a node when the WinRM test fails', async () => {
+  const added: any[] = [];
+  let closed = false;
+  const outcome = await verifyAndAddWinRMNode({
+    ...winrmBaseDeps(),
+    name: 'win-server-01',
+    group: 'tag:host',
+    datacenter: 'leo-banjo.ts.net',
+    ip: '',
+    tailscaleIp: '',
+    tailscaleHost: '',
+    addNode: node => added.push(node),
+    close: () => {
+      closed = true;
+    },
+    testConnection: async (): Promise<WinRMTestHttpResult> => ({
+      httpOk: false,
+      status: 502,
+      data: {
+        success: false,
+        error: 'winrm command failed: dial tcp 192.0.2.10:5986: connect: connection refused',
+      },
+    }),
+  });
+  assert.equal(outcome.ok, false);
+  assert.match(outcome.message, /connection refused/);
+  assert.equal(added.length, 0);
+  assert.equal(closed, false);
+});
+
+test('verifyAndAddWinRMNode saves a windows node with the WinRM fields after a successful test', async () => {
+  const added: any[] = [];
+  let closed = false;
+  const outcome = await verifyAndAddWinRMNode({
+    ...winrmBaseDeps(),
+    name: 'win-server-01',
+    group: 'tag:host',
+    datacenter: 'leo-banjo.ts.net',
+    ip: '',
+    tailscaleIp: '',
+    tailscaleHost: '',
+    addNode: node => added.push(node),
+    close: () => {
+      closed = true;
+    },
+    testConnection: async payload => {
+      assert.equal(payload.host, 'win-server-01');
+      assert.equal(payload.port, 5986);
+      assert.equal(payload.https, true);
+      assert.equal(payload.transport, 'basic');
+      assert.equal(payload.user, 'Administrator');
+      assert.equal(payload.vaultSecretId, 'win_admin_password');
+      return {
+        httpOk: true,
+        status: 200,
+        data: {
+          success: true,
+          output: 'host=WIN-SERVER-01\nuser=WIN-SERVER-01\\Administrator',
+          latencyMs: 9,
+        },
+      };
+    },
+  });
+  assert.equal(outcome.ok, true);
+  assert.equal(closed, true);
+  assert.equal(added.length, 1);
+  const node = added[0];
+  assert.equal(node.nodeType, 'windows');
+  assert.equal(node.port, 5986);
+  assert.equal(node.winrmPort, 5986);
+  assert.equal(node.sshUser, 'Administrator');
+  assert.equal(node.authMethod, 'basic');
+  assert.equal(node.vaultSecretId, 'win_admin_password');
+  assert.equal(node.connectionProtocol, 'winrm');
+  assert.equal(node.specs.cpu, '');
+  assert.equal(node.osDescription, 'Pending probe');
+});
+
+test('verifyAndAddWinRMNode reports credential resolution failures and adds nothing', async () => {
+  const added: any[] = [];
+  const outcome = await verifyAndAddWinRMNode({
+    ...winrmBaseDeps(),
+    resolveVaultSecret: async () => {
+      throw new Error('Secret value is required for "win_admin_password"');
+    },
+    name: 'win-server-01',
+    group: '',
+    datacenter: '',
+    ip: '',
+    tailscaleIp: '',
+    tailscaleHost: '',
+    addNode: node => added.push(node),
+    close: () => {},
+    testConnection: async () => {
+      throw new Error('must not be called');
+    },
+  });
+  assert.equal(outcome.ok, false);
+  assert.match(outcome.message, /Secret value is required/);
+  assert.equal(added.length, 0);
+});
