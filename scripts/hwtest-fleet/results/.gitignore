@@ -1,0 +1,3 @@
+# Sweep reports are local run artifacts; only this file is tracked.
+*
+!.gitignore
