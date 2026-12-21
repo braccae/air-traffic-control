@@ -38,6 +38,7 @@ import { RunPlaybookModal } from './components/modals/RunPlaybookModal.tsx';
 import { ContainerLogsModal } from './components/modals/ContainerLogsModal.tsx';
 import { RebootConfirmModal } from './components/modals/RebootConfirmModal.tsx';
 import { SearchModal } from './components/modals/SearchModal.tsx';
+import type { SearchTargetTab } from './utils/searchApi.ts';
 import { GroupVarsModal } from './components/modals/GroupVarsModal.tsx';
 import { ClientSettingsModal } from './components/modals/ClientSettingsModal.tsx';
 import { DatacenterGlobalView } from './components/DatacenterGlobalView.tsx';
@@ -812,10 +813,13 @@ export default function App() {
   }, []);
 
   // Handlers
-  const handleSelectNode = (node: NodeItem) => {
+  const handleSelectNode = (node: NodeItem, targetTab?: SearchTargetTab | null) => {
     setSelectedNode(node);
     setSelectedViewMode('nodes');
     setMobileSidebarOpen(false);
+    // A global hit deep-links into its op tab; the sidebar id space differs, so
+    // only activeOpTab (what the workspace switch keys on) is set.
+    if (targetTab) setActiveOpTab(targetTab);
   };
 
   const handleAddNode = (newNode: Partial<NodeItem>) => {

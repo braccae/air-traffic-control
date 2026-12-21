@@ -74,5 +74,6 @@ hits render as a grouped `Global results (N)` section above the existing local
 host, playbook and quick-action sections, in host, container, VM, IP order.
 Clicking a hit whose host is loaded in the current node list selects that host
 and closes the modal; hits for hosts that are not loaded are shown but are not
-clickable. A failed request is quiet: the local filtering keeps working and no
-error banner is shown.
+clickable. A host hit just selects the host, while a container, VM or IP hit
+also opens the host's Containers, VMs or Interfaces tab. A failed request is
+quiet: the local filtering keeps working and no error banner is shown.

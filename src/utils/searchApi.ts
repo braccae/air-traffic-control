@@ -78,3 +78,38 @@ export function findNodeForSearchResult(
 ): NodeItem | undefined {
   return nodes.find(node => node.id === result.hostId);
 }
+
+/** The op tab a global hit opens in the selected host's cockpit. */
+export type SearchTargetTab = 'containers' | 'vms' | 'interfaces';
+
+/**
+ * Map a hit kind to the op tab it should open.
+ *
+ * `host` (and every kind the backend may add before the UI knows it) returns
+ * `null`: the hit only selects the host and leaves the open tab alone.
+ */
+export function searchResultTargetTab(kind: string): SearchTargetTab | null {
+  switch (kind) {
+    case 'container':
+      return 'containers';
+    case 'vm':
+      return 'vms';
+    case 'ip':
+      return 'interfaces';
+    default:
+      return null;
+  }
+}
+
+/**
+ * Resolve what a global hit does: the loaded node it belongs to and the tab to
+ * open. `null` when the host is not loaded in this view, so the row stays inert.
+ */
+export function globalResultAction(
+  result: GlobalSearchResult,
+  nodes: NodeItem[],
+): { node: NodeItem; targetTab: SearchTargetTab | null } | null {
+  const node = findNodeForSearchResult(result, nodes);
+  if (!node) return null;
+  return { node, targetTab: searchResultTargetTab(result.kind) };
+}
