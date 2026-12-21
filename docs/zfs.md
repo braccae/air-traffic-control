@@ -1,11 +1,15 @@
 # ZFS storage and pool health (`storage/zfs`)
 
-`storage/zfs` is the OpenZFS storage plugin. Its read returns four raw command
+`storage/zfs` is the OpenZFS storage plugin. Its read returns five raw command
 outputs: `findmnt` (ZFS mounts), `zfsList` (datasets), `zpoolStatus`
-(`zpool status` text) and `zpoolList` (`zpool list -H` capacity columns). A
-successful read is now cached as the `zfs` host section, and the background
-section sweep refreshes it when section refresh is enabled, so the pool status
-text stays available to the aggregation APIs without re-reading the host.
+(`zpool status` text), `zpoolList` (`zpool list -H` capacity columns) and the
+snapshot inventory described below. A successful read is now cached as the
+`zfs` host section, and the background section sweep refreshes it when section
+refresh is enabled, so the pool status text stays available to the aggregation
+APIs without re-reading the host.
+
+The collection schema is `v3`: the payload grew with the snapshot inventory
+compared to `v2`, which had only the four raw sections.
 
 ## Pool health rules
 
@@ -49,6 +53,62 @@ A pool alert and one vdev alert per unhealthy leaf can therefore fire together
 for the same pool - a `DEGRADED` pool with a `FAULTED` disk yields both `tank`
 and `tank/mirror-0/sdb` - and a silence or acknowledgment matches by kind and
 host, not by source, so it mutes every alert of that kind on the host.
+
+## Snapshot inventory
+
+The read command ends with one more marker section after `===ZPOOL_LIST===`:
+
+```sh
+; echo '===SNAPSHOTS==='; (sudo -n zfs list -H -p -t snapshot -o name,used,refer,creation 2>/dev/null || zfs list -H -p -t snapshot -o name,used,refer,creation 2>/dev/null || echo 'NO_SNAPSHOTS')
+```
+
+The marker chain is split sequentially, so each section keeps its own text and
+`zpoolList` never swallows the snapshot rows. `-H` drops the header, `-p` prints
+exact integers and `-t snapshot` lists snapshots only. When listing fails (for
+example no passwordless sudo and an unprivileged user) the section is the
+literal `NO_SNAPSHOTS`, which parses to an empty inventory, exactly like a
+missing section or a host with no snapshots.
+
+The raw section stays in the cached payload, and two derived keys are added:
+
+- `snapshots`: the newest 200 parsed rows, ordered by creation time descending
+  and then full name ascending. Each row carries the dataset, the snapshot name,
+  the full `dataset@name`, used bytes, referenced bytes, creation time and the
+  auto heuristic below.
+- `snapshotSummary`: aggregates over **every** parsed row, not just the capped
+  list: total rows, summed used bytes, distinct datasets, automatic versus
+  manual counts, oldest and newest creation time, exclusive age buckets
+  (`Last24h` for age under 24 hours including future timestamps, `Days7` for 24
+  hours to 7 days, `Days30` for 7 to 30 days, `Older` for 30 days and more),
+  malformed row count, and the top 10 datasets by used bytes.
+
+A row is malformed - skipped and counted, never returned as a zero record -
+when it has fewer than four columns, when the name is not `dataset@snapshot`
+with both parts non-empty and exactly one `@`, or when used/refer/creation are
+not integers (creation must also be positive). Extra columns, CRLF endings and
+runs of spaces or tabs are tolerated.
+
+### Auto snapshot heuristic
+
+`IsAutoSnapshot` is a naming-convention heuristic, not a ZFS property: it
+lowercases the snapshot part (after `@`) and treats it as automatic when it
+starts with `auto-`, `autosnap`, `zfs-auto-snap`, `sanoid_`, `hourly-`,
+`daily-`, `weekly-` or `monthly-`, or contains `zfs-auto-snap`. A user snapshot
+with a manual name is therefore reported as manual, and an unusual automation
+naming scheme is reported as manual too.
+
+### Used bytes are an upper bound
+
+`TotalUsedBytes` sums each snapshot's `used` property. Blocks shared between
+snapshots are counted once per snapshot, so the total is an **upper bound** and
+must never be presented as reclaimable space; real reclaim depends on which
+snapshots are destroyed together.
+
+### What remains for the epic
+
+This increment is read-only. Still to come for snapshot and replication policy:
+a retention policy, schedule execution, `zfs send` replication, and a prune
+action that destroys snapshots through the mutation queue.
 
 ## Hosts without root
 
