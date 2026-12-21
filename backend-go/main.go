@@ -64,6 +64,7 @@ import (
 	"air-traffic-control/backend/pkg/tailscale"
 	"air-traffic-control/backend/pkg/taskapi"
 	"air-traffic-control/backend/pkg/terminal"
+	"air-traffic-control/backend/pkg/tlsca"
 	"air-traffic-control/backend/pkg/topologyapi"
 	"air-traffic-control/backend/pkg/types"
 	"air-traffic-control/backend/pkg/updateplan"
@@ -699,6 +700,16 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 		// settings store and never probe a host; later increments consume
 		// maintenance.Active to skip drained hosts.
 		maintenance.NewAPI(maintenance.Options{Settings: pluginAPI.SettingsStore()}).Register(mux)
+
+		// Mount the Internal TLS CA. Its root key and state live next to the
+		// host cache. A failure is logged, never fatal: the API is mounted
+		// with a nil CA, which answers 503 so issuance fails closed while the
+		// rest of the daemon keeps running.
+		tlsCA, err := tlsca.Open(filepath.Join(filepath.Dir(resolvedDB), "tlsca"), tlsca.Options{})
+		if err != nil {
+			log.Printf("internal TLS CA disabled: %v", err)
+		}
+		tlsca.NewAPI(tlsca.APIOptions{CA: tlsCA}).Register(mux)
 
 		// Mount the read-only weekly digest preview. It only reads the cached
 		// hosts, the persisted alert history and the queue tasks: nothing is
