@@ -355,27 +355,27 @@ export const CockpitSubSidebar: React.FC<CockpitSubSidebarProps> = ({
           <span className="material-symbols-outlined text-[#b0c9ff] text-[16px]">developer_board</span>
           <div className="flex flex-col min-w-0">
             <span className="font-mono text-[11px] text-[#dfe1fa] font-semibold truncate">
-              {node.specs?.motherboard || 'Standard Server Platform'}
+              {node.specs?.motherboard || 'Unknown'}
             </span>
-            <span className="font-mono text-[9px] text-[#8d909b]">BIOS: {node.specs?.bios || 'UEFI'}</span>
+            <span className="font-mono text-[9px] text-[#8d909b]">BIOS: {node.specs?.bios || 'Unknown'}</span>
           </div>
         </div>
         <div className="grid grid-cols-2 gap-1 mt-0.5 bg-[#0a0d1f]/60 p-1.5 rounded font-mono text-[9px] border border-[#26293c]/50">
           <div>
             <span className="text-[#8d909b]">IPMI/BMC:</span>{' '}
-            <span className="text-[#8cd6cb]">{node.specs?.ipmi || 'N/A'}</span>
+            <span className="text-[#8cd6cb]">{node.specs?.ipmi || 'Unknown'}</span>
           </div>
           <div>
             <span className="text-[#8d909b]">ECC:</span>{' '}
-            <span className="text-[#8cd6cb]">{node.specs?.ecc || 'N/A'}</span>
+            <span className="text-[#8cd6cb]">{node.specs?.ecc || 'Unknown'}</span>
           </div>
           <div>
             <span className="text-[#8d909b]">SecureBoot:</span>{' '}
-            <span className="text-[#dfe1fa]">{node.specs?.secureBoot || 'N/A'}</span>
+            <span className="text-[#dfe1fa]">{node.specs?.secureBoot || 'Unknown'}</span>
           </div>
           <div>
             <span className="text-[#8d909b]">IOMMU:</span>{' '}
-            <span className="text-[#8cd6cb]">{node.specs?.iommu || 'N/A'}</span>
+            <span className="text-[#8cd6cb]">{node.specs?.iommu || 'Unknown'}</span>
           </div>
         </div>
       </div>

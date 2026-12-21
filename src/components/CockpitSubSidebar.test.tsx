@@ -36,6 +36,30 @@ const mockNode: NodeItem = {
   },
 };
 
+// Strips markup so spec label/value pairs can be asserted without the surrounding spans.
+const visibleText = (html: string) =>
+  html.replace(/<!--.*?-->/g, '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+
+// Extracts the six hardware spec values from the snapshot card, scoped to their labels.
+function snapshotSpecs(html: string) {
+  const text = visibleText(html);
+  const grab = (start: string, end?: string) => {
+    const rest = text.slice(text.indexOf(start) + start.length);
+    return (end ? rest.slice(0, rest.indexOf(end)) : rest).trim();
+  };
+  return {
+    motherboard: grab('developer_board ', ' BIOS:'),
+    bios: grab('BIOS:', ' IPMI/BMC:'),
+    ipmi: grab('IPMI/BMC:', ' ECC:'),
+    ecc: grab('ECC:', ' SecureBoot:'),
+    secureBoot: grab('SecureBoot:', ' IOMMU:'),
+    iommu: grab('IOMMU:'),
+  };
+}
+
+const renderSidebar = (node: NodeItem) =>
+  renderToString(React.createElement(CockpitSubSidebar, { node, activeItem: 'overview', onSelectItem: () => {} }));
+
 test('CockpitSubSidebar always renders Overview tab', () => {
   const html = renderToString(
     React.createElement(CockpitSubSidebar, {
@@ -200,18 +224,33 @@ test('CockpitSubSidebar merges system plugins into the top SYSTEM group and filt
   assert.strictEqual(html.includes('>ONLINE</span>'), false, 'Must NOT render status badges on plugin items');
 });
 
-test('CockpitSubSidebar renders safely without throwing when node.specs is undefined', () => {
-  const nodeWithoutSpecs = { ...mockNode, specs: undefined as any };
-  assert.doesNotThrow(() => {
-    const html = renderToString(
-      React.createElement(CockpitSubSidebar, {
-        node: nodeWithoutSpecs,
-        activeItem: 'overview',
-        onSelectItem: () => {},
-      })
-    );
-    assert.ok(html.includes('Standard Server Platform') && html.includes('UEFI'));
+test('CockpitSubSidebar renders honest Unknown specs without throwing when node.specs is undefined', () => {
+  let html = '';
+  assert.doesNotThrow(() => { html = renderSidebar({ ...mockNode, specs: undefined as any }); });
+  assert.deepStrictEqual(snapshotSpecs(html), {
+    motherboard: 'Unknown', bios: 'Unknown', ipmi: 'Unknown', ecc: 'Unknown', secureBoot: 'Unknown', iommu: 'Unknown',
   });
+  assert.strictEqual(html.includes('Standard Server Platform'), false, 'Must not invent a motherboard');
+  assert.strictEqual(html.includes('BIOS: UEFI'), false, 'Must not invent a BIOS');
+  assert.strictEqual(html.includes('>N/A<'), false, 'Must not claim N/A as a measured absence');
+});
+
+test('CockpitSubSidebar renders real hardware specs verbatim', () => {
+  const specs = {
+    ...mockNode.specs,
+    motherboard: 'Supermicro X11DPH-T', bios: 'SeaBIOS rel-1.17.0', ipmi: 'Present',
+    ecc: 'Enabled', secureBoot: 'Enabled', iommu: 'Disabled',
+  };
+  assert.deepStrictEqual(snapshotSpecs(renderSidebar({ ...mockNode, specs })), {
+    motherboard: 'Supermicro X11DPH-T', bios: 'SeaBIOS rel-1.17.0', ipmi: 'Present',
+    ecc: 'Enabled', secureBoot: 'Enabled', iommu: 'Disabled',
+  });
+});
+
+test('CockpitSubSidebar keeps a stored spec value and reports the rest as Unknown', () => {
+  const specs = snapshotSpecs(renderSidebar({ ...mockNode, specs: { iommu: 'Unknown' } as any }));
+  assert.strictEqual(specs.iommu, 'Unknown', 'Stored value renders verbatim');
+  assert.strictEqual(specs.motherboard, 'Unknown', 'Unprobed field stays Unknown');
 });
 
 test('CockpitSubSidebar renders database plugin section and NoSQL Databases tab when detected', () => {
