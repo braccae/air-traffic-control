@@ -75,6 +75,21 @@ Operator text (`$variables`, quotes, backticks, newlines) is never spliced into
 a command line. stdout, stderr and the exit code are kept separate; a non-zero
 exit code is reported as an error with the real output.
 
+### Interactive terminal
+
+A node reached over WinRM (or whose `nodeType` is Windows) gets a real
+PowerShell terminal tab instead of an SSH spawn error. The hub starts one
+persistent `powershell.exe -NoLogo -NoExit -Command -` command on the WinRM
+shell: keystrokes typed in the browser are streamed to the command's stdin, and
+its stdout and stderr are merged back into the terminal view. WinRM exposes no
+PTY, so a terminal resize is an honest no-op (documented, never faked).
+Closing the tab ends stdin, signals the command and deletes the WinRM shell;
+the command context is cancelled exactly once.
+
+There is never a local-shell fallback: if the WinRM shell cannot be opened
+(missing credential, unreachable host, missing factory), the terminal shows the
+transport error and exits.
+
 ### TLS
 
 HTTPS uses the standard WinRM listener port `5986`. Certificate verification is
@@ -211,7 +226,9 @@ written into the task JSON.
   on Windows: the values stay "Unknown"/empty rather than being guessed (a
   Windows host has no cheap, honest read for them). Fields the host does not
   report are left untouched, never synthesized.
-- The interactive terminal is SSH-only; WinRM does not expose a PTY.
+- The interactive terminal on Windows is a line-oriented PowerShell session
+  over WinRM. WinRM exposes no PTY, so full-screen console programs are not
+  supported and terminal resize is a no-op.
 - Windows event log collection is available through the read-only
   `logs/wineventlog` plugin page (`Get-WinEvent` over WinRM/OpenSSH); the service
   detail drawer for a Windows node shows the same event log read-only instead of

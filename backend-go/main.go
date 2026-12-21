@@ -805,6 +805,7 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 				SSHManager:    sshManager,
 				Resolver:      nodeAPI,
 				FactsResolver: pluginAPI.NodeResolver(),
+				WindowsShell:  openWindowsShell,
 			})
 		}
 	}
@@ -1083,6 +1084,19 @@ func startAlertNotifier(ctx context.Context, store *hostcache.Store, settings al
 // boundary. All ATC request bodies are small JSON; there are no uploads, so a
 // single server-wide limit is safe.
 const maxRequestBodyBytes int64 = httplimit.DefaultMaxBodyBytes
+
+// openWindowsShell adapts the WinRM connection plugin's interactive PowerShell
+// stream to the terminal session the websocket hub streams to the browser.
+// WinRM has no PTY, so the session's resize is an honest no-op.
+func openWindowsShell(ctx context.Context, facts plugin.HostFacts) (terminal.PTYSession, error) {
+	return terminal.OpenWinRMPowerShellSession(ctx, func(ctx context.Context) (terminal.WinRMStream, error) {
+		stream, err := winrmconn.New().OpenPowerShellStream(ctx, facts)
+		if err != nil {
+			return nil, err
+		}
+		return stream, nil
+	})
+}
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "proxy" {

@@ -164,6 +164,11 @@ type HubOptions struct {
 	// client lifecycle context, which is cancelled when the client or hub shuts
 	// down, and must return once ctx is done. Tests use it to simulate dials.
 	OpenPTY func(ctx context.Context, target string, cols, rows int) (terminal.PTYSession, error)
+	// WindowsShell, when non-nil, opens an interactive PowerShell session for a
+	// Windows node reached over WinRM, given the node's plugin HostFacts. A
+	// Windows terminal request without it fails loudly: the hub never
+	// substitutes a local shell for a Windows host.
+	WindowsShell func(ctx context.Context, facts plugin.HostFacts) (terminal.PTYSession, error)
 }
 
 type Hub struct {
@@ -191,6 +196,7 @@ type Hub struct {
 	resolver      terminal.NodeResolver
 	factsResolver plugin.NodeResolver
 	openPTY       func(ctx context.Context, target string, cols, rows int) (terminal.PTYSession, error)
+	windowsShell  func(ctx context.Context, facts plugin.HostFacts) (terminal.PTYSession, error)
 
 	connBroadcastTimer *time.Timer
 	connTimerMu        sync.Mutex
@@ -221,6 +227,7 @@ func NewHubWithOptions(opts HubOptions) *Hub {
 		resolver:      opts.Resolver,
 		factsResolver: opts.FactsResolver,
 		openPTY:       opts.OpenPTY,
+		windowsShell:  opts.WindowsShell,
 	}
 }
 
@@ -250,6 +257,9 @@ func (h *Hub) SetOptions(opts HubOptions) {
 	}
 	if opts.OpenPTY != nil {
 		h.openPTY = opts.OpenPTY
+	}
+	if opts.WindowsShell != nil {
+		h.windowsShell = opts.WindowsShell
 	}
 }
 
@@ -839,6 +849,14 @@ func (c *Client) openPTY(ctx context.Context, sessionID, targetQuery string, col
 		return res
 	}
 
+	// Windows hosts have no SSH PTY here: they get a PowerShell session over
+	// WinRM. This check runs before the local/SSH branches so a Windows node is
+	// never handed a local shell, even when its address is loopback.
+	if targetNode != nil && isWindowsNode(targetNode) {
+		c.openWindowsPTY(ctx, sessionID, targetQuery, &res)
+		return res
+	}
+
 	var pool *sshclient.ClientPool
 	if c.hub.sshManager != nil {
 		pool = c.hub.sshManager.Pool()
@@ -898,6 +916,109 @@ func (c *Client) openPTY(ctx context.Context, sessionID, targetQuery string, col
 		res.session = nil
 	}
 	return res
+}
+
+// openWindowsPTY starts a PowerShell-over-WinRM terminal for a Windows node.
+// It never substitutes a local shell: a missing factory, facts resolver or
+// transport is an error the operator sees in the terminal.
+func (c *Client) openWindowsPTY(ctx context.Context, sessionID, targetQuery string, res *ptySpawnResult) {
+	nodeID, _ := res.targetNode.GetString("id")
+	if c.hub.windowsShell == nil {
+		res.err = fmt.Errorf("pty: Windows node %q has no interactive WinRM shell configured", targetQuery)
+		return
+	}
+	if c.hub.factsResolver == nil {
+		res.err = fmt.Errorf("pty: no facts resolver for Windows node %s", nodeID)
+		return
+	}
+
+	log.Printf("pty opening WinRM PowerShell session: session=%s target=%s node=%s", sessionID, targetQuery, nodeID)
+	facts, found, factsErr := c.hub.factsResolver.ResolveNode(nodeID)
+	switch {
+	case factsErr != nil:
+		res.err = fmt.Errorf("pty: failed to resolve facts for node %s: %w", nodeID, factsErr)
+	case !found:
+		res.err = fmt.Errorf("pty: node %s not found in inventory", nodeID)
+	case ctx.Err() != nil:
+		res.err = ctx.Err()
+	default:
+		res.session, res.err = c.hub.windowsShell(ctx, facts)
+	}
+	if res.err != nil && res.session != nil {
+		_ = res.session.Close()
+		res.session = nil
+	}
+}
+
+// isWindowsNode reports whether a node is reached over WinRM, mirroring the
+// shape of nodeapi's probe helper: a connection override or active connection
+// selects WinRM, or the node type names Windows.
+//
+// An explicit SSH selection always wins: OpenSSH on Windows is supported, and
+// a node the operator pointed at SSH must keep its real SSH PTY instead of
+// being switched to a WinRM shell that may have no listener or credentials.
+func isWindowsNode(node *nodeapi.Object) bool {
+	if node == nil {
+		return false
+	}
+	if selectsSSHConnection(node) {
+		return false
+	}
+	for _, field := range []string{"pluginOverrides", "overrides"} {
+		if raw, ok := node.Get(field); ok && len(raw) > 0 && string(raw) != "null" {
+			var m map[string]string
+			if err := json.Unmarshal(raw, &m); err == nil {
+				switch strings.ToLower(strings.TrimSpace(m["connection"])) {
+				case "connection/winrm", "winrm":
+					return true
+				}
+			}
+		}
+	}
+	if active, _ := node.GetString("activeConnection"); strings.TrimSpace(active) != "" {
+		switch strings.ToLower(strings.TrimSpace(active)) {
+		case "connection/winrm", "winrm":
+			return true
+		}
+	}
+	if proto, _ := node.GetString("connectionProtocol"); strings.TrimSpace(proto) != "" {
+		switch strings.ToLower(strings.TrimSpace(proto)) {
+		case "connection/winrm", "winrm":
+			return true
+		}
+	}
+	nodeType, _ := node.GetString("nodeType")
+	return strings.Contains(strings.ToLower(nodeType), "win")
+}
+
+// selectsSSHConnection reports whether node explicitly selects the SSH
+// connection plugin through a plugin override, the active connection or the
+// connection protocol.
+func selectsSSHConnection(node *nodeapi.Object) bool {
+	for _, field := range []string{"pluginOverrides", "overrides"} {
+		if raw, ok := node.Get(field); ok && len(raw) > 0 && string(raw) != "null" {
+			var m map[string]string
+			if err := json.Unmarshal(raw, &m); err == nil && isSSHConnectionName(m["connection"]) {
+				return true
+			}
+		}
+	}
+	if active, _ := node.GetString("activeConnection"); isSSHConnectionName(active) {
+		return true
+	}
+	if proto, _ := node.GetString("connectionProtocol"); isSSHConnectionName(proto) {
+		return true
+	}
+	return false
+}
+
+// isSSHConnectionName reports whether a connection selection names SSH.
+func isSSHConnectionName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "connection/ssh", "ssh":
+		return true
+	}
+	return false
 }
 
 func (c *Client) reportPTYError(sessionID, targetQuery string, isLocal bool, err error, nodeID string) {

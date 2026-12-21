@@ -14,6 +14,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	winrmlib "github.com/masterzen/winrm"
@@ -112,6 +113,9 @@ type Plugin struct {
 	resolveSecret func(ctx context.Context, name string) (secrets.Secret, error)
 	// getenv reads process environment variables. Tests replace it.
 	getenv func(string) string
+	// openShell starts the interactive PowerShell command behind a WinRM
+	// terminal. It defaults to openWinRMShell; tests replace it with a fake.
+	openShell func(ctx context.Context, h plugin.HostFacts) (shellSession, error)
 }
 
 // New returns a new WinRM connection plugin.
@@ -120,6 +124,7 @@ func New() *Plugin {
 	p.newExecutor = p.buildExecutor
 	p.resolveSecret = secrets.Resolve
 	p.getenv = os.Getenv
+	p.openShell = p.openWinRMShell
 	return p
 }
 
@@ -567,6 +572,126 @@ func (p *Plugin) NewRunner(h plugin.HostFacts) (plugin.Runner, error) {
 		return nil, err
 	}
 	return &Runner{exec: exec}, nil
+}
+
+// InteractivePowerShellCommand is the persistent PowerShell invocation behind
+// a WinRM terminal: PowerShell reads commands from stdin line by line and
+// stays alive (-NoExit) between them.
+const InteractivePowerShellCommand = "powershell.exe -NoLogo -NoExit -Command -"
+
+// interactiveCommand is the running-command subset the terminal consumes:
+// streaming pipes plus a way to stop the remote command.
+type interactiveCommand interface {
+	Stdin() io.WriteCloser
+	Stdout() io.Reader
+	Stderr() io.Reader
+	Close() error
+}
+
+// interactiveShell starts a command on an already-open WinRM shell.
+type interactiveShell interface {
+	ExecuteWithContext(ctx context.Context, command string) (interactiveCommand, error)
+	Close() error
+}
+
+// shellSession pairs a running interactive command with the shell that owns it.
+type shellSession struct {
+	cmd   interactiveCommand
+	shell interactiveShell
+}
+
+// winrmCommand adapts *winrmlib.Command to interactiveCommand.
+type winrmCommand struct{ cmd *winrmlib.Command }
+
+func (c *winrmCommand) Stdin() io.WriteCloser { return c.cmd.Stdin }
+func (c *winrmCommand) Stdout() io.Reader     { return c.cmd.Stdout }
+func (c *winrmCommand) Stderr() io.Reader     { return c.cmd.Stderr }
+func (c *winrmCommand) Close() error          { return c.cmd.Close() }
+
+// winrmShell adapts *winrmlib.Shell to interactiveShell.
+type winrmShell struct{ shell *winrmlib.Shell }
+
+func (s *winrmShell) ExecuteWithContext(ctx context.Context, command string) (interactiveCommand, error) {
+	cmd, err := s.shell.ExecuteWithContext(ctx, command)
+	if err != nil {
+		return nil, err
+	}
+	return &winrmCommand{cmd: cmd}, nil
+}
+
+func (s *winrmShell) Close() error { return s.shell.Close() }
+
+// PowerShellStream is an open interactive PowerShell command: Stdin receives
+// keystrokes, Stdout and Stderr deliver the host's output, and Close ends the
+// command and deletes its WinRM shell exactly once.
+type PowerShellStream struct {
+	cmd   interactiveCommand
+	shell interactiveShell
+	once  sync.Once
+	err   error
+}
+
+func (s *PowerShellStream) Stdin() io.WriteCloser { return s.cmd.Stdin() }
+func (s *PowerShellStream) Stdout() io.Reader     { return s.cmd.Stdout() }
+func (s *PowerShellStream) Stderr() io.Reader     { return s.cmd.Stderr() }
+
+// Close signals EOF to the remote stdin, stops the command and deletes the
+// shell. It is idempotent: only the first call talks to the host.
+func (s *PowerShellStream) Close() error {
+	s.once.Do(func() {
+		if stdin := s.cmd.Stdin(); stdin != nil {
+			_ = stdin.Close()
+		}
+		_ = s.cmd.Close()
+		if s.shell != nil {
+			s.err = s.shell.Close()
+		}
+	})
+	return s.err
+}
+
+// OpenPowerShellStream starts a persistent interactive PowerShell command on
+// the host. The returned stream's Close tears the command and shell down.
+func (p *Plugin) OpenPowerShellStream(ctx context.Context, h plugin.HostFacts) (*PowerShellStream, error) {
+	open := p.openShell
+	if open == nil {
+		open = p.openWinRMShell
+	}
+	s, err := open(ctx, h)
+	if err != nil {
+		return nil, err
+	}
+	if s.cmd == nil {
+		if s.shell != nil {
+			_ = s.shell.Close()
+		}
+		return nil, fmt.Errorf("winrm: interactive shell returned no command")
+	}
+	return &PowerShellStream{cmd: s.cmd, shell: s.shell}, nil
+}
+
+// openWinRMShell dials the host and starts the persistent PowerShell command
+// under ctx. Cancelling ctx stops the remote command.
+func (p *Plugin) openWinRMShell(ctx context.Context, h plugin.HostFacts) (shellSession, error) {
+	exec, err := p.newExecutor(h)
+	if err != nil {
+		return shellSession{}, err
+	}
+	client, ok := exec.(*winrmlib.Client)
+	if !ok {
+		return shellSession{}, fmt.Errorf("winrm: executor %T cannot open an interactive shell", exec)
+	}
+	shell, err := client.CreateShell()
+	if err != nil {
+		return shellSession{}, fmt.Errorf("winrm: create shell: %w", err)
+	}
+	adapter := &winrmShell{shell: shell}
+	cmd, err := adapter.ExecuteWithContext(ctx, InteractivePowerShellCommand)
+	if err != nil {
+		_ = shell.Close()
+		return shellSession{}, fmt.Errorf("winrm: start PowerShell: %w", err)
+	}
+	return shellSession{cmd: cmd, shell: adapter}, nil
 }
 
 // Dial satisfies plugin.Dialer. Tailnet addresses are dialed through ATC's
