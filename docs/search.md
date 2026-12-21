@@ -62,3 +62,17 @@ never fails the request; a per-host read error skips only that source.
   image and status, VM status and type, interface name.
 
 `GetAllHosts` failing is `500 {"success":false,"error":"search failed"}`.
+
+## UI
+
+`SearchModal` (Cmd/Ctrl+K) reaches this endpoint through `searchGlobal` in
+`src/utils/searchApi.ts`. While the modal is open and the query is non-empty it
+debounces 200 ms, calls `GET /api/search?q=<query>&limit=50`, ignores stale
+responses (a sequence ref) and anything that resolves after close or after the
+query was cleared; closing or emptying the query clears the remote hits. The
+hits render as a grouped `Global results (N)` section above the existing local
+host, playbook and quick-action sections, in host, container, VM, IP order.
+Clicking a hit whose host is loaded in the current node list selects that host
+and closes the modal; hits for hosts that are not loaded are shown but are not
+clickable. A failed request is quiet: the local filtering keeps working and no
+error banner is shown.
