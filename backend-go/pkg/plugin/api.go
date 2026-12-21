@@ -1117,6 +1117,7 @@ var pluginSectionWriters = map[string]string{
 	"network/dhcpdns":   "dhcpdns",
 	"network/ingress":   "ingress",
 	"network/listeners": "listeners",
+	"network/neighbors": "neighbors",
 	"storage/mdraid":    "mdraid",
 	"storage/zfs":       "zfs",
 	"system/ups":        "ups",
