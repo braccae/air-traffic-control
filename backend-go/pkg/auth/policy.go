@@ -32,6 +32,7 @@ func IsPublicRoute(method, path string) bool { return publicRoute(method, path) 
 var adminPrefixes = []string{
 	"/api/auth/users",
 	"/api/auth/tokens",
+	"/api/webhooks",
 	"/api/settings",
 	"/api/vault",
 	"/api/ansible/config",

@@ -121,6 +121,11 @@ type Notifier struct {
 	// Reminders re-sends an unchanged active alert once per Cooldown. It is
 	// off by default: an unchanged alert is never re-sent.
 	Reminders bool
+	// OnPayload, when set, receives the payload of every tick that produced
+	// active or resolved transitions. It is called after the payload is built
+	// and regardless of whether the primary webhook or email delivery
+	// succeeded, so a fan-out sink must be non-blocking. Nil disables it.
+	OnPayload func(Payload)
 
 	mu         sync.Mutex
 	known      map[alertKey]alertsapi.Alert
@@ -431,6 +436,14 @@ func (n *Notifier) deliverLocked(ctx context.Context) Outcome {
 	}
 
 	webhook := strings.TrimSpace(n.WebhookURL) != ""
+	batch := n.batchLocked()
+	var payload Payload
+	if webhook || n.OnPayload != nil {
+		payload = n.payloadLocked(batch)
+	}
+	if n.OnPayload != nil {
+		n.OnPayload(payload)
+	}
 	if !webhook && n.Mail == nil {
 		now := n.now()
 		for key, item := range n.pending {
@@ -445,9 +458,8 @@ func (n *Notifier) deliverLocked(ctx context.Context) Outcome {
 		return out
 	}
 
-	batch := n.batchLocked()
 	if webhook {
-		if err := n.post(ctx, n.payloadLocked(batch)); err != nil {
+		if err := n.post(ctx, payload); err != nil {
 			n.logError("alert notifier: delivery: %v", err)
 			out.Err = err
 			return out

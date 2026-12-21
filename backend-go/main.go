@@ -70,6 +70,7 @@ import (
 	"air-traffic-control/backend/pkg/updateplan"
 	"air-traffic-control/backend/pkg/upsapi"
 	"air-traffic-control/backend/pkg/vaultapi"
+	"air-traffic-control/backend/pkg/webhooks"
 	"air-traffic-control/backend/pkg/websocket"
 	_ "air-traffic-control/backend/plugins/all"
 	agentconn "air-traffic-control/backend/plugins/connection/agent"
@@ -1041,7 +1042,9 @@ func startMetrics(ctx context.Context, hosts *hostcache.Store) (*metrics.Store, 
 // invalid configuration disables that channel with one log line, and the loop
 // exits when ctx is cancelled. It only reads the host cache, delivers alert
 // transitions and appends them to the history store when one is configured.
-func startAlertNotifier(ctx context.Context, store *hostcache.Store, settings alertsapi.Settings, history *alertsapi.HistoryStore) {
+// An optional payload sink (at most one) receives every tick's transitions for
+// webhook fan-out; without it behavior is unchanged.
+func startAlertNotifier(ctx context.Context, store *hostcache.Store, settings alertsapi.Settings, history *alertsapi.HistoryStore, sinks ...func(alertnotify.Payload)) {
 	if store == nil {
 		return
 	}
@@ -1096,6 +1099,9 @@ func startAlertNotifier(ctx context.Context, store *hostcache.Store, settings al
 	}
 	if history != nil {
 		notifier.History = history
+	}
+	if len(sinks) > 0 {
+		notifier.OnPayload = sinks[0]
 	}
 	if err := notifier.Validate(); err != nil {
 		log.Printf("alert delivery disabled: %v", err)
@@ -1227,10 +1233,38 @@ func main() {
 	services.metrics = metricsStore
 	services.metricsDone = metricsDone
 
+	// Webhook subscriptions for external integrations share the auth SQLite
+	// database and are delivered by one background dispatcher. Without a
+	// database handle the notifier keeps its single-webhook behavior.
+	var onAlertPayload func(alertnotify.Payload)
+	if db := hostStore.SQLDB(); db != nil {
+		webhookStore := &webhooks.SQLStore{DB: db}
+		if err := webhookStore.EnsureSchema(); err != nil {
+			log.Printf("webhooks disabled: %v", err)
+		} else {
+			dispatcher := &webhooks.Dispatcher{Store: webhookStore}
+			dispatcher.Run(shutdownCtx)
+			webhooks.NewAPI(webhooks.APIOptions{Store: webhookStore}).Register(mux)
+			if subs, err := webhookStore.List(shutdownCtx); err != nil {
+				log.Printf("webhooks: could not count subscriptions: %v", err)
+			} else {
+				log.Printf("webhooks: %d subscription(s)", len(subs))
+			}
+			onAlertPayload = func(payload alertnotify.Payload) {
+				if len(payload.Active) > 0 {
+					dispatcher.Enqueue(webhooks.EventAlertFired, payload.Active)
+				}
+				if len(payload.Resolved) > 0 {
+					dispatcher.Enqueue(webhooks.EventAlertResolved, payload.Resolved)
+				}
+			}
+		}
+	}
+
 	// Alert webhook delivery and history recording run next to the alerts
 	// API: they snapshot the same read-only evaluation, only POST transitions
 	// and append them to the shared history store. No host is touched.
-	startAlertNotifier(shutdownCtx, hostStore, pluginAPI.SettingsStore(), services.alertHistory)
+	startAlertNotifier(shutdownCtx, hostStore, pluginAPI.SettingsStore(), services.alertHistory, onAlertPayload)
 
 	// Mount the read-only metrics history API outside newServerMux so the
 	// metrics store stays an optional companion of the host cache.
