@@ -93,6 +93,18 @@ map, `unknownCount` the unique unknown devices and `truncated` the ones dropped
 by the cap. At most 200 unknown devices are listed, ordered IPv4 before IPv6,
 then by address bytes, then MAC.
 
+### In the UI
+
+The **Discovered Devices** card on the IP Address Map page renders this block.
+Its summary line shows `N neighbor rows · N known · N unknown`, appends
+`· N not shown` when the cap dropped devices and `· N skipped` with the reason
+chips when rows were rejected. Below it, a table lists each unknown device with
+its IP, MAC, reporting hosts and state (an em dash when the payload has no MAC
+or state). When neighbors were observed but all of them match a known address,
+the card says so instead of showing an empty table; when there is no neighbor
+data at all, the card is not rendered. The card is independent of the address
+filters: it is a separate reconciliation view, not address rows.
+
 ## Subnet utilization
 
 Prefixes are derived only from interface entries in the cached `interfaces`

@@ -56,11 +56,38 @@ export interface IpamSummary {
   truncatedSubnets?: number;
 }
 
+/** One observed neighbor row that nothing in the address map claims. */
+export interface IpamDiscoveredDevice {
+  ip: string;
+  mac?: string;
+  /** Reporting host display names, sorted and unique. */
+  seenBy: string[];
+  state?: string;
+}
+
+/** Aggregate of the neighbor reconciliation; `truncated` counts capped devices. */
+export interface IpamDiscoverySummary {
+  neighborCount: number;
+  knownCount: number;
+  unknownCount: number;
+  truncated: number;
+  skipped: number;
+  skippedByReason: IpamSkippedCount[];
+}
+
+/** Cached ARP/NDP neighbors reconciled against the address map. */
+export interface IpamDiscovery {
+  unknownDevices: IpamDiscoveredDevice[];
+  summary: IpamDiscoverySummary;
+}
+
 export interface IpamMapData {
   addresses: IpamAddress[];
   conflicts: IpamConflict[];
   subnets: IpamSubnet[];
   summary: IpamSummary;
+  /** Additive block: absent on older daemons, always present on current ones. */
+  discovery?: IpamDiscovery;
 }
 
 export const EMPTY_IPAM_SUMMARY: IpamSummary = {
@@ -73,11 +100,24 @@ export const EMPTY_IPAM_SUMMARY: IpamSummary = {
   truncatedSubnets: 0,
 };
 
+export const EMPTY_IPAM_DISCOVERY: IpamDiscovery = {
+  unknownDevices: [],
+  summary: {
+    neighborCount: 0,
+    knownCount: 0,
+    unknownCount: 0,
+    truncated: 0,
+    skipped: 0,
+    skippedByReason: [],
+  },
+};
+
 export const EMPTY_IPAM_DATA: IpamMapData = {
   addresses: [],
   conflicts: [],
   subnets: [],
   summary: EMPTY_IPAM_SUMMARY,
+  discovery: EMPTY_IPAM_DISCOVERY,
 };
 
 function asRecord(raw: unknown): Record<string, unknown> {
@@ -158,6 +198,62 @@ export function parseIpamSubnet(raw: unknown): IpamSubnet | null {
 }
 
 /**
+ * Tolerant parser for one unknown device. Rows without an IP are dropped;
+ * `seenBy` keeps only non-empty strings, deduped and sorted for determinism.
+ */
+export function parseIpamDiscoveredDevice(raw: unknown): IpamDiscoveredDevice | null {
+  const obj = asRecord(raw);
+  const ip = toText(obj.ip);
+  if (!ip) return null;
+  const seenBy = Array.isArray(obj.seenBy)
+    ? Array.from(new Set(obj.seenBy.map(toLabel).filter(Boolean))).sort()
+    : [];
+  return {
+    ip,
+    mac: toText(obj.mac) || undefined,
+    seenBy,
+    state: toText(obj.state) || undefined,
+  };
+}
+
+/**
+ * Tolerant normalizer for the additive `discovery` block. Never throws: a
+ * missing block, wrong member types or garbage all collapse to the empty shape,
+ * and every count is a non-negative integer.
+ */
+export function parseIpamDiscovery(raw: unknown): IpamDiscovery {
+  const obj = asRecord(raw);
+  const summaryRaw = asRecord(obj.summary);
+  const whole = (value: unknown): number => Math.max(0, Math.trunc(toNumber(value)));
+
+  const unknownDevices = Array.isArray(obj.unknownDevices)
+    ? obj.unknownDevices
+        .map(parseIpamDiscoveredDevice)
+        .filter((device): device is IpamDiscoveredDevice => device !== null)
+    : [];
+  const skippedByReason = Array.isArray(summaryRaw.skippedByReason)
+    ? summaryRaw.skippedByReason
+        .map(entry => {
+          const e = asRecord(entry);
+          return { reason: toText(e.reason), count: whole(e.count) };
+        })
+        .filter(entry => entry.reason && entry.count > 0)
+    : [];
+
+  return {
+    unknownDevices,
+    summary: {
+      neighborCount: whole(summaryRaw.neighborCount),
+      knownCount: whole(summaryRaw.knownCount),
+      unknownCount: whole(summaryRaw.unknownCount),
+      truncated: whole(summaryRaw.truncated),
+      skipped: whole(summaryRaw.skipped),
+      skippedByReason,
+    },
+  };
+}
+
+/**
  * Tolerant normalizer for the `/api/ipam` payload. Never throws: a daemon that
  * is down, returns HTML or omits fields all collapse to an empty map.
  */
@@ -202,6 +298,7 @@ export function parseIpamResponse(raw: unknown): IpamMapData {
       subnetCount: toNumber(summaryRaw.subnetCount) || subnets.length,
       truncatedSubnets: toNumber(summaryRaw.truncatedSubnets),
     },
+    discovery: parseIpamDiscovery(obj.discovery),
   };
 }
 
@@ -321,6 +418,11 @@ export const IpamAddressMap: React.FC<{
     () => filterIpamAddresses(data.addresses, { query, source, datacenter, conflictsOnly }, data.conflicts),
     [data.addresses, data.conflicts, query, source, datacenter, conflictsOnly],
   );
+
+  // Discovery is a separate reconciliation view: it is independent of the
+  // address filters above and only renders when there is something to say.
+  const discovery = data.discovery ?? EMPTY_IPAM_DISCOVERY;
+  const hasDiscovery = discovery.summary.neighborCount > 0 || discovery.unknownDevices.length > 0;
 
   return (
     <div className="flex flex-col gap-4 w-full" data-testid="ipam-view">
@@ -479,6 +581,95 @@ export const IpamAddressMap: React.FC<{
 
           <div className="text-[10px] font-mono text-[#8d909b]">
             Observed from ATC inventory (cached host, interface, VM and container records) — not a subnet scan.
+          </div>
+        </div>
+      )}
+
+      {/* Discovered devices (ARP/NDP neighbors not in the address map) */}
+      {hasDiscovery && (
+        <div
+          className="rounded-lg bg-[#121528] border border-[#26293c] p-4 shadow-md flex flex-col gap-3"
+          data-testid="ipam-discovery"
+        >
+          <div className="flex items-center gap-2">
+            <span className="material-symbols-outlined text-[18px] text-[#ffd580]">radar</span>
+            <h2 className="text-xs font-mono font-bold text-[#dfe1fa] uppercase tracking-wider">
+              Discovered Devices ({discovery.unknownDevices.length})
+            </h2>
+            <span className="text-[10px] font-mono text-[#8d909b]">
+              observed neighbors nothing in the map claims
+            </span>
+          </div>
+
+          <div
+            data-testid="ipam-discovery-summary"
+            className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] font-mono text-[#c3c6d2]"
+          >
+            <span>{discovery.summary.neighborCount} neighbor rows</span>
+            <span className="text-[#575a68]">·</span>
+            <span>{discovery.summary.knownCount} known</span>
+            <span className="text-[#575a68]">·</span>
+            <span className="text-[#ffd580]">{discovery.summary.unknownCount} unknown</span>
+            {discovery.summary.truncated > 0 && (
+              <>
+                <span className="text-[#575a68]">·</span>
+                <span className="text-[#ffb4ab]">{discovery.summary.truncated} not shown</span>
+              </>
+            )}
+            {discovery.summary.skipped > 0 && (
+              <>
+                <span className="text-[#575a68]">·</span>
+                <span>{discovery.summary.skipped} skipped</span>
+                {discovery.summary.skippedByReason.map(entry => (
+                  <span
+                    key={entry.reason}
+                    className="px-1.5 py-0.5 rounded text-[10px] bg-[#2d281b] text-[#ffd580] border border-[#ffd580]/30"
+                  >
+                    {entry.reason}: {entry.count}
+                  </span>
+                ))}
+              </>
+            )}
+          </div>
+
+          {discovery.unknownDevices.length === 0 ? (
+            <div
+              data-testid="ipam-discovery-empty"
+              className="p-4 text-center text-xs font-mono text-[#8d909b] bg-[#171a2d] rounded border border-[#26293c]"
+            >
+              No unknown devices - every observed neighbor matches a known address.
+            </div>
+          ) : (
+            <div className="overflow-x-auto rounded border border-[#26293c]">
+              <table className="w-full text-left border-collapse font-mono text-xs">
+                <thead>
+                  <tr className="bg-[#171a2d] text-[#8d909b] text-[10px] uppercase border-b border-[#26293c]">
+                    <th className="py-2 px-3">IP</th>
+                    <th className="py-2 px-3">MAC</th>
+                    <th className="py-2 px-3">Seen by</th>
+                    <th className="py-2 px-3">State</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#26293c]/60">
+                  {discovery.unknownDevices.map((device, index) => (
+                    <tr
+                      key={`${device.ip}|${device.mac || ''}|${index}`}
+                      data-testid="ipam-discovery-row"
+                      className="hover:bg-[#171a2d]/60"
+                    >
+                      <td className="py-2 px-3 font-bold text-[#dfe1fa]">{device.ip}</td>
+                      <td className="py-2 px-3 text-[#c3c6d2]">{device.mac || cellDash}</td>
+                      <td className="py-2 px-3 text-[#b0c9ff]">{device.seenBy.join(', ') || cellDash}</td>
+                      <td className="py-2 px-3 text-[#8d909b]">{device.state || cellDash}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          <div className="text-[10px] font-mono text-[#8d909b]">
+            Observed from cached ARP/NDP neighbor rows - not a scan, ping sweep or reservation.
           </div>
         </div>
       )}
