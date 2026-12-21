@@ -1,5 +1,11 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import type { NodeItem } from '../types/index.ts';
+import {
+  EMPTY_EVENT_LOG_DATA,
+  WindowsEventLogPanel,
+  normalizeEventLogResponse,
+  type EventLogData,
+} from './WindowsEventLogView.tsx';
 
 export interface ServiceUnitItem {
   unit: string;
@@ -146,6 +152,10 @@ const SystemServicesViewContent: React.FC<SystemServicesViewProps & { node: Node
   const [journal, setJournal] = useState<SystemdJournalEntry[]>([]);
   const [journalError, setJournalError] = useState<string | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [eventLogData, setEventLogData] = useState<EventLogData>(EMPTY_EVENT_LOG_DATA);
+  const [eventLogLoading, setEventLogLoading] = useState(false);
+  const [eventLogError, setEventLogError] = useState('');
+  const detailRequestRef = useRef(0);
   const [userManagers, setUserManagers] = useState<Array<{ uid: string; name: string }>>([]);
   const [selectedUid, setSelectedUid] = useState<string>('');
 
@@ -236,13 +246,24 @@ const SystemServicesViewContent: React.FC<SystemServicesViewProps & { node: Node
   const loadUnitDetail = async (unit: ServiceUnitItem) => {
     if (!node?.id) return;
     if (isWindows) {
-      // Windows services have no systemd properties or journal; show the row's
-      // own state instead of querying endpoints that do not exist there.
+      // Windows services have no systemd properties or journal. The event log
+      // is collected by the read-only logs/wineventlog plugin, so read that
+      // instead of calling systemd endpoints that do not exist on the host.
+      const requestId = ++detailRequestRef.current;
       setSelectedUnit(unit);
       setUnitState(null);
       setJournal([]);
       setUnitStateError(null);
-      setJournalError('Per-service detail and event log are not collected for Windows services yet.');
+      setJournalError(null);
+      setEventLogData(EMPTY_EVENT_LOG_DATA);
+      setEventLogError('');
+      setEventLogLoading(true);
+      setDetailLoading(true);
+      const result = await fetchWindowsEventLog(node.id);
+      if (requestId !== detailRequestRef.current) return;
+      setEventLogData(result.data);
+      setEventLogError(result.error);
+      setEventLogLoading(false);
       setDetailLoading(false);
       return;
     }
@@ -904,137 +925,23 @@ const SystemServicesViewContent: React.FC<SystemServicesViewProps & { node: Node
         </div>
       )}
 
-      {/* Unit detail drawer: systemd property state + that unit's journal */}
+      {/* Unit detail drawer: systemd property state + journal, or the Windows event log */}
       {selectedUnit && (
-        <div className="fixed inset-0 bg-black/70 flex items-center justify-center z-50 p-4">
-          <div className="bg-[#171a2d] border border-[#26293c] rounded-lg w-full max-w-4xl max-h-[85vh] flex flex-col gap-3 p-4 shadow-xl overflow-hidden">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <div className="flex items-center gap-2 text-[#dfe1fa]">
-                  <span className="material-symbols-outlined text-[18px] text-[#8cd6cb]">description</span>
-                  <h4 className="text-sm font-bold break-all">{selectedUnit.unit}</h4>
-                  <span className="px-1.5 py-0.2 rounded text-[9px] uppercase font-bold bg-[#26293c] text-[#b0c9ff] border border-[#b0c9ff]/30">
-                    {unitState?.scope || selectedUnit.scope || 'system'}
-                  </span>
-                </div>
-                <p className="text-[10px] text-[#8d909b] mt-0.5">
-                  {isWindows
-                    ? 'Service Control Manager state read over WinRM; event log collection is not implemented yet'
-                    : 'state from systemctl show, journal from journalctl -o json'}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSelectedUnit(null)}
-                className="text-[#8d909b] hover:text-[#dfe1fa] text-[12px] cursor-pointer"
-                title="Close"
-              >
-                ✕
-              </button>
-            </div>
-
-            {detailLoading ? (
-              <div className="p-6 text-center text-[11px] text-[#8d909b] flex items-center justify-center gap-2">
-                <span className="material-symbols-outlined text-[18px] text-[#8cd6cb] animate-spin">sync</span>
-                <span>Reading unit state and journal from host...</span>
-              </div>
-            ) : (
-              <div className="flex flex-col gap-3 overflow-y-auto">
-                {unitStateError && (
-                  <div className="p-2 rounded bg-[#331114] border border-[#ffb4ab]/30 text-[10px] text-[#ffb4ab] break-all">
-                    {unitStateError}
-                  </div>
-                )}
-
-                {unitState && (
-                  <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-[10px]">
-                    {[
-                      ['Load', unitState.loadState],
-                      ['Active', unitState.activeState],
-                      ['Sub', unitState.subState],
-                      ['Unit file', unitState.unitFileState || '—'],
-                      ['Result', unitState.result || '—'],
-                      ['Main PID', unitState.mainPid ? String(unitState.mainPid) : '—'],
-                      ['Restarts', String(unitState.nRestarts ?? 0)],
-                      ['Since', unitState.activeEnterTimestamp || '—'],
-                    ].map(([label, value]) => (
-                      <div key={label} className="p-1.5 rounded bg-[#0f1224] border border-[#26293c]/80">
-                        <div className="text-[9px] uppercase font-bold text-[#8d909b]">{label}</div>
-                        <div className="text-[#dfe1fa] break-all">{value}</div>
-                      </div>
-                    ))}
-                    <div className="md:col-span-4 p-1.5 rounded bg-[#0f1224] border border-[#26293c]/80">
-                      <div className="text-[9px] uppercase font-bold text-[#8d909b]">Fragment / drop-ins</div>
-                      <div className="text-[#c3c6d2] break-all font-mono">
-                        {unitState.fragmentPath || '—'}
-                        {(unitState.dropInPaths || []).map(p => (
-                          <div key={p} className="text-[#8cd6cb]">↳ {p}</div>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                <div className="flex items-center justify-between">
-                  <div className="text-[10px] uppercase font-bold text-[#8d909b]">
-                    Journal ({journal.length})
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => loadUnitDetail(selectedUnit)}
-                    className="px-2 py-0.5 rounded bg-[#26293c] hover:bg-[#35384c] text-[#dfe1fa] text-[10px] cursor-pointer"
-                  >
-                    Reload
-                  </button>
-                </div>
-
-                {journalError ? (
-                  <div className="p-2 rounded bg-[#331114] border border-[#ffb4ab]/30 text-[10px] text-[#ffb4ab] break-all">
-                    {journalError}
-                  </div>
-                ) : journal.length === 0 ? (
-                  <div className="p-6 text-center text-[10px] text-[#8d909b] bg-[#0f1224] border border-[#26293c]/80 rounded">
-                    No journal records for this unit in the requested window.
-                  </div>
-                ) : (
-                  <div className="bg-[#0a0d1f] border border-[#26293c] rounded overflow-auto max-h-[45vh]">
-                    <table className="w-full text-left text-[10px] border-collapse">
-                      <tbody className="divide-y divide-[#26293c]/40">
-                        {journal.map((entry, idx) => (
-                          <tr key={`${entry.timestamp}-${idx}`} className="align-top hover:bg-[#141830]">
-                            <td className="py-1 px-2 whitespace-nowrap text-[#8d909b] font-mono">
-                              {entry.timestamp || '—'}
-                            </td>
-                            <td className="py-1 px-2 whitespace-nowrap">
-                              <span
-                                className={`px-1 rounded text-[8px] uppercase font-bold border ${
-                                  entry.priority <= 3
-                                    ? 'bg-[#331114] text-[#ffb4ab] border-[#ffb4ab]/30'
-                                    : entry.priority <= 4
-                                    ? 'bg-[#2a2414] text-[#e8c78c] border-[#e8c78c]/30'
-                                    : 'bg-[#1f2238] text-[#8d909b] border-[#26293c]'
-                                }`}
-                              >
-                                {entry.level || String(entry.priority)}
-                              </span>
-                            </td>
-                            <td className="py-1 px-2 whitespace-nowrap text-[#8cd6cb] font-mono">
-                              {entry.identifier || entry.unit || '—'}
-                              {entry.pid ? `[${entry.pid}]` : ''}
-                            </td>
-                            <td className="py-1 px-2 text-[#dfe1fa] font-mono break-all whitespace-pre-wrap">
-                              {entry.message}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        </div>
+        <UnitDetailDrawer
+          unit={selectedUnit}
+          scope={unitState?.scope || selectedUnit.scope || 'system'}
+          isWindows={isWindows}
+          loading={detailLoading}
+          unitState={unitState}
+          unitStateError={unitStateError}
+          journal={journal}
+          journalError={journalError}
+          eventLog={eventLogData}
+          eventLogLoading={eventLogLoading}
+          eventLogError={eventLogError}
+          onClose={() => setSelectedUnit(null)}
+          onReload={() => loadUnitDetail(selectedUnit)}
+        />
       )}
 
       {/* Reboot Host Confirmation Modal */}
@@ -1071,3 +978,212 @@ const SystemServicesViewContent: React.FC<SystemServicesViewProps & { node: Node
     </div>
   );
 };
+
+/** `HTTP <status>: <body>`, falling back to the status text when the body is empty. */
+export function formatHttpError(status: number, statusText: string, body: string): string {
+  const detail = (body || '').trim() || (statusText || '').trim();
+  return detail ? `HTTP ${status}: ${detail}` : `HTTP ${status}`;
+}
+
+export interface WindowsEventLogResult {
+  data: EventLogData;
+  error: string;
+}
+
+/**
+ * Read and normalize `GET /api/nodes/:id/plugins/logs/wineventlog`.
+ * Never throws: a transport failure or non-2xx response becomes `error`.
+ */
+export async function fetchWindowsEventLog(
+  nodeId: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<WindowsEventLogResult> {
+  try {
+    const res = await fetchImpl(`/api/nodes/${encodeURIComponent(nodeId)}/plugins/logs/wineventlog`);
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      return { data: EMPTY_EVENT_LOG_DATA, error: formatHttpError(res.status, res.statusText, body) };
+    }
+    return { data: normalizeEventLogResponse(await res.json()), error: '' };
+  } catch (err: any) {
+    return { data: EMPTY_EVENT_LOG_DATA, error: err?.message || 'Failed to reach the plugin API' };
+  }
+}
+
+export interface UnitDetailDrawerProps {
+  /** The selected service unit. */
+  unit: ServiceUnitItem;
+  /** Manager that owns the unit, shown in the header badge. */
+  scope: string;
+  isWindows: boolean;
+  loading: boolean;
+  unitState: SystemdUnitState | null;
+  unitStateError: string | null;
+  journal: SystemdJournalEntry[];
+  journalError: string | null;
+  eventLog: EventLogData;
+  eventLogLoading: boolean;
+  eventLogError: string;
+  onClose: () => void;
+  onReload: () => void;
+}
+
+/**
+ * Presentational unit detail drawer. Linux shows the systemd property state and
+ * the unit journal; Windows shows the Service Control Manager state and the
+ * read-only Windows event log. It fetches nothing itself.
+ */
+export const UnitDetailDrawer: React.FC<UnitDetailDrawerProps> = ({
+  unit,
+  scope,
+  isWindows,
+  loading,
+  unitState,
+  unitStateError,
+  journal,
+  journalError,
+  eventLog,
+  eventLogLoading,
+  eventLogError,
+  onClose,
+  onReload,
+}) => (
+  <div className="fixed inset-0 bg-black/70 flex items-center justify-center z-50 p-4">
+    <div className="bg-[#171a2d] border border-[#26293c] rounded-lg w-full max-w-4xl max-h-[85vh] flex flex-col gap-3 p-4 shadow-xl overflow-hidden">
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <div className="flex items-center gap-2 text-[#dfe1fa]">
+            <span className="material-symbols-outlined text-[18px] text-[#8cd6cb]">description</span>
+            <h4 className="text-sm font-bold break-all">{unit.unit}</h4>
+            <span className="px-1.5 py-0.2 rounded text-[9px] uppercase font-bold bg-[#26293c] text-[#b0c9ff] border border-[#b0c9ff]/30">
+              {scope}
+            </span>
+          </div>
+          <p className="text-[10px] text-[#8d909b] mt-0.5">
+            {isWindows
+              ? 'Service Control Manager state read over WinRM; events from the logs/wineventlog plugin (log and provider from the node settings).'
+              : 'state from systemctl show, journal from journalctl -o json'}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          className="text-[#8d909b] hover:text-[#dfe1fa] text-[12px] cursor-pointer"
+          title="Close"
+        >
+          ✕
+        </button>
+      </div>
+
+      {loading ? (
+        <div className="p-6 text-center text-[11px] text-[#8d909b] flex items-center justify-center gap-2">
+          <span className="material-symbols-outlined text-[18px] text-[#8cd6cb] animate-spin">sync</span>
+          <span>
+            {isWindows ? 'Reading the Windows event log from host...' : 'Reading unit state and journal from host...'}
+          </span>
+        </div>
+      ) : (
+        <div className="flex flex-col gap-3 overflow-y-auto">
+          {unitStateError && (
+            <div className="p-2 rounded bg-[#331114] border border-[#ffb4ab]/30 text-[10px] text-[#ffb4ab] break-all">
+              {unitStateError}
+            </div>
+          )}
+
+          {unitState && (
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-[10px]">
+              {[
+                ['Load', unitState.loadState],
+                ['Active', unitState.activeState],
+                ['Sub', unitState.subState],
+                ['Unit file', unitState.unitFileState || '—'],
+                ['Result', unitState.result || '—'],
+                ['Main PID', unitState.mainPid ? String(unitState.mainPid) : '—'],
+                ['Restarts', String(unitState.nRestarts ?? 0)],
+                ['Since', unitState.activeEnterTimestamp || '—'],
+              ].map(([label, value]) => (
+                <div key={label} className="p-1.5 rounded bg-[#0f1224] border border-[#26293c]/80">
+                  <div className="text-[9px] uppercase font-bold text-[#8d909b]">{label}</div>
+                  <div className="text-[#dfe1fa] break-all">{value}</div>
+                </div>
+              ))}
+              <div className="md:col-span-4 p-1.5 rounded bg-[#0f1224] border border-[#26293c]/80">
+                <div className="text-[9px] uppercase font-bold text-[#8d909b]">Fragment / drop-ins</div>
+                <div className="text-[#c3c6d2] break-all font-mono">
+                  {unitState.fragmentPath || '—'}
+                  {(unitState.dropInPaths || []).map(p => (
+                    <div key={p} className="text-[#8cd6cb]">↳ {p}</div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="flex items-center justify-between">
+            <div className="text-[10px] uppercase font-bold text-[#8d909b]">
+              {isWindows ? 'Event log' : <>Journal ({journal.length})</>}
+            </div>
+            <button
+              type="button"
+              onClick={onReload}
+              className="px-2 py-0.5 rounded bg-[#26293c] hover:bg-[#35384c] text-[#dfe1fa] text-[10px] cursor-pointer"
+            >
+              Reload
+            </button>
+          </div>
+
+          {isWindows ? (
+            <WindowsEventLogPanel
+              data={eventLog}
+              loading={eventLogLoading}
+              error={eventLogError}
+              onRefresh={onReload}
+            />
+          ) : journalError ? (
+            <div className="p-2 rounded bg-[#331114] border border-[#ffb4ab]/30 text-[10px] text-[#ffb4ab] break-all">
+              {journalError}
+            </div>
+          ) : journal.length === 0 ? (
+            <div className="p-6 text-center text-[10px] text-[#8d909b] bg-[#0f1224] border border-[#26293c]/80 rounded">
+              No journal records for this unit in the requested window.
+            </div>
+          ) : (
+            <div className="bg-[#0a0d1f] border border-[#26293c] rounded overflow-auto max-h-[45vh]">
+              <table className="w-full text-left text-[10px] border-collapse">
+                <tbody className="divide-y divide-[#26293c]/40">
+                  {journal.map((entry, idx) => (
+                    <tr key={`${entry.timestamp}-${idx}`} className="align-top hover:bg-[#141830]">
+                      <td className="py-1 px-2 whitespace-nowrap text-[#8d909b] font-mono">
+                        {entry.timestamp || '—'}
+                      </td>
+                      <td className="py-1 px-2 whitespace-nowrap">
+                        <span
+                          className={`px-1 rounded text-[8px] uppercase font-bold border ${
+                            entry.priority <= 3
+                              ? 'bg-[#331114] text-[#ffb4ab] border-[#ffb4ab]/30'
+                              : entry.priority <= 4
+                              ? 'bg-[#2a2414] text-[#e8c78c] border-[#e8c78c]/30'
+                              : 'bg-[#1f2238] text-[#8d909b] border-[#26293c]'
+                          }`}
+                        >
+                          {entry.level || String(entry.priority)}
+                        </span>
+                      </td>
+                      <td className="py-1 px-2 whitespace-nowrap text-[#8cd6cb] font-mono">
+                        {entry.identifier || entry.unit || '—'}
+                        {entry.pid ? `[${entry.pid}]` : ''}
+                      </td>
+                      <td className="py-1 px-2 text-[#dfe1fa] font-mono break-all whitespace-pre-wrap">
+                        {entry.message}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  </div>
+);
