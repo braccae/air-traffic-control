@@ -953,8 +953,15 @@ func (c *Client) openWindowsPTY(ctx context.Context, sessionID, targetQuery stri
 // isWindowsNode reports whether a node is reached over WinRM, mirroring the
 // shape of nodeapi's probe helper: a connection override or active connection
 // selects WinRM, or the node type names Windows.
+//
+// An explicit SSH selection always wins: OpenSSH on Windows is supported, and
+// a node the operator pointed at SSH must keep its real SSH PTY instead of
+// being switched to a WinRM shell that may have no listener or credentials.
 func isWindowsNode(node *nodeapi.Object) bool {
 	if node == nil {
+		return false
+	}
+	if selectsSSHConnection(node) {
 		return false
 	}
 	for _, field := range []string{"pluginOverrides", "overrides"} {
@@ -982,6 +989,36 @@ func isWindowsNode(node *nodeapi.Object) bool {
 	}
 	nodeType, _ := node.GetString("nodeType")
 	return strings.Contains(strings.ToLower(nodeType), "win")
+}
+
+// selectsSSHConnection reports whether node explicitly selects the SSH
+// connection plugin through a plugin override, the active connection or the
+// connection protocol.
+func selectsSSHConnection(node *nodeapi.Object) bool {
+	for _, field := range []string{"pluginOverrides", "overrides"} {
+		if raw, ok := node.Get(field); ok && len(raw) > 0 && string(raw) != "null" {
+			var m map[string]string
+			if err := json.Unmarshal(raw, &m); err == nil && isSSHConnectionName(m["connection"]) {
+				return true
+			}
+		}
+	}
+	if active, _ := node.GetString("activeConnection"); isSSHConnectionName(active) {
+		return true
+	}
+	if proto, _ := node.GetString("connectionProtocol"); isSSHConnectionName(proto) {
+		return true
+	}
+	return false
+}
+
+// isSSHConnectionName reports whether a connection selection names SSH.
+func isSSHConnectionName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "connection/ssh", "ssh":
+		return true
+	}
+	return false
 }
 
 func (c *Client) reportPTYError(sessionID, targetQuery string, isLocal bool, err error, nodeID string) {
