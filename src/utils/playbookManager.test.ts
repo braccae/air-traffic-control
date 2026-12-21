@@ -746,8 +746,10 @@ describe('Ansible Playbook Manager & Validation', () => {
       });
 
       it('writes, uses, and removes the temp file on failure', async (t) => {
-        const emptyBin = fs.mkdtempSync(path.join(tempDir, 'empty-bin-'));
-        t.after(prependToPath(emptyBin));
+        // A failing ansible-playbook on PATH is deterministic; relying on the
+        // binary being absent breaks on hosts that have Ansible installed.
+        const binDir = writeFakeAnsiblePlaybook(tempDir, 'echo fake-ansible-error >&2\nexit 2');
+        t.after(prependToPath(binDir));
 
         const res = await fetch(`${baseUrl}/api/playbook/syntax-check`, {
           method: 'POST',
