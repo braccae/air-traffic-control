@@ -77,3 +77,7 @@ and closes the modal; hits for hosts that are not loaded are shown but are not
 clickable. A host hit just selects the host, while a container, VM or IP hit
 also opens the host's Containers, VMs or Interfaces tab. A failed request is
 quiet: the local filtering keeps working and no error banner is shown.
+
+Work items from the loaded task list are also matched locally as the user
+types: a non-empty query renders a `Work items (N)` group above the hosts
+section, and clicking one opens its stdout modal.

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { SearchModal, SearchModalResults } from './SearchModal.tsx';
-import type { NodeItem } from '../../types/index.ts';
+import type { GlobalTaskItem, NodeItem } from '../../types/index.ts';
 import type { GlobalSearchResult } from '../../utils/searchApi.ts';
 
 /**
@@ -244,4 +244,68 @@ test('a container hit is clickable for a loaded host and inert for an unknown ho
   assert.ok(html.includes('aria-disabled="true"'), 'the unknown host hit renders as an inert row');
   assert.ok(html.includes('redis'));
   assert.ok(!buttons.some(button => button.includes('redis')));
+});
+
+const makeTask = (overrides: Partial<GlobalTaskItem> = {}): GlobalTaskItem => ({
+  id: 'task-1',
+  startTime: '12:00:00',
+  nodeTarget: 'alpha-host',
+  user: 'core',
+  description: 'Restart nginx',
+  progress: 0,
+  progressEta: '',
+  status: 'OK',
+  category: 'active',
+  ...overrides,
+});
+
+test('a matching query renders work items above the host group with description and subtext', () => {
+  const html = renderResults({
+    query: 'nginx',
+    tasks: [
+      makeTask({ id: 'task-1', description: 'Restart nginx', category: 'active', nodeTarget: 'alpha-host', status: 'OK' }),
+      makeTask({ id: 'task-2', description: 'Deploy postgres' }),
+    ],
+  });
+
+  assert.ok(html.includes('Work items (1)'));
+  assert.ok(html.includes('Restart nginx'));
+  assert.ok(html.includes('active · alpha-host · OK'));
+  assert.ok(!html.includes('Deploy postgres'));
+  assert.ok(html.indexOf('Work items (1)') < html.indexOf('Hosts &amp; Nodes'), 'work items come first');
+});
+
+test('a blank query renders no work items group', () => {
+  const tasks = [makeTask()];
+
+  assert.ok(!renderResults({ query: '', tasks }).includes('Work items'));
+  assert.ok(!renderResults({ query: '   ', tasks }).includes('Work items'));
+});
+
+test('a work item is inert without onOpenTask and a button with it', () => {
+  const tasks = [makeTask({ id: 'task-1', description: 'Restart nginx' })];
+
+  const inert = renderResults({ query: 'nginx', tasks });
+  assert.ok(inert.includes('aria-disabled="true"'));
+  const inertButtons = inert.match(/<button[^>]*>[\s\S]*?<\/button>/g) ?? [];
+  assert.ok(!inertButtons.some(button => button.includes('Restart nginx')));
+
+  const clickable = renderResults({ query: 'nginx', tasks, onOpenTask: () => {} });
+  const buttons = clickable.match(/<button[^>]*>[\s\S]*?<\/button>/g) ?? [];
+  assert.ok(buttons.some(button => button.includes('Restart nginx')));
+});
+
+test('work item rows use a status icon and color per status', () => {
+  const cases: Array<[GlobalTaskItem['status'], string, string]> = [
+    ['RUNNING', 'progress_activity', 'animate-spin'],
+    ['OK', 'check_circle', 'text-[#8cd6cb]'],
+    ['FAILED', 'error', 'text-[#ffb4ab]'],
+  ];
+
+  for (const [status, icon, colorClass] of cases) {
+    const html = renderResults({ query: 'probe', tasks: [makeTask({ description: `probe ${status}`, status })] });
+    assert.ok(html.includes(`Work items (1)`), status);
+    assert.ok(html.includes(icon), `${status} icon`);
+    assert.ok(html.includes(colorClass), `${status} color`);
+  }
 });

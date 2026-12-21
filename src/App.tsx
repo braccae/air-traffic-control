@@ -38,6 +38,7 @@ import { RunPlaybookModal } from './components/modals/RunPlaybookModal.tsx';
 import { ContainerLogsModal } from './components/modals/ContainerLogsModal.tsx';
 import { RebootConfirmModal } from './components/modals/RebootConfirmModal.tsx';
 import { SearchModal } from './components/modals/SearchModal.tsx';
+import { TaskStdoutModal } from './components/modals/TaskStdoutModal.tsx';
 import type { SearchTargetTab } from './utils/searchApi.ts';
 import { GroupVarsModal } from './components/modals/GroupVarsModal.tsx';
 import { ClientSettingsModal } from './components/modals/ClientSettingsModal.tsx';
@@ -244,6 +245,7 @@ export default function App() {
 
   const [rebootModalOpen, setRebootModalOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [searchTask, setSearchTask] = useState<GlobalTaskItem | null>(null);
   const [groupVarsOpen, setGroupVarsOpen] = useState(false);
 
   // The playbook editor now lives in the datacenter settings submenu; the old
@@ -1812,6 +1814,15 @@ export default function App() {
         onOpenPlaybook={() => setPlaybookOpen(true)}
         onOpenPlaybookEditor={() => handleOpenPlaybookEditor()}
         onOpenTerminal={() => setTerminalOpen(true)}
+        tasks={tasks}
+        onOpenTask={task => setSearchTask(task)}
+      />
+
+      <TaskStdoutModal
+        taskId={searchTask?.id ?? null}
+        task={searchTask}
+        isOpen={Boolean(searchTask)}
+        onClose={() => setSearchTask(null)}
       />
 
       <AssistantChatPanel open={assistantOpen} onClose={() => setAssistantOpen(false)} />
