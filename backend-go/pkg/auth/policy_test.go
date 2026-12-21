@@ -40,6 +40,7 @@ func TestRequiredRoleMatrix(t *testing.T) {
 		{http.MethodGet, "/api/vault/variables", RoleAdmin},
 		{http.MethodPost, "/api/auth/users", RoleAdmin},
 		{http.MethodDelete, "/api/auth/users/admin", RoleAdmin},
+		{http.MethodGet, "/api/webhooks", RoleAdmin},
 		{http.MethodPut, "/api/ansible/config", RoleAdmin},
 
 		// Node lifecycle.
