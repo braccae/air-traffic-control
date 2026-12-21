@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -180,6 +181,12 @@ func TestAPI_PluginReadBranches(t *testing.T) {
 		},
 	})
 	mustRegisterPlugin(t, reg, &fakeReaderPlugin{
+		fakePlugin: fakePlugin{meta: plugin.Meta{ID: "demo/read-invalid", Kind: "demo", Name: "read-invalid"}},
+		readFn: func(ctx context.Context, r plugin.Runner, h plugin.HostFacts) (any, error) {
+			return nil, fmt.Errorf("invalid Windows event log name %q: %w", "No Such Log!", plugin.ErrInvalidInput)
+		},
+	})
+	mustRegisterPlugin(t, reg, &fakeReaderPlugin{
 		fakePlugin: fakePlugin{meta: plugin.Meta{ID: "demo/read-ok", Kind: "demo", Name: "read-ok"}},
 	})
 	api := newHandlerAPI(t, reg, newMemoryNodeResolver(), &staticRunnerResolver{})
@@ -199,6 +206,12 @@ func TestAPI_PluginReadBranches(t *testing.T) {
 	}
 	if rec := get("/api/nodes/node-test-1/plugins/demo/read-fail"); rec.Code != http.StatusInternalServerError {
 		t.Fatalf("failing read = %d, want 500", rec.Code)
+	}
+	// Invalid operator input is a client error, not a server failure.
+	if rec := get("/api/nodes/node-test-1/plugins/demo/read-invalid"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid-input read = %d, want 400: %s", rec.Code, rec.Body.String())
+	} else if !strings.Contains(rec.Body.String(), "No Such Log!") {
+		t.Fatalf("invalid-input body = %q, want the validation text", rec.Body.String())
 	}
 	if rec := get("/api/nodes/node-missing/plugins/demo/read-ok"); rec.Code != http.StatusNotFound {
 		t.Fatalf("read on unknown node = %d, want 404", rec.Code)

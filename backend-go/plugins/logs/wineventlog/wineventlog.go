@@ -234,7 +234,7 @@ func quotePowerShell(s string) string {
 func buildReadScript(logName string, levels []string, provider string, maxEvents int) string {
 	var b strings.Builder
 	b.WriteString("$ErrorActionPreference = 'Stop'\n")
-	fmt.Fprintf(&b, "$f = @{ LogName = %s; MaxEvents = %d }\n", quotePowerShell(logName), maxEvents)
+	fmt.Fprintf(&b, "$f = @{ LogName = %s }\n", quotePowerShell(logName))
 	if len(levels) > 0 {
 		numbers := make([]string, len(levels))
 		for i, level := range levels {
@@ -250,7 +250,7 @@ func buildReadScript(logName string, levels []string, provider string, maxEvents
 	// it is caught by error id (the message is localized) and answered with an
 	// empty array; every other failure is rethrown.
 	b.WriteString("try {\n" +
-		"  Get-WinEvent -FilterHashtable $f |\n" +
+		fmt.Sprintf("  Get-WinEvent -FilterHashtable $f -MaxEvents %d |\n", maxEvents) +
 		"    Select-Object @{n='TimeCreated';e={$_.TimeCreated.ToString('o')}}, Id,\n" +
 		"                  LevelDisplayName, ProviderName, Message |\n" +
 		"    ConvertTo-Json -Depth 3 -Compress\n" +
@@ -270,14 +270,14 @@ func parseLevelFilter(raw string) ([]string, error) {
 	}
 	parts := strings.Split(raw, ",")
 	if len(parts) > len(levelNumbers) {
-		return nil, fmt.Errorf("invalid Windows event level filter %q: at most %d levels", raw, len(levelNumbers))
+		return nil, fmt.Errorf("invalid Windows event level filter %q: at most %d levels: %w", raw, len(levelNumbers), plugin.ErrInvalidInput)
 	}
 	levels := make([]string, 0, len(parts))
 	seen := make(map[string]bool, len(parts))
 	for _, part := range parts {
 		name := strings.ToLower(strings.TrimSpace(part))
 		if _, ok := levelNumbers[name]; !ok {
-			return nil, fmt.Errorf("invalid Windows event level %q (accepted: critical, error, warning, information, verbose)", name)
+			return nil, fmt.Errorf("invalid Windows event level %q (accepted: critical, error, warning, information, verbose): %w", name, plugin.ErrInvalidInput)
 		}
 		if seen[name] {
 			continue
@@ -396,21 +396,21 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 	// Every effective value is validated before a script is built, so invalid
 	// operator input can never reach the runner.
 	if !reLogName.MatchString(logName) {
-		return nil, fmt.Errorf("invalid Windows event log name %q", logName)
+		return nil, fmt.Errorf("invalid Windows event log name %q: %w", logName, plugin.ErrInvalidInput)
 	}
 	levels, err := parseLevelFilter(levelFilter)
 	if err != nil {
 		return nil, err
 	}
 	if provider != "" && !reProvider.MatchString(provider) {
-		return nil, fmt.Errorf("invalid Windows event provider %q", provider)
+		return nil, fmt.Errorf("invalid Windows event provider %q: %w", provider, plugin.ErrInvalidInput)
 	}
 	if !reLines.MatchString(lines) {
-		return nil, fmt.Errorf("invalid Windows event count %q", lines)
+		return nil, fmt.Errorf("invalid Windows event count %q: %w", lines, plugin.ErrInvalidInput)
 	}
 	maxEvents, err := strconv.Atoi(lines)
 	if err != nil || maxEvents < 1 || maxEvents > MaxEntries {
-		return nil, fmt.Errorf("invalid Windows event count %q (expected 1-%d)", lines, MaxEntries)
+		return nil, fmt.Errorf("invalid Windows event count %q (expected 1-%d): %w", lines, MaxEntries, plugin.ErrInvalidInput)
 	}
 
 	out, err := winshell.Run(ctx, r, h, buildReadScript(logName, levels, provider, maxEvents))
