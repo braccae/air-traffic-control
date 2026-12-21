@@ -311,7 +311,7 @@ func TestIPAMMapReconcilesCachedNeighbors(t *testing.T) {
 
 	seedHost(t, store, `{"id":"node-a","name":"alpha","ip":"192.168.1.10"}`)
 	if err := store.UpsertHostSection("node-a", "interfaces", json.RawMessage(
-		`{"interfaces":[{"name":"eth0","ip":"192.168.1.10/24","mac":"aa:bb:cc:dd:ee:01"}]}`,
+		`{"interfaces":[{"name":"eth0","ip":"192.168.1.10/24","mac":"aa:bb:cc:dd:ee:01"},{"name":"eth0.10","ip":"192.168.1.12/24","mac":"aa:bb:cc:dd:ee:02"}]}`,
 	)); err != nil {
 		t.Fatalf("seed interfaces: %v", err)
 	}
@@ -337,12 +337,18 @@ func TestIPAMMapReconcilesCachedNeighbors(t *testing.T) {
 	if device == nil || device.MAC != "11:22:33:44:55:66" || device.State != "stale" {
 		t.Fatalf("unknown device = %+v", device)
 	}
+	if device.Segment != "192.168.1.0/24" || device.VLAN != 10 {
+		t.Fatalf("unknown device segment = %q vlan = %d, want 192.168.1.0/24 vlan 10", device.Segment, device.VLAN)
+	}
 	if len(device.SeenBy) != 1 || device.SeenBy[0] != "alpha" {
 		t.Fatalf("seenBy = %v, want [alpha]", device.SeenBy)
 	}
 	lldpDevice := findDiscovered(d.UnknownDevices, "192.168.1.90")
 	if lldpDevice == nil || lldpDevice.MAC != "aa:bb:cc:dd:ee:99" || !reflect.DeepEqual(lldpDevice.SeenBy, []string{"alpha"}) {
 		t.Fatalf("lldp device = %+v", lldpDevice)
+	}
+	if lldpDevice.Segment != "192.168.1.0/24" || lldpDevice.VLAN != 10 {
+		t.Fatalf("lldp device segment = %q vlan = %d, want 192.168.1.0/24 vlan 10", lldpDevice.Segment, lldpDevice.VLAN)
 	}
 }
 

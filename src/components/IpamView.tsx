@@ -60,6 +60,10 @@ export interface IpamSummary {
 export interface IpamDiscoveredDevice {
   ip: string;
   mac?: string;
+  /** Most specific cached interface prefix containing the IP, as canonical CIDR. */
+  segment?: string;
+  /** 802.1Q hint parsed from an interface name; a hint, not an authoritative VLAN id. */
+  vlan?: number;
   /** Reporting host display names, sorted and unique. */
   seenBy: string[];
   state?: string;
@@ -200,6 +204,8 @@ export function parseIpamSubnet(raw: unknown): IpamSubnet | null {
 /**
  * Tolerant parser for one unknown device. Rows without an IP are dropped;
  * `seenBy` keeps only non-empty strings, deduped and sorted for determinism.
+ * `segment` is kept only as a non-empty string and `vlan` only as an integer in
+ * 1..4094: anything else is dropped, never coerced.
  */
 export function parseIpamDiscoveredDevice(raw: unknown): IpamDiscoveredDevice | null {
   const obj = asRecord(raw);
@@ -208,9 +214,16 @@ export function parseIpamDiscoveredDevice(raw: unknown): IpamDiscoveredDevice | 
   const seenBy = Array.isArray(obj.seenBy)
     ? Array.from(new Set(obj.seenBy.map(toLabel).filter(Boolean))).sort()
     : [];
+  const segment = toLabel(obj.segment);
+  const vlan =
+    typeof obj.vlan === 'number' && Number.isInteger(obj.vlan) && obj.vlan >= 1 && obj.vlan <= 4094
+      ? obj.vlan
+      : undefined;
   return {
     ip,
     mac: toText(obj.mac) || undefined,
+    ...(segment ? { segment } : {}),
+    ...(vlan !== undefined ? { vlan } : {}),
     seenBy,
     state: toText(obj.state) || undefined,
   };
@@ -253,12 +266,58 @@ export function parseIpamDiscovery(raw: unknown): IpamDiscovery {
   };
 }
 
+/** Devices of one discovered segment; `segment` is empty for unmatched devices. */
+export interface IpamDiscoveryGroup {
+  segment: string;
+  /** Smallest non-zero VLAN hint in the group, 0 when none is known. */
+  vlan: number;
+  devices: IpamDiscoveredDevice[];
+}
+
+/**
+ * Groups discovered devices by segment, preserving the API order inside each
+ * group. Groups are ordered by VLAN ascending with VLAN-less groups last, then
+ * by segment; devices without a segment collect under `Other networks`.
+ */
+export function groupDiscoveredDevices(devices: IpamDiscoveredDevice[]): IpamDiscoveryGroup[] {
+  const bySegment = new Map<string, IpamDiscoveryGroup>();
+  for (const device of devices) {
+    const segment = device.segment || '';
+    let group = bySegment.get(segment);
+    if (!group) {
+      group = { segment, vlan: 0, devices: [] };
+      bySegment.set(segment, group);
+    }
+    if (device.vlan && (group.vlan === 0 || device.vlan < group.vlan)) {
+      group.vlan = device.vlan;
+    }
+    group.devices.push(device);
+  }
+
+  const groups = Array.from(bySegment.values());
+  groups.sort((a, b) => {
+    if (a.vlan !== b.vlan) {
+      if (a.vlan === 0) return 1;
+      if (b.vlan === 0) return -1;
+      return a.vlan - b.vlan;
+    }
+    if (a.segment === b.segment) return 0;
+    return a.segment < b.segment ? -1 : 1;
+  });
+  return groups;
+}
+
+/** Heading for one group: `VLAN <n> · <segment>`, `<segment>` or `Other networks`. */
+export function discoveryGroupLabel(group: IpamDiscoveryGroup): string {
+  if (!group.segment) return 'Other networks';
+  return group.vlan > 0 ? `VLAN ${group.vlan} · ${group.segment}` : group.segment;
+}
+
 /**
  * Tolerant normalizer for the `/api/ipam` payload. Never throws: a daemon that
  * is down, returns HTML or omits fields all collapse to an empty map.
  */
-export function parseIpamResponse(raw: unknown): IpamMapData {
-  const obj = asRecord(raw);
+export function parseIpamResponse(raw: unknown): IpamMapData {  const obj = asRecord(raw);
 
   const addresses = Array.isArray(obj.addresses)
     ? obj.addresses.map(parseIpamAddress).filter((a): a is IpamAddress => a !== null)
@@ -423,6 +482,20 @@ export const IpamAddressMap: React.FC<{
   // address filters above and only renders when there is something to say.
   const discovery = data.discovery ?? EMPTY_IPAM_DISCOVERY;
   const hasDiscovery = discovery.summary.neighborCount > 0 || discovery.unknownDevices.length > 0;
+  // Older daemons send no segment at all: keep the flat table then, and group
+  // only when the payload actually carries a segment.
+  const discoveryGroups = discovery.unknownDevices.some(device => device.segment)
+    ? groupDiscoveredDevices(discovery.unknownDevices)
+    : null;
+
+  const discoveryRow = (device: IpamDiscoveredDevice, key: string) => (
+    <tr key={key} data-testid="ipam-discovery-row" className="hover:bg-[#171a2d]/60">
+      <td className="py-2 px-3 font-bold text-[#dfe1fa]">{device.ip}</td>
+      <td className="py-2 px-3 text-[#c3c6d2]">{device.mac || cellDash}</td>
+      <td className="py-2 px-3 text-[#b0c9ff]">{device.seenBy.join(', ') || cellDash}</td>
+      <td className="py-2 px-3 text-[#8d909b]">{device.state || cellDash}</td>
+    </tr>
+  );
 
   return (
     <div className="flex flex-col gap-4 w-full" data-testid="ipam-view">
@@ -650,20 +723,26 @@ export const IpamAddressMap: React.FC<{
                     <th className="py-2 px-3">State</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#26293c]/60">
-                  {discovery.unknownDevices.map((device, index) => (
-                    <tr
-                      key={`${device.ip}|${device.mac || ''}|${index}`}
-                      data-testid="ipam-discovery-row"
-                      className="hover:bg-[#171a2d]/60"
-                    >
-                      <td className="py-2 px-3 font-bold text-[#dfe1fa]">{device.ip}</td>
-                      <td className="py-2 px-3 text-[#c3c6d2]">{device.mac || cellDash}</td>
-                      <td className="py-2 px-3 text-[#b0c9ff]">{device.seenBy.join(', ') || cellDash}</td>
-                      <td className="py-2 px-3 text-[#8d909b]">{device.state || cellDash}</td>
-                    </tr>
-                  ))}
-                </tbody>
+                {discoveryGroups ? (
+                  discoveryGroups.map(group => (
+                    <tbody key={group.segment || 'other'} className="divide-y divide-[#26293c]/60">
+                      <tr data-testid="ipam-discovery-group" className="bg-[#171a2d]/80">
+                        <td colSpan={4} className="py-2 px-3 text-[10px] font-bold uppercase tracking-wider text-[#8cd6cb]">
+                          {`${discoveryGroupLabel(group)} (${group.devices.length})`}
+                        </td>
+                      </tr>
+                      {group.devices.map((device, index) =>
+                        discoveryRow(device, `${group.segment}|${device.ip}|${device.mac || ''}|${index}`),
+                      )}
+                    </tbody>
+                  ))
+                ) : (
+                  <tbody className="divide-y divide-[#26293c]/60">
+                    {discovery.unknownDevices.map((device, index) =>
+                      discoveryRow(device, `${device.ip}|${device.mac || ''}|${index}`),
+                    )}
+                  </tbody>
+                )}
               </table>
             </div>
           )}

@@ -93,6 +93,29 @@ map, `unknownCount` the unique unknown devices and `truncated` the ones dropped
 by the cap. At most 200 unknown devices are listed, ordered IPv4 before IPv6,
 then by address bytes, then MAC.
 
+### Segment and VLAN hint
+
+Every unknown device also carries the network segment it was observed in:
+
+- `segment` is the canonical CIDR (`10.0.10.0/24`) of the most specific cached
+  interface prefix containing the device IP (longest prefix match: with
+  interfaces on `10.0.10.0/24` and `10.0.0.0/16`, a device at `10.0.10.5` gets
+  `10.0.10.0/24`). Prefixes come from the same interface entries and the same
+  rules as the subnet list (loopback, link-local, multicast, host-only and
+  entries without a prefix are ignored), but this index is not capped at 32:
+  the cap only applies to the displayed subnet list.
+- `vlan` is an 802.1Q hint parsed from the name of an interface whose address
+  lies in that same prefix: a trailing `.<digits>` (`eth0.10`, `vmbr0.20`) or a
+  case-insensitive `vlan<digits>` prefix (`vlan30`), accepted only in
+  `1..4094`. When several interfaces share the prefix the smallest non-zero
+  hint wins, independent of input order. It is a naming heuristic, not an
+  authoritative VLAN database: a name that encodes no valid id leaves the
+  field out.
+
+Devices whose IP matches no interface prefix keep both fields empty. The
+fields are additive and optional (`omitempty`), so older daemons simply omit
+them; ordering, the 200-device cap and every summary counter are unchanged.
+
 ### LLDP identity
 
 The same cached section also carries `lldp` rows (system name, chassis id,
@@ -119,10 +142,16 @@ Its summary line shows `N neighbor rows · N known · N unknown`, appends
 `· N not shown` when the cap dropped devices and `· N skipped` with the reason
 chips when rows were rejected. Below it, a table lists each unknown device with
 its IP, MAC, reporting hosts and state (an em dash when the payload has no MAC
-or state). When neighbors were observed but all of them match a known address,
-the card says so instead of showing an empty table; when there is no neighbor
-data at all, the card is not rendered. The card is independent of the address
-filters: it is a separate reconciliation view, not address rows.
+or state). When at least one device carries a `segment`, the table is grouped
+by segment: a heading reads `VLAN <n> · <segment>` when the VLAN is known,
+`<segment>` otherwise, and `Other networks` for devices without a segment.
+Groups are ordered by VLAN ascending (VLAN-less groups last, then by segment)
+and each heading shows the group's device count; devices keep the API order
+inside a group. Without any segment (older daemon) the flat table is rendered
+exactly as before. When neighbors were observed but all of them match a known
+address, the card says so instead of showing an empty table; when there is no
+neighbor data at all, the card is not rendered. The card is independent of the
+address filters: it is a separate reconciliation view, not address rows.
 
 ## Subnet utilization
 
@@ -157,7 +186,8 @@ are counted in `summary.truncatedSubnets`.
   allocation.
 - No new probing: addresses and subnets come only from what already exists in
   the cache; utilization is an inventory lower bound, not an active scan.
-- No per-VLAN grouping or subnet browsing beyond the flat capped list.
+- No per-VLAN grouping or subnet browsing beyond the flat capped subnet list
+  and the discovered-device segment grouping above.
 - No VM/container address enrichment beyond what the `vms` and container
   probes return today; when those probes expose addresses they flow through the
   same records automatically.
