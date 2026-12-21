@@ -6,32 +6,32 @@ import "time"
 type NodeType string
 
 const (
-	NodeTypeLinuxLinux  NodeType = "linux"
-	NodeTypeWindows     NodeType = "windows"
+	NodeTypeLinuxLinux   NodeType = "linux"
+	NodeTypeWindows      NodeType = "windows"
 	NodeTypeRouterSwitch NodeType = "router_switch"
 )
 
 // Node represents a managed compute or networking target
 type Node struct {
-	ID             string    `json:"id"`
-	Name           string    `json:"name"`
-	Group          string    `json:"group"`
-	Datacenter     string    `json:"datacenter"`
-	NodeType       NodeType  `json:"nodeType"`
-	IP             string    `json:"ip"`
-	Port           int       `json:"port"`
-	TailscaleIP    string    `json:"tailscaleIp"`
-	TailscaleHost  string    `json:"tailscaleHost"`
-	OSDescription  string    `json:"osDescription"`
-	Status         string    `json:"status"` // online, offline, degraded
-	Uptime         string    `json:"uptime"`
-	HasGlances     bool      `json:"hasGlances"`
-	HasCockpit     bool      `json:"hasCockpit"`
-	HasPodman      bool      `json:"hasPodman"`
-	HasRestic      bool      `json:"hasRestic"`
-	LastSeen       time.Time `json:"lastSeen"`
-	AuthMethod     string    `json:"authMethod"` // ssh_key, ansible_vault, pam
-	ChassisInfo    Chassis   `json:"chassis"`
+	ID            string    `json:"id"`
+	Name          string    `json:"name"`
+	Group         string    `json:"group"`
+	Datacenter    string    `json:"datacenter"`
+	NodeType      NodeType  `json:"nodeType"`
+	IP            string    `json:"ip"`
+	Port          int       `json:"port"`
+	TailscaleIP   string    `json:"tailscaleIp"`
+	TailscaleHost string    `json:"tailscaleHost"`
+	OSDescription string    `json:"osDescription"`
+	Status        string    `json:"status"` // online, offline, degraded
+	Uptime        string    `json:"uptime"`
+	HasGlances    bool      `json:"hasGlances"`
+	HasCockpit    bool      `json:"hasCockpit"`
+	HasPodman     bool      `json:"hasPodman"`
+	HasRestic     bool      `json:"hasRestic"`
+	LastSeen      time.Time `json:"lastSeen"`
+	AuthMethod    string    `json:"authMethod"` // ssh_key, ansible_vault, pam
+	ChassisInfo   Chassis   `json:"chassis"`
 }
 
 type Chassis struct {
@@ -88,6 +88,17 @@ type PodmanContainer struct {
 	ComposeConfigFiles string `json:"composeConfigFiles,omitempty"`
 }
 
+// PodmanImage represents a container image stored in a Podman image store
+type PodmanImage struct {
+	ID       string   `json:"id"`
+	RepoTags []string `json:"repoTags,omitempty"`
+	Size     int64    `json:"size"`
+	Dangling bool     `json:"dangling"`
+	User     string   `json:"user,omitempty"`
+	UID      int      `json:"uid,omitempty"`
+	Rootless bool     `json:"rootless"`
+}
+
 // PodmanPod represents a group of containers sharing IPC and network
 type PodmanPod struct {
 	ID                     string            `json:"id"`
@@ -122,45 +133,45 @@ type UnprivilegedPodmanUser struct {
 
 // KVMVirtualMachine represents a local QEMU/KVM virtual machine
 type KVMVirtualMachine struct {
-	VMID       int    `json:"vmid"`
-	Name       string `json:"name"`
-	Status     string `json:"status"` // RUNNING, STOPPED, PAUSED
-	VCPUs      int    `json:"vCpus"`
-	MemoryGiB  int    `json:"memoryGiB"`
-	Storage    string `json:"storage"`
-	OSDetails  string `json:"osDetails"`
+	VMID      int    `json:"vmid"`
+	Name      string `json:"name"`
+	Status    string `json:"status"` // RUNNING, STOPPED, PAUSED
+	VCPUs     int    `json:"vCpus"`
+	MemoryGiB int    `json:"memoryGiB"`
+	Storage   string `json:"storage"`
+	OSDetails string `json:"osDetails"`
 }
 
 // ResticSnapshot represents an immutable backup snapshot
 type ResticSnapshot struct {
-	ID           string    `json:"id"`
-	ShortID      string    `json:"shortId"`
-	Time         time.Time `json:"time"`
-	Paths        []string  `json:"paths"`
-	Tags         []string  `json:"tags"`
-	Hostname     string    `json:"hostname"`
-	Size         string    `json:"size"`
-	Deduplication string   `json:"deduplication"`
+	ID            string    `json:"id"`
+	ShortID       string    `json:"shortId"`
+	Time          time.Time `json:"time"`
+	Paths         []string  `json:"paths"`
+	Tags          []string  `json:"tags"`
+	Hostname      string    `json:"hostname"`
+	Size          string    `json:"size"`
+	Deduplication string    `json:"deduplication"`
 }
 
 // GlobalTask represents an execution log entry
 type GlobalTask struct {
-	ID          string    `json:"id"`
-	StartTime   string    `json:"startTime"`
-	NodeTarget  string    `json:"nodeTarget"`
-	User        string    `json:"user"`
-	Description string    `json:"description"`
-	Progress    int       `json:"progress"` // 0-100
-	ProgressETA string    `json:"progressEta"`
-	Status      string    `json:"status"` // RUNNING, OK, FAILED
-	LogLines    []string  `json:"logLines,omitempty"`
+	ID          string   `json:"id"`
+	StartTime   string   `json:"startTime"`
+	NodeTarget  string   `json:"nodeTarget"`
+	User        string   `json:"user"`
+	Description string   `json:"description"`
+	Progress    int      `json:"progress"` // 0-100
+	ProgressETA string   `json:"progressEta"`
+	Status      string   `json:"status"` // RUNNING, OK, FAILED
+	LogLines    []string `json:"logLines,omitempty"`
 }
 
 // ServiceIdentity represents PAM and service accounts
 type ServiceIdentity struct {
-	User         string `json:"user"`
-	UIDGID       string `json:"uidGid"`
-	RolesGroups  string `json:"rolesGroups"`
+	User          string `json:"user"`
+	UIDGID        string `json:"uidGid"`
+	RolesGroups   string `json:"rolesGroups"`
 	AuthMechanism string `json:"authMechanism"`
-	LingerSubUID string `json:"lingerSubUid"`
+	LingerSubUID  string `json:"lingerSubUid"`
 }
