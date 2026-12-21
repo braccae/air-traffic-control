@@ -18,6 +18,7 @@ import (
 
 	"air-traffic-control/backend/pkg/ansiblebin"
 	"air-traffic-control/backend/pkg/hostcache"
+	"air-traffic-control/backend/pkg/maintenance"
 	"air-traffic-control/backend/pkg/plugin"
 )
 
@@ -73,6 +74,11 @@ type Options struct {
 	Actor string
 	// ActorRole is the actor's role, empty when the caller has no principal.
 	ActorRole string
+	// Maintenance optionally supplies the maintenance windows. When set, an
+	// automatic ExecuteNextTask (TaskID == "") does not claim a staged task
+	// whose target host is drained. A read error degrades to no drain, so a
+	// settings failure never blocks the queue.
+	Maintenance maintenance.Settings
 }
 
 // DefaultTimeout bounds a single playbook run.
@@ -685,7 +691,11 @@ func ParseAnsibleJSONStdout(stdout string) (any, error) {
 
 // claimNext atomically picks the next runnable task and flips the run flag, so
 // two concurrent /api/queue/execute calls can never run the same task twice.
-func (s *Store) claimNext(taskID string) (Task, bool, error) {
+//
+// drained holds the host IDs under maintenance. An automatic claim (taskID "")
+// holds a staged task attributable to a drained host: it is skipped, left
+// staged. An explicit taskID is the manual override and ignores the hold.
+func (s *Store) claimNext(taskID string, drained map[string]bool) (Task, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.initErr != nil {
@@ -700,7 +710,14 @@ func (s *Store) claimNext(taskID string) (Task, bool, error) {
 		if s.tasks[i].Status != StatusStaged {
 			continue
 		}
-		if taskID == "" || s.tasks[i].ID == taskID {
+		if taskID == "" {
+			if taskDrained(s.tasks[i], drained) {
+				continue
+			}
+			idx = i
+			break
+		}
+		if s.tasks[i].ID == taskID {
 			idx = i
 			break
 		}
@@ -729,6 +746,19 @@ func (s *Store) claimNext(taskID string) (Task, bool, error) {
 	return task, true, nil
 }
 
+// taskDrained reports whether any non-empty identity field of t names a host
+// under maintenance. A task without identity fields cannot be attributed to a
+// host and is never held. Global tasks (TargetHostRoute "all") are not gated by
+// this increment: multi-host targeting is a documented limitation.
+func taskDrained(t Task, drained map[string]bool) bool {
+	for _, host := range []string{t.TargetNodeID, t.TargetNodeName, t.TargetHostRoute} {
+		if host != "" && drained[host] {
+			return true
+		}
+	}
+	return false
+}
+
 // finishRun records the terminal status and always clears the run flag.
 func (s *Store) finishRun(id string, status Status, errMsg *string) {
 	_, _, _ = s.UpdateStatus(id, status, errMsg)
@@ -742,7 +772,18 @@ func (s *Store) finishRun(id string, status Status, errMsg *string) {
 // on any failure the task is marked failed, the error recorded, and no
 // subsequent task is executed.
 func (s *Store) ExecuteNextTask(ctx context.Context, opts Options) (Outcome, error) {
-	task, ok, err := s.claimNext(opts.TaskID)
+	// Load the maintenance windows once, at one clock instant. A settings read
+	// error degrades to no drain: a queue mutation must never fail because the
+	// maintenance settings are unreadable.
+	drained := map[string]bool{}
+	if opts.Maintenance != nil {
+		if windows, err := maintenance.LoadWindows(opts.Maintenance); err == nil {
+			for _, host := range maintenance.ActiveHosts(windows, time.Now()) {
+				drained[host] = true
+			}
+		}
+	}
+	task, ok, err := s.claimNext(opts.TaskID, drained)
 	if err != nil {
 		return Outcome{}, err
 	}
