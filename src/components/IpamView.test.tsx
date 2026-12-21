@@ -8,8 +8,10 @@ import {
   IpamAddressMap,
   IpamView,
   addressKey,
+  discoveryGroupLabel,
   filterIpamAddresses,
   formatIpamSource,
+  groupDiscoveredDevices,
   listIpamDatacenters,
   listIpamSources,
   parseIpamDiscovery,
@@ -447,4 +449,80 @@ test('renders skipped reasons when present', () => {
   assert.ok(html.includes('5 skipped'));
   assert.ok(html.includes('link-local: 3'));
   assert.ok(html.includes('no-hardware-address: 2'));
+});
+
+test('parseIpamDiscoveredDevice keeps only valid segment and vlan', () => {
+  const parsed = parseIpamDiscovery({
+    unknownDevices: [
+      { ip: '10.0.0.7', segment: ' 10.0.0.0/24 ', vlan: 10 },
+      { ip: '10.0.0.8', segment: '', vlan: 0 },
+      { ip: '10.0.0.9', segment: 42, vlan: '20' },
+      { ip: '10.0.0.10', segment: '10.0.1.0/24', vlan: 4094 },
+      { ip: '10.0.0.11', vlan: 4095 },
+      { ip: '10.0.0.12', vlan: 3.5 },
+      { ip: '10.0.0.13', vlan: Number.NaN },
+    ],
+  });
+
+  assert.deepEqual(
+    parsed.unknownDevices.map(device => [device.ip, device.segment, device.vlan]),
+    [
+      ['10.0.0.7', '10.0.0.0/24', 10],
+      ['10.0.0.8', undefined, undefined],
+      ['10.0.0.9', undefined, undefined],
+      ['10.0.0.10', '10.0.1.0/24', 4094],
+      ['10.0.0.11', undefined, undefined],
+      ['10.0.0.12', undefined, undefined],
+      ['10.0.0.13', undefined, undefined],
+    ],
+  );
+});
+
+test('groupDiscoveredDevices orders by vlan, then segment, and keeps API order', () => {
+  const groups = groupDiscoveredDevices([
+    { ip: 'b', segment: '10.0.20.0/24', seenBy: [] },
+    { ip: 'a', segment: '10.0.10.0/24', seenBy: [] },
+    { ip: 'c', segment: '10.0.30.0/24', vlan: 5, seenBy: [] },
+    { ip: 'd', seenBy: [] },
+  ]);
+
+  assert.deepEqual(groups.map(group => group.segment), ['10.0.30.0/24', '', '10.0.10.0/24', '10.0.20.0/24']);
+  assert.deepEqual(groups.map(group => group.devices.map(device => device.ip)), [['c'], ['d'], ['a'], ['b']]);
+  assert.equal(discoveryGroupLabel(groups[0]), 'VLAN 5 · 10.0.30.0/24');
+  assert.equal(discoveryGroupLabel(groups[2]), '10.0.10.0/24');
+  assert.equal(discoveryGroupLabel(groups[1]), 'Other networks');
+});
+
+test('renders discovered devices grouped when a segment is present', () => {
+  const data = discoveryOf({}, [
+    { ip: '10.0.30.9', segment: '10.0.30.0/24', vlan: 30, seenBy: ['alpha'] },
+    { ip: '10.0.10.9', segment: '10.0.10.0/24', vlan: 10, seenBy: ['alpha'] },
+    { ip: '192.168.5.9', segment: '192.168.5.0/24', seenBy: ['beta'] },
+    { ip: '172.16.0.9', seenBy: ['beta'] },
+    { ip: '10.0.10.7', segment: '10.0.10.0/24', vlan: 10, seenBy: ['alpha'] },
+  ]);
+  const html = text(renderToString(<IpamAddressMap data={data} />));
+
+  assert.equal((html.match(/data-testid="ipam-discovery-group"/g) || []).length, 4);
+  assert.equal((html.match(/data-testid="ipam-discovery-row"/g) || []).length, 5);
+
+  const headings = ['VLAN 10 · 10.0.10.0/24', 'VLAN 30 · 10.0.30.0/24', 'Other networks', '192.168.5.0/24'];
+  const positions = headings.map(heading => html.indexOf(heading));
+  assert.ok(positions.every(position => position >= 0), `missing heading in ${positions}`);
+  assert.deepEqual([...positions].sort((a, b) => a - b), positions, 'headings are not in the expected order');
+  // The VLAN 10 group holds two devices, in API order.
+  assert.ok(html.includes('(2)'));
+  assert.ok(html.indexOf('10.0.10.9') < html.indexOf('10.0.10.7'));
+});
+
+test('keeps the flat discovered table when no device has a segment', () => {
+  const data = discoveryOf({}, [
+    { ip: '10.0.0.7', seenBy: ['alpha'] },
+    { ip: '10.0.0.8', seenBy: ['beta'] },
+  ]);
+  const html = text(renderToString(<IpamAddressMap data={data} />));
+
+  assert.ok(!html.includes('data-testid="ipam-discovery-group"'));
+  assert.equal((html.match(/data-testid="ipam-discovery-row"/g) || []).length, 2);
+  assert.ok(html.indexOf('10.0.0.7') < html.indexOf('10.0.0.8'));
 });

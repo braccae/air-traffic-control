@@ -118,10 +118,15 @@ type LLDPRecord struct {
 
 // DiscoveredDevice is one neighbor row that nothing in the address map claims.
 // SeenBy lists the reporting hosts by display name. SystemName and Port come
-// from LLDP rows and are empty for devices only seen by ARP/NDP.
+// from LLDP rows and are empty for devices only seen by ARP/NDP. Segment is the
+// most specific cached interface prefix containing the address and VLAN is an
+// 802.1Q hint parsed from an interface name; both are empty when nothing
+// matches (and are additive fields older daemons do not send).
 type DiscoveredDevice struct {
 	IP         string   `json:"ip"`
 	MAC        string   `json:"mac,omitempty"`
+	Segment    string   `json:"segment,omitempty"`
+	VLAN       int      `json:"vlan,omitempty"`
 	SystemName string   `json:"systemName,omitempty"`
 	Port       string   `json:"port,omitempty"`
 	SeenBy     []string `json:"seenBy"` // reporting host display names, sorted and unique
@@ -377,7 +382,7 @@ func Build(in Input) Result {
 			SubnetCount:      len(subnets),
 			TruncatedSubnets: truncated,
 		},
-		Discovery: reconcileNeighbors(in.Neighbors, in.LLDP, nodes, addresses),
+		Discovery: reconcileNeighbors(in.Neighbors, in.LLDP, in.Interfaces, nodes, addresses),
 	}
 }
 
@@ -673,6 +678,120 @@ func compareIP(a, b string) int {
 	return bytes.Compare(ia.To16(), ib.To16())
 }
 
+// segmentPrefix is one cached interface prefix plus the 802.1Q hint encoded in
+// an interface name, if any.
+type segmentPrefix struct {
+	network *net.IPNet
+	vlan    int
+}
+
+// segmentIndex answers which cached interface prefix contains a device address.
+// Prefixes are ordered most-specific first, so lookup is a longest-prefix match.
+// Unlike the displayed subnet list it is never capped: every device gets the
+// best segment the daemon actually knows about.
+type segmentIndex struct {
+	prefixes []segmentPrefix
+}
+
+// buildSegmentIndex derives one entry per distinct interface prefix from the
+// same parsePrefix rules as the subnet list (no prefix, loopback, link-local,
+// multicast, unspecified and host-only entries are ignored). When several
+// interfaces share a prefix the smallest non-zero VLAN hint wins, so the result
+// does not depend on input order.
+func buildSegmentIndex(interfaces []InterfaceRecord) segmentIndex {
+	byCIDR := map[string]*segmentPrefix{}
+	for _, iface := range interfaces {
+		ipnet := parsePrefix(iface.IP)
+		if ipnet == nil {
+			continue
+		}
+		key := ipnet.String()
+		hint := vlanHint(iface.Name)
+		entry, ok := byCIDR[key]
+		if !ok {
+			byCIDR[key] = &segmentPrefix{network: ipnet, vlan: hint}
+			continue
+		}
+		if hint != 0 && (entry.vlan == 0 || hint < entry.vlan) {
+			entry.vlan = hint
+		}
+	}
+
+	prefixes := make([]segmentPrefix, 0, len(byCIDR))
+	for _, entry := range byCIDR {
+		prefixes = append(prefixes, *entry)
+	}
+	sort.Slice(prefixes, func(i, j int) bool {
+		onesI, _ := prefixes[i].network.Mask.Size()
+		onesJ, _ := prefixes[j].network.Mask.Size()
+		if onesI != onesJ {
+			return onesI > onesJ
+		}
+		return comparePrefix(prefixes[i].network, prefixes[j].network) < 0
+	})
+	return segmentIndex{prefixes: prefixes}
+}
+
+// lookup returns the canonical CIDR of the most specific prefix containing the
+// address and its VLAN hint (0 when the interface name encodes none). An
+// unparseable address or no match yields both zero values.
+func (idx segmentIndex) lookup(rawIP string) (string, int) {
+	ip := net.ParseIP(strings.TrimSpace(rawIP))
+	if ip == nil {
+		return "", 0
+	}
+	for _, entry := range idx.prefixes {
+		if entry.network.Contains(ip) {
+			return entry.network.String(), entry.vlan
+		}
+	}
+	return "", 0
+}
+
+// vlanHint extracts an 802.1Q VLAN id from an interface name. Two conventions
+// are recognized, both requiring 1 <= id <= 4094:
+//   - a trailing dot suffix: eth0.10, vmbr0.20;
+//   - a leading, case-insensitive "vlan" prefix: vlan30.
+//
+// The dot suffix is checked first. Anything else (no marker, 0, >= 4095 or
+// non-numeric) contributes no hint: this is a naming heuristic, not an
+// authoritative VLAN database.
+func vlanHint(name string) int {
+	s := strings.TrimSpace(name)
+	if s == "" {
+		return 0
+	}
+	if i := strings.LastIndexByte(s, '.'); i >= 0 {
+		if vlan, ok := parseVLANID(s[i+1:]); ok {
+			return vlan
+		}
+	}
+	if len(s) > len("vlan") && strings.EqualFold(s[:len("vlan")], "vlan") {
+		if vlan, ok := parseVLANID(s[len("vlan"):]); ok {
+			return vlan
+		}
+	}
+	return 0
+}
+
+// parseVLANID accepts a plain decimal 802.1Q id in 1..4094. The digits must be
+// exactly that: signs, spaces, dots and letters are rejected.
+func parseVLANID(digits string) (int, bool) {
+	if digits == "" {
+		return 0, false
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return 0, false
+		}
+	}
+	id, err := strconv.Atoi(digits)
+	if err != nil || id < 1 || id > 4094 {
+		return 0, false
+	}
+	return id, true
+}
+
 // mergedDevice is one unknown device accumulated from ARP/NDP and LLDP rows.
 // seen tracks the reporting hosts before they are sorted into SeenBy.
 type mergedDevice struct {
@@ -686,7 +805,7 @@ type mergedDevice struct {
 // devices nothing in the map claims. Rows without a usable identity are skipped
 // by reason. It is a reconciliation of what hosts already reported, never a
 // scan.
-func reconcileNeighbors(rows []NeighborRecord, lldp []LLDPRecord, nodes map[string]NodeRecord, addresses []Address) Discovery {
+func reconcileNeighbors(rows []NeighborRecord, lldp []LLDPRecord, interfaces []InterfaceRecord, nodes map[string]NodeRecord, addresses []Address) Discovery {
 	knownIPs := make(map[string]bool, len(addresses))
 	knownMACs := make(map[string]bool, len(addresses))
 	for _, a := range addresses {
@@ -695,6 +814,7 @@ func reconcileNeighbors(rows []NeighborRecord, lldp []LLDPRecord, nodes map[stri
 			knownMACs[a.MAC] = true
 		}
 	}
+	segments := buildSegmentIndex(interfaces)
 
 	merged := map[string]*mergedDevice{}
 	skips := map[string]int{}
@@ -762,6 +882,7 @@ func reconcileNeighbors(rows []NeighborRecord, lldp []LLDPRecord, nodes map[stri
 		}
 		sort.Strings(seen)
 		device.device.SeenBy = seen
+		device.device.Segment, device.device.VLAN = segments.lookup(device.device.IP)
 		device.key = deviceSortKey(device.device)
 		entries = append(entries, device)
 	}
