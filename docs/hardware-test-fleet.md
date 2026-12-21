@@ -186,7 +186,7 @@ restores the snapshot.
 | Resources | 2 vCPU, 4096 MB RAM, 40 GB disk on `local-zfs`, q35 machine, SeaBIOS |
 | Install media | `Windows-Server-2025-EVAL-x64-en-us.iso`, `virtio-win.iso` (both cached on noodle) |
 | Account | local `atc-test`, member of `Administrators` |
-| Password | `ATC_WIN_PASSWORD` in `scripts/hwtest-fleet/fleet-secrets.env` (0600, gitignored) |
+| Password | `ATC_WIN_PASSWORD` in `~/.config/air-traffic-control/fleet-secrets.env` (0600, outside every workspace; see "Credential storage and regeneration") |
 | Remote access | WinRM HTTP 5985 (NTLM/Basic), firewall restricted to `10.8.10.0/24` |
 | Guest agent | `qemu-guest-agent` installed from the virtio-win ISO |
 
@@ -252,6 +252,52 @@ scripts/hwtest-fleet/recreate.sh install win
 case. Test VMs are disposable, so a reset discards everything a test changed
 since the snapshot.
 
+### Credential storage and regeneration
+
+The `atc-test` password is a secret: it is never committed, logged or put on a
+command line. It lives in:
+
+| Item | Value |
+| --- | --- |
+| Durable file | `~/.config/air-traffic-control/fleet-secrets.env` (0600) |
+| Format | `ATC_WIN_USER=atc-test`, `ATC_WIN_PASSWORD=...` |
+| Consumers | `recreate.sh` and `sweep.sh` through `FLEET_SECRETS_FILE` |
+
+The file is deliberately outside every checkout and Orca workspace: an earlier
+copy lived only inside a workspace and was lost when that workspace was
+deleted. A checkout finds it through a gitignored symlink:
+
+```bash
+mkdir -p ~/.config/air-traffic-control
+ln -sfn ~/.config/air-traffic-control/fleet-secrets.env \
+  scripts/hwtest-fleet/fleet-secrets.env
+```
+
+`recreate.sh install win` generates the file (and the password) on first use
+when it is missing; `FLEET_SECRETS_FILE` overrides the path for both scripts.
+When `ATC_WIN_PASSWORD` is unset, the sweep skips the Windows host instead of
+failing.
+
+To set a new password without reinstalling, use the guest agent on noodle
+(`qemu-guest-agent` is installed in the guest) and feed the password over stdin,
+never argv:
+
+```bash
+# On noodle. $ENC is the base64 UTF-16LE of:
+#   $p=[Console]::In.ReadLine()
+#   Set-LocalUser -Name atc-test -Password (ConvertTo-SecureString $p -AsPlainText -Force)
+read -rs NEWPASS
+printf '%s\n' "$NEWPASS" | qm guest exec 125 --pass-stdin 1 -- \
+  powershell -NoProfile -NonInteractive -EncodedCommand "$ENC"
+```
+
+Then verify the new password for real over WinRM (a `curl` 401 is not proof
+either way) and write it to the durable file. Windows rejects a password that
+contains the account name, so avoid `atc`/`test` fragments. `reset win` rolls
+back to the `clean` snapshot, which keeps the password from install time: after
+a reset the durable file either still matches the snapshot or the password has
+to be set again with the recipe above.
+
 ### Verification from dev-world
 
 ```bash
@@ -279,7 +325,8 @@ Results on 2026-12-21, after `install` and again after `reset`:
 Onboard `10.8.10.241` as a node with the WinRM connection override:
 
 - connection: `connection/winrm`, port `5985`, transport `NTLM`
-- user: `atc-test`, password: the value from `fleet-secrets.env`, stored as an
+- user: `atc-test`, password: the value from the durable
+  `fleet-secrets.env` (see "Credential storage and regeneration"), stored as an
   Ansible Vault secret (or `password_env` for a local run)
 - then use the `test_connection` / `gather_facts` actions from the node's
   WinRM context menu.
@@ -400,7 +447,8 @@ stores the password itself. This is the same `/api/nodes` path the Add Node
 modal and the Windows E2E use - the sweep adds no daemon auth path of its own.
 
 Credentials come from `FLEET_SECRETS_FILE` (default
-`scripts/hwtest-fleet/fleet-secrets.env`, gitignored, mode 0600) with
+`scripts/hwtest-fleet/fleet-secrets.env`, a gitignored symlink to the durable
+0600 file; see "Credential storage and regeneration") with
 `ATC_WIN_USER` and `ATC_WIN_PASSWORD`, the same names `recreate.sh` writes.
 The password is exported into the daemon's environment only - never the
 sweep's own environment, the node JSON, a curl payload, the report or any
