@@ -55,6 +55,7 @@ import (
 	"air-traffic-control/backend/pkg/rcloneapi"
 	"air-traffic-control/backend/pkg/readonlyapi"
 	"air-traffic-control/backend/pkg/restic"
+	"air-traffic-control/backend/pkg/searchapi"
 	"air-traffic-control/backend/pkg/secrets"
 	"air-traffic-control/backend/pkg/securityapi"
 	"air-traffic-control/backend/pkg/sensorsapi"
@@ -619,6 +620,9 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 		securityapi.NewAPI(securityapi.Options{Cache: store}).Register(mux)
 		sensorsapi.NewAPI(sensorsapi.Options{Cache: store}).Register(mux)
 		listenersapi.NewAPI(listenersapi.Options{Cache: store}).Register(mux)
+		// Global search reads only cached hosts, containers, VMs and
+		// interfaces: no host is probed and nothing is mutated.
+		searchapi.NewAPI(searchapi.Options{Store: store}).Register(mux)
 
 		// Mount the read-only UPS & power overview. It reads only the cached
 		// "ups" sections written by the system/ups plugin: no host is probed,
