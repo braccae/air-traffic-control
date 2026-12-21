@@ -110,11 +110,11 @@ For each planned task:
 When woken for a PR whose CI checks are all passing:
 1. Verify current check state via `gh pr checks <pr>` (must be green; if pending, re-watch and exit; if failed, defer to `ci-fixer.md`). Hosted E2E checks gate every merge: `Linux gate (lint, unit, Go, build)`, `Linux E2E (daemon + KVM VM)` and `Windows native (build, tests, WinRM)` must pass, plus the scheduled `Windows Server E2E` job when it has run. `linux-e2e` is `continue-on-error`, so read the jobs' own conclusions for the PR head:
    ```bash
-   head=$(gh pr view <pr> --json headRefOid --jq .headRefOid)
-   run=$(gh run list --workflow ci.yml --commit "$head" --limit 1 --json databaseId --jq '.[0].databaseId')
+   sha=$(gh pr view <pr> --json headRefOid --jq .headRefOid)
+   run=$(gh run list --workflow ci.yml --commit "$sha" --limit 1 --json databaseId --jq '.[0].databaseId')
    gh run view "$run" --json jobs --jq '.jobs[] | "\(.name): \(.conclusion)"'
    ```
-   All three must be `success`; a red, skipped, or missing hosted check blocks the merge even when the local build-lock gate passes. The local gate remains the merge authority for correctness but never substitutes for hosted E2E. Check the nightly Windows job with `gh run list --workflow windows-server-e2e.yml --limit 1 --json conclusion,createdAt` and block on a failed run from the last 24 hours until it is triaged. Local hardware testing on noodle is not part of this per-PR loop: it runs weekly from an Orca automation.
+   All three must be `success`; a red, pending, skipped, or missing hosted check blocks the merge even when the local build-lock gate passes. The local gate remains the merge authority for correctness but never substitutes for hosted E2E. Check the nightly Windows job with `gh run list --workflow windows-server-e2e.yml --limit 1 --json conclusion,createdAt` and block on a failed run from the last 24 hours until it is triaged. Local hardware testing on noodle is not part of this per-PR loop: it runs weekly from an Orca automation.
 2. Audit the full diff (`gh pr diff <pr>`) adversarially for:
    - Shell-string construction (`sh -c`) with untrusted input, missing input allowlisting, or path traversal
    - Missing `context.Context` timeouts on subprocesses, SSH, SNMP, or HTTP calls
