@@ -214,7 +214,8 @@ written into the task JSON.
 - The interactive terminal is SSH-only; WinRM does not expose a PTY.
 - Windows event log collection is available through the read-only
   `logs/wineventlog` plugin page (`Get-WinEvent` over WinRM/OpenSSH); the service
-  detail drawer still links to the Linux-only systemd log endpoints.
+  detail drawer for a Windows node shows the same event log read-only instead of
+  linking to the Linux-only systemd log endpoints.
 - Live validation on real Windows hardware is a later phase; the unit tests are
   offline with fake runners.
 
