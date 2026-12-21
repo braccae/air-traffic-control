@@ -64,3 +64,14 @@ and the read route answers `503`.
 - Any other method: `405 {"success":false,"error":"Method not allowed"}`.
 
 Each entry uses `id`, `ts`, `actor`, `role`, `method`, `path` and `status`.
+
+## Console tab
+
+The console drawer has a read-only **API Audit** tab next to Queue History
+(`src/components/ApiAuditPanel.tsx`, backed by `src/utils/apiAudit.ts`). It
+lists the newest entries first with time, actor (and role), method, path and a
+status colored by HTTP family, and offers a limit selector, a method filter, an
+exact actor filter and a refresh button. It is purely read-only: it never
+mutates the trail, and it polls `GET /api/audit` every 5 seconds while open.
+The limit is always normalized to 1..500 before sending, so the endpoint's
+`400` path cannot be reached from the UI.
