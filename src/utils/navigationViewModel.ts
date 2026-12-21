@@ -386,6 +386,7 @@ export type DatacenterSettingPageId =
   | 'system/metrics'
   | 'sensors'
   | 'auth/oidc'
+  | 'security/tls-ca'
   | 'security-posture'
   | 'assistant-provider'
   | 'ssh-vault';
@@ -713,6 +714,14 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'admin_panel_settings',
         description: 'OIDC single sign-on, local fallback login and role mapping',
         slug: 'auth',
+      },
+      {
+        id: 'security/tls-ca',
+        category: 'security',
+        title: 'Internal TLS CA',
+        icon: 'verified_user',
+        description: 'Issue, list and revoke internal TLS server certificates, and download the trust bundle and signed CRL',
+        slug: 'tls-ca',
       },
       {
         id: 'security-posture',
