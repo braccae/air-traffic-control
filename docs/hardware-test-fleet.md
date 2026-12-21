@@ -386,8 +386,55 @@ and the fleet SSH key (default `~/.ssh/id_ed25519`, override with `FLEET_KEY`).
 The script is non-interactive and cleans up daemon, agent and temp dir in a trap.
 `FLEET_FILE`, `FLEET_SUBNET` and `FLEET_SSH_USER` work like in `recreate.sh`.
 
-`iso` entries are skipped (`sweep: skipping win (kind iso: no SSH)`): the sweep
-reads hosts over SSH and the Windows VM is WinRM-only.
+`iso` entries are swept over WinRM instead of SSH; see "Windows host in the
+sweep" below.
+
+### Windows host in the sweep
+
+The Windows fleet entry (`win`, `kind: iso`) is registered like a Windows node
+in the UI, not like an SSH host: `POST /api/nodes` with `nodeType: windows`, the
+WinRM port (`FLEET_WIN_PORT`, default 5985) and the Windows user, followed by
+`PUT /api/nodes/:id` with the connection overrides. The node names the
+environment variable that carries the password (`password_env`); it never
+stores the password itself. This is the same `/api/nodes` path the Add Node
+modal and the Windows E2E use - the sweep adds no daemon auth path of its own.
+
+Credentials come from `FLEET_SECRETS_FILE` (default
+`scripts/hwtest-fleet/fleet-secrets.env`, gitignored, mode 0600) with
+`ATC_WIN_USER` and `ATC_WIN_PASSWORD`, the same names `recreate.sh` writes.
+The password is exported into the daemon's environment only - never the
+sweep's own environment, the node JSON, a curl payload, the report or any
+command line, so `ps` never shows it. `ATC_WIN_USER`/`ATC_WIN_PASSWORD` can be
+edited by hand; `FLEET_WIN_USER` is the fallback account when the file names
+none. The UI's long-running daemon normally resolves the same credential from
+an Ansible Vault secret (`vaultSecretId`); the sweep has no vault, which is why
+it uses the supported `password_env` override.
+
+What is covered: every readable plugin is read on the Windows host and lands
+in the same matrix. The sweep first asks the daemon for the host's module list,
+so plugins that declare Windows unsupported are recorded `n/a`
+(`not supported on this host`); Windows-capable plugins such as
+`connection/winrm`, `logs/wineventlog`, `system/service` and `vm/hyperv` are
+read for real and their pass/fail goes through the same baseline diff and
+report sections. If the module list cannot be read, every plugin is attempted
+and the real result is recorded instead.
+
+What is skipped: when the secrets file is missing (or has no
+`ATC_WIN_PASSWORD`), or WinRM does not answer on the port, the sweep prints one
+skip line naming the reason and counts the host as skipped (`skip` in the
+matrix) in the summary and report. A skipped Windows host never changes the
+exit code - unlike a cloud host that is down. `--hosts win` selects it; a
+`--hosts` list with only Linux names never touches it.
+
+```bash
+scripts/hwtest-fleet/sweep.sh                 # full fleet, Windows included when secrets exist
+scripts/hwtest-fleet/sweep.sh --hosts win     # only the Windows host
+scripts/hwtest-fleet/sweep.sh --update-baseline  # record the first real Windows run too
+```
+
+Requirements for the Windows host are the same as above plus WinRM reachability
+on `FLEET_WIN_PORT`; no SSH key or ssh-agent is needed when only Windows hosts
+are selected.
 
 The baseline is triaged by hand: every recorded `fail` needs a one-line reason
 (host limitation, missing package) in the PR that records it, and a real product
