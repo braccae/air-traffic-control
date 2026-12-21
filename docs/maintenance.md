@@ -2,11 +2,11 @@
 
 A maintenance window marks one host as planned-under-maintenance for a bounded
 period. While a window covers a host, the host is **drained**: later increments
-skip it in the orchestration loop, suppress its alerts and show it as drained in
-the UI. This increment ships the persisted windows, the HTTP API and alert
-suppression; the Ansible queue skip comes later and the operator UI is described
-in [In the UI](#in-the-ui). Nothing probes a host, opens SSH, runs a command or
-mutates host state.
+skip it in the orchestration loop, suppress its alerts, hold its queued Ansible
+mutations and show it as drained in the UI. Persisted windows, the HTTP API,
+alert suppression and the Ansible queue hold are documented here; the operator
+UI is described in [In the UI](#in-the-ui) and the orchestration-loop skip comes
+later. Nothing probes a host, opens SSH, runs a command or mutates host state.
 
 The pure helper `maintenance.Active(windows, hostID, at)` is the single drain
 predicate every consumer shares: it is true when any window targets the host,
@@ -60,6 +60,18 @@ duration presets, tolerant parsers for `Window` and the `{now, windows}`
 envelope, `isWindowActive`, `activeMaintenanceHosts`, `validateWindowInput`,
 `formatWindowRange` and the three requests over `safeFetchJson` with an 8s
 deadline).
+
+## Ansible queue
+
+The automatic mutation queue holds a staged task whose target host is drained:
+`ExecuteNextTask` with no explicit task ID loads the windows once and skips
+tasks attributable to a drained host. A held task stays staged, so it is still
+counted and listed by `GET /api/queue`; other hosts' tasks keep running, and an
+empty result when every task is held looks exactly like an empty queue. An
+explicit task execution (`POST /api/queue/execute` with a `taskId`) is the
+manual override and runs the named task even while its host is drained. A
+maintenance settings read error degrades to no hold, never to a failed queue
+run. Multi-host / global tasks (`targetHostRoute: "all"`) are not gated yet.
 
 ## Storage
 
@@ -146,4 +158,8 @@ filter, cap, store faults, method/path handling, body cap, `Active`,
 `ActiveHosts` and `LoadWindows`), and the alert suppression is covered by
 offline tests in `pkg/alertsapi` (maintained muting, window boundaries, drained
 distinctness and sorting, load-error and malformed-value degradation, nil
-store and the `GET /api/alerts` payload).
+store and the `GET /api/alerts` payload), and the queue hold is covered by
+offline tests in `pkg/ansqueue` (drained and non-drained hosts, head skipping,
+expired/future windows, explicit override, nil store, load-error and
+malformed-value degradation, route-only attribution, multi-host windows and
+the `taskDrained` predicate).

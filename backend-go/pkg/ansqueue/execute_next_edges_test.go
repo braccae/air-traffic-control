@@ -105,7 +105,7 @@ func TestClaimNextGuards(t *testing.T) {
 	store.mu.Lock()
 	store.isRunning = true
 	store.mu.Unlock()
-	if _, ok, err := store.claimNext(""); err != nil || ok {
+	if _, ok, err := store.claimNext("", nil); err != nil || ok {
 		t.Fatalf("claim while running = ok:%v err:%v", ok, err)
 	}
 	store.mu.Lock()
@@ -113,7 +113,7 @@ func TestClaimNextGuards(t *testing.T) {
 	store.mu.Unlock()
 
 	// A requested id that is not staged selects nothing.
-	if _, ok, err := store.claimNext("missing"); err != nil || ok {
+	if _, ok, err := store.claimNext("missing", nil); err != nil || ok {
 		t.Fatalf("claim missing id = ok:%v err:%v", ok, err)
 	}
 
@@ -121,7 +121,7 @@ func TestClaimNextGuards(t *testing.T) {
 	store.mu.Lock()
 	store.tasks[0].Status = StatusCompleted
 	store.mu.Unlock()
-	if _, ok, err := store.claimNext(""); err != nil || ok {
+	if _, ok, err := store.claimNext("", nil); err != nil || ok {
 		t.Fatalf("claim with no staged task = ok:%v err:%v", ok, err)
 	}
 	store.mu.Lock()
@@ -132,7 +132,7 @@ func TestClaimNextGuards(t *testing.T) {
 	store.mu.Lock()
 	store.tasks[0].Extra = map[string]json.RawMessage{"broken": json.RawMessage(`{`)}
 	store.mu.Unlock()
-	if _, _, err := store.claimNext(""); err == nil {
+	if _, _, err := store.claimNext("", nil); err == nil {
 		t.Fatal("claimNext must report a marshal error")
 	}
 	store.mu.Lock()
@@ -143,12 +143,12 @@ func TestClaimNextGuards(t *testing.T) {
 	if err := store.DB().Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := store.claimNext(""); err == nil {
+	if _, _, err := store.claimNext("", nil); err == nil {
 		t.Fatal("claimNext must report a database error")
 	}
 
 	// An uninitialised store refuses to claim.
-	if _, _, err := New(nil).claimNext(""); err == nil {
+	if _, _, err := New(nil).claimNext("", nil); err == nil {
 		t.Fatal("claimNext must report an init error")
 	}
 }
