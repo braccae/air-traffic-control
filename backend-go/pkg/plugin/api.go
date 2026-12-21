@@ -1191,6 +1191,17 @@ func (a *API) CacheSectionRead(ctx context.Context, facts HostFacts, runner Runn
 	return true, a.storeSection(pluginID, facts.NodeID, data)
 }
 
+// requireCompatible answers 400 when the plugin does not support this host.
+// An unknown OS family is not treated as incompatible: the plugin gets its
+// chance exactly as before (the module list keeps its own unsupported mark).
+func requireCompatible(w http.ResponseWriter, p Plugin, facts HostFacts) bool {
+	if facts.OSFamily == "" || p.Compatible(facts) {
+		return true
+	}
+	http.Error(w, fmt.Sprintf("plugin %s is not supported on this host (%s)", p.Meta().ID, facts.OSFamily), http.StatusBadRequest)
+	return false
+}
+
 // handlePluginRead implements GET /api/nodes/:id/plugins/:kind/:name
 func (a *API) handlePluginRead(w http.ResponseWriter, r *http.Request, nodeID string, kind Kind, name string) {
 	ctx := r.Context()
@@ -1211,6 +1222,9 @@ func (a *API) handlePluginRead(w http.ResponseWriter, r *http.Request, nodeID st
 	facts, runner, err := a.resolveFactsAndRunner(ctx, nodeID)
 	if err != nil {
 		http.Error(w, err.Error(), NodeResolveStatus(err))
+		return
+	}
+	if !requireCompatible(w, p, facts) {
 		return
 	}
 
@@ -1312,6 +1326,9 @@ func (a *API) handlePluginAction(w http.ResponseWriter, r *http.Request, nodeID 
 		http.Error(w, err.Error(), NodeResolveStatus(err))
 		return
 	}
+	if !requireCompatible(w, p, facts) {
+		return
+	}
 
 	task, err := actor.Compile(facts, action, reqBody.Options)
 	if err != nil {
@@ -1363,6 +1380,9 @@ func (a *API) handlePluginQuery(w http.ResponseWriter, r *http.Request, nodeID s
 	facts, runner, err := a.resolveFactsAndRunner(ctx, nodeID)
 	if err != nil {
 		http.Error(w, err.Error(), NodeResolveStatus(err))
+		return
+	}
+	if !requireCompatible(w, p, facts) {
 		return
 	}
 
