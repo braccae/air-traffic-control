@@ -3,10 +3,10 @@
 A maintenance window marks one host as planned-under-maintenance for a bounded
 period. While a window covers a host, the host is **drained**: later increments
 skip it in the orchestration loop, suppress its alerts, hold its queued Ansible
-mutations and show it as drained in the UI. This increment ships the persisted
-windows, the HTTP API, alert suppression and the Ansible queue hold; the UI and
-the orchestration-loop skip come later. Nothing probes a host, opens SSH, runs a
-command or mutates host state.
+mutations and show it as drained in the UI. Persisted windows, the HTTP API,
+alert suppression and the Ansible queue hold are documented here; the operator
+UI is described in [In the UI](#in-the-ui) and the orchestration-loop skip comes
+later. Nothing probes a host, opens SSH, runs a command or mutates host state.
 
 The pure helper `maintenance.Active(windows, hostID, at)` is the single drain
 predicate every consumer shares: it is true when any window targets the host,
@@ -31,6 +31,35 @@ every alert of a drained host `maintained: true`:
 - A nil maintenance store suppresses nothing and still reports `drained: []`.
   A store load error is logged once and degrades to no windows; it never fails
   the snapshot.
+
+## In the UI
+
+The Alerts view is the operator surface for windows; every value comes from the
+daemon and nothing is simulated:
+
+- The active-alerts overview renders a **drained notice** above the list when
+  `GET /api/alerts` reports `drained`: the host count and one chip per host ID.
+  It never changes the totals or hides an alert - a drained host's alerts stay
+  visible and counted, only muted (see above).
+- The **Maintenance windows** panel lists the unexpired windows from
+  `GET /api/maintenance`: host, local range (`12/21 11:00 -> 12/21 15:00`),
+  optional reason and an `Active` / `Scheduled` / `Expired` badge from the same
+  start-inclusive, end-exclusive predicate. Delete calls
+  `DELETE /api/maintenance/<id>`; the id always comes from the daemon.
+- The create form posts a host ID, one of the duration presets (1h, 4h, 1d) and
+  an optional reason to `POST /api/maintenance`. It mirrors the daemon's
+  validation locally (blank host, reason length, timestamp parsing and order,
+  duration range) and still lets the daemon be authoritative: its error text is
+  shown verbatim.
+- The list reloads on mount and after every successful create or delete. A load
+  failure is shown inside the panel as the daemon's message, and a rejected
+  mutation keeps the last good list; no window is ever fabricated.
+
+The client module is `src/utils/maintenance.ts` (`MAINTENANCE_ENDPOINT`, the
+duration presets, tolerant parsers for `Window` and the `{now, windows}`
+envelope, `isWindowActive`, `activeMaintenanceHosts`, `validateWindowInput`,
+`formatWindowRange` and the three requests over `safeFetchJson` with an 8s
+deadline).
 
 ## Ansible queue
 
