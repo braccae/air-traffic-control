@@ -233,6 +233,7 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 		"imageUsages":    imageUsages,
 		"imageSummary":   imageSummary,
 		"imageLayers":    imageLayers,
+		"imagePrunePlan": pkgpodman.BuildPrunePlan(imageUsages),
 	}, nil
 }
 

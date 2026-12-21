@@ -1,5 +1,5 @@
 import React from 'react';
-import type { PodmanImage, PodmanImageLayer, PodmanImageSummary, PodmanImageUsage } from '../types/index.ts';
+import type { PodmanImage, PodmanImageLayer, PodmanImageSummary, PodmanImageUsage, PodmanPrunePlan } from '../types/index.ts';
 import {
   formatImageBytes,
   groupImagesByRegistry,
@@ -15,9 +15,13 @@ export interface PodmanImagesSectionProps {
   usages: PodmanImageUsage[];
   summary: PodmanImageSummary | null;
   layers?: Record<string, PodmanImageLayer[]>;
+  plan?: PodmanPrunePlan | null;
   error?: string | null;
   loading?: boolean;
 }
+
+/** Candidate rows shown before the "+N more" line. */
+const PRUNE_CANDIDATE_LIMIT = 10;
 
 const CHIP_TONES: Record<string, string> = {
   Total: 'bg-[#26293c] text-[#dfe1fa] border-[#434750]/40',
@@ -42,6 +46,7 @@ export const PodmanImagesSection: React.FC<PodmanImagesSectionProps> = ({
   usages,
   summary,
   layers,
+  plan = null,
   error = null,
   loading = false,
 }) => {
@@ -108,6 +113,58 @@ export const PodmanImagesSection: React.FC<PodmanImagesSectionProps> = ({
               {group.registry}: <strong>{group.images.length}</strong> · <strong>{formatImageBytes(group.totalBytes)}</strong>
             </span>
           ))}
+        </div>
+      )}
+
+      {plan && (
+        <div data-testid="podman-prune-plan" className="bg-[#1b1e31] rounded p-2.5 border border-[#26293c]">
+          <div className="flex items-center justify-between pb-2 border-b border-[#26293c]/40 flex-wrap gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="material-symbols-outlined text-[#ffb4ab] text-[18px]">cleaning_services</span>
+              <span className="text-[#dfe1fa] font-bold text-xs tracking-wider">Prune plan ({plan.policy})</span>
+            </div>
+            <span className="text-[10px] text-[#8d909b] font-mono">read-only plan · nothing is removed</span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono pt-1.5">
+            <span className="px-1.5 py-0.5 rounded border bg-[#ffd97d]/15 text-[#ffd97d] border-[#ffd97d]/30">
+              Candidates: <strong>{plan.candidates.length}</strong> · <strong>{formatImageBytes(plan.candidateBytes)}</strong>
+            </span>
+            <span className="px-1.5 py-0.5 rounded border bg-[#8cd6cb]/15 text-[#8cd6cb] border-[#8cd6cb]/30">
+              Skipped in use: <strong>{plan.inUseSkipped}</strong>
+            </span>
+            <span className="px-1.5 py-0.5 rounded border bg-[#26293c] text-[#dfe1fa] border-[#434750]/40">
+              Skipped tagged: <strong>{plan.taggedSkipped}</strong>
+            </span>
+            <span className="px-1.5 py-0.5 rounded border bg-[#b0c9ff]/15 text-[#b0c9ff] border-[#b0c9ff]/30">
+              Plan hash: <code title={plan.planHash}>{plan.planHash}</code>
+            </span>
+          </div>
+
+          {plan.candidates.length === 0 ? (
+            <div data-testid="podman-prune-plan-empty" className="mt-1.5 text-[11px] text-[#8d909b]">
+              Nothing to prune under the dangling-only policy
+            </div>
+          ) : (
+            <div className="mt-1.5 space-y-1">
+              {plan.candidates.slice(0, PRUNE_CANDIDATE_LIMIT).map((img, index) => (
+                <div
+                  key={`${img.rootless}:${img.user}:${img.uid}:${img.id}:${index}`}
+                  data-testid="podman-prune-candidate"
+                  className="flex items-center gap-2 flex-wrap font-mono text-[11px]"
+                >
+                  <span className="text-[#8d909b]" title={img.id}>{shortImageId(img.id)}</span>
+                  <span className={`px-1.5 py-0.2 rounded text-[10px] border ${badgeTone(img.rootless ? 'Rootless' : 'Rootful')}`}>
+                    {img.rootless ? `Rootless ${img.user}` : 'Rootful'}
+                  </span>
+                  <span className="text-[#dfe1fa]">{formatImageBytes(img.size)}</span>
+                </div>
+              ))}
+              {plan.candidates.length > PRUNE_CANDIDATE_LIMIT && (
+                <div className="text-[10px] text-[#8d909b] font-mono">+{plan.candidates.length - PRUNE_CANDIDATE_LIMIT} more</div>
+              )}
+            </div>
+          )}
         </div>
       )}
 

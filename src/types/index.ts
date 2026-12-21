@@ -152,6 +152,15 @@ export interface PodmanImageSummary {
   total: number; inUse: number; unused: number; dangling: number; totalBytes: number; reclaimableBytes: number;
 }
 
+export interface PodmanPrunePlan {
+  policy: string;
+  candidates: PodmanImage[];
+  candidateBytes: number;
+  inUseSkipped: number;
+  taggedSkipped: number;
+  planHash: string;
+}
+
 export interface PodItem {
   id: string;
   name: string;
