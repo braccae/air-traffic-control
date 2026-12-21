@@ -152,6 +152,10 @@ export interface WinRMProvisionDeps extends WinRMConnectionDeps {
   // Optional best-effort hardware probe run after the WinRM test succeeded.
   // A null result (or a rejection) just leaves the node at Pending probe.
   probeHardware?: (payload: WinRMProbePayload) => Promise<ProbedHardware | null>;
+  // Optional UI hooks around that probe so the tab can show its busy/done
+  // state without changing when or how the node is saved.
+  onProbeStart?: () => void;
+  onProbeResult?: (hardware: ProbedHardware | null) => void;
 }
 
 // Verify-then-save: the node is created only after a real WinRM test succeeded.
@@ -164,6 +168,7 @@ export async function verifyAndAddWinRMNode(deps: WinRMProvisionDeps): Promise<W
   const host = deps.host.trim();
   let hardware: ProbedHardware | null = null;
   if (deps.probeHardware) {
+    deps.onProbeStart?.();
     try {
       hardware = await deps.probeHardware({
         host,
@@ -177,6 +182,7 @@ export async function verifyAndAddWinRMNode(deps: WinRMProvisionDeps): Promise<W
       // Non-blocking probe failure: keep Pending probe and still save.
       hardware = null;
     }
+    deps.onProbeResult?.(hardware);
   }
 
   // Zero-Mock: specs exist only when the host really answered the probe.
@@ -242,6 +248,70 @@ export const WinRMTestResultBox: React.FC<{ result: WinRMTestResult | null }> = 
   );
 };
 
+// WinRM probe feedback: idle means the probe was not attempted, probing means
+// it is running, and done keeps the daemon's real answer (null when it did not
+// answer). Keeping "done with null" apart from "idle" is what lets a failed
+// probe show a notice while a skipped probe shows nothing.
+export type WinRMProbeState =
+  | { status: 'idle' }
+  | { status: 'probing' }
+  | { status: 'done'; hardware: ProbedHardware | null };
+
+const winrmProbeNotice = (): React.ReactElement => (
+  <div className="p-2.5 rounded border text-[10px] font-mono flex items-center gap-1.5 text-[#ffd580] bg-[#2d2416] border-[#ffd580]/30">
+    <span className="material-symbols-outlined text-[14px]">warning</span>
+    <span>Hardware probe did not answer - the node will be saved as Pending probe.</span>
+  </div>
+);
+
+// Renders only values the probe really returned. Missing fields are omitted
+// (never printed as undefined, 0 cores or 0 GB).
+export const WinRMProbeResultBox: React.FC<{ state: WinRMProbeState }> = ({ state }) => {
+  if (state.status === 'idle') return null;
+
+  if (state.status === 'probing') {
+    return (
+      <div className="p-2.5 rounded border text-[10px] font-mono flex items-center gap-1.5 text-[#8cd6cb] bg-[#121528] border-[#8cd6cb]/30">
+        <span className="material-symbols-outlined text-[14px] animate-spin">sync</span>
+        <span>Probing hardware over WinRM...</span>
+      </div>
+    );
+  }
+
+  const hardware = state.hardware;
+  const rows: Array<[string, string]> = [];
+  if (hardware) {
+    if (hardware.osDescription) rows.push(['OS', hardware.osDescription]);
+    const cpu = (hardware.cpu || '').trim();
+    const cores = typeof hardware.vcpus === 'number' && hardware.vcpus > 0 ? `${hardware.vcpus} cores` : '';
+    const cpuValue = [cpu, cores].filter(Boolean).join(' · ');
+    if (cpuValue) rows.push(['CPU', cpuValue]);
+    if (typeof hardware.ramGiB === 'number' && hardware.ramGiB > 0) {
+      rows.push(['MEMORY', `${hardware.ramGiB} GiB`]);
+    }
+    if (hardware.motherboard) rows.push(['PLATFORM', hardware.motherboard]);
+  }
+
+  if (rows.length === 0) return winrmProbeNotice();
+
+  return (
+    <div className="p-2.5 rounded border text-[10px] font-mono space-y-1 text-[#8cd6cb] bg-[#121528] border-[#8cd6cb]/30">
+      <div className="flex items-center gap-1.5">
+        <span className="material-symbols-outlined text-[14px]">check_circle</span>
+        <span>Hardware probed over WinRM</span>
+      </div>
+      <dl className="space-y-0.5">
+        {rows.map(([label, value]) => (
+          <div key={label} className="flex gap-2">
+            <dt className="w-16 shrink-0 text-[#8d909b]">{label}</dt>
+            <dd className="text-[#dfe1fa] break-all">{value}</dd>
+          </div>
+        ))}
+      </dl>
+    </div>
+  );
+};
+
 export const AddNodeModal: React.FC<AddNodeModalProps> = ({
   isOpen,
   isMinimized = false,
@@ -293,6 +363,7 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
   const [winrmUser, setWinrmUser] = useState('Administrator');
   const [winrmTesting, setWinrmTesting] = useState(false);
   const [winrmTestResult, setWinrmTestResult] = useState<WinRMTestResult | null>(null);
+  const [winrmProbe, setWinrmProbe] = useState<WinRMProbeState>({ status: 'idle' });
 
   // Follow Tag state
   const [followTag, setFollowTag] = useState('');
@@ -494,8 +565,11 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
   };
 
   // Real WinRM connectivity check against the host: POST /api/winrm/test.
+  // Only a successful test is followed by the best-effort hardware probe, whose
+  // real answer (or silence) is surfaced in the tab.
   const handleWinRMTest = async () => {
     setWinrmTestResult(null);
+    setWinrmProbe({ status: 'idle' });
     setWinrmTesting(true);
     try {
       const outcome = await testWinRMConnection({
@@ -508,6 +582,24 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
         testConnection: postWinRMTest,
       });
       setWinrmTestResult(outcome);
+      if (outcome.ok) {
+        setWinrmProbe({ status: 'probing' });
+        let hardware: ProbedHardware | null = null;
+        try {
+          hardware = await postWinRMProbe({
+            host: winrmHostAddress,
+            port: winrmPort,
+            https: winrmHttps,
+            transport: winrmTransport,
+            user: winrmUser.trim(),
+            vaultSecretId: outcome.vaultSecretId,
+          });
+        } catch {
+          // Best effort: a probe failure must not turn the test into a failure.
+          hardware = null;
+        }
+        setWinrmProbe({ status: 'done', hardware });
+      }
     } finally {
       setWinrmTesting(false);
     }
@@ -737,6 +829,7 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
     // save the node when that real test succeeded.
     if (activeTab === 'winrm') {
       setWinrmTestResult(null);
+      setWinrmProbe({ status: 'idle' });
       setWinrmTesting(true);
       try {
         const outcome = await verifyAndAddWinRMNode({
@@ -755,6 +848,8 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
           resolveVaultSecret: resolveWinRMCredential,
           testConnection: postWinRMTest,
           probeHardware: postWinRMProbe,
+          onProbeStart: () => setWinrmProbe({ status: 'probing' }),
+          onProbeResult: hardware => setWinrmProbe({ status: 'done', hardware }),
           addNode: onAddNode,
           close: onClose,
         });
@@ -1335,16 +1430,25 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
                     <span className={`material-symbols-outlined text-[15px] ${winrmTesting ? 'animate-spin' : ''}`}>
                       {winrmTesting ? 'sync' : 'network_check'}
                     </span>
-                    <span>{winrmTesting ? 'Testing...' : 'Test Connection'}</span>
+                    <span>
+                      {winrmProbe.status === 'probing'
+                        ? 'Probing...'
+                        : winrmTesting
+                          ? 'Testing...'
+                          : 'Test Connection'}
+                    </span>
                   </button>
                   {winrmTesting && (
                     <span className="text-[10px] font-mono text-[#8d909b]">
-                      Verifying WinRM against {winrmHostAddress || 'the host'}...
+                      {winrmProbe.status === 'probing'
+                        ? `Probing hardware on ${winrmHostAddress || 'the host'}...`
+                        : `Verifying WinRM against ${winrmHostAddress || 'the host'}...`}
                     </span>
                   )}
                 </div>
 
                 <WinRMTestResultBox result={winrmTestResult} />
+                <WinRMProbeResultBox state={winrmProbe} />
               </div>
             )}
 

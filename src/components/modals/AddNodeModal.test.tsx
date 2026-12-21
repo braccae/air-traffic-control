@@ -5,12 +5,14 @@ import { renderToString } from 'react-dom/server';
 import {
   AddNodeModal,
   WinRMTestResultBox,
+  WinRMProbeResultBox,
   formatWinRMTestResult,
   testWinRMConnection,
   verifyAndAddWinRMNode,
   matchesTailscaleTag,
   type AddNodeModalProps,
   type TailscalePeerOption,
+  type WinRMProbeState,
   type WinRMTestHttpResult,
 } from './AddNodeModal.tsx';
 
@@ -474,6 +476,141 @@ test('verifyAndAddWinRMNode never probes when the WinRM test fails', async () =>
   assert.equal(outcome.ok, false);
   assert.equal(probed, false, 'the probe must not run after a failed WinRM test');
   assert.equal(added.length, 0);
+});
+
+// Drives the real save path with a stubbed probe and captures the probe state
+// the WinRM tab would render, plus the node that was created.
+const runWinRMProbe = async (
+  probeHardware: (payload: any) => Promise<any>
+): Promise<{ state: WinRMProbeState; added: any[] }> => {
+  let state: WinRMProbeState = { status: 'idle' };
+  const added: any[] = [];
+  await verifyAndAddWinRMNode({
+    ...winrmBaseDeps(),
+    name: 'win-server-01',
+    group: 'tag:host',
+    datacenter: '',
+    ip: '',
+    tailscaleIp: '',
+    tailscaleHost: '',
+    addNode: node => added.push(node),
+    close: () => {},
+    testConnection: async (): Promise<WinRMTestHttpResult> => ({
+      httpOk: true,
+      status: 200,
+      data: { success: true, output: 'host=WIN-SERVER-01', latencyMs: 5 },
+    }),
+    probeHardware,
+    onProbeStart: () => {
+      state = { status: 'probing' };
+    },
+    onProbeResult: hardware => {
+      state = { status: 'done', hardware };
+    },
+  });
+  return { state, added };
+};
+
+test('WinRMProbeResultBox summarizes the real probed hardware', async () => {
+  const hardware = {
+    cpu: 'Intel(R) Xeon(R) CPU E5-2670 0 @ 2.60GHz',
+    vcpus: 8,
+    ramGiB: 16,
+    motherboard: 'Dell Inc. 0XYZ',
+    bios: 'Dell Inc. 2.5.4',
+    osDescription: 'Microsoft Windows Server 2022 Datacenter (10.0.20348)',
+    arch: '64-bit',
+    secureBoot: 'Enabled',
+    iommu: 'Unknown',
+  };
+  const { state, added } = await runWinRMProbe(async () => hardware);
+  assert.equal(added.length, 1);
+  const html = renderToString(React.createElement(WinRMProbeResultBox, { state }));
+  assert.ok(html.includes(hardware.osDescription), 'summary must show the probed OS');
+  assert.ok(html.includes(hardware.cpu), 'summary must show the probed CPU model');
+  assert.ok(html.includes('8 cores'), 'summary must show the probed core count');
+  assert.ok(html.includes('16 GiB'), 'summary must show the probed memory');
+  assert.ok(html.includes(hardware.motherboard), 'summary must show the probed platform');
+});
+
+test('WinRMProbeResultBox warns in amber when the probe returns nothing, and the node still saves', async () => {
+  const { state, added } = await runWinRMProbe(async () => null);
+  assert.equal(added.length, 1, 'an unanswered probe must not block the save');
+  assert.equal(added[0].osDescription, 'Pending probe');
+  const html = renderToString(React.createElement(WinRMProbeResultBox, { state }));
+  assert.ok(html.includes('Hardware probe did not answer - the node will be saved as Pending probe.'));
+  assert.ok(html.includes('ffd580'), 'the notice must use the amber style');
+  assert.ok(!html.includes('ffb4ab'), 'the notice must not use the red error style');
+});
+
+test('WinRMProbeResultBox warns in amber when the probe rejects', async () => {
+  const { state, added } = await runWinRMProbe(async () => {
+    throw new Error('probe exploded');
+  });
+  assert.equal(added.length, 1, 'a rejected probe must not block the save');
+  assert.equal(added[0].osDescription, 'Pending probe');
+  const html = renderToString(React.createElement(WinRMProbeResultBox, { state }));
+  assert.ok(html.includes('Hardware probe did not answer - the node will be saved as Pending probe.'));
+});
+
+test('WinRMProbeResultBox renders nothing and the probe never runs when the WinRM test fails', async () => {
+  let probed = false;
+  let state: WinRMProbeState = { status: 'idle' };
+  const added: any[] = [];
+  const outcome = await verifyAndAddWinRMNode({
+    ...winrmBaseDeps(),
+    name: 'win-server-01',
+    group: 'tag:host',
+    datacenter: '',
+    ip: '',
+    tailscaleIp: '',
+    tailscaleHost: '',
+    addNode: node => added.push(node),
+    close: () => {},
+    testConnection: async (): Promise<WinRMTestHttpResult> => ({
+      httpOk: false,
+      status: 502,
+      data: { success: false, error: 'winrm command failed: connection refused' },
+    }),
+    probeHardware: async () => {
+      probed = true;
+      return null;
+    },
+    onProbeStart: () => {
+      state = { status: 'probing' };
+    },
+    onProbeResult: hardware => {
+      state = { status: 'done', hardware };
+    },
+  });
+  assert.equal(outcome.ok, false);
+  assert.equal(probed, false, 'the probe must not run after a failed WinRM test');
+  assert.equal(added.length, 0);
+  const html = renderToString(React.createElement(WinRMProbeResultBox, { state }));
+  assert.equal(html, '', 'no probe box may render when the probe was never attempted');
+});
+
+test('WinRMProbeResultBox reports the probe while it is running', () => {
+  const html = renderToString(
+    React.createElement(WinRMProbeResultBox, { state: { status: 'probing' } })
+  );
+  assert.ok(html.includes('Probing hardware over WinRM...'));
+});
+
+test('WinRMProbeResultBox never fabricates values the probe did not return', () => {
+  const html = renderToString(
+    React.createElement(WinRMProbeResultBox, {
+      state: {
+        status: 'done',
+        hardware: { osDescription: 'Microsoft Windows Server 2025' } as any,
+      },
+    })
+  );
+  assert.ok(html.includes('Microsoft Windows Server 2025'));
+  assert.ok(!html.includes('undefined'), 'missing fields must be omitted, not printed as undefined');
+  assert.ok(!html.includes('0 cores'), 'a missing core count must not become 0 cores');
+  assert.ok(!html.includes('0 GiB'), 'missing memory must not become 0 GB');
+  assert.ok(!html.includes('NaN'));
 });
 
 test('verifyAndAddWinRMNode reports credential resolution failures and adds nothing', async () => {
