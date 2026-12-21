@@ -76,6 +76,17 @@ export interface WinRMTestHttpResult {
   };
 }
 
+// SSH/Tailscale test and probe both send the same target + credential fields.
+export interface SSHConnectionPayload {
+  host: string;
+  port: number;
+  sshUser: string;
+  authMethod?: string;
+  vaultSecretId?: string;
+}
+
+export type SSHTestHttpResult = WinRMTestHttpResult;
+
 export interface WinRMTestResult {
   ok: boolean;
   message: string;
@@ -138,6 +149,97 @@ export async function testWinRMConnection(deps: WinRMConnectionDeps): Promise<Wi
   } catch (err: any) {
     return { ok: false, message: err?.message || 'WinRM test failed', vaultSecretId };
   }
+}
+
+export interface SSHProbeDeps {
+  host: string;
+  port: number;
+  sshUser: string;
+  authMethod?: string;
+  resolveVaultSecret: () => Promise<string | undefined>;
+  testConnection: (payload: SSHConnectionPayload) => Promise<SSHTestHttpResult>;
+  probeHardware: (payload: SSHConnectionPayload) => Promise<ProbedHardware | null>;
+  onTestResult?: (result: { ok: boolean; message: string }) => void;
+  onProbeStart?: () => void;
+  onProbeResult?: (hardware: ProbedHardware | null) => void;
+}
+
+export interface SSHProbeOutcome {
+  ok: boolean;
+  message: string;
+  vaultSecretId?: string;
+}
+
+// Runs POST /api/ssh/test and, only when it really succeeded, the same
+// best-effort hardware probe the save path uses. A null answer or a rejection
+// leaves the node at Pending probe and never turns the test into a failure.
+export async function testSSHConnectionAndProbe(deps: SSHProbeDeps): Promise<SSHProbeOutcome> {
+  const host = deps.host.trim();
+  if (!host) {
+    const result = { ok: false, message: 'Enter a host address first' };
+    deps.onTestResult?.(result);
+    return result;
+  }
+
+  let vaultSecretId: string | undefined;
+  try {
+    vaultSecretId = await deps.resolveVaultSecret();
+  } catch (err: any) {
+    const result = { ok: false, message: err?.message || 'Credential resolution failed' };
+    deps.onTestResult?.(result);
+    return result;
+  }
+
+  let outcome: SSHProbeOutcome;
+  try {
+    const resp = await deps.testConnection({
+      host,
+      port: deps.port,
+      sshUser: deps.sshUser,
+      authMethod: deps.authMethod,
+      vaultSecretId,
+    });
+    if (resp.httpOk && resp.data.success) {
+      const identity = String(resp.data.output || '')
+        .split('\n')
+        .map((line: string) => line.trim())
+        .filter(Boolean)
+        .join(', ');
+      outcome = {
+        ok: true,
+        message: `Connected${identity ? ` — ${identity}` : ''} (${resp.data.latencyMs ?? 0} ms)`,
+        vaultSecretId,
+      };
+    } else {
+      outcome = {
+        ok: false,
+        message: resp.data.error || `SSH test failed (HTTP ${resp.status})`,
+        vaultSecretId,
+      };
+    }
+  } catch (err: any) {
+    outcome = { ok: false, message: err?.message || 'SSH test failed', vaultSecretId };
+  }
+
+  deps.onTestResult?.(outcome);
+  if (!outcome.ok) return outcome;
+
+  deps.onProbeStart?.();
+  let hardware: ProbedHardware | null = null;
+  try {
+    hardware = await deps.probeHardware({
+      host,
+      port: deps.port,
+      sshUser: deps.sshUser,
+      authMethod: deps.authMethod,
+      vaultSecretId,
+    });
+  } catch {
+    // Best effort: a probe failure must not turn the test into a failure.
+    hardware = null;
+  }
+  deps.onProbeResult?.(hardware);
+  return outcome;
 }
 
 export interface WinRMProvisionDeps extends WinRMConnectionDeps {
@@ -248,16 +350,19 @@ export const WinRMTestResultBox: React.FC<{ result: WinRMTestResult | null }> = 
   );
 };
 
-// WinRM probe feedback: idle means the probe was not attempted, probing means
-// it is running, and done keeps the daemon's real answer (null when it did not
-// answer). Keeping "done with null" apart from "idle" is what lets a failed
-// probe show a notice while a skipped probe shows nothing.
-export type WinRMProbeState =
+// Hardware probe feedback shared by the SSH and WinRM tabs: idle means the
+// probe was not attempted, probing means it is running, and done keeps the
+// daemon's real answer (null when it did not answer). Keeping "done with null"
+// apart from "idle" is what lets a failed probe show a notice while a skipped
+// probe shows nothing.
+export type HardwareProbeState =
   | { status: 'idle' }
   | { status: 'probing' }
   | { status: 'done'; hardware: ProbedHardware | null };
 
-const winrmProbeNotice = (): React.ReactElement => (
+export type HardwareProbeTransport = 'SSH' | 'WinRM';
+
+const hardwareProbeNotice = (): React.ReactElement => (
   <div className="p-2.5 rounded border text-[10px] font-mono flex items-center gap-1.5 text-[#ffd580] bg-[#2d2416] border-[#ffd580]/30">
     <span className="material-symbols-outlined text-[14px]">warning</span>
     <span>Hardware probe did not answer - the node will be saved as Pending probe.</span>
@@ -266,14 +371,17 @@ const winrmProbeNotice = (): React.ReactElement => (
 
 // Renders only values the probe really returned. Missing fields are omitted
 // (never printed as undefined, 0 cores or 0 GB).
-export const WinRMProbeResultBox: React.FC<{ state: WinRMProbeState }> = ({ state }) => {
+export const HardwareProbeResultBox: React.FC<{
+  state: HardwareProbeState;
+  transport: HardwareProbeTransport;
+}> = ({ state, transport }) => {
   if (state.status === 'idle') return null;
 
   if (state.status === 'probing') {
     return (
       <div className="p-2.5 rounded border text-[10px] font-mono flex items-center gap-1.5 text-[#8cd6cb] bg-[#121528] border-[#8cd6cb]/30">
         <span className="material-symbols-outlined text-[14px] animate-spin">sync</span>
-        <span>Probing hardware over WinRM...</span>
+        <span>{`Probing hardware over ${transport}...`}</span>
       </div>
     );
   }
@@ -292,13 +400,13 @@ export const WinRMProbeResultBox: React.FC<{ state: WinRMProbeState }> = ({ stat
     if (hardware.motherboard) rows.push(['PLATFORM', hardware.motherboard]);
   }
 
-  if (rows.length === 0) return winrmProbeNotice();
+  if (rows.length === 0) return hardwareProbeNotice();
 
   return (
     <div className="p-2.5 rounded border text-[10px] font-mono space-y-1 text-[#8cd6cb] bg-[#121528] border-[#8cd6cb]/30">
       <div className="flex items-center gap-1.5">
         <span className="material-symbols-outlined text-[14px]">check_circle</span>
-        <span>Hardware probed over WinRM</span>
+        <span>{`Hardware probed over ${transport}`}</span>
       </div>
       <dl className="space-y-0.5">
         {rows.map(([label, value]) => (
@@ -355,6 +463,7 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
   const [vaultError, setVaultError] = useState<string | null>(null);
   const [testingConnection, setTestingConnection] = useState(false);
   const [connectionResult, setConnectionResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const [sshProbe, setSshProbe] = useState<HardwareProbeState>({ status: 'idle' });
 
   // WinRM state
   const [winrmPort, setWinrmPort] = useState(5985);
@@ -363,7 +472,7 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
   const [winrmUser, setWinrmUser] = useState('Administrator');
   const [winrmTesting, setWinrmTesting] = useState(false);
   const [winrmTestResult, setWinrmTestResult] = useState<WinRMTestResult | null>(null);
-  const [winrmProbe, setWinrmProbe] = useState<WinRMProbeState>({ status: 'idle' });
+  const [winrmProbe, setWinrmProbe] = useState<HardwareProbeState>({ status: 'idle' });
 
   // Follow Tag state
   const [followTag, setFollowTag] = useState('');
@@ -564,6 +673,34 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
     return data.success && data.hardware ? data.hardware : null;
   };
 
+  const postSSHTest = async (payload: SSHConnectionPayload): Promise<SSHTestHttpResult> => {
+    const resp = await fetch('/api/ssh/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json().catch(() => ({}));
+    return { httpOk: resp.ok, status: resp.status, data };
+  };
+
+  // Best-effort hardware probe for the SSH/Tailscale tabs: same unbound probe
+  // endpoint and Linux payload the save path uses.
+  const postSSHProbe = async (payload: SSHConnectionPayload): Promise<ProbedHardware | null> => {
+    const resp = await fetch('/api/nodes/probe-host', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        host: payload.host,
+        port: payload.port,
+        sshUser: payload.sshUser,
+        authMethod: payload.authMethod,
+        vaultSecretId: payload.vaultSecretId,
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    return data.success && data.hardware ? data.hardware : null;
+  };
+
   // Real WinRM connectivity check against the host: POST /api/winrm/test.
   // Only a successful test is followed by the best-effort hardware probe, whose
   // real answer (or silence) is surfaced in the tab.
@@ -756,62 +893,36 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
   );
 
   // Real connectivity check against the host using POST /api/ssh/test. The
-  // response comes from the remote shell; nothing is simulated.
+  // response comes from the remote shell; nothing is simulated. Only a
+  // successful test is followed by the best-effort hardware probe, whose real
+  // answer (or silence) is surfaced in the tab.
   const handleTestConnection = async () => {
     setConnectionResult(null);
+    setSshProbe({ status: 'idle' });
     setVaultError(null);
-    const host = (ip || tailscaleIp || tailscaleHost || name).trim();
-    if (!host) {
-      setConnectionResult({ ok: false, message: 'Enter a host address first' });
-      return;
-    }
     setTestingConnection(true);
     try {
-      let vaultSecretId: string | undefined;
-      if (!useSshAgent) {
-        try {
-          vaultSecretId = await ensureVaultSecret({
-            mode: credentialMode,
-            existingName: selectedVaultSecretId,
-            newName: newSecretName,
-            value: secretText,
-            password: masterVaultPassword,
-          });
-        } catch (err: any) {
-          setConnectionResult({ ok: false, message: err?.message || 'Credential resolution failed' });
-          return;
-        }
-      }
-      const resp = await fetch('/api/ssh/test', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          host,
-          port: port || 22,
-          sshUser: sshUser || 'core',
-          vaultSecretId,
-          authMethod: useSshAgent ? 'ssh-agent' : undefined,
-        }),
+      await testSSHConnectionAndProbe({
+        host: (ip || tailscaleIp || tailscaleHost || name).trim(),
+        port: port || 22,
+        sshUser: sshUser || 'core',
+        authMethod: useSshAgent ? 'ssh-agent' : undefined,
+        resolveVaultSecret: () =>
+          useSshAgent
+            ? Promise.resolve(undefined)
+            : ensureVaultSecret({
+                mode: credentialMode,
+                existingName: selectedVaultSecretId,
+                newName: newSecretName,
+                value: secretText,
+                password: masterVaultPassword,
+              }),
+        testConnection: postSSHTest,
+        probeHardware: postSSHProbe,
+        onTestResult: setConnectionResult,
+        onProbeStart: () => setSshProbe({ status: 'probing' }),
+        onProbeResult: hardware => setSshProbe({ status: 'done', hardware }),
       });
-      const data = await resp.json().catch(() => ({}));
-      if (resp.ok && data.success) {
-        const identity = String(data.output || '')
-          .split('\n')
-          .map((line: string) => line.trim())
-          .filter(Boolean)
-          .join(', ');
-        setConnectionResult({
-          ok: true,
-          message: `Connected${identity ? ` — ${identity}` : ''} (${data.latencyMs ?? 0} ms)`,
-        });
-      } else {
-        setConnectionResult({
-          ok: false,
-          message: data.error || `SSH test failed (HTTP ${resp.status})`,
-        });
-      }
-    } catch (err: any) {
-      setConnectionResult({ ok: false, message: err?.message || 'SSH test failed' });
     } finally {
       setTestingConnection(false);
     }
@@ -1085,6 +1196,7 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
               setActiveTab('tailscale');
               setNodeType('linux');
               setPort(22);
+              setSshProbe({ status: 'idle' });
             }}
             className={`py-1.5 px-2 rounded flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
               activeTab === 'tailscale'
@@ -1102,6 +1214,7 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
               setActiveTab('manual_ssh');
               setNodeType('linux');
               setPort(22);
+              setSshProbe({ status: 'idle' });
             }}
             className={`py-1.5 px-2 rounded flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
               activeTab === 'manual_ssh'
@@ -1330,6 +1443,8 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
                     </span>
                   )}
                 </div>
+
+                <HardwareProbeResultBox state={sshProbe} transport="SSH" />
               </div>
             )}
 
@@ -1448,7 +1563,7 @@ export const AddNodeModal: React.FC<AddNodeModalProps> = ({
                 </div>
 
                 <WinRMTestResultBox result={winrmTestResult} />
-                <WinRMProbeResultBox state={winrmProbe} />
+                <HardwareProbeResultBox state={winrmProbe} transport="WinRM" />
               </div>
             )}
 
