@@ -61,6 +61,7 @@ import (
 	"air-traffic-control/backend/pkg/securityapi"
 	"air-traffic-control/backend/pkg/sensorsapi"
 	"air-traffic-control/backend/pkg/ssh"
+	"air-traffic-control/backend/pkg/sshca"
 	"air-traffic-control/backend/pkg/tailscale"
 	"air-traffic-control/backend/pkg/taskapi"
 	"air-traffic-control/backend/pkg/terminal"
@@ -711,6 +712,16 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 			log.Printf("internal TLS CA disabled: %v", err)
 		}
 		tlsca.NewAPI(tlsca.APIOptions{CA: tlsCA}).Register(mux)
+
+		// Mount the SSH CA that issues short-lived host certificates. Its key and
+		// state live next to the host cache. A failure is logged, never fatal: the
+		// API is mounted with a nil CA, which answers 503 so issuance fails closed
+		// while the rest of the daemon keeps running.
+		sshCA, err := sshca.Open(filepath.Join(filepath.Dir(resolvedDB), "sshca"), sshca.Options{})
+		if err != nil {
+			log.Printf("SSH CA disabled: %v", err)
+		}
+		sshca.NewAPI(sshca.APIOptions{CA: sshCA}).Register(mux)
 
 		// Mount the read-only weekly digest preview. It only reads the cached
 		// hosts, the persisted alert history and the queue tasks: nothing is

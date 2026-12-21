@@ -3,10 +3,10 @@
 The SSH certificate authority issues short-lived **host certificates**: instead
 of trusting every host's static key, clients trust one CA key and accept any
 host certificate that key signed. It is implemented in
-`backend-go/pkg/sshca` and is currently a library only: there is no HTTP API,
-no UI and no host access in this increment. Hosts still authenticate with static
-keys resolved from the vault (`backend-go/pkg/secrets`); the CA is not wired
-into them yet.
+`backend-go/pkg/sshca` and is mounted in the daemon as an HTTP API
+(`/api/sshca`); there is no UI yet and no host access: hosts still authenticate
+with static keys resolved from the vault (`backend-go/pkg/secrets`), and the CA
+is not wired into them yet.
 
 It is a separate CA from the Internal TLS CA (`backend-go/pkg/tlsca`) and the
 agent mTLS CA (`backend-go/pkg/agent/ca.go`): this one signs OpenSSH
@@ -14,8 +14,8 @@ certificates, not X.509.
 
 ## Material on disk
 
-Everything lives in the directory passed to `sshca.Open` (the API increment
-will use `<directory of hosts-cache.sqlite>/sshca`):
+Everything lives in the directory passed to `sshca.Open` (the daemon uses
+`<directory of hosts-cache.sqlite>/sshca`):
 
 | File | Mode | Content |
 | --- | --- | --- |
@@ -59,6 +59,25 @@ status := ca.Status()  // CA public key, fingerprint and counters
 | `Status()` | CA public key, `SHA256:` fingerprint, issued and revoked counts. |
 | `KnownHostsAuthorityLine(pattern)` | The client-side trust line, see below. |
 
+## HTTP API
+
+The daemon mounts the API at `/api/sshca` (`backend-go/pkg/sshca/api.go`). When
+`sshca.Open` fails the daemon logs it and mounts a nil CA instead: every route
+then answers `503`, so issuance fails closed while the rest of the daemon keeps
+running. All responses are `Cache-Control: no-store`.
+
+| Method and path | Behavior |
+| --- | --- |
+| `GET /api/sshca` | CA public key, fingerprint, issued and revoked counts. |
+| `GET /api/sshca/certificates` | `{"certificates": [...]}`; revoked records carry `revoked` and `revokedReason`. |
+| `POST /api/sshca/certificates` | Issues a host certificate from `{"publicKey", "principals", "keyId", "ttlSeconds"}` and answers `{"serial", "authorizedKey", "principals", "keyId", "notAfter"}`. The private key is never returned. |
+| `DELETE /api/sshca/certificates/<serial>` | Revokes a decimal serial; an optional `reason` query is stored. An unknown serial is `404` and revoking twice is `200`. |
+| `GET /api/sshca/known-hosts` | The `@cert-authority` line as `text/plain`; an optional `host` pattern defaults to `*`. |
+
+Request bodies are strict JSON (unknown fields and trailing data are rejected)
+capped at 4 KiB. Validation errors answer `400`, an unknown serial `404`, and an
+internal failure `500` without echoing the library error.
+
 ## Trusting the CA
 
 The CA public key is the trust anchor. `KnownHostsAuthorityLine` renders the
@@ -95,7 +114,8 @@ cryptographically.
 
 ## Planned
 
-- HTTP API and a UI for issuing, listing and revoking host certificates.
+- A UI for issuing, listing and revoking host certificates (the HTTP API is
+  mounted, but no frontend uses it yet).
 - Generate an OpenSSH KRL from the revocation state.
 - Wire host certificates into the SSH connection layer.
 - User certificates (a separate certificate profile).
