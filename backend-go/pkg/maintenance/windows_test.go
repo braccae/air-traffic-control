@@ -3,6 +3,7 @@ package maintenance
 import (
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"reflect"
 	"strings"
@@ -48,6 +49,88 @@ func TestActive(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := Active(tc.windows, tc.hostID, tc.at); got != tc.want {
 				t.Fatalf("Active = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestActiveHosts(t *testing.T) {
+	coveringA := storedWindow("node-a", testNow.Add(-time.Hour), testNow.Add(time.Hour), "")
+	overlappingA := storedWindow("node-a", testNow.Add(-30*time.Minute), testNow.Add(30*time.Minute), "second")
+	coveringB := storedWindow("node-b", testNow, testNow.Add(time.Hour), "")
+	expired := storedWindow("node-c", testNow.Add(-2*time.Hour), testNow.Add(-time.Hour), "")
+	future := storedWindow("node-d", testNow.Add(time.Hour), testNow.Add(2*time.Hour), "")
+
+	cases := []struct {
+		name    string
+		windows []Window
+		at      time.Time
+		want    []string
+	}{
+		{"empty", nil, testNow, []string{}},
+		{"overlapping windows for one host count once", []Window{coveringA, overlappingA, coveringB}, testNow, []string{"node-a", "node-b"}},
+		{"sorted regardless of input order", []Window{coveringB, coveringA}, testNow, []string{"node-a", "node-b"}},
+		{"expired and future windows excluded", []Window{expired, future}, testNow, []string{}},
+		{"startsAt exactly at is active", []Window{{HostID: "x", StartsAt: testNow, EndsAt: testNow.Add(time.Hour)}}, testNow, []string{"x"}},
+		{"endsAt exactly at is exclusive", []Window{{HostID: "x", StartsAt: testNow.Add(-time.Hour), EndsAt: testNow}}, testNow, []string{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ActiveHosts(tc.windows, tc.at)
+			if got == nil {
+				t.Fatal("ActiveHosts = nil, want an empty list")
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("ActiveHosts = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadWindows(t *testing.T) {
+	covering := storedWindow("node-a", testNow.Add(-time.Hour), testNow.Add(time.Hour), "")
+	expired := storedWindow("old", testNow.Add(-2*time.Hour), testNow.Add(-time.Hour), "")
+	future := storedWindow("later", testNow.Add(time.Hour), testNow.Add(2*time.Hour), "")
+
+	// One valid JSON entry next to junk: only the valid one survives.
+	mixedEntry := map[string]any{
+		"hostId":   "node-b",
+		"startsAt": covering.StartsAt.Format(time.RFC3339),
+		"endsAt":   covering.EndsAt.Format(time.RFC3339),
+	}
+	mixedWant := Window{HostID: "node-b", StartsAt: covering.StartsAt, EndsAt: covering.EndsAt}
+	mixedWant.ID = windowID(mixedWant.HostID, mixedWant.EndsAt, "")
+
+	cases := []struct {
+		name     string
+		settings Settings
+		want     []Window
+		wantErr  string
+	}{
+		{"nil settings", nil, []Window{}, ""},
+		{"empty store", &fakeSettings{}, []Window{}, ""},
+		{"stored windows are not pruned", &fakeSettings{values: map[string]any{windowsSettingsKey: []Window{expired, future, covering}}}, []Window{expired, future, covering}, ""},
+		{"wrong type", &fakeSettings{values: map[string]any{windowsSettingsKey: "not an array"}}, []Window{}, ""},
+		{"invalid entry among valid ones", &fakeSettings{values: map[string]any{windowsSettingsKey: []any{mixedEntry, "junk", 42.0}}}, []Window{mixedWant}, ""},
+		{"load error", &fakeSettings{loadErr: errors.New("db gone")}, nil, "db gone"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := LoadWindows(tc.settings)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("LoadWindows = %v, want an error containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("LoadWindows: %v", err)
+			}
+			if got == nil {
+				t.Fatal("LoadWindows = nil, want an empty list")
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("LoadWindows = %+v, want %+v", got, tc.want)
 			}
 		})
 	}

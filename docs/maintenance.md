@@ -3,13 +3,33 @@
 A maintenance window marks one host as planned-under-maintenance for a bounded
 period. While a window covers a host, the host is **drained**: later increments
 skip it in the orchestration loop, suppress its alerts and show it as drained in
-the UI. This increment ships the persisted windows and the HTTP API; nothing
-probes a host, opens SSH, runs a command or mutates host state, and no alert or
-queue behavior changes yet.
+the UI. This increment ships the persisted windows, the HTTP API and alert
+suppression; the Ansible queue skip and the UI come later. Nothing probes a
+host, opens SSH, runs a command or mutates host state.
 
 The pure helper `maintenance.Active(windows, hostID, at)` is the single drain
 predicate every consumer shares: it is true when any window targets the host,
 has already started (`StartsAt <= at`) and has not ended (`EndsAt > at`).
+`maintenance.ActiveHosts(windows, at)` returns the distinct drained host IDs
+sorted, and `maintenance.LoadWindows(settings)` is the one stored read used by
+both the HTTP API and its consumers: nil settings is an empty list, a store
+error is returned unchanged and a malformed stored value decodes to no windows.
+
+## Alert suppression
+
+The alerts snapshot loads the windows once, at one clock instant, and marks
+every alert of a drained host `maintained: true`:
+
+- `Alert.Muted()` is true for a silenced, acknowledged **or** maintained alert.
+  The notifier delivers only unmuted alerts, so a maintained alert is not
+  sent; nothing else in `pkg/alertnotify` changed.
+- Maintained alerts stay visible and counted in `totals`, exactly like
+  silenced ones.
+- `GET /api/alerts` (and the snapshot `Result`) carries `drained`: the sorted
+  host IDs under maintenance, always `[]` rather than null.
+- A nil maintenance store suppresses nothing and still reports `drained: []`.
+  A store load error is logged once and degrades to no windows; it never fails
+  the snapshot.
 
 ## Storage
 
@@ -92,4 +112,8 @@ The API fails loudly and accurately: store errors surface as `500`, writes
 without a store as `503`, and no synthetic window or drained state is ever
 fabricated. The package is covered by offline Go tests with a fake in-memory
 store (validation matrix, ID determinism, idempotency, sorting, pruning, host
-filter, cap, store faults, method/path handling, body cap and `Active`).
+filter, cap, store faults, method/path handling, body cap, `Active`,
+`ActiveHosts` and `LoadWindows`), and the alert suppression is covered by
+offline tests in `pkg/alertsapi` (maintained muting, window boundaries, drained
+distinctness and sorting, load-error and malformed-value degradation, nil
+store and the `GET /api/alerts` payload).

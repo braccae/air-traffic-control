@@ -194,13 +194,10 @@ func decodeWindowRequest(w http.ResponseWriter, r *http.Request) (windowRequest,
 	return request, nil
 }
 
-// loadWindows reads every stored window.
+// loadWindows reads every stored window through the shared helper, so the API
+// and its consumers share one decode path.
 func (a *API) loadWindows() ([]Window, error) {
-	values, err := a.settings.Load(maintenanceSettingsPage)
-	if err != nil {
-		return nil, err
-	}
-	return decodeWindows(values[windowsSettingsKey]), nil
+	return LoadWindows(a.settings)
 }
 
 // saveWindows rewrites only the windows field; callers hold settingsMu.
