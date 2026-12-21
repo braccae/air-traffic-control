@@ -64,6 +64,26 @@ unused image can still share layers with a used one, so actually removing
 everything unused frees less than the number suggests. `dangling` images (no
 tags) are usually the safest part of that estimate.
 
+## In the UI
+
+The image inventory renders in the node's Podman container manager, between
+the standalone containers and the Docker engine view (Podman mode only):
+`src/components/PodmanImagesSection.tsx` consumes the plugin `Read` payload
+through the tolerant parsers in `src/utils/podmanImages.ts`.
+
+- Images are grouped per owning store (user, UID, rootless flag) with the same
+  security badge used for containers, and each row shows the tag (`<none>` when
+  dangling), the short ID, size, `In use` / `Unused`, the containers using it
+  and the store user.
+- The summary chips (total, in use, unused, dangling, total size,
+  reclaimable) come from the plugin's `imageSummary`; nothing is recomputed or
+  invented in the browser.
+- **Reclaimable is an upper bound**, labelled as such in the chip, for the
+  layer-sharing reason above.
+- The view is strictly read-only: there is no prune, remove, pull or tag
+  action yet, and a failed image read shows an error without hiding the
+  container list.
+
 ## Not implemented yet
 
 Pruning is a write action and is deliberately absent from this increment.

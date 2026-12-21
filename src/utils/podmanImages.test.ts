@@ -1,0 +1,217 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  formatImageBytes,
+  groupImagesByStore,
+  imageDisplayName,
+  parsePodmanImage,
+  parsePodmanImages,
+  parsePodmanImageSummary,
+  parsePodmanImageUsages,
+  shortImageId,
+} from './podmanImages.ts';
+import type { PodmanImage } from '../types/index.ts';
+
+const image = (overrides: Partial<PodmanImage> = {}): PodmanImage => ({
+  id: 'aaaaaaaaaaaa1111',
+  repoTags: [],
+  size: 0,
+  dangling: false,
+  user: 'root',
+  uid: 0,
+  rootless: false,
+  ...overrides,
+});
+
+// --- parsePodmanImage ------------------------------------------------------
+
+test('parsePodmanImage normalizes the lowercase wire payload', () => {
+  const parsed = parsePodmanImage({
+    id: 'aaaa',
+    repoTags: ['nginx:1.27'],
+    size: 456,
+    dangling: false,
+    user: 'alice',
+    uid: 1000,
+    rootless: true,
+  });
+  assert.deepEqual(parsed, {
+    id: 'aaaa',
+    repoTags: ['nginx:1.27'],
+    size: 456,
+    dangling: false,
+    user: 'alice',
+    uid: 1000,
+    rootless: true,
+  });
+});
+
+test('parsePodmanImage accepts the Podman JSON spellings and a numeric size string', () => {
+  const parsed = parsePodmanImage({ Id: 'bbbb', RepoTags: ['x:1'], Size: '456', Dangling: true, User: 'core', UID: '1001', Rootless: true });
+  assert.equal(parsed?.id, 'bbbb');
+  assert.deepEqual(parsed?.repoTags, ['x:1']);
+  assert.equal(parsed?.size, 456);
+  assert.equal(parsed?.dangling, true);
+  assert.equal(parsed?.user, 'core');
+  assert.equal(parsed?.uid, 1001);
+  assert.equal(parsed?.rootless, true);
+});
+
+test('parsePodmanImage treats null or missing repo tags as empty and drops non-string entries', () => {
+  assert.deepEqual(parsePodmanImage({ id: 'a', repoTags: null })?.repoTags, []);
+  assert.deepEqual(parsePodmanImage({ id: 'a' })?.repoTags, []);
+  assert.deepEqual(parsePodmanImage({ Id: 'b', RepoTags: ['x:1', 3, '', '  '] })?.repoTags, ['x:1']);
+});
+
+test('parsePodmanImage defaults the store identity to root/0/rootful', () => {
+  const parsed = parsePodmanImage({ id: 'a' });
+  assert.equal(parsed?.user, 'root');
+  assert.equal(parsed?.uid, 0);
+  assert.equal(parsed?.rootless, false);
+  assert.equal(parsed?.dangling, false);
+});
+
+test('parsePodmanImage returns null when there is no non-empty id', () => {
+  assert.equal(parsePodmanImage({ size: 1 }), null);
+  assert.equal(parsePodmanImage({ id: '' }), null);
+  assert.equal(parsePodmanImage({ id: '   ' }), null);
+  assert.equal(parsePodmanImage({ id: 42 }), null);
+  assert.equal(parsePodmanImage(null), null);
+  assert.equal(parsePodmanImage('nope'), null);
+});
+
+test('parsePodmanImage clamps junk sizes to zero and only accepts real booleans', () => {
+  assert.equal(parsePodmanImage({ id: 'a', size: -5 })?.size, 0);
+  assert.equal(parsePodmanImage({ id: 'a', size: 'NaN' })?.size, 0);
+  assert.equal(parsePodmanImage({ id: 'a', size: Infinity })?.size, 0);
+  assert.equal(parsePodmanImage({ id: 'a', dangling: 'true' })?.dangling, false);
+  assert.equal(parsePodmanImage({ id: 'a', rootless: 1 })?.rootless, false);
+});
+
+// --- parsePodmanImages -----------------------------------------------------
+
+test('parsePodmanImages rejects non-arrays', () => {
+  assert.deepEqual(parsePodmanImages(null), []);
+  assert.deepEqual(parsePodmanImages('nope'), []);
+  assert.deepEqual(parsePodmanImages({ images: [] }), []);
+});
+
+test('parsePodmanImages skips null and malformed rows and keeps order', () => {
+  const parsed = parsePodmanImages([null, 1, {}, { id: 'b' }, { id: 'a' }]);
+  assert.deepEqual(parsed.map(i => i.id), ['b', 'a']);
+});
+
+// --- parsePodmanImageUsages ------------------------------------------------
+
+test('parsePodmanImageUsages dedupes and sorts usedBy', () => {
+  const [usage] = parsePodmanImageUsages([{ image: { id: 'a' }, inUse: true, usedBy: ['b', 'a', 'b'] }]);
+  assert.deepEqual(usage.usedBy, ['a', 'b']);
+  assert.equal(usage.inUse, true);
+});
+
+test('parsePodmanImageUsages skips rows without a valid image and non-arrays', () => {
+  assert.deepEqual(parsePodmanImageUsages(null), []);
+  assert.deepEqual(parsePodmanImageUsages([null, { inUse: true }, { image: { size: 1 } }]), []);
+});
+
+test('parsePodmanImageUsages keeps inUse strict and usedBy a string array', () => {
+  const [usage] = parsePodmanImageUsages([{ image: { id: 'a' }, inUse: 'yes', usedBy: ['x', 3, null] }]);
+  assert.equal(usage.inUse, false);
+  assert.deepEqual(usage.usedBy, ['x']);
+});
+
+// --- parsePodmanImageSummary ----------------------------------------------
+
+test('parsePodmanImageSummary floors and clamps every count', () => {
+  assert.deepEqual(parsePodmanImageSummary({ total: -1, inUse: 2.9, unused: '3', dangling: null }), {
+    total: 0,
+    inUse: 2,
+    unused: 3,
+    dangling: 0,
+    totalBytes: 0,
+    reclaimableBytes: 0,
+  });
+});
+
+test('parsePodmanImageSummary returns zeros for a missing payload', () => {
+  assert.deepEqual(parsePodmanImageSummary(undefined), {
+    total: 0,
+    inUse: 0,
+    unused: 0,
+    dangling: 0,
+    totalBytes: 0,
+    reclaimableBytes: 0,
+  });
+});
+
+test('parsePodmanImageSummary keeps byte totals as whole numbers', () => {
+  const summary = parsePodmanImageSummary({ totalBytes: 1536.9, reclaimableBytes: '2048' });
+  assert.equal(summary.totalBytes, 1536);
+  assert.equal(summary.reclaimableBytes, 2048);
+});
+
+// --- formatImageBytes ------------------------------------------------------
+
+test('formatImageBytes renders bytes below one KiB without a decimal', () => {
+  assert.equal(formatImageBytes(0), '0 B');
+  assert.equal(formatImageBytes(512), '512 B');
+});
+
+test('formatImageBytes uses binary units with one decimal', () => {
+  assert.equal(formatImageBytes(1024), '1.0 KiB');
+  assert.equal(formatImageBytes(1536), '1.5 KiB');
+  assert.equal(formatImageBytes(1024 * 1024), '1.0 MiB');
+  assert.equal(formatImageBytes(5 * 1024 ** 3), '5.0 GiB');
+});
+
+test('formatImageBytes clamps negative and non-finite values to zero', () => {
+  assert.equal(formatImageBytes(-1), '0 B');
+  assert.equal(formatImageBytes(NaN), '0 B');
+  assert.equal(formatImageBytes(Infinity), '0 B');
+});
+
+// --- shortImageId / imageDisplayName ---------------------------------------
+
+test('shortImageId keeps the first twelve characters', () => {
+  assert.equal(shortImageId('sha256:0123456789abcdef'), 'sha256:01234');
+  assert.equal(shortImageId('abc'), 'abc');
+  assert.equal(shortImageId(''), '');
+});
+
+test('imageDisplayName prefers the first tag and falls back to <none>', () => {
+  assert.equal(imageDisplayName(image({ repoTags: ['nginx:1.27', 'web:latest'] })), 'nginx:1.27');
+  assert.equal(imageDisplayName(image({ repoTags: [] })), '<none>');
+});
+
+// --- groupImagesByStore ----------------------------------------------------
+
+test('groupImagesByStore puts the rootful store first, then rootless users by name', () => {
+  const groups = groupImagesByStore([
+    image({ id: 'bob', user: 'bob', uid: 1001, rootless: true }),
+    image({ id: 'root', user: 'root', uid: 0, rootless: false }),
+    image({ id: 'alice', user: 'alice', uid: 1000, rootless: true }),
+  ]);
+  assert.deepEqual(groups.map(g => g.user), ['root', 'alice', 'bob']);
+  assert.equal(groups[0].badge, 'Rootful / System');
+  assert.equal(groups[1].badge, 'Rootless (UID 1000)');
+});
+
+test('groupImagesByStore keeps input order inside a group and sums bytes', () => {
+  const groups = groupImagesByStore([
+    image({ id: 'first', size: 100 }),
+    image({ id: 'second', size: 24 }),
+  ]);
+  assert.equal(groups.length, 1);
+  assert.deepEqual(groups[0].images.map(i => i.id), ['first', 'second']);
+  assert.equal(groups[0].totalBytes, 124);
+});
+
+test('groupImagesByStore separates the same user by uid and rootless flag', () => {
+  const groups = groupImagesByStore([
+    image({ id: 'a', user: 'core', uid: 1000, rootless: true }),
+    image({ id: 'b', user: 'core', uid: 1001, rootless: true }),
+    image({ id: 'c', user: 'core', uid: 1000, rootless: false }),
+  ]);
+  assert.equal(groups.length, 3);
+  assert.deepEqual(groups.map(g => g.uid).sort(), [1000, 1000, 1001]);
+});

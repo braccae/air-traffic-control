@@ -237,3 +237,29 @@ test('rendering is deterministic for identical props', () => {
     );
   }
 });
+
+// --- Image inventory section (additive) ------------------------------------
+
+test('Podman mode renders the read-only image inventory with an honest empty state', () => {
+  const text = textOf(render({ selectedNode: node }));
+
+  assert.ok(text.includes('PODMAN IMAGES (0)'), 'Image section header is rendered');
+  assert.ok(text.includes('The host reported no Podman images.'), 'Empty state is honest before the fetch');
+  assert.ok(text.includes('read-only inventory'), 'Section is labelled read-only');
+});
+
+test('Docker mode hides the Podman image inventory', () => {
+  const text = textOf(render({ selectedNode: node, pluginId: 'container/docker' }));
+
+  assert.strictEqual(text.includes('PODMAN IMAGES'), false, 'No Podman image section in Docker mode');
+});
+
+test('the image inventory follows the standalone containers section in Podman mode', () => {
+  const text = textOf(render({ selectedNode: node }));
+
+  assert.ok(
+    text.indexOf('STANDALONE CONTAINERS (GROUPED BY USER)') < text.indexOf('PODMAN IMAGES'),
+    'Images follow the standalone containers section'
+  );
+});
+

@@ -5,6 +5,9 @@ import type {
   StandaloneDaemon,
   UnprivilegedPodmanUser,
   ContainerItem,
+  PodmanImage,
+  PodmanImageUsage,
+  PodmanImageSummary,
 } from '../types/index.ts';
 import {
   countPodmanStatuses,
@@ -15,6 +18,12 @@ import {
   filterUserContainerGroups,
 } from '../utils/podmanViewModel.ts';
 import { safeFetchJson } from '../utils/apiDefensive.ts';
+import {
+  parsePodmanImages,
+  parsePodmanImageUsages,
+  parsePodmanImageSummary,
+} from '../utils/podmanImages.ts';
+import { PodmanImagesSection } from './PodmanImagesSection.tsx';
 
 interface PodmanManagerProps {
   selectedNode?: NodeItem | null;
@@ -78,6 +87,14 @@ export const PodmanManager: React.FC<PodmanManagerProps> = ({
   const [customPods, setCustomPods] = useState<PodItem[]>([]);
   const [standaloneState, setStandaloneState] = useState<StandaloneDaemon[]>([]);
   const [loading, setLoading] = useState(false);
+
+  // Read-only Podman image inventory (plugin Read), independent of the
+  // container list so a failing image probe can never blank the containers.
+  const [images, setImages] = useState<PodmanImage[]>([]);
+  const [imageUsages, setImageUsages] = useState<PodmanImageUsage[]>([]);
+  const [imageSummary, setImageSummary] = useState<PodmanImageSummary | null>(null);
+  const [imagesLoading, setImagesLoading] = useState(false);
+  const [imagesError, setImagesError] = useState<string | null>(null);
 
   // Inline Create Pod / Run Container forms
   const [showCreatePodForm, setShowCreatePodForm] = useState(false);
@@ -154,6 +171,38 @@ export const PodmanManager: React.FC<PodmanManagerProps> = ({
     setNewContainerUser(selectedNode?.sshUser || 'core');
     loadContainers();
   }, [hostParam]);
+
+  useEffect(() => {
+    if (!selectedNode?.id || isDockerMode) {
+      setImages([]); setImageUsages([]); setImageSummary(null); setImagesError(null);
+      return;
+    }
+    const controller = new AbortController();
+    let timedOut = false;
+    let cancelled = false;
+    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, 15000);
+    setImagesLoading(true);
+    setImagesError(null);
+    safeFetchJson<Record<string, unknown>>(
+      `/api/nodes/${encodeURIComponent(selectedNode.id)}/plugins/container/podman`,
+      { signal: controller.signal }
+    )
+      .then(res => {
+        if (cancelled) return;
+        if (!res.success) {
+          setImagesError(timedOut ? 'Timed out after 15s reading Podman images from the host' : res.error || 'Failed to read Podman images from the host');
+          setImages([]); setImageUsages([]); setImageSummary(null);
+          return;
+        }
+        const data = res.data && typeof res.data === 'object' && !Array.isArray(res.data) ? res.data : {};
+        setImages(parsePodmanImages(data.images));
+        setImageUsages(parsePodmanImageUsages(data.imageUsages));
+        setImageSummary(parsePodmanImageSummary(data.imageSummary));
+      })
+      .catch((err: unknown) => { if (!cancelled) setImagesError(err instanceof Error ? err.message : 'Failed to read Podman images from the host'); })
+      .finally(() => { clearTimeout(timer); if (!cancelled) setImagesLoading(false); });
+    return () => { cancelled = true; clearTimeout(timer); controller.abort(); };
+  }, [selectedNode?.id, isDockerMode]);
 
   const handleContainerAction = async (container: ContainerItem, action: 'restart' | 'stop' | 'start') => {
     await safeFetchJson('/api/podman/action', {
@@ -816,6 +865,17 @@ export const PodmanManager: React.FC<PodmanManagerProps> = ({
               ))
             )}
           </div>
+        )}
+
+        {/* SECTION 2B: PODMAN IMAGES (READ-ONLY INVENTORY) */}
+        {!isDockerMode && (
+          <PodmanImagesSection
+            images={images}
+            usages={imageUsages}
+            summary={imageSummary}
+            error={imagesError}
+            loading={imagesLoading}
+          />
         )}
 
         {/* SECTION 3: DOCKER ENGINE CONTAINERS & COMPOSE STACKS */}
