@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 
 	"air-traffic-control/backend/pkg/hostcache"
@@ -314,7 +315,7 @@ func TestIPAMMapReconcilesCachedNeighbors(t *testing.T) {
 	)); err != nil {
 		t.Fatalf("seed interfaces: %v", err)
 	}
-	// The plugin envelope: LLDP rows are ignored by the IPAM reconciler.
+	// The plugin envelope: neighbor rows plus an LLDP identity row.
 	if err := store.UpsertHostSection("node-a", "neighbors", json.RawMessage(
 		`{"neighbors":[{"ip":"192.168.1.10","mac":"aa:bb:cc:dd:ee:01","dev":"eth0","state":"reachable"},{"ip":"192.168.1.50","mac":"11:22:33:44:55:66","state":"stale"}],"lldp":[{"chassisId":"aa:bb:cc:dd:ee:99","mgmtIps":["192.168.1.90"]}]}`,
 	)); err != nil {
@@ -326,19 +327,32 @@ func TestIPAMMapReconcilesCachedNeighbors(t *testing.T) {
 		t.Fatalf("GET /api/ipam = %d: %s", rec.Code, rec.Body.String())
 	}
 	d := body.Discovery
-	if d.Summary.NeighborCount != 2 || d.Summary.KnownCount != 1 || d.Summary.UnknownCount != 1 {
+	if d.Summary.NeighborCount != 2 || d.Summary.KnownCount != 1 || d.Summary.LLDPCount != 1 || d.Summary.UnknownCount != 2 {
 		t.Fatalf("discovery summary = %+v", d.Summary)
 	}
-	if len(d.UnknownDevices) != 1 {
+	if len(d.UnknownDevices) != 2 {
 		t.Fatalf("unknown devices = %+v", d.UnknownDevices)
 	}
-	device := d.UnknownDevices[0]
-	if device.IP != "192.168.1.50" || device.MAC != "11:22:33:44:55:66" || device.State != "stale" {
+	device := findDiscovered(d.UnknownDevices, "192.168.1.50")
+	if device == nil || device.MAC != "11:22:33:44:55:66" || device.State != "stale" {
 		t.Fatalf("unknown device = %+v", device)
 	}
 	if len(device.SeenBy) != 1 || device.SeenBy[0] != "alpha" {
 		t.Fatalf("seenBy = %v, want [alpha]", device.SeenBy)
 	}
+	lldpDevice := findDiscovered(d.UnknownDevices, "192.168.1.90")
+	if lldpDevice == nil || lldpDevice.MAC != "aa:bb:cc:dd:ee:99" || !reflect.DeepEqual(lldpDevice.SeenBy, []string{"alpha"}) {
+		t.Fatalf("lldp device = %+v", lldpDevice)
+	}
+}
+
+func findDiscovered(devices []ipam.DiscoveredDevice, ip string) *ipam.DiscoveredDevice {
+	for i := range devices {
+		if devices[i].IP == ip {
+			return &devices[i]
+		}
+	}
+	return nil
 }
 
 func TestIPAMMapToleratesMalformedNeighborRows(t *testing.T) {
@@ -367,8 +381,8 @@ func TestIPAMMapToleratesMalformedNeighborRows(t *testing.T) {
 }
 
 func TestDecodeNeighborsEmptyBlob(t *testing.T) {
-	if got := decodeNeighbors("node-a", nil); got != nil {
-		t.Fatalf("decodeNeighbors(nil) = %+v, want nil", got)
+	if neighbors, lldp := decodeNeighbors("node-a", nil); neighbors != nil || lldp != nil {
+		t.Fatalf("decodeNeighbors(nil) = %+v, %+v, want nil", neighbors, lldp)
 	}
 	if got := decodeLeases("node-a", nil); got != nil {
 		t.Fatalf("decodeLeases(nil) = %+v, want nil", got)

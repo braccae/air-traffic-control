@@ -91,7 +91,9 @@ func (a *API) Snapshot() (ipam.Result, error) {
 		if entry, ok, err := a.store.GetHostSection(h.ID, "neighbors"); err != nil {
 			return ipam.Result{}, fmt.Errorf("read neighbors section for %s: %w", h.ID, err)
 		} else if ok {
-			in.Neighbors = append(in.Neighbors, decodeNeighbors(h.ID, entry.DataJSON)...)
+			neighbors, lldp := decodeNeighbors(h.ID, entry.DataJSON)
+			in.Neighbors = append(in.Neighbors, neighbors...)
+			in.LLDP = append(in.LLDP, lldp...)
 		}
 
 		if c, ok, err := a.store.GetHostContainers(h.ID); err != nil {
@@ -234,22 +236,25 @@ func decodeLeases(nodeID string, raw json.RawMessage) []ipam.LeaseRecord {
 }
 
 // decodeNeighbors decodes the cached neighbors section: the
-// {"neighbors":[...]} plugin envelope (lldp is ignored) or a bare array. Each
-// element is decoded on its own so one malformed entry is dropped without
-// losing the others. A malformed blob yields no records.
-func decodeNeighbors(nodeID string, raw json.RawMessage) []ipam.NeighborRecord {
+// {"neighbors":[...], "lldp":[...]} plugin envelope or a bare array (neighbors
+// only). Each element is decoded on its own so one malformed entry is dropped
+// without losing the others. A malformed blob yields no records. LLDP records
+// get the reporting host's NodeID, like the neighbor rows.
+func decodeNeighbors(nodeID string, raw json.RawMessage) ([]ipam.NeighborRecord, []ipam.LLDPRecord) {
 	if len(raw) == 0 {
-		return nil
+		return nil, nil
 	}
 
-	var elements []json.RawMessage
+	var elements, lldpElements []json.RawMessage
 	var envelope struct {
 		Neighbors []json.RawMessage `json:"neighbors"`
+		LLDP      []json.RawMessage `json:"lldp"`
 	}
-	if err := json.Unmarshal(raw, &envelope); err == nil && envelope.Neighbors != nil {
+	if err := json.Unmarshal(raw, &envelope); err == nil && (envelope.Neighbors != nil || envelope.LLDP != nil) {
 		elements = envelope.Neighbors
+		lldpElements = envelope.LLDP
 	} else if err := json.Unmarshal(raw, &elements); err != nil {
-		return nil
+		return nil, nil
 	}
 
 	neighbors := make([]ipam.NeighborRecord, 0, len(elements))
@@ -261,5 +266,15 @@ func decodeNeighbors(nodeID string, raw json.RawMessage) []ipam.NeighborRecord {
 		neighbor.NodeID = nodeID
 		neighbors = append(neighbors, neighbor)
 	}
-	return neighbors
+
+	lldp := make([]ipam.LLDPRecord, 0, len(lldpElements))
+	for _, element := range lldpElements {
+		var record ipam.LLDPRecord
+		if err := json.Unmarshal(element, &record); err != nil {
+			continue
+		}
+		record.NodeID = nodeID
+		lldp = append(lldp, record)
+	}
+	return neighbors, lldp
 }

@@ -65,12 +65,12 @@ as a false IP conflict. The source filter lists leases as **Lease**.
 
 ## Discovered devices
 
-The `discovery` block reconciles the ARP/NDP neighbor rows hosts already
-reported against the address map and lists the devices nothing in the map
-claims. Rows come from the cached `neighbors` section, written by the
-`network/neighbors` plugin from `ip -j neigh show` (its optional LLDP rows are
-ignored here). No new probe runs: this is what the hosts already see, not a
-scan, a ping sweep or a reservation.
+The `discovery` block reconciles the neighbor rows hosts already reported
+against the address map and lists the devices nothing in the map claims. Rows
+come from the cached `neighbors` section, written by the `network/neighbors`
+plugin from `ip -j neigh show` and, when `lldpctl` is installed, `lldpctl -f
+json`. No new probe runs: this is what the hosts already see, not a scan, a ping
+sweep or a reservation.
 
 A row is **known** when its normalized (lowercase, trimmed) MAC equals the MAC
 of any address in the map, or its IP equals any address IP. Everything else is
@@ -92,6 +92,25 @@ Rows without a usable identity are dropped and counted in
 map, `unknownCount` the unique unknown devices and `truncated` the ones dropped
 by the cap. At most 200 unknown devices are listed, ordered IPv4 before IPv6,
 then by address bytes, then MAC.
+
+### LLDP identity
+
+The same cached section also carries `lldp` rows (system name, chassis id,
+remote port and management addresses). They identify peers too, without a new
+probe or any host access. A row is usable when at least one management address
+is a real unicast address (the ARP address rules above apply) or its chassis id
+is a real MAC that already identifies something in the map or in the discovered
+set. A management IP or chassis MAC already in the address map makes the row
+**known**. An unknown peer is merged into an existing discovered device by IP
+and then by chassis MAC, or creates one device carrying its system name and
+remote port (IPv4 management addresses are preferred when a row lists both).
+Identity merges are deterministic: the lexicographically lower non-empty system
+name and port win, so the result does not depend on host iteration order.
+LLDP-only devices share the same 200-device cap and `truncated` count as ARP
+devices. Rows with no usable identity are dropped as `no-lldp-identity`.
+`summary.lldpCount` counts usable LLDP rows, `lldpKnownCount` the rows whose peer
+is already in the map and `lldpMergedCount` the rows merged into an existing
+discovered device.
 
 ### In the UI
 
