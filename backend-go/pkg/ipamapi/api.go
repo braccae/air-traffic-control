@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"time"
 
 	"air-traffic-control/backend/pkg/hostcache"
 	"air-traffic-control/backend/pkg/ipam"
@@ -49,7 +50,7 @@ func (a *API) Snapshot() (ipam.Result, error) {
 		return ipam.Result{}, fmt.Errorf("read hosts: %w", err)
 	}
 
-	in := ipam.Input{Nodes: make([]ipam.NodeRecord, 0, len(hosts))}
+	in := ipam.Input{Nodes: make([]ipam.NodeRecord, 0, len(hosts)), Now: time.Now()}
 	for _, h := range hosts {
 		// node_json carries the datacenter; a malformed blob must not take
 		// the whole map down, so decode failures fall back to empty fields.
@@ -79,6 +80,12 @@ func (a *API) Snapshot() (ipam.Result, error) {
 			return ipam.Result{}, fmt.Errorf("read vms section for %s: %w", h.ID, err)
 		} else if ok {
 			in.VMs = append(in.VMs, decodeVMs(h.ID, entry.DataJSON)...)
+		}
+
+		if entry, ok, err := a.store.GetHostSection(h.ID, "dhcpdns"); err != nil {
+			return ipam.Result{}, fmt.Errorf("read dhcpdns section for %s: %w", h.ID, err)
+		} else if ok {
+			in.Leases = append(in.Leases, decodeLeases(h.ID, entry.DataJSON)...)
 		}
 
 		if c, ok, err := a.store.GetHostContainers(h.ID); err != nil {
@@ -186,4 +193,35 @@ func decodeContainers(nodeID string, raw json.RawMessage) []ipam.ContainerRecord
 		list[i].NodeID = nodeID
 	}
 	return list
+}
+
+// decodeLeases decodes the cached dhcpdns section: the {"leases":[...]}
+// envelope or a bare array. Each element is decoded on its own so one
+// malformed entry is dropped without losing the others. A malformed blob
+// yields no leases.
+func decodeLeases(nodeID string, raw json.RawMessage) []ipam.LeaseRecord {
+	if len(raw) == 0 {
+		return nil
+	}
+
+	var elements []json.RawMessage
+	var envelope struct {
+		Leases []json.RawMessage `json:"leases"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err == nil && envelope.Leases != nil {
+		elements = envelope.Leases
+	} else if err := json.Unmarshal(raw, &elements); err != nil {
+		return nil
+	}
+
+	leases := make([]ipam.LeaseRecord, 0, len(elements))
+	for _, element := range elements {
+		var lease ipam.LeaseRecord
+		if err := json.Unmarshal(element, &lease); err != nil {
+			continue
+		}
+		lease.NodeID = nodeID
+		leases = append(leases, lease)
+	}
+	return leases
 }

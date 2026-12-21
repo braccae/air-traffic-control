@@ -306,3 +306,27 @@ test('IpamView is SSR-safe: it renders the loading state without touching window
   assert.ok(html.includes('data-testid="ipam-view"'));
   assert.ok(html.includes('data-testid="ipam-loading"'));
 });
+
+test('renders the lease source badge and filters leases by source', () => {
+  const addresses = [
+    address({ ip: '192.168.1.50', mac: 'aa:bb:cc:dd:ee:ff', source: 'lease', owner: 'printer' }),
+    address({ ip: '10.0.0.5', source: 'host', owner: 'alpha' }),
+  ];
+  const data: IpamMapData = {
+    addresses,
+    conflicts: [],
+    subnets: [],
+    summary: { ...EMPTY_IPAM_DATA.summary, total: 2, bySource: { host: 1, lease: 1 } },
+  };
+  const html = text(renderToString(<IpamAddressMap data={data} />));
+
+  assert.ok(html.includes('192.168.1.50'));
+  assert.ok(html.includes('>Lease<'));
+  assert.ok(listIpamSources(addresses).includes('lease'));
+  assert.ok(sourceTone('lease').includes('7ee787'));
+
+  // The source filter keeps the lease and drops every other source.
+  const leasesOnly = filterIpamAddresses(addresses, { source: 'lease' });
+  assert.deepEqual(leasesOnly.map(a => a.ip), ['192.168.1.50']);
+  assert.ok(!filterIpamAddresses(addresses, { source: 'host' }).some(a => a.source === 'lease'));
+});

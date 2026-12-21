@@ -240,3 +240,66 @@ func TestIPAMMapStoreErrorIsReported(t *testing.T) {
 		t.Fatalf("error payload = %+v", body)
 	}
 }
+
+func TestIPAMMapShowsCachedDHCPLeases(t *testing.T) {
+	api, store := newTestAPI(t)
+
+	seedHost(t, store, `{"id":"node-a","name":"alpha"}`)
+	if err := store.UpsertHostSection("node-a", "dhcpdns", json.RawMessage(
+		`{"leases":[{"ip":"192.168.1.50","mac":"aa:bb:cc:dd:ee:ff","hostname":"printer","expiresAt":"2999-01-01T00:00:00Z"}]}`,
+	)); err != nil {
+		t.Fatalf("seed dhcpdns: %v", err)
+	}
+
+	rec, body := getIPAM(t, api)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/ipam = %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(body.Addresses) != 1 {
+		t.Fatalf("addresses = %+v, want the cached lease", body.Addresses)
+	}
+	lease := body.Addresses[0]
+	if lease.Source != ipam.SourceLease || lease.Owner != "printer" || lease.MAC != "aa:bb:cc:dd:ee:ff" || lease.NodeID != "node-a" {
+		t.Fatalf("lease address = %+v", lease)
+	}
+	if body.Summary.BySource["lease"] != 1 {
+		t.Fatalf("bySource = %+v, want one lease", body.Summary.BySource)
+	}
+}
+
+func TestIPAMMapToleratesMalformedDHCPDNSSection(t *testing.T) {
+	api, store := newTestAPI(t)
+
+	seedHost(t, store, `{"id":"node-a","name":"alpha"}`)
+	if err := store.UpsertHostSection("node-a", "dhcpdns", json.RawMessage(`{not json`)); err != nil {
+		t.Fatalf("seed malformed dhcpdns: %v", err)
+	}
+
+	rec, body := getIPAM(t, api)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/ipam = %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(body.Addresses) != 0 {
+		t.Fatalf("addresses = %+v, want none from a malformed section", body.Addresses)
+	}
+}
+
+func TestIPAMMapKeepsGoodLeaseWhenSiblingIsMalformed(t *testing.T) {
+	api, store := newTestAPI(t)
+
+	seedHost(t, store, `{"id":"node-a","name":"alpha"}`)
+	// A bare array with one wrong-typed element: only that element is lost.
+	if err := store.UpsertHostSection("node-a", "dhcpdns", json.RawMessage(
+		`[{"ip":7,"hostname":"broken"},{"ip":"192.168.1.51","mac":"aa:bb:cc:dd:ee:01","hostname":"nas"}]`,
+	)); err != nil {
+		t.Fatalf("seed dhcpdns: %v", err)
+	}
+
+	rec, body := getIPAM(t, api)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/ipam = %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(body.Addresses) != 1 || body.Addresses[0].IP != "192.168.1.51" || body.Addresses[0].Owner != "nas" {
+		t.Fatalf("addresses = %+v, want only the valid lease", body.Addresses)
+	}
+}
