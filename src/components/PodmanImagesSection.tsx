@@ -1,0 +1,154 @@
+import React from 'react';
+import type { PodmanImage, PodmanImageSummary, PodmanImageUsage } from '../types/index.ts';
+import { formatImageBytes, groupImagesByStore, imageDisplayName, shortImageId } from '../utils/podmanImages.ts';
+
+export interface PodmanImagesSectionProps {
+  images: PodmanImage[];
+  usages: PodmanImageUsage[];
+  summary: PodmanImageSummary | null;
+  error?: string | null;
+  loading?: boolean;
+}
+
+const CHIP_TONES: Record<string, string> = {
+  Total: 'bg-[#26293c] text-[#dfe1fa] border-[#434750]/40',
+  'In use': 'bg-[#8cd6cb]/15 text-[#8cd6cb] border-[#8cd6cb]/30',
+  Unused: 'bg-[#ffd97d]/15 text-[#ffd97d] border-[#ffd97d]/30',
+  Dangling: 'bg-[#ffb4ab]/15 text-[#ffb4ab] border-[#ffb4ab]/30',
+  'Total size': 'bg-[#b0c9ff]/15 text-[#b0c9ff] border-[#b0c9ff]/30',
+  'Reclaimable (upper bound)': 'bg-[#d9b9ff]/15 text-[#d9b9ff] border-[#d9b9ff]/30',
+};
+
+const badgeTone = (badge: string): string =>
+  badge.startsWith('Rootful')
+    ? 'bg-[#ffd97d]/15 text-[#ffd97d] border-[#ffd97d]/30'
+    : 'bg-[#8cd6cb]/15 text-[#8cd6cb] border-[#8cd6cb]/30';
+
+/**
+ * Presentational read-only image inventory. It renders no prune, remove, pull
+ * or tag action: this increment only surfaces what the plugin already read.
+ */
+export const PodmanImagesSection: React.FC<PodmanImagesSectionProps> = ({
+  images,
+  usages,
+  summary,
+  error = null,
+  loading = false,
+}) => {
+  const usageById = new Map(usages.map(usage => [usage.image.id, usage]));
+  const groups = groupImagesByStore(images);
+  const chips = summary
+    ? [
+        ['Total', String(summary.total)],
+        ['In use', String(summary.inUse)],
+        ['Unused', String(summary.unused)],
+        ['Dangling', String(summary.dangling)],
+        ['Total size', formatImageBytes(summary.totalBytes)],
+        ['Reclaimable (upper bound)', formatImageBytes(summary.reclaimableBytes)],
+      ]
+    : [];
+
+  return (
+    <div className="space-y-2" data-testid="podman-images">
+      <div className="flex items-center justify-between pb-1 pt-1 border-b border-[#26293c]/60">
+        <div className="flex items-center gap-1.5 font-mono text-[11px] font-bold text-[#dfe1fa] uppercase tracking-wider">
+          <span className="material-symbols-outlined text-[#ffd97d] text-[16px]">inventory_2</span>
+          <span>PODMAN IMAGES ({images.length})</span>
+        </div>
+        <span className="text-[10px] text-[#8d909b] font-mono">read-only inventory</span>
+      </div>
+
+      {loading && (
+        <div data-testid="podman-images-loading" className="bg-[#1b1e31] rounded p-3 text-[#8cd6cb] border border-[#26293c] text-center animate-pulse">
+          Probing Podman image stores...
+        </div>
+      )}
+
+      {error && (
+        <div data-testid="podman-images-error" role="alert" className="bg-[#311c1c] rounded p-3 text-[#ffb4ab] border border-[#ffb4ab]/30 flex items-center gap-2">
+          <span className="material-symbols-outlined text-[16px]">error</span>
+          <span className="break-words">{error}</span>
+        </div>
+      )}
+
+      {!error && !loading && images.length === 0 && (
+        <div data-testid="podman-images-empty" className="bg-[#1b1e31] rounded p-3 text-[#8d909b] border border-[#26293c] text-center">
+          The host reported no Podman images.
+        </div>
+      )}
+
+      {chips.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+          {chips.map(([label, value]) => (
+            <span key={label} className={`px-1.5 py-0.5 rounded border ${CHIP_TONES[label] || CHIP_TONES.Total}`}>
+              {label}: <strong>{value}</strong>
+            </span>
+          ))}
+        </div>
+      )}
+
+      {groups.map(group => (
+        <div key={`${group.user}:${group.uid}:${group.rootless}`} data-testid="podman-image-store-group" className="bg-[#1b1e31] rounded p-2.5 border border-[#26293c]">
+          <div className="flex items-center justify-between pb-2 border-b border-[#26293c]/40 flex-wrap gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="material-symbols-outlined text-[#ffd97d] text-[18px]">inventory_2</span>
+              <span className="text-[#dfe1fa] font-bold text-xs">{group.user === 'root' ? 'root (System)' : `user: ${group.user}`}</span>
+              <span className="text-[#8d909b] text-[11px] font-mono">UID {group.uid}</span>
+              <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${badgeTone(group.badge)}`}>{group.badge}</span>
+            </div>
+            <div className="flex items-center gap-2 text-[10px] font-mono">
+              <span className="px-1.5 py-0.5 bg-[#26293c] text-[#dfe1fa] rounded border border-[#434750]/30">Images: <strong>{group.images.length}</strong></span>
+              <span className="px-1.5 py-0.5 bg-[#b0c9ff]/15 text-[#b0c9ff] rounded border border-[#b0c9ff]/30">Size: <strong>{formatImageBytes(group.totalBytes)}</strong></span>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto mt-1">
+            <table className="w-full text-left font-mono text-xs">
+              <thead className="bg-[#0a0d1f]/70 text-[#8d909b] text-[10px]">
+                <tr className="h-6">
+                  <th className="px-2">Image</th>
+                  <th className="px-2">ID</th>
+                  <th className="px-2">Size</th>
+                  <th className="px-2">State</th>
+                  <th className="px-2">Used by</th>
+                  <th className="px-2">User (UID)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#26293c]/50">
+                {group.images.map(img => {
+                  const usage = usageById.get(img.id);
+                  const name = imageDisplayName(img);
+                  const usedBy = usage?.usedBy.join(', ') || '-';
+                  const inUse = usage?.inUse === true;
+                  return (
+                    <tr key={img.id} data-testid="podman-image-row" className="h-7 hover:bg-[#26293c]/40 transition-colors">
+                      <td className="px-2 text-[#dfe1fa] font-medium">
+                        <div className="flex items-center gap-1 min-w-0">
+                          <span className="truncate max-w-[16rem]" title={name}>{name}</span>
+                          {img.dangling && (
+                            <span className="shrink-0 px-1 py-0.2 rounded text-[9px] bg-[#ffb4ab]/15 text-[#ffb4ab] border border-[#ffb4ab]/30">dangling</span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="px-2 text-[#8d909b]" title={img.id}>{shortImageId(img.id)}</td>
+                      <td className="px-2 text-[#dfe1fa]">{formatImageBytes(img.size)}</td>
+                      <td className="px-2">
+                        <span className={inUse ? 'text-[#8cd6cb]' : 'text-[#ffd97d]'}>{inUse ? 'In use' : 'Unused'}</span>
+                      </td>
+                      <td className="px-2 text-[#c3c6d2]">
+                        <span className="block truncate max-w-[14rem]" title={usedBy}>{usedBy}</span>
+                      </td>
+                      <td className="px-2 text-[#b0c9ff]">{img.user} ({img.uid})</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+};
+
+export default PodmanImagesSection;

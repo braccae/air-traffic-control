@@ -136,6 +136,17 @@ export interface ContainerItem {
   composeConfigFiles?: string;
 }
 
+export interface PodmanImage {
+  id: string; repoTags: string[]; size: number; dangling: boolean;
+  user: string; uid: number; rootless: boolean;
+}
+
+export interface PodmanImageUsage { image: PodmanImage; inUse: boolean; usedBy: string[]; }
+
+export interface PodmanImageSummary {
+  total: number; inUse: number; unused: number; dangling: number; totalBytes: number; reclaimableBytes: number;
+}
+
 export interface PodItem {
   id: string;
   name: string;
