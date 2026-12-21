@@ -475,33 +475,18 @@ func ensureNodeNormalized(obj *Object, liveDef *BaselineNode) {
 		specsObj.SetString("secureBoot", liveDef.Specs.SecureBoot)
 		specsObj.SetString("iommu", liveDef.Specs.IOMMU)
 	} else {
-		// Non-matching node: guarantee safe non-empty non-null defaults
-		if s, ok := specsObj.GetString("cpu"); !ok || strings.TrimSpace(s) == "" {
-			specsObj.SetString("cpu", "x86_64 Host Node")
+		// Non-baseline node: never invent hardware. Keep every stored or
+		// probed value verbatim (including "Unknown"); only a missing key gets
+		// the honest empty placeholder so the JSON shape stays stable.
+		for _, key := range []string{"cpu", "motherboard", "bios", "ipmi", "ecc", "secureBoot", "iommu"} {
+			if _, ok := specsObj.GetString(key); !ok {
+				specsObj.SetString(key, "")
+			}
 		}
-		if raw, ok := specsObj.Get("vcpus"); !ok || parsePositiveInt(raw) <= 0 {
-			_ = specsObj.SetJSON("vcpus", 4)
-		}
-		if raw, ok := specsObj.Get("ramGiB"); !ok || parsePositiveInt(raw) <= 0 {
-			_ = specsObj.SetJSON("ramGiB", 8)
-		}
-		if s, ok := specsObj.GetString("motherboard"); !ok || strings.TrimSpace(s) == "" {
-			specsObj.SetString("motherboard", "Standard Server Platform")
-		}
-		if s, ok := specsObj.GetString("bios"); !ok || strings.TrimSpace(s) == "" {
-			specsObj.SetString("bios", "UEFI")
-		}
-		if s, ok := specsObj.GetString("ipmi"); !ok || strings.TrimSpace(s) == "" {
-			specsObj.SetString("ipmi", "N/A")
-		}
-		if s, ok := specsObj.GetString("ecc"); !ok || strings.TrimSpace(s) == "" {
-			specsObj.SetString("ecc", "Standard")
-		}
-		if s, ok := specsObj.GetString("secureBoot"); !ok || strings.TrimSpace(s) == "" {
-			specsObj.SetString("secureBoot", "Enabled")
-		}
-		if s, ok := specsObj.GetString("iommu"); !ok || strings.TrimSpace(s) == "" {
-			specsObj.SetString("iommu", "Enabled")
+		for _, key := range []string{"vcpus", "ramGiB"} {
+			if raw, ok := specsObj.Get(key); !ok || !positiveCount(raw) {
+				_ = specsObj.SetJSON(key, 0)
+			}
 		}
 	}
 
@@ -509,6 +494,18 @@ func ensureNodeNormalized(obj *Object, liveDef *BaselineNode) {
 	if err == nil {
 		obj.Set("specs", specsBytes)
 	}
+}
+
+// positiveCount reports whether raw is a positive JSON number or numeric
+// string. Unlike parsePositiveInt it also keeps positive floats, so a stored
+// count is never silently zeroed.
+func positiveCount(raw json.RawMessage) bool {
+	var n json.Number
+	if err := json.Unmarshal(raw, &n); err != nil {
+		return false
+	}
+	f, _ := n.Float64() // an unparsable value is simply not a positive count
+	return f > 0
 }
 
 // SeedAndSyncBaseline seeds the store if empty and synchronizes live hardware specs.
