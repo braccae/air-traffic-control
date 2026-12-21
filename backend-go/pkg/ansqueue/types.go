@@ -84,6 +84,27 @@ type Step struct {
 	BecomeMethod string `json:"becomeMethod,omitempty"`
 }
 
+// UnmarshalJSON accepts the plugin compile-response argument key `params` as an
+// alias for `parameters`, so a plugin.TaskStep can be posted straight into the
+// queue. `parameters` wins when both decode to a value, and an explicitly posted
+// empty object is preserved. Marshal is unchanged: queued tasks always store
+// their arguments under `parameters`.
+func (s *Step) UnmarshalJSON(data []byte) error {
+	type stepAlias Step
+	var decoded struct {
+		stepAlias
+		Params map[string]any `json:"params"`
+	}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*s = Step(decoded.stepAlias)
+	if s.Parameters == nil {
+		s.Parameters = decoded.Params
+	}
+	return nil
+}
+
 // PlaybookRun describes an existing playbook file to run on the queue.
 type PlaybookRun struct {
 	Playbook  string `json:"playbook"`
