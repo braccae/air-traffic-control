@@ -10,11 +10,8 @@ import { ApiAuditTab } from './ApiAuditPanel.tsx';
 import { TaskStdoutModal } from './modals/TaskStdoutModal.tsx';
 import { useAuth } from '../hooks/useAuth.tsx';
 
-/**
- * `ConsoleDrawerTab` is owned by navigationViewModel.ts, which this change does
- * not own; the cast registers the API Audit tab without altering other tabs.
- */
-const API_AUDIT_TAB = 'api_audit' as ConsoleDrawerTab;
+/** The API Audit console tab id; part of the `ConsoleDrawerTab` union. */
+const API_AUDIT_TAB: ConsoleDrawerTab = 'api_audit';
 
 interface GlobalTasksExecutionLogProps {
   tasks: GlobalTaskItem[];

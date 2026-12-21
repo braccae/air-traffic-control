@@ -2,10 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   API_AUDIT_DEFAULT_LIMIT,
+  API_AUDIT_EXPORT_ENDPOINT,
   API_AUDIT_LIMIT_OPTIONS,
   API_AUDIT_MAX_LIMIT,
+  apiAuditExportFilename,
   auditStatusClass,
+  buildApiAuditExportUrl,
   buildApiAuditUrl,
+  downloadApiAuditCsv,
+  fetchApiAuditExportCsv,
   filterApiAuditEntries,
   formatApiAuditTime,
   loadApiAudit,
@@ -223,4 +228,88 @@ test('loadApiAudit defaults to safeFetchJson over the real fetch transport', asy
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('buildApiAuditExportUrl always sends a normalized limit and trims the filters', () => {
+  assert.equal(API_AUDIT_EXPORT_ENDPOINT, '/api/audit/export');
+  assert.equal(buildApiAuditExportUrl({ limit: 50 }), '/api/audit/export?limit=50');
+  assert.equal(buildApiAuditExportUrl({ limit: 0 }), '/api/audit/export?limit=50');
+  assert.equal(buildApiAuditExportUrl({ limit: 1.5 }), '/api/audit/export?limit=50');
+  assert.equal(buildApiAuditExportUrl({ limit: 1000 }), '/api/audit/export?limit=500');
+  assert.equal(
+    buildApiAuditExportUrl({ limit: 25, actor: ' alice ', method: ' POST ' }),
+    '/api/audit/export?limit=25&actor=alice&method=POST'
+  );
+  assert.equal(
+    buildApiAuditExportUrl({ limit: 25, actor: '   ', method: '' }),
+    '/api/audit/export?limit=25',
+    'blank filters are omitted'
+  );
+});
+
+test('apiAuditExportFilename stamps UTC with the milliseconds dropped', () => {
+  assert.equal(apiAuditExportFilename(new Date('2026-12-21T10:20:30.456Z')), 'audit-export-2026-12-21T10-20-30Z.csv');
+  assert.equal(apiAuditExportFilename(new Date('2026-01-02T03:04:05Z')), 'audit-export-2026-01-02T03-04-05Z.csv');
+});
+
+test('fetchApiAuditExportCsv returns the CSV text with an abortable request', async () => {
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  const fetcher = (async (url: string, init?: RequestInit) => {
+    calls.push({ url, init });
+    return { ok: true, status: 200, text: async () => 'id,ts\n1,2026-12-21T10:00:00Z\n' };
+  }) as unknown as typeof fetch;
+
+  const result = await fetchApiAuditExportCsv({ limit: 25, actor: 'alice', method: 'POST' }, fetcher);
+  assert.deepEqual(result, { ok: true, csv: 'id,ts\n1,2026-12-21T10:00:00Z\n' });
+  assert.equal(calls[0].url, '/api/audit/export?limit=25&actor=alice&method=POST');
+  assert.ok(calls[0].init?.signal instanceof AbortSignal, 'the request carries the deadline signal');
+});
+
+test('fetchApiAuditExportCsv prefers the JSON error of a failed response', async () => {
+  const fetcher = (async () => ({
+    ok: false,
+    status: 503,
+    text: async () => JSON.stringify({ success: false, error: 'audit store unavailable' }),
+  })) as unknown as typeof fetch;
+
+  assert.deepEqual(await fetchApiAuditExportCsv({ limit: 50 }, fetcher), {
+    ok: false,
+    error: 'audit store unavailable',
+  });
+});
+
+test('fetchApiAuditExportCsv falls back to the HTTP status when the error body is not JSON', async () => {
+  for (const [status, body, want] of [
+    [500, '<html>boom</html>', 'HTTP 500'],
+    [502, JSON.stringify({ success: false }), 'HTTP 502'],
+    [503, 'not json', 'HTTP 503'],
+  ] as const) {
+    const fetcher = (async () => ({ ok: false, status, text: async () => body })) as unknown as typeof fetch;
+    assert.deepEqual(await fetchApiAuditExportCsv({ limit: 50 }, fetcher), { ok: false, error: want });
+  }
+});
+
+test('fetchApiAuditExportCsv reports a thrown network error or abort', async () => {
+  const network = (async () => {
+    throw new Error('network down');
+  }) as unknown as typeof fetch;
+  assert.deepEqual(await fetchApiAuditExportCsv({ limit: 50 }, network), { ok: false, error: 'network down' });
+
+  const aborted = (async () => {
+    throw Object.assign(new Error('The operation was aborted'), { name: 'AbortError' });
+  }) as unknown as typeof fetch;
+  assert.deepEqual(await fetchApiAuditExportCsv({ limit: 50 }, aborted), {
+    ok: false,
+    error: 'The operation was aborted',
+  });
+
+  const thrownString = (async () => {
+    throw 'timed out';
+  }) as unknown as typeof fetch;
+  assert.deepEqual(await fetchApiAuditExportCsv({ limit: 50 }, thrownString), { ok: false, error: 'timed out' });
+});
+
+test('downloadApiAuditCsv is a no-op during SSR', () => {
+  assert.equal(typeof document, 'undefined', 'this test runs without a DOM');
+  assert.equal(downloadApiAuditCsv('id,ts\n', new Date('2026-12-21T10:00:00Z')), false);
 });

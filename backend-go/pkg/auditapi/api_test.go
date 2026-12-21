@@ -2,9 +2,14 @@ package auditapi
 
 import (
 	"bytes"
+	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -227,13 +232,20 @@ func TestFlusherRecorderWithoutUnderlyingFlusher(t *testing.T) {
 	flusherRecorder{statusRecorder: recorder}.Flush()
 }
 
-// getAudit calls the registered read route and decodes the success payload.
-func getAudit(t *testing.T, store *Store, method, target string) (*httptest.ResponseRecorder, auditResponse) {
+// serveAudit calls the registered audit routes and returns the raw response.
+func serveAudit(t *testing.T, store *Store, method, target string) *httptest.ResponseRecorder {
 	t.Helper()
 	mux := http.NewServeMux()
 	NewAPI(store).Register(mux)
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(method, target, nil))
+	return rec
+}
+
+// getAudit calls the registered read route and decodes the success payload.
+func getAudit(t *testing.T, store *Store, method, target string) (*httptest.ResponseRecorder, auditResponse) {
+	t.Helper()
+	rec := serveAudit(t, store, method, target)
 
 	var body auditResponse
 	_ = json.Unmarshal(rec.Body.Bytes(), &body)
@@ -357,4 +369,212 @@ func TestAuditEndpointRejectsNonGET(t *testing.T) {
 	if body := decodeAuditError(t, rec); body.Error != "Method not allowed" {
 		t.Fatalf("error body = %+v", body)
 	}
+}
+
+var auditExportColumnsWant = []string{"id", "ts", "actor", "role", "method", "path", "status"}
+
+// readExportCSV parses an export body back into rows, failing on malformed CSV.
+func readExportCSV(t *testing.T, body string) [][]string {
+	t.Helper()
+	rows, err := csv.NewReader(strings.NewReader(body)).ReadAll()
+	if err != nil {
+		t.Fatalf("parse export CSV %q: %v", body, err)
+	}
+	return rows
+}
+
+func TestAuditExportServesCSVRowsNewestFirst(t *testing.T) {
+	store := openTestAudit(t)
+	recordEntries(t, store,
+		testEntry("alice", "POST", "/api/a", 200),
+		testEntry("bob", "PUT", "/api/b", 201),
+	)
+
+	rec := serveAudit(t, store, http.MethodGet, "/api/audit/export")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Content-Type"); got != "text/csv; charset=utf-8" {
+		t.Fatalf("Content-Type = %q, want text/csv", got)
+	}
+	disposition := rec.Header().Get("Content-Disposition")
+	if !regexp.MustCompile(`^attachment; filename="audit-export-\d{8}T\d{6}Z\.csv"$`).MatchString(disposition) {
+		t.Fatalf("Content-Disposition = %q, want an attachment with a UTC stamp", disposition)
+	}
+
+	rows := readExportCSV(t, rec.Body.String())
+	if len(rows) != 3 {
+		t.Fatalf("export has %d rows, want header + 2: %v", len(rows), rows)
+	}
+	if !slices.Equal(rows[0], auditExportColumnsWant) {
+		t.Fatalf("header = %v, want %v", rows[0], auditExportColumnsWant)
+	}
+	// Newest first, and every column of the row is the stored entry.
+	if rows[1][2] != "bob" || rows[1][4] != "PUT" || rows[1][5] != "/api/b" || rows[1][6] != "201" {
+		t.Fatalf("newest row = %v, want bob PUT /api/b 201", rows[1])
+	}
+	if rows[2][2] != "alice" || rows[2][4] != "POST" || rows[2][5] != "/api/a" || rows[2][6] != "200" {
+		t.Fatalf("oldest row = %v, want alice POST /api/a 200", rows[2])
+	}
+	if rows[1][1] != "2026-01-02T03:04:05Z" || rows[1][3] != "admin" {
+		t.Fatalf("row = %v, want the stored ts and role", rows[1])
+	}
+	newestID, err := strconv.Atoi(rows[1][0])
+	if err != nil {
+		t.Fatalf("newest id %q is not an integer: %v", rows[1][0], err)
+	}
+	oldestID, err := strconv.Atoi(rows[2][0])
+	if err != nil {
+		t.Fatalf("oldest id %q is not an integer: %v", rows[2][0], err)
+	}
+	if newestID <= oldestID {
+		t.Fatalf("ids are not descending in the export: %d, %d", newestID, oldestID)
+	}
+}
+
+func TestAuditExportAppliesFiltersAndLimit(t *testing.T) {
+	store := openTestAudit(t)
+	recordEntries(t, store,
+		testEntry("alice", "POST", "/api/a", 200),
+		testEntry("alice", "PUT", "/api/b", 201),
+		testEntry("bob", "POST", "/api/c", 500),
+	)
+
+	cases := []struct {
+		name   string
+		target string
+		paths  []string
+	}{
+		{"actor", "/api/audit/export?actor=alice", []string{"/api/b", "/api/a"}},
+		{"method", "/api/audit/export?method=POST", []string{"/api/c", "/api/a"}},
+		{"limit", "/api/audit/export?limit=1", []string{"/api/c"}},
+		{"combined", "/api/audit/export?actor=alice&method=POST&limit=1", []string{"/api/a"}},
+		{"no match", "/api/audit/export?actor=nobody", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := serveAudit(t, store, http.MethodGet, tc.target)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+			}
+			rows := readExportCSV(t, rec.Body.String())
+			if len(rows) != len(tc.paths)+1 {
+				t.Fatalf("%s has %d rows, want header + %d: %v", tc.target, len(rows), len(tc.paths), rows)
+			}
+			for i, want := range tc.paths {
+				if rows[i+1][5] != want {
+					t.Fatalf("%s row %d path = %q, want %q", tc.target, i, rows[i+1][5], want)
+				}
+			}
+		})
+	}
+}
+
+func TestAuditExportEmptyResultIsHeaderOnly(t *testing.T) {
+	store := openTestAudit(t)
+	rec := serveAudit(t, store, http.MethodGet, "/api/audit/export")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	want := strings.Join(auditExportColumnsWant, ",") + "\n"
+	if rec.Body.String() != want {
+		t.Fatalf("body = %q, want exactly %q", rec.Body.String(), want)
+	}
+}
+
+func TestAuditExportQuotesSpecialCharacters(t *testing.T) {
+	store := openTestAudit(t)
+	recordEntries(t, store,
+		testEntry("alice,admin", "POST", "/api/nodes", 200),
+		testEntry("bob", "PUT", `/api/quote/"x"`, 201),
+	)
+
+	rec := serveAudit(t, store, http.MethodGet, "/api/audit/export")
+	body := rec.Body.String()
+	if !strings.Contains(body, `"alice,admin"`) {
+		t.Fatalf("body %q does not quote the comma in the actor", body)
+	}
+	if !strings.Contains(body, `"/api/quote/""x"""`) {
+		t.Fatalf("body %q does not quote the path", body)
+	}
+
+	// encoding/csv wrote it, so encoding/csv parses the original values back.
+	rows := readExportCSV(t, body)
+	if len(rows) != 3 {
+		t.Fatalf("export has %d rows, want 3: %v", len(rows), rows)
+	}
+	if rows[1][2] != "bob" || rows[1][5] != `/api/quote/"x"` {
+		t.Fatalf("newest row = %v, want the quoted path intact", rows[1])
+	}
+	if rows[2][2] != "alice,admin" || rows[2][5] != "/api/nodes" {
+		t.Fatalf("oldest row = %v, want the comma actor intact", rows[2])
+	}
+}
+
+func TestAuditExportRejectsInvalidRequests(t *testing.T) {
+	store := openTestAudit(t)
+	cases := []struct {
+		name, method, target string
+		want                 int
+	}{
+		{"non-integer limit", http.MethodGet, "/api/audit/export?limit=abc", http.StatusBadRequest},
+		{"zero limit", http.MethodGet, "/api/audit/export?limit=0", http.StatusBadRequest},
+		{"post", http.MethodPost, "/api/audit/export", http.StatusMethodNotAllowed},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := serveAudit(t, store, tc.method, tc.target)
+			if rec.Code != tc.want {
+				t.Fatalf("status = %d, want %d: %s", rec.Code, tc.want, rec.Body.String())
+			}
+			if body := decodeAuditError(t, rec); body.Success || body.Error == "" {
+				t.Fatalf("error body = %+v, want a failure envelope", body)
+			}
+		})
+	}
+}
+
+func TestAuditRoutesNilStoreAnswer503(t *testing.T) {
+	for _, target := range []string{"/api/audit", "/api/audit/export"} {
+		t.Run(target, func(t *testing.T) {
+			rec := serveAudit(t, nil, http.MethodGet, target)
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("status = %d, want 503: %s", rec.Code, rec.Body.String())
+			}
+			if body := decodeAuditError(t, rec); body.Success || body.Error != "audit store unavailable" {
+				t.Fatalf("error body = %+v", body)
+			}
+		})
+	}
+}
+
+func TestAuditExportStoreError(t *testing.T) {
+	store := openTestAudit(t)
+	if _, err := store.db.Exec("DROP TABLE audit_log"); err != nil {
+		t.Fatalf("drop table: %v", err)
+	}
+	rec := serveAudit(t, store, http.MethodGet, "/api/audit/export")
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500: %s", rec.Code, rec.Body.String())
+	}
+	if body := decodeAuditError(t, rec); body.Success || body.Error == "" {
+		t.Fatalf("error body = %+v, want a failure envelope", body)
+	}
+}
+
+// failingWriter is a ResponseWriter whose body writes always fail, like a
+// client that disconnects mid-export.
+type failingWriter struct{ header http.Header }
+
+func (w *failingWriter) Header() http.Header       { return w.header }
+func (w *failingWriter) WriteHeader(int)           {}
+func (w *failingWriter) Write([]byte) (int, error) { return 0, errors.New("write failed") }
+
+func TestAuditExportSurvivesBodyWriteFailure(t *testing.T) {
+	store := openTestAudit(t)
+	recordEntries(t, store, testEntry("alice", "POST", "/api/a", 200))
+
+	// The status is already committed when the body write fails, so the only
+	// contract is that the handler neither panics nor retries the response.
+	NewAPI(store).handleAuditExport(&failingWriter{header: http.Header{}}, httptest.NewRequest(http.MethodGet, "/api/audit/export", nil))
 }

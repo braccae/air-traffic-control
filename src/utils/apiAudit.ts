@@ -98,3 +98,93 @@ export async function loadApiAudit(limit: number, fetcher: ApiAuditFetcher = saf
   if (!res.success) return { ok: false, error: res.error || 'Unable to load the API audit log' };
   return { ok: true, entries: parseApiAuditResponse(res.data) };
 }
+
+/** CSV export of the same filtered trail, served by the daemon. */
+export const API_AUDIT_EXPORT_ENDPOINT = '/api/audit/export';
+
+/** The server-side subset of the panel filters the export understands. */
+export interface ApiAuditExportParams { limit: number; actor?: string; method?: string; }
+
+/** Panel filters forwarded to the export; the free-text query stays client-side. */
+export interface ApiAuditExportFilters { method?: string; actor?: string; }
+
+/** Export URL: the normalized limit always, actor and method only when set. */
+export function buildApiAuditExportUrl(params: ApiAuditExportParams): string {
+  const search = new URLSearchParams();
+  search.set('limit', String(normalizeApiAuditLimit(params.limit)));
+  const actor = (params.actor || '').trim();
+  const method = (params.method || '').trim();
+  if (actor) search.set('actor', actor);
+  if (method) search.set('method', method);
+  return `${API_AUDIT_EXPORT_ENDPOINT}?${search.toString()}`;
+}
+
+/** Download file name, stamped from `now` in UTC with colons and dots as dashes. */
+export function apiAuditExportFilename(now: Date): string {
+  const stamp = now.toISOString().replace(/\.\d{3}Z$/, 'Z').replace(/[:.]/g, '-');
+  return `audit-export-${stamp}.csv`;
+}
+
+/** Outcome of one export fetch, split so the panel can show an honest error. */
+export type ApiAuditExportResult = { ok: true; csv: string } | { ok: false; error: string };
+
+/** The daemon's JSON `error` from a failed export body, or empty when absent. */
+function exportErrorFromBody(text: string): string {
+  try {
+    const error = asRecord(JSON.parse(text)).error;
+    return typeof error === 'string' ? error.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Fetch the filtered trail as CSV with a 15 s deadline that is always cleared.
+ * Never throws: network, abort and HTTP failures come back as an error line,
+ * an HTTP failure preferring the daemon's JSON error over `HTTP <status>`.
+ */
+export async function fetchApiAuditExportCsv(
+  params: ApiAuditExportParams,
+  fetcher: typeof fetch = globalThis.fetch,
+): Promise<ApiAuditExportResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const res = await fetcher(buildApiAuditExportUrl(params), { signal: controller.signal });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      return { ok: false, error: exportErrorFromBody(text) || `HTTP ${res.status}` };
+    }
+    return { ok: true, csv: await res.text() };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Trigger a browser download of the exported CSV. Returns `false` without
+ * touching anything during SSR (no `document`) or when the DOM work fails; the
+ * panel decides what the operator sees, so this never throws.
+ */
+export function downloadApiAuditCsv(csv: string, now: Date = new Date()): boolean {
+  if (typeof document === 'undefined') return false;
+  try {
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    try {
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = apiAuditExportFilename(now);
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
