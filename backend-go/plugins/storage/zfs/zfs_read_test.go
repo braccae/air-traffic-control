@@ -202,6 +202,49 @@ func TestZFSPlugin_ReadSnapshotSectionAbsent(t *testing.T) {
 	}
 }
 
+func TestZFSPlugin_ReadSnapshotRetention(t *testing.T) {
+	p := newZFSPlugin(t)
+
+	now := time.Now().Unix()
+	var out strings.Builder
+	out.WriteString("===ZFS===\ntank/data\n===ZPOOL===\n===ZPOOL_LIST===\n===SNAPSHOTS===\n")
+	for i := 0; i < 260; i++ {
+		fmt.Fprintf(&out, "tank/data@s%03d\t%d\t0\t%d\n", i, i+1, now-int64(i)*86400)
+	}
+
+	runner := &probeRunner{rules: []probeRule{{match: "findmnt", out: out.String()}}}
+	data, err := p.Read(context.Background(), runner, plugin.HostFacts{OSFamily: "linux"})
+	if err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	m := data.(map[string]any)
+
+	snaps, ok := m["snapshots"].([]zfs.Snapshot)
+	if !ok || len(snaps) != 200 {
+		t.Fatalf("snapshots = %#v, want the 200 cap", m["snapshots"])
+	}
+
+	plan, ok := m["snapshotRetention"].(zfs.RetentionPlan)
+	if !ok {
+		t.Fatalf("snapshotRetention has type %T, want zfs.RetentionPlan", m["snapshotRetention"])
+	}
+	if plan.Total != 260 {
+		t.Errorf("plan.Total = %d, want 260 (all parsed snapshots, not the capped list)", plan.Total)
+	}
+	if plan.Keep+plan.Prune != plan.Total {
+		t.Errorf("keep+prune = %d, want total %d", plan.Keep+plan.Prune, plan.Total)
+	}
+	if plan.Prune <= 200 || len(plan.Candidates) != 200 {
+		t.Errorf("prune = %d candidates = %d, want prune > 200 capped to 200", plan.Prune, len(plan.Candidates))
+	}
+	if plan.Policy != zfs.DefaultRetentionPolicy() {
+		t.Errorf("plan.Policy = %+v, want the default policy", plan.Policy)
+	}
+	if plan.PlanHash == "" {
+		t.Error("plan.PlanHash is empty")
+	}
+}
+
 func TestZFSPlugin_ReadSnapshotMalformedRow(t *testing.T) {
 	p := newZFSPlugin(t)
 
