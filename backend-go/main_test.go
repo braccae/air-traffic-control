@@ -22,6 +22,7 @@ import (
 
 	gws "github.com/gorilla/websocket"
 
+	"air-traffic-control/backend/pkg/auditapi"
 	"air-traffic-control/backend/pkg/contextmenu"
 	"air-traffic-control/backend/pkg/hostcache"
 	"air-traffic-control/backend/pkg/nodeapi"
@@ -594,6 +595,80 @@ func TestNewAPIsWiredInServerMux(t *testing.T) {
 			t.Errorf("unexpected dial target %q, want %q", addr, "100.105.71.49:22")
 		}
 	}
+}
+
+// TestAuditReadRouteRegisteredWhenStoreFails proves the audit read route is
+// registered even when its store cannot open: the documented answer is 503,
+// not the JSON 404 of an unregistered path. A healthy store serves 200 with an
+// empty array.
+func TestAuditReadRouteRegisteredWhenStoreFails(t *testing.T) {
+	original := openAuditStore
+	t.Cleanup(func() { openAuditStore = original })
+
+	t.Run("StoreOpenFailure", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "hosts-cache.sqlite")
+		store, err := hostcache.Open(dbPath)
+		if err != nil {
+			t.Fatalf("open host cache: %v", err)
+		}
+		openAuditStore = func(string) (*auditapi.Store, error) {
+			return nil, errors.New("audit store unavailable in test")
+		}
+		mux := newTestServerMux(t, nil, nil, dbPath, store)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/audit", nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("GET /api/audit status=%d body=%s, want 503", rec.Code, rec.Body.String())
+		}
+		var body struct {
+			Success bool   `json:"success"`
+			Error   string `json:"error"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode /api/audit: %v", err)
+		}
+		if body.Success || body.Error != "audit store unavailable" {
+			t.Fatalf("GET /api/audit body=%s, want success=false and the unavailable error", rec.Body.String())
+		}
+
+		// A non-GET on the same path answers 405: proof the route exists at
+		// all, where an unregistered path would hit the JSON 404 catch-all.
+		reqPost := httptest.NewRequest(http.MethodPost, "/api/audit", nil)
+		recPost := httptest.NewRecorder()
+		mux.ServeHTTP(recPost, reqPost)
+		if recPost.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("POST /api/audit status=%d body=%s, want 405", recPost.Code, recPost.Body.String())
+		}
+	})
+
+	t.Run("HealthyStore", func(t *testing.T) {
+		openAuditStore = original
+		dbPath := filepath.Join(t.TempDir(), "hosts-cache.sqlite")
+		store, err := hostcache.Open(dbPath)
+		if err != nil {
+			t.Fatalf("open host cache: %v", err)
+		}
+		mux := newTestServerMux(t, nil, nil, dbPath, store)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/audit", nil)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/audit status=%d body=%s, want 200", rec.Code, rec.Body.String())
+		}
+		var body struct {
+			Entries []json.RawMessage `json:"entries"`
+			Count   int               `json:"count"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode /api/audit: %v", err)
+		}
+		if body.Entries == nil || len(body.Entries) != 0 || body.Count != 0 {
+			t.Fatalf("GET /api/audit body=%s, want entries=[] and count=0", rec.Body.String())
+		}
+	})
 }
 
 // shutdownTestListener is a net.Listener whose Accept blocks until Close, so a

@@ -135,6 +135,9 @@ func (r *sshWithLocalFallbackRunner) runLocal(command string) (string, error) {
 	return string(out), nil
 }
 
+// openAuditStore is a test seam around auditapi.OpenAuditStore.
+var openAuditStore = auditapi.OpenAuditStore
+
 func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, store *hostcache.Store) (*http.ServeMux, *plugin.API, *daemonServices) {
 	mux := http.NewServeMux()
 	var pluginAPI *plugin.API
@@ -667,15 +670,15 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 
 		// API mutation audit log shares the cache database file but owns its
 		// own table. It is optional like alert history: a failure only
-		// disables recording, while both routes stay registered and answer
-		// 503 instead of 404.
-		audit, auditErr := auditapi.OpenAuditStore(resolvedDB)
-		if auditErr != nil {
-			log.Printf("API audit log disabled: %v", auditErr)
+		// disables recording, and the read route then answers 503.
+		if audit, err := openAuditStore(resolvedDB); err != nil {
+			log.Printf("API audit log disabled: %v", err)
 		} else {
 			services.auditStore = audit
 		}
-		auditapi.NewAPI(audit).Register(mux)
+		// Register the read API even without a store: it accepts nil and
+		// answers 503 instead of 404, as documented in docs/audit.md.
+		auditapi.NewAPI(services.auditStore).Register(mux)
 
 		// Mount the read-only alert evaluation engine. It evaluates only the
 		// cached storage/ups sections of every host: no host is probed, no
