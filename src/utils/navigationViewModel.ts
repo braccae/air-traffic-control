@@ -383,6 +383,7 @@ export type DatacenterSettingPageId =
   | 'system/clock'
   | 'system/ups'
   | 'system/metrics'
+  | 'sensors'
   | 'auth/oidc'
   | 'security-posture'
   | 'assistant-provider'
@@ -679,6 +680,14 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'show_chart',
         description: 'Read-only time-series history of cached host telemetry with a per-metric chart',
         slug: 'metrics',
+      },
+      {
+        id: 'sensors',
+        category: 'system',
+        title: 'Sensors',
+        icon: 'device_thermostat',
+        description: 'Read-only cross-host hwmon temperatures, fans, voltages and power from cached host sections',
+        slug: 'sensors',
       },
     ],
   },
