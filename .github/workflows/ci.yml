@@ -1,0 +1,160 @@
+name: CI
+
+# Gates:
+#   linux-gate     - the four acceptance gates from the justfile (`just check`)
+#   linux-e2e      - real daemon + QEMU/KVM Debian VM smoke (advisory)
+#   windows-native - Windows build/tests + WinRM loopback smoke
+#
+# Only trusted events run here: push to main and pull_request from forks. There
+# is deliberately no pull_request_target, so fork PRs never get a write token
+# or secrets, and the workflow only ever needs read access.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-gate:
+    name: Linux gate (lint, unit, Go, build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: backend-go/go.mod
+          cache-dependency-path: backend-go/go.sum
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          # README requires Node 20+; Vite 8 needs >=20.19 or >=22.12.
+          node-version: '22'
+          cache: npm
+
+      - name: Install just
+        uses: extractions/setup-just@v2
+
+      - name: Install npm dependencies
+        # --legacy-peer-deps: the root devDependency esbuild@^0.25 conflicts
+        # with Vite 8's optional peer range (^0.27 || ^0.28). The lockfile is
+        # otherwise consistent, so npm ci still installs exactly what is locked.
+        run: npm ci --no-audit --no-fund --legacy-peer-deps
+
+      - name: just check (lint, unit, Go, build)
+        # -count=1 disables Go test caching. Besides being what a gate wants,
+        # it stops the go command from asking the test binary for a testlog
+        # file, which can hit EFBIG on runners when a verbose package is big.
+        env:
+          GOFLAGS: -count=1
+        run: just check
+
+  linux-e2e:
+    name: Linux E2E (daemon + KVM VM)
+    needs: linux-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Advisory on purpose: /dev/kvm on hosted runners is undocumented and can
+    # regress without notice (or be absent on a given pool). The job still
+    # reports red when the smoke itself breaks, but it must not make main's PR
+    # checks flaky. The script fails fast on a missing /dev/kvm.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Install QEMU and cloud image tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 cloud-image-utils openssh-client
+
+      - name: Fail fast if KVM is unavailable
+        # KVM is undocumented on hosted runners and can regress silently; a
+        # clear error beats a 20-minute TCG timeout.
+        run: test -c /dev/kvm
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: backend-go/go.mod
+          cache-dependency-path: backend-go/go.sum
+
+      - name: Boot VM and smoke the daemon
+        env:
+          WORK_DIR: ${{ runner.temp }}/atc-e2e
+          # Keep the logs around for the artifact upload below; the Teardown
+          # step removes the directory afterwards.
+          KEEP_WORK: '1'
+        run: bash scripts/ci/e2e-vm-smoke.sh
+
+      - name: Upload VM logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-e2e-logs
+          path: ${{ runner.temp }}/atc-e2e/*.log
+          if-no-files-found: ignore
+
+      - name: Teardown
+        if: always()
+        env:
+          WORK_DIR: ${{ runner.temp }}/atc-e2e
+        run: |
+          # Belt and braces: the script has its own trap, this guarantees no
+          # qemu or daemon outlives the job even when the script was killed.
+          pkill -x qemu-system-x86_64 || true
+          pkill -x atc-daemon || true
+          rm -rf "$WORK_DIR"
+
+  windows-native:
+    name: Windows native (build, tests, WinRM)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: backend-go/go.mod
+          cache-dependency-path: backend-go/go.sum
+
+      - name: Build for Windows
+        working-directory: backend-go
+        env:
+          GOOS: windows
+          GOARCH: amd64
+        run: go build ./...
+
+      - name: Run native Windows-capable package tests
+        # These packages are pure Go with mocked runners: they compile for
+        # windows/amd64 and make no Unix-only assumptions. The rest of the Go
+        # tree is exercised by linux-gate instead.
+        working-directory: backend-go
+        run: >
+          go test -count=1 -v
+          ./pkg/winshell
+          ./plugins/connection/winrm
+          ./plugins/system/service
+
+      - name: WinRM loopback smoke
+        shell: pwsh
+        run: |
+          Enable-PSRemoting -Force
+          Test-WSMan localhost

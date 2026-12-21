@@ -72,9 +72,20 @@ describe('ansibleVenvManager', () => {
     });
 
     it('returns system uv if present and no local binary exists', async () => {
-      const uv = await findOrBootstrapUv({ customDataDir: tempDir, downloadIfMissing: false });
-      assert.ok(uv);
-      assert.equal(fs.existsSync(uv), true);
+      // Hermetic: put a fake uv on PATH instead of depending on the host
+      // having one installed (CI runners do not).
+      const systemBin = path.join(tempDir, 'system-bin');
+      const systemUv = path.join(systemBin, 'uv');
+      writeExecutable(systemUv, '#!/bin/sh\n');
+      const originalPath = process.env.PATH;
+      process.env.PATH = `${systemBin}${path.delimiter}${originalPath || ''}`;
+      try {
+        const uv = await findOrBootstrapUv({ customDataDir: tempDir, downloadIfMissing: false });
+        assert.equal(uv, systemUv);
+        assert.equal(fs.existsSync(uv), true);
+      } finally {
+        process.env.PATH = originalPath;
+      }
     });
 
     it('throws error if missing and downloadIfMissing is false', async () => {
