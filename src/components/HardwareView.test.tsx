@@ -4,9 +4,11 @@ import React from 'react';
 import { renderToString } from 'react-dom/server';
 import {
   EMPTY_HARDWARE_DATA,
+  HardwareHostList,
   HardwareOverview,
   HardwareView,
   computeHardwareSummary,
+  filterHardwareHosts,
   formatBytes,
   parseHardwareResponse,
   parseHumanSize,
@@ -83,6 +85,23 @@ const fullData: HardwareData = {
   warnings: ['alpha: gpu: no data'],
 };
 
+/** fullData plus a third host, for the drill-down selector and footer counts. */
+const threeHostData: HardwareData = {
+  ...fullData,
+  summary: { ...fullData.summary, hosts: 3, components: 7, system: 1 },
+  hosts: [
+    ...fullData.hosts,
+    host({
+      hostId: 'node-c',
+      hostname: 'gamma',
+      components: {
+        ...emptyComponents(),
+        system: [{ kind: 'system', name: 'Supermicro X11', detail: 'Supermicro', serial: 'SYS-1' }],
+      },
+    }),
+  ],
+};
+
 test('HardwareView is SSR-safe: it renders the loading shell without touching window or document', () => {
   const html = text(renderToString(<HardwareView />));
   assert.ok(html.includes('data-testid="hardware-loading"'));
@@ -152,6 +171,77 @@ test('renders a host with no components as a valid empty card', () => {
   assert.equal(occurrences(html, 'data-testid="hardware-host-card"'), 1);
   assert.ok(html.includes('No components cached for this host.'));
   assert.ok(!html.includes('undefined'));
+});
+
+test('filterHardwareHosts keeps every host for a blank or unknown id and narrows to the matching one', () => {
+  const hosts = threeHostData.hosts;
+  assert.deepEqual(filterHardwareHosts(hosts, ''), hosts);
+  assert.deepEqual(filterHardwareHosts(hosts, '   '), hosts);
+  assert.deepEqual(filterHardwareHosts(hosts, 'node-missing'), hosts);
+  assert.deepEqual(filterHardwareHosts(hosts, 'node-b'), [hosts[1]]);
+  assert.deepEqual(filterHardwareHosts(hosts, 'node-c'), [hosts[2]]);
+});
+
+// Ceiling: the select's useState/onChange and the stale-selection reset effect
+// cannot run under renderToString. The filtered render is covered through
+// HardwareHostList (which takes the selection as a prop) and the rule through
+// filterHardwareHosts; only the selector's default markup is asserted here.
+test('renders the host selector only when more than one host is cached', () => {
+  const three = text(renderToString(<HardwareOverview data={threeHostData} />));
+  assert.equal(occurrences(three, 'data-testid="hardware-host-filter"'), 1);
+  assert.equal(occurrences(three, '<option'), 4);
+  // Default markup: "All hosts" is selected and every host has its own value.
+  assert.ok(three.includes('<option value="" selected="">All hosts</option>'));
+  assert.ok(three.includes('<option value="node-a">'));
+  assert.ok(three.includes('<option value="node-b">'));
+  assert.ok(three.includes('<option value="node-c">'));
+  assert.ok(three.includes('alpha (4 components)'));
+  assert.ok(three.includes('beta (2 components)'));
+  assert.ok(three.includes('gamma (1 components)'));
+  assert.ok(
+    three.indexOf('alpha (4 components)') < three.indexOf('beta (2 components)') &&
+      three.indexOf('beta (2 components)') < three.indexOf('gamma (1 components)'),
+  );
+
+  const one = text(
+    renderToString(<HardwareOverview data={{ ...threeHostData, hosts: [threeHostData.hosts[0]] }} />),
+  );
+  assert.ok(!one.includes('data-testid="hardware-host-filter"'));
+
+  const none = text(renderToString(<HardwareOverview data={EMPTY_HARDWARE_DATA} />));
+  assert.ok(!none.includes('data-testid="hardware-host-filter"'));
+});
+
+test('HardwareHostList renders only the selected host and its footer count', () => {
+  const html = text(renderToString(<HardwareHostList hosts={threeHostData.hosts} selectedHostId="node-b" />));
+  assert.equal(occurrences(html, 'data-testid="hardware-host-card"'), 1);
+  assert.ok(html.includes('data-host-id="node-b"'));
+  assert.ok(!html.includes('data-host-id="node-a"'));
+  assert.ok(!html.includes('data-host-id="node-c"'));
+  // beta has one CPU and one memory module; nothing from the other hosts leaks in.
+  assert.equal(occurrences(html, 'data-testid="hardware-kind-group"'), 2);
+  assert.equal(occurrences(html, 'data-testid="hardware-component-row"'), 2);
+  assert.ok(html.includes('AMD EPYC'));
+  assert.ok(!html.includes('Intel Xeon E5-2670'));
+  assert.ok(!html.includes('Supermicro X11'));
+  // alpha carries the only host warning in the fixture.
+  assert.ok(!html.includes('data-testid="hardware-host-warning"'));
+  assert.ok(html.includes('Showing 1 of 3 hosts'));
+});
+
+test('HardwareHostList shows every host for a blank or stale selection and pluralizes the footer', () => {
+  const all = text(renderToString(<HardwareHostList hosts={threeHostData.hosts} />));
+  assert.equal(occurrences(all, 'data-testid="hardware-host-card"'), 3);
+  assert.ok(all.includes('Showing 3 hosts'));
+
+  const stale = text(renderToString(<HardwareHostList hosts={threeHostData.hosts} selectedHostId="node-gone" />));
+  assert.equal(occurrences(stale, 'data-testid="hardware-host-card"'), 3);
+  assert.ok(stale.includes('Showing 3 hosts'));
+  assert.ok(!stale.includes('Showing 1 of'));
+
+  const single = text(renderToString(<HardwareHostList hosts={[threeHostData.hosts[0]]} />));
+  assert.equal(occurrences(single, 'data-testid="hardware-host-card"'), 1);
+  assert.ok(single.includes('Showing 1 host'));
 });
 
 test('parseHardwareResponse tolerates malformed and partial payloads', () => {

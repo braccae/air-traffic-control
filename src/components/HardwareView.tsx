@@ -330,9 +330,165 @@ export function hostComponentCount(host: HardwareHost): number {
   return HARDWARE_KINDS.reduce((total, kind) => total + host.components[kind].length, 0);
 }
 
+/**
+ * Narrows the host list to one host. A blank id means "all hosts", and an id
+ * that is not in the list also keeps everything so a stale selection can never
+ * blank the page.
+ */
+export function filterHardwareHosts(hosts: HardwareHost[], hostId: string): HardwareHost[] {
+  const id = hostId.trim();
+  if (!id) return hosts;
+  const match = hosts.find(host => host.hostId === id);
+  return match ? [match] : hosts;
+}
+
 const cellDash = <span className="text-[#575a68]">—</span>;
 
 const metaBadge = 'px-1.5 py-0.5 rounded text-[10px] font-mono bg-[#121528] text-[#c3c6d2] border border-[#26293c]';
+
+/**
+ * Presentational host list: renders the cards kept by
+ * {@link filterHardwareHosts} plus the count footer. The selection arrives as
+ * a prop, not state, so the filtered branch can be asserted under
+ * `renderToStaticMarkup` where the `useState` wrapper in
+ * {@link HardwareOverview} cannot run.
+ */
+export const HardwareHostList: React.FC<{
+  hosts: HardwareHost[];
+  selectedHostId?: string;
+}> = ({ hosts, selectedHostId = '' }) => {
+  const selected = selectedHostId.trim();
+  const visible = filterHardwareHosts(hosts, selected);
+  // The selector only exists with more than one host, so a lone host is never "filtered".
+  const filtering =
+    hosts.length > 1 && selected !== '' && visible.length === 1 && visible[0].hostId === selected;
+
+  return (
+    <div className="flex flex-col gap-3" data-testid="hardware-host-list">
+      {visible.map(host => {
+        const total = hostComponentCount(host);
+        return (
+          <div
+            key={host.hostId}
+            data-testid="hardware-host-card"
+            data-host-id={host.hostId}
+            className="rounded bg-[#171a2d] border border-[#26293c] p-3 flex flex-col gap-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="material-symbols-outlined text-[16px] text-[#8cd6cb]">dns</span>
+                <span className="text-xs font-mono font-bold text-[#dfe1fa] truncate" title={host.hostname}>
+                  {host.hostname}
+                </span>
+                <span className="text-[10px] font-mono text-[#575a68] truncate" title={host.hostId}>
+                  {host.hostId}
+                </span>
+                {host.readOnly && (
+                  <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-[#1b2a38] text-[#8cd6cb] border border-[#8cd6cb]/30">
+                    Read-only
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {host.source && (
+                  <span className={metaBadge}>
+                    source <span className="text-[#8cd6cb]">{host.source}</span>
+                  </span>
+                )}
+                {host.collectedAt && (
+                  <span className={metaBadge}>
+                    collected <span className="text-[#b0c9ff]">{host.collectedAt}</span>
+                  </span>
+                )}
+                <span className={metaBadge}>
+                  {total} component{total === 1 ? '' : 's'}
+                </span>
+              </div>
+            </div>
+
+            {host.warnings.length > 0 && (
+              <div className="flex flex-col gap-1">
+                {host.warnings.map((warning, index) => (
+                  <div
+                    key={index}
+                    data-testid="hardware-host-warning"
+                    className="text-[10px] font-mono text-[#ffd580] bg-[#2d281b] border border-[#ffd580]/30 rounded px-2 py-1 flex items-center gap-1.5"
+                  >
+                    <span className="material-symbols-outlined text-[12px]">warning</span>
+                    <span>{warning}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {total === 0 ? (
+              <div className="text-[10px] font-mono text-[#575a68]">No components cached for this host.</div>
+            ) : (
+              HARDWARE_KINDS.map(kind => {
+                const list = host.components[kind];
+                if (list.length === 0) return null;
+                return (
+                  <div
+                    key={kind}
+                    data-testid="hardware-kind-group"
+                    data-kind={kind}
+                    className="flex flex-col gap-1.5"
+                  >
+                    <div className="text-[10px] font-mono text-[#8d909b] uppercase tracking-wider flex items-center gap-1.5">
+                      <span className="material-symbols-outlined text-[13px]">
+                        {HARDWARE_KIND_ICONS[kind]}
+                      </span>
+                      {HARDWARE_KIND_LABELS[kind]} ({list.length})
+                    </div>
+                    <div className="overflow-x-auto rounded border border-[#26293c]">
+                      <table className="w-full text-left border-collapse font-mono text-[11px]">
+                        <thead>
+                          <tr className="bg-[#121528] text-[#8d909b] text-[9px] uppercase border-b border-[#26293c]">
+                            <th className="py-1.5 px-2">Component</th>
+                            <th className="py-1.5 px-2">Detail</th>
+                            <th className="py-1.5 px-2">Serial</th>
+                            <th className="py-1.5 px-2">Size</th>
+                            <th className="py-1.5 px-2">Extra</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#26293c]/60">
+                          {list.map((component, index) => (
+                            <tr
+                              key={`${kind}:${component.name}:${index}`}
+                              data-testid="hardware-component-row"
+                              data-kind={kind}
+                              data-component-name={component.name}
+                            >
+                              <td className="py-1.5 px-2 text-[#dfe1fa] font-bold">{component.name}</td>
+                              <td className="py-1.5 px-2 text-[#c3c6d2]">{component.detail || cellDash}</td>
+                              <td className="py-1.5 px-2 text-[#b0c9ff]">{component.serial || cellDash}</td>
+                              <td className="py-1.5 px-2 text-[#c3c6d2]">{component.size || cellDash}</td>
+                              <td className="py-1.5 px-2 text-[#8d909b]">{component.extra || cellDash}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        );
+      })}
+
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-[#8d909b]">
+        <span data-testid="hardware-host-count">
+          {filtering
+            ? `Showing 1 of ${hosts.length} host${hosts.length === 1 ? '' : 's'}`
+            : `Showing ${hosts.length} host${hosts.length === 1 ? '' : 's'}`}
+        </span>
+        <span>Read-only • gathered from cached hardware sections • no host is probed</span>
+      </div>
+    </div>
+  );
+};
 
 /**
  * Presentational cross-host inventory. Takes already-parsed data plus the
@@ -344,6 +500,15 @@ export const HardwareOverview: React.FC<{
   loading?: boolean;
   error?: string;
 }> = ({ data, loading = false, error = '' }) => {
+  const [selectedHostId, setSelectedHostId] = useState('');
+
+  // A reload can drop the selected host; fall back to "all" instead of a blank page.
+  useEffect(() => {
+    setSelectedHostId(current =>
+      current !== '' && !data.hosts.some(host => host.hostId === current) ? '' : current,
+    );
+  }, [data.hosts]);
+
   const summary = data.summary;
   const stats: Array<{ label: string; value: string | number; hint: string; color: string }> = [
     { label: 'Hosts reporting', value: summary.hosts, hint: '', color: 'text-[#b0c9ff]' },
@@ -440,127 +605,33 @@ export const HardwareOverview: React.FC<{
           </div>
         ) : (
           <div className="flex flex-col gap-3">
-            {data.hosts.map(host => {
-              const total = hostComponentCount(host);
-              return (
-                <div
-                  key={host.hostId}
-                  data-testid="hardware-host-card"
-                  data-host-id={host.hostId}
-                  className="rounded bg-[#171a2d] border border-[#26293c] p-3 flex flex-col gap-3"
+            {data.hosts.length > 1 && (
+              <div className="flex flex-wrap items-center gap-2">
+                <label
+                  htmlFor="hardware-host-filter"
+                  className="text-[10px] font-mono text-[#8d909b] uppercase tracking-wider"
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span className="material-symbols-outlined text-[16px] text-[#8cd6cb]">dns</span>
-                      <span className="text-xs font-mono font-bold text-[#dfe1fa] truncate" title={host.hostname}>
-                        {host.hostname}
-                      </span>
-                      <span className="text-[10px] font-mono text-[#575a68] truncate" title={host.hostId}>
-                        {host.hostId}
-                      </span>
-                      {host.readOnly && (
-                        <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-[#1b2a38] text-[#8cd6cb] border border-[#8cd6cb]/30">
-                          Read-only
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {host.source && (
-                        <span className={metaBadge}>
-                          source <span className="text-[#8cd6cb]">{host.source}</span>
-                        </span>
-                      )}
-                      {host.collectedAt && (
-                        <span className={metaBadge}>
-                          collected <span className="text-[#b0c9ff]">{host.collectedAt}</span>
-                        </span>
-                      )}
-                      <span className={metaBadge}>
-                        {total} component{total === 1 ? '' : 's'}
-                      </span>
-                    </div>
-                  </div>
-
-                  {host.warnings.length > 0 && (
-                    <div className="flex flex-col gap-1">
-                      {host.warnings.map((warning, index) => (
-                        <div
-                          key={index}
-                          data-testid="hardware-host-warning"
-                          className="text-[10px] font-mono text-[#ffd580] bg-[#2d281b] border border-[#ffd580]/30 rounded px-2 py-1 flex items-center gap-1.5"
-                        >
-                          <span className="material-symbols-outlined text-[12px]">warning</span>
-                          <span>{warning}</span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {total === 0 ? (
-                    <div className="text-[10px] font-mono text-[#575a68]">No components cached for this host.</div>
-                  ) : (
-                    HARDWARE_KINDS.map(kind => {
-                      const list = host.components[kind];
-                      if (list.length === 0) return null;
-                      return (
-                        <div
-                          key={kind}
-                          data-testid="hardware-kind-group"
-                          data-kind={kind}
-                          className="flex flex-col gap-1.5"
-                        >
-                          <div className="text-[10px] font-mono text-[#8d909b] uppercase tracking-wider flex items-center gap-1.5">
-                            <span className="material-symbols-outlined text-[13px]">
-                              {HARDWARE_KIND_ICONS[kind]}
-                            </span>
-                            {HARDWARE_KIND_LABELS[kind]} ({list.length})
-                          </div>
-                          <div className="overflow-x-auto rounded border border-[#26293c]">
-                            <table className="w-full text-left border-collapse font-mono text-[11px]">
-                              <thead>
-                                <tr className="bg-[#121528] text-[#8d909b] text-[9px] uppercase border-b border-[#26293c]">
-                                  <th className="py-1.5 px-2">Component</th>
-                                  <th className="py-1.5 px-2">Detail</th>
-                                  <th className="py-1.5 px-2">Serial</th>
-                                  <th className="py-1.5 px-2">Size</th>
-                                  <th className="py-1.5 px-2">Extra</th>
-                                </tr>
-                              </thead>
-                              <tbody className="divide-y divide-[#26293c]/60">
-                                {list.map((component, index) => (
-                                  <tr
-                                    key={`${kind}:${component.name}:${index}`}
-                                    data-testid="hardware-component-row"
-                                    data-kind={kind}
-                                    data-component-name={component.name}
-                                  >
-                                    <td className="py-1.5 px-2 text-[#dfe1fa] font-bold">{component.name}</td>
-                                    <td className="py-1.5 px-2 text-[#c3c6d2]">{component.detail || cellDash}</td>
-                                    <td className="py-1.5 px-2 text-[#b0c9ff]">{component.serial || cellDash}</td>
-                                    <td className="py-1.5 px-2 text-[#c3c6d2]">{component.size || cellDash}</td>
-                                    <td className="py-1.5 px-2 text-[#8d909b]">{component.extra || cellDash}</td>
-                                  </tr>
-                                ))}
-                              </tbody>
-                            </table>
-                          </div>
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-              );
-            })}
+                  Host
+                </label>
+                <select
+                  id="hardware-host-filter"
+                  data-testid="hardware-host-filter"
+                  value={selectedHostId}
+                  onChange={event => setSelectedHostId(event.target.value)}
+                  className="bg-[#0a0d1f] border border-[#26293c] rounded px-2 py-1.5 text-[#dfe1fa] text-[11px] font-mono focus:border-[#b0c9ff] outline-none"
+                >
+                  <option value="">All hosts</option>
+                  {data.hosts.map(host => (
+                    <option key={host.hostId} value={host.hostId}>
+                      {host.hostname} ({hostComponentCount(host)} components)
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+            <HardwareHostList hosts={data.hosts} selectedHostId={selectedHostId} />
           </div>
         )}
-
-        <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-[#8d909b]">
-          <span>
-            Showing {data.hosts.length} host{data.hosts.length === 1 ? '' : 's'}
-          </span>
-          <span>Read-only • gathered from cached hardware sections • no host is probed</span>
-        </div>
       </div>
     </div>
   );
