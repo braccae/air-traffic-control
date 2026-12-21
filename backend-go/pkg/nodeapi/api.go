@@ -59,6 +59,10 @@ type Options struct {
 	SeedBaseline    bool
 	OnNodeUpdated   func(nodeID string)
 	EnsureLocalhost func(opts Options) error
+	// WinRMRunner probes Windows nodes over their WinRM transport. main.go
+	// injects the connection/winrm plugin's NewRunner; nil disables the
+	// Windows branch (the Linux SSH probe is unaffected).
+	WinRMRunner WinRMRunnerFactory
 }
 
 // API handles node CRUD and hardware probing requests.
@@ -72,6 +76,7 @@ type API struct {
 	tailscaleStatus func() (*tailscale.Status, error)
 	onNodeUpdated   func(nodeID string)
 	ensureLocalhost func(opts Options) error
+	winrmRunner     WinRMRunnerFactory
 }
 
 // New creates and validates a new node API instance.
@@ -97,6 +102,7 @@ func New(opts Options) (*API, error) {
 		tailscaleStatus: tsStatus,
 		onNodeUpdated:   opts.OnNodeUpdated,
 		ensureLocalhost: opts.EnsureLocalhost,
+		winrmRunner:     opts.WinRMRunner,
 	}
 
 	if opts.SeedBaseline {
@@ -1050,6 +1056,11 @@ func (a *API) handleProbeHostBound(w http.ResponseWriter, r *http.Request, id st
 
 	nodeName, _ := nodeObj.GetString("name")
 
+	if isWindowsNode(nodeObj) {
+		a.probeWindowsHost(w, r, nodeObj, nodeName)
+		return
+	}
+
 	if a.runner == nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{
 			"success": false,
@@ -1073,6 +1084,13 @@ func (a *API) handleProbeHostBound(w http.ResponseWriter, r *http.Request, id st
 	}
 
 	hardware := ParseHardwareProbeOutput(out)
+	a.finishProbe(w, nodeObj, hardware, out)
+}
+
+// finishProbe persists a successful probe result and answers the caller. It is
+// shared by the Linux SSH and Windows WinRM branches so both apply the same
+// zero-mock tail: ApplyProbe, hostcache upsert, node_updated emit, response.
+func (a *API) finishProbe(w http.ResponseWriter, nodeObj *Object, hardware ProbedHardware, rawOutput string) {
 	updatedObj := ApplyProbe(nodeObj, hardware)
 
 	updatedRec, err := nodeRecordFromObject(updatedObj)
@@ -1101,7 +1119,7 @@ func (a *API) handleProbeHostBound(w http.ResponseWriter, r *http.Request, id st
 		Success:   true,
 		Hardware:  hardware,
 		Node:      updatedObj,
-		RawOutput: out,
+		RawOutput: rawOutput,
 	})
 }
 
