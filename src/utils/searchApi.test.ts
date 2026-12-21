@@ -1,6 +1,7 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  filterTasksBySearchQuery,
   findNodeForSearchResult,
   globalResultAction,
   groupSearchResults,
@@ -8,7 +9,7 @@ import {
   searchResultTargetTab,
   type GlobalSearchResult,
 } from './searchApi.ts';
-import type { NodeItem } from '../types/index.ts';
+import type { GlobalTaskItem, NodeItem } from '../types/index.ts';
 
 /** Replace global fetch for one test, restoring it afterwards. */
 function stubFetch(t: TestContext, impl: typeof fetch): void {
@@ -215,4 +216,71 @@ test('globalResultAction returns null when the host is not loaded', () => {
 
   assert.equal(globalResultAction(result, nodes), null);
   assert.equal(globalResultAction(result, []), null);
+});
+
+const makeTask = (overrides: Partial<GlobalTaskItem> = {}): GlobalTaskItem => ({
+  id: 'task-1',
+  startTime: '12:00:00',
+  nodeTarget: 'alpha-host',
+  user: 'core',
+  description: 'Restart nginx',
+  progress: 0,
+  progressEta: '',
+  status: 'OK',
+  category: 'active',
+  ...overrides,
+});
+
+test('filterTasksBySearchQuery matches every searchable field', () => {
+  const task = makeTask({
+    id: 'task-42',
+    description: 'Deploy the edge stack',
+    nodeTarget: 'edge-01',
+    status: 'FAILED',
+    category: 'ansible',
+    user: 'operator',
+  });
+
+  const queries = ['edge stack', 'task-42', 'edge-01', 'failed', 'ansible', 'operator'];
+  for (const query of queries) {
+    assert.deepEqual(filterTasksBySearchQuery([task], query).map(t => t.id), ['task-42'], query);
+  }
+});
+
+test('filterTasksBySearchQuery is case-insensitive and trims the query', () => {
+  const task = makeTask({ description: 'Deploy the Edge Stack' });
+
+  assert.deepEqual(filterTasksBySearchQuery([task], '  DEPLOY THE EDGE  ').map(t => t.id), ['task-1']);
+});
+
+test('filterTasksBySearchQuery returns [] for a blank or unmatched query', () => {
+  const tasks = [makeTask(), makeTask({ id: 'task-2' })];
+
+  for (const query of ['', '   ', '\n\t ']) {
+    assert.deepEqual(filterTasksBySearchQuery(tasks, query), [], JSON.stringify(query));
+  }
+  assert.deepEqual(filterTasksBySearchQuery(tasks, 'no-such-task'), []);
+  assert.deepEqual(filterTasksBySearchQuery([], 'task'), []);
+});
+
+test('filterTasksBySearchQuery preserves input order', () => {
+  const tasks = [
+    makeTask({ id: 'newest' }),
+    makeTask({ id: 'middle' }),
+    makeTask({ id: 'oldest' }),
+  ];
+
+  assert.deepEqual(filterTasksBySearchQuery(tasks, 'restart').map(t => t.id), ['newest', 'middle', 'oldest']);
+});
+
+test('filterTasksBySearchQuery caps at the head of the list', () => {
+  // App's task list is newest-first, so the cap must keep the newest matches.
+  const tasks = Array.from({ length: 15 }, (_, i) => makeTask({ id: `task-${i}` }));
+
+  assert.deepEqual(
+    filterTasksBySearchQuery(tasks, 'task').map(t => t.id),
+    ['task-0', 'task-1', 'task-2', 'task-3', 'task-4', 'task-5', 'task-6', 'task-7', 'task-8', 'task-9'],
+  );
+  assert.deepEqual(filterTasksBySearchQuery(tasks, 'task', 3).map(t => t.id), ['task-0', 'task-1', 'task-2']);
+  assert.deepEqual(filterTasksBySearchQuery(tasks, 'task', 0), []);
 });

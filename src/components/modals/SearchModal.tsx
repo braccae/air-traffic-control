@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
-import type { NodeItem } from '../../types/index.ts';
+import type { GlobalTaskItem, NodeItem } from '../../types/index.ts';
 import { filterNodesBySearchQuery } from '../../utils/navigationViewModel.ts';
 import {
+  filterTasksBySearchQuery,
   globalResultAction,
   groupSearchResults,
   searchGlobal,
@@ -17,6 +18,8 @@ interface SearchModalProps {
   onOpenPlaybook: () => void;
   onOpenPlaybookEditor?: () => void;
   onOpenTerminal: () => void;
+  tasks?: GlobalTaskItem[];
+  onOpenTask?: (task: GlobalTaskItem) => void;
 }
 
 /** Wait this long after the last keystroke before asking the daemon. */
@@ -30,6 +33,13 @@ const RESULT_ICONS: Record<GlobalSearchResult['kind'], string> = {
   ip: 'lan',
 };
 
+/** Status icon and color per task status, matching the execution log's palette. */
+const TASK_STATUS_META: Record<GlobalTaskItem['status'], { icon: string; color: string }> = {
+  RUNNING: { icon: 'progress_activity', color: 'text-[#b0c9ff] animate-spin' },
+  OK: { icon: 'check_circle', color: 'text-[#8cd6cb]' },
+  FAILED: { icon: 'error', color: 'text-[#ffb4ab]' },
+};
+
 export const SearchModal: React.FC<SearchModalProps> = ({
   isOpen,
   onClose,
@@ -38,6 +48,8 @@ export const SearchModal: React.FC<SearchModalProps> = ({
   onOpenPlaybook,
   onOpenPlaybookEditor,
   onOpenTerminal,
+  tasks = [],
+  onOpenTask,
 }) => {
   const [query, setQuery] = useState('');
   const [remoteResults, setRemoteResults] = useState<GlobalSearchResult[]>([]);
@@ -115,6 +127,8 @@ export const SearchModal: React.FC<SearchModalProps> = ({
           query={query}
           nodes={nodes}
           remoteResults={remoteResults}
+          tasks={tasks}
+          onOpenTask={onOpenTask}
           onSelectNode={onSelectNode}
           onClose={onClose}
           onOpenPlaybook={onOpenPlaybook}
@@ -130,6 +144,8 @@ export interface SearchModalResultsProps {
   query: string;
   nodes: NodeItem[];
   remoteResults?: GlobalSearchResult[];
+  tasks?: GlobalTaskItem[];
+  onOpenTask?: (task: GlobalTaskItem) => void;
   onSelectNode: (node: NodeItem, targetTab?: SearchTargetTab | null) => void;
   onClose: () => void;
   onOpenPlaybook: () => void;
@@ -145,6 +161,8 @@ export const SearchModalResults: React.FC<SearchModalResultsProps> = ({
   query,
   nodes,
   remoteResults = [],
+  tasks = [],
+  onOpenTask,
   onSelectNode,
   onClose,
   onOpenPlaybook,
@@ -154,6 +172,10 @@ export const SearchModalResults: React.FC<SearchModalResultsProps> = ({
   const filteredNodes = filterNodesBySearchQuery(nodes, query);
 
   const remoteGroups = query.trim() ? groupSearchResults(remoteResults) : [];
+
+  // Work items come from the task list App already loaded; match them locally
+  // and only once the user typed something.
+  const taskHits = query.trim() ? filterTasksBySearchQuery(tasks, query) : [];
 
   const playbooks = [
     { title: 'site.yml', subtext: 'Full cluster orchestration and service deployment', action: onOpenPlaybook },
@@ -227,6 +249,51 @@ export const SearchModalResults: React.FC<SearchModalResultsProps> = ({
               })}
             </div>
           ))}
+        </div>
+      )}
+
+      {/* Work items from the loaded task list, matched locally as the user types */}
+      {taskHits.length > 0 && (
+        <div>
+          <div className="text-[10px] text-[#8d909b] uppercase px-2 py-1 font-bold">
+            Work items ({taskHits.length})
+          </div>
+          {taskHits.map(task => {
+            const meta = TASK_STATUS_META[task.status];
+            const body = (
+              <>
+                <span className={`material-symbols-outlined text-[16px] ${meta.color}`}>{meta.icon}</span>
+                <div className="min-w-0">
+                  <span className="font-bold text-[#dfe1fa] block truncate">{task.description}</span>
+                  <p className="text-[10px] text-[#8d909b] truncate">
+                    {task.category} · {task.nodeTarget} · {task.status}
+                  </p>
+                </div>
+              </>
+            );
+            return onOpenTask ? (
+              <button
+                key={task.id}
+                type="button"
+                onClick={() => {
+                  onOpenTask(task);
+                  onClose();
+                }}
+                className="w-full text-left p-2 rounded hover:bg-[#1b1e31] flex items-center gap-2 transition-colors cursor-pointer group"
+              >
+                {body}
+              </button>
+            ) : (
+              <div
+                key={task.id}
+                aria-disabled="true"
+                title="Task details are not available here"
+                className="w-full p-2 rounded flex items-center gap-2 opacity-60"
+              >
+                {body}
+              </div>
+            );
+          })}
         </div>
       )}
 

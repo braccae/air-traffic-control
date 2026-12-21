@@ -1,5 +1,5 @@
 import { safeFetchJson, type ApiResponse } from './apiDefensive.ts';
-import type { NodeItem } from '../types/index.ts';
+import type { GlobalTaskItem, NodeItem } from '../types/index.ts';
 
 /** One hit of `GET /api/search`, the same shape the daemon returns. */
 export interface GlobalSearchResult {
@@ -112,4 +112,29 @@ export function globalResultAction(
   const node = findNodeForSearchResult(result, nodes);
   if (!node) return null;
   return { node, targetTab: searchResultTargetTab(result.kind) };
+}
+
+/**
+ * Filter the loaded task list for the search modal.
+ *
+ * A blank query matches nothing, so work items stay out of the modal until the
+ * user types. Otherwise the trimmed query is a case-insensitive substring of a
+ * task's description, id, node target, status, category or user. Input order is
+ * preserved (App keeps its task list newest-first) and the result is capped at
+ * `limit`, keeping the head of the list.
+ */
+export function filterTasksBySearchQuery(
+  tasks: GlobalTaskItem[],
+  query: string,
+  limit = 10,
+): GlobalTaskItem[] {
+  const trimmed = query.trim().toLowerCase();
+  if (!trimmed) return [];
+  return tasks
+    .filter(task =>
+      [task.description, task.id, task.nodeTarget, task.status, task.category, task.user].some(
+        field => field?.toLowerCase().includes(trimmed),
+      ),
+    )
+    .slice(0, limit);
 }
