@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -54,6 +56,59 @@ func extractConnectionOverride(node *Object) string {
 		return strings.TrimSpace(connProto)
 	}
 	return ""
+}
+
+// nodeStringOverrides merges a node's pluginOverrides and legacy overrides
+// maps. pluginOverrides wins per key, mirroring extractConnectionOverride.
+func nodeStringOverrides(node *Object) map[string]string {
+	out := make(map[string]string)
+	if node == nil {
+		return out
+	}
+	for _, field := range []string{"pluginOverrides", "overrides"} {
+		raw, ok := node.Get(field)
+		if !ok || len(raw) == 0 || string(raw) == "null" {
+			continue
+		}
+		var m map[string]string
+		if err := json.Unmarshal(raw, &m); err != nil {
+			continue
+		}
+		for k, v := range m {
+			if _, taken := out[k]; !taken {
+				out[k] = v
+			}
+		}
+	}
+	return out
+}
+
+// defaultKnownHostsFile returns ~/.ssh/known_hosts, or "" when the home
+// directory cannot be resolved so pkg/ssh can report the error while building
+// the host key callback (an ignore policy needs no file at all).
+func defaultKnownHostsFile() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".ssh", "known_hosts")
+}
+
+// resolveNodeHostKey returns the host key policy and known_hosts file for a
+// node's SSH connections. Both default to accept-new against
+// ~/.ssh/known_hosts; pluginOverrides (then legacy overrides) may set
+// hostKeyPolicy and knownHostsFile.
+func resolveNodeHostKey(node *Object) (policy, knownHostsFile string) {
+	overrides := nodeStringOverrides(node)
+	policy = strings.TrimSpace(overrides[ssh.OverrideHostKeyPolicy])
+	if policy == "" {
+		policy = ssh.HostKeyPolicyAcceptNew
+	}
+	knownHostsFile = strings.TrimSpace(overrides[ssh.OverrideKnownHostsFile])
+	if knownHostsFile == "" {
+		knownHostsFile = defaultKnownHostsFile()
+	}
+	return policy, knownHostsFile
 }
 
 // IsLocalNode reports whether the given node targets the controller host itself,
@@ -199,6 +254,23 @@ func (r *CompositeRunner) RunNodeCommand(ctx context.Context, node *Object, comm
 	return "", errors.New("no command runner available")
 }
 
+// nodeSSHConfig assembles the pooled SSH transport config for a remote node.
+// Host key verification defaults to accept-new against ~/.ssh/known_hosts and
+// honors the node's hostKeyPolicy/knownHostsFile overrides.
+func nodeSSHConfig(node *Object, targetHost string, port int, user, vaultSecretID, authMethod string, timeout time.Duration) ssh.Config {
+	policy, knownHostsFile := resolveNodeHostKey(node)
+	return ssh.Config{
+		Host:           targetHost,
+		Port:           port,
+		User:           user,
+		VaultSecretID:  vaultSecretID,
+		AuthMethod:     authMethod,
+		Timeout:        timeout,
+		HostKeyPolicy:  policy,
+		KnownHostsFile: knownHostsFile,
+	}
+}
+
 func (r *sshRunner) RunNodeCommand(ctx context.Context, node *Object, command string, timeout time.Duration) (string, error) {
 	if timeout > 0 {
 		var cancel context.CancelFunc
@@ -258,14 +330,7 @@ func (r *sshRunner) RunNodeCommand(ctx context.Context, node *Object, command st
 		return "", errors.New("no host address available for node")
 	}
 
-	cfg := ssh.Config{
-		Host:          targetHost,
-		Port:          port,
-		User:          effectiveUser,
-		VaultSecretID: vaultSecretID,
-		AuthMethod:    authMethod,
-		Timeout:       timeout,
-	}
+	cfg := nodeSSHConfig(node, targetHost, port, effectiveUser, vaultSecretID, authMethod, timeout)
 
 	// Tailnet peers are reached over ATC's own tsnet node: the controller has no
 	// host-level tailscaled route, so a bare TCP dial to 100.64.0.0/10 times out.

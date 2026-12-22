@@ -495,10 +495,15 @@ func buildClientConfig(cfg Config, sec *secrets.Secret) (*ssh.ClientConfig, []st
 		timeout = 8 * time.Second
 	}
 
+	hostKeyCB, err := hostKeyCallbackForConfig(cfg, &hostKeyWriteMu)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	return &ssh.ClientConfig{
 		User:            user,
 		Auth:            authMethods,
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		HostKeyCallback: hostKeyCB,
 		Timeout:         timeout,
 	}, methods, nil
 }

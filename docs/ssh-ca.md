@@ -112,6 +112,20 @@ The `@cert-authority` line must be in the same file the connection layer reads
 (`~/.ssh/known_hosts` unless overridden), otherwise a host certificate is not
 trusted. New `.ssh` directories are created `0700` and `known_hosts` `0600`.
 
+### Node SSH paths
+
+The node command runner, the `/api/ssh/test` endpoint, the cockpit terminal
+bridge and the docker/podman managers use `backend-go/pkg/ssh`, which shares the
+same host key implementation (the policy constants and callback live in
+`backend-go/pkg/ssh/hostkey.go`). Those paths default to `accept-new` against
+`~/.ssh/known_hosts` and read `hostKeyPolicy`/`knownHostsFile` from the node's
+`pluginOverrides` (or legacy `overrides`) map, so a managed host is verified by
+default even when the connection plugin is not involved. A caller that leaves
+the policy empty keeps the historical `ssh.InsecureIgnoreHostKey` behavior for
+back-compat; an unknown policy is treated as `accept-new`, and a callback that
+cannot be built (for example a missing `known_hosts` file under `strict`) fails
+the connection instead of falling back to `ignore`.
+
 ## Limits and validation
 
 - Principals: 1 to 50 per certificate, trimmed, de-duplicated, non-empty, and

@@ -121,7 +121,7 @@ func TestSSHAuth_NoneAuthVsPublicKeyFallback(t *testing.T) {
 		clientConfig := &ssh.ClientConfig{
 			User:            "root",
 			Auth:            authOrder,
-			HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+			HostKeyCallback: ssh.FixedHostKey(server.serverKey.PublicKey()),
 			Timeout:         2 * time.Second,
 		}
 
@@ -146,7 +146,7 @@ func TestSSHAuth_NoneAuthVsPublicKeyFallback(t *testing.T) {
 		clientConfig := &ssh.ClientConfig{
 			User:            "core",
 			Auth:            []ssh.AuthMethod{ssh.PublicKeys(clientSigner)},
-			HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+			HostKeyCallback: ssh.FixedHostKey(server.serverKey.PublicKey()),
 			Timeout:         2 * time.Second,
 		}
 
@@ -175,7 +175,7 @@ func TestSSHAuth_NoneAuthVsPublicKeyFallback(t *testing.T) {
 		clientConfig := &ssh.ClientConfig{
 			User:            "core",
 			Auth:            []ssh.AuthMethod{ssh.PublicKeys(clientSigner)},
-			HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+			HostKeyCallback: ssh.FixedHostKey(server.serverKey.PublicKey()),
 			Timeout:         1 * time.Second,
 		}
 
@@ -220,7 +220,7 @@ func TestTsnetDialerInterface_Contract(t *testing.T) {
 	clientConfig := &ssh.ClientConfig{
 		User:            "test-user",
 		Auth:            []ssh.AuthMethod{},
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		HostKeyCallback: ssh.FixedHostKey(server.serverKey.PublicKey()),
 		Timeout:         2 * time.Second,
 	}
 
