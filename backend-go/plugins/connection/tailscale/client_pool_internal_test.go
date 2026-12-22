@@ -33,6 +33,7 @@ func newDeadSSHClient(t *testing.T) *ssh.Client {
 
 func TestGetClientReplacesDeadCachedClient(t *testing.T) {
 	t.Setenv("SSH_AUTH_SOCK", filepath.Join(t.TempDir(), "absent"))
+	t.Setenv("HOME", t.TempDir())
 	p := New()
 	p.SetDialer(failingDialer{err: errors.New("dial boom")})
 
@@ -79,6 +80,7 @@ func TestGetClientReportsEnsureTsnetError(t *testing.T) {
 
 func TestGetClientReportsHandshakeFailureWithCredential(t *testing.T) {
 	t.Setenv("SSH_AUTH_SOCK", filepath.Join(t.TempDir(), "absent"))
+	t.Setenv("HOME", t.TempDir())
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)

@@ -128,6 +128,10 @@ func TestTailscalePlugin_MetaAndCompatibility(t *testing.T) {
 }
 
 func TestTailscalePlugin_RunWithMockDialer(t *testing.T) {
+	// Host key verification is on by default: keep the mock server's key out of
+	// the developer's real ~/.ssh/known_hosts.
+	t.Setenv("HOME", t.TempDir())
+
 	addr, cleanup := startMockTailscaleSSHServer(t)
 	defer cleanup()
 

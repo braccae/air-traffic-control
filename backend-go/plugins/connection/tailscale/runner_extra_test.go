@@ -86,6 +86,9 @@ func serveScriptedSSHConn(conn net.Conn, cfg *ssh.ServerConfig, mode string) {
 func newScriptedRunner(t *testing.T, addr string) plugin.Runner {
 	t.Helper()
 	t.Setenv("SSH_AUTH_SOCK", "")
+	// The default accept-new policy records the mock server's key: isolate HOME
+	// so it never reaches the real ~/.ssh/known_hosts.
+	t.Setenv("HOME", t.TempDir())
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		t.Fatalf("split addr: %v", err)

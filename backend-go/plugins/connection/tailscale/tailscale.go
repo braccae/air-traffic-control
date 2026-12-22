@@ -29,6 +29,7 @@ import (
 	"air-traffic-control/backend/pkg/plugin/newapi"
 	"air-traffic-control/backend/pkg/plugin/settingsframework"
 	"air-traffic-control/backend/pkg/secrets"
+	atcssh "air-traffic-control/backend/pkg/ssh"
 	"air-traffic-control/backend/pkg/tailscale"
 )
 
@@ -123,6 +124,18 @@ const (
 	// FieldTailnet selects the tailnet for API calls; "-" means the default
 	// tailnet of the configured API key.
 	FieldTailnet = "tailscale_tailnet"
+)
+
+// Host key verification settings. Host key checks are an SSH transport
+// concern, so this connection reads the datacenter-wide connection/ssh
+// hostKeyPolicy field instead of defining a second policy on its own page.
+const (
+	// hostKeySettingsPageID is the SSH transport settings page that owns
+	// hostKeyPolicy.
+	hostKeySettingsPageID = "connection/ssh"
+	// hostKeyPolicyField is the hostKeyPolicy settings field; the same key in
+	// HostFacts.Overrides is the per-host override.
+	hostKeyPolicyField = atcssh.OverrideHostKeyPolicy
 )
 
 // CategorizedSettingsPage implements newapi.CategorizedSettingsProvider so ATC's
@@ -1914,6 +1927,59 @@ func authMethodsForHost(h plugin.HostFacts) ([]ssh.AuthMethod, string, error) {
 	return methods, fingerprint, nil
 }
 
+// hostKeyWriteMu serializes known_hosts appends made by concurrent tailnet
+// handshakes that record a new host key.
+var hostKeyWriteMu sync.Mutex
+
+// resolveHostKeyPolicy returns the effective host key verification policy for
+// a host: a valid per-host override wins, then the datacenter-wide
+// connection/ssh setting, then accept-new. An unknown value falls back to
+// accept-new, mirroring the SSH connection plugin.
+func resolveHostKeyPolicy(h plugin.HostFacts) string {
+	if override := strings.TrimSpace(h.Overrides[atcssh.OverrideHostKeyPolicy]); override != "" {
+		switch override {
+		case atcssh.HostKeyPolicyAcceptNew, atcssh.HostKeyPolicyStrict, atcssh.HostKeyPolicyIgnore:
+			return override
+		default:
+			return atcssh.HostKeyPolicyAcceptNew
+		}
+	}
+
+	stored := settingsframework.NewStoreAdapter(nil).StringOrDefault(
+		hostKeySettingsPageID, hostKeyPolicyField, atcssh.HostKeyPolicyAcceptNew)
+	switch stored {
+	case atcssh.HostKeyPolicyAcceptNew, atcssh.HostKeyPolicyStrict, atcssh.HostKeyPolicyIgnore:
+		return stored
+	default:
+		return atcssh.HostKeyPolicyAcceptNew
+	}
+}
+
+// resolveKnownHostsFile returns the known_hosts file used to verify host keys:
+// the per-host knownHostsFile override when set, otherwise ~/.ssh/known_hosts.
+// A missing home directory is an error so the caller never dials unverified.
+func resolveKnownHostsFile(h plugin.HostFacts) (string, error) {
+	if override := strings.TrimSpace(h.Overrides[atcssh.OverrideKnownHostsFile]); override != "" {
+		return override, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve the default known_hosts file (~/.ssh/known_hosts): %w", err)
+	}
+	return filepath.Join(home, ".ssh", "known_hosts"), nil
+}
+
+// hostKeyCallbackForHost resolves the policy and known_hosts file for a host
+// and builds its ssh.HostKeyCallback. A construction error is returned as-is:
+// it must never degrade to ssh.InsecureIgnoreHostKey.
+func hostKeyCallbackForHost(h plugin.HostFacts) (ssh.HostKeyCallback, error) {
+	knownHostsFile, err := resolveKnownHostsFile(h)
+	if err != nil {
+		return nil, err
+	}
+	return atcssh.HostKeyCallback(resolveHostKeyPolicy(h), knownHostsFile, &hostKeyWriteMu)
+}
+
 // GetClient connects or retrieves a pooled SSH client over Tailscale.
 func (p *Plugin) GetClient(h plugin.HostFacts) (*ssh.Client, error) {
 	host := h.HostRoute
@@ -1974,7 +2040,15 @@ func (p *Plugin) GetClient(h plugin.HostFacts) (*ssh.Client, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
+	// Verify the host key before dialing or offering credentials. A policy or
+	// known_hosts resolution failure aborts the connection instead of falling
+	// back to an unverified one.
 	targetAddr := net.JoinHostPort(host, strconv.Itoa(port))
+	hostKeyCallback, err := hostKeyCallbackForHost(h)
+	if err != nil {
+		return nil, fmt.Errorf("tailscale ssh host key verification for %s: %w", targetAddr, err)
+	}
+
 	conn, err := dialer.Dial(ctx, "tcp", targetAddr)
 	if err != nil {
 		return nil, fmt.Errorf("tailscale dial to %s failed: %w", targetAddr, err)
@@ -1986,7 +2060,7 @@ func (p *Plugin) GetClient(h plugin.HostFacts) (*ssh.Client, error) {
 	clientConfig := &ssh.ClientConfig{
 		User:            user,
 		Auth:            authMethods,
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		HostKeyCallback: hostKeyCallback,
 		Timeout:         timeout,
 	}
 
