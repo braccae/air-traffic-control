@@ -3,6 +3,7 @@ package zfs
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -344,6 +345,20 @@ func (p *Plugin) ManagementActions() []newapi.ManagementActionSpec {
 		},
 		{
 			ActionSpec: plugin.ActionSpec{
+				Name:        "snapshot_auto",
+				Label:       "Create Timestamped Snapshot",
+				Description: "Take a snapshot whose name carries the run timestamp (safe for recurring schedules)",
+				Options: []plugin.OptionSchema{
+					{Name: "dataset", Type: "string", Required: true, Description: "Dataset path (e.g. tank/data)"},
+					{Name: "tag", Type: "string", Required: false, Default: "auto", Description: "Snapshot name prefix (letters, digits, dot, underscore, dash)"},
+				},
+			},
+			Category:         newapi.ActionCategoryLifecycle,
+			Idempotent:       false,
+			InvalidatesKinds: []plugin.Kind{plugin.KindStorage},
+		},
+		{
+			ActionSpec: plugin.ActionSpec{
 				Name:        "create_dataset",
 				Label:       "Create Dataset",
 				Description: "Create a new ZFS filesystem dataset",
@@ -387,10 +402,34 @@ func (p *Plugin) Actions() []plugin.ActionSpec {
 func (p *Plugin) ValidateAction(h plugin.HostFacts, action string, opts map[string]any) error {
 	for _, spec := range p.ManagementActions() {
 		if strings.EqualFold(spec.Name, action) {
-			return newapi.ValidateManagementOptions(spec, opts)
+			if err := newapi.ValidateManagementOptions(spec, opts); err != nil {
+				return err
+			}
+			return rejectUnknownOptions(spec, opts)
 		}
 	}
 	return fmt.Errorf("unsupported zfs action: %s", action)
+}
+
+// rejectUnknownOptions rejects option keys the action does not declare, so a
+// misspelled dataset or tag fails loudly instead of being silently ignored.
+// ValidateManagementOptions only checks required fields and enums.
+func rejectUnknownOptions(spec newapi.ManagementActionSpec, opts map[string]any) error {
+	known := make(map[string]struct{}, len(spec.Options))
+	for _, opt := range spec.Options {
+		known[opt.Name] = struct{}{}
+	}
+	unknown := make([]string, 0, len(opts))
+	for key := range opts {
+		if _, ok := known[key]; !ok {
+			unknown = append(unknown, key)
+		}
+	}
+	if len(unknown) == 0 {
+		return nil
+	}
+	sort.Strings(unknown)
+	return fmt.Errorf("unknown option %q for action %q", unknown[0], spec.Name)
 }
 
 func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any) (plugin.TaskSpec, error) {
@@ -441,6 +480,28 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 						"name":  target,
 						"state": "present",
 					},
+				},
+			},
+		}, nil
+
+	case "snapshot_auto":
+		dataset, _ := opts["dataset"].(string)
+		tag, _ := opts["tag"].(string)
+		cmd, err := TimestampedSnapshotCommand(dataset, tag)
+		if err != nil {
+			return plugin.TaskSpec{}, err
+		}
+		if tag == "" {
+			tag = DefaultAutoSnapshotTag
+		}
+		return plugin.TaskSpec{
+			Name: fmt.Sprintf("Snapshot ZFS dataset %s@%s", dataset, tag),
+			Steps: []plugin.TaskStep{
+				{
+					Name:   "Create timestamped snapshot",
+					Module: "ansible.builtin.shell",
+					Become: plugin.BoolPtr(true),
+					Params: map[string]any{"cmd": cmd},
 				},
 			},
 		}, nil
