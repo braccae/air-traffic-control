@@ -8,6 +8,7 @@
 #   recreate.sh install [name...]    unattended ISO install for `iso` entries (NOT idempotent)
 #   recreate.sh reset <name>         roll an `iso` VM back to its `clean` snapshot
 #   recreate.sh verify [name...]     OS/package-manager/network/agent matrix over SSH or WinRM
+#   recreate.sh forget <name>        drop a VM's SSH host keys from the fleet known_hosts
 #   recreate.sh down <vmid>          stop and destroy one VM after confirmation
 #
 # Entries have a kind: `cloud` VMs are created from a cloud image with cloud-init
@@ -21,7 +22,8 @@
 #       FLEET_ISO_STORAGE, FLEET_STORAGE, FLEET_BRIDGE, FLEET_SSH_USER,
 #       FLEET_DISK_GB, FLEET_BOOT_TIMEOUT, FLEET_DNS, FLEET_FILE,
 #       FLEET_VIRTIO_ISO, FLEET_WIN_USER, FLEET_WIN_PORT, FLEET_WIN_DISK_GB,
-#       FLEET_WIN_IMAGE_INDEX, FLEET_INSTALL_TIMEOUT, FLEET_SECRETS_FILE.
+#       FLEET_WIN_IMAGE_INDEX, FLEET_INSTALL_TIMEOUT, FLEET_SECRETS_FILE,
+#       FLEET_KNOWN_HOSTS.
 # See docs/hardware-test-fleet.md.
 set -euo pipefail
 
@@ -49,6 +51,9 @@ FLEET_WIN_DISK_GB=${FLEET_WIN_DISK_GB:-40}
 FLEET_WIN_IMAGE_INDEX=${FLEET_WIN_IMAGE_INDEX:-2}
 FLEET_INSTALL_TIMEOUT=${FLEET_INSTALL_TIMEOUT:-3600}
 FLEET_SECRETS_FILE=${FLEET_SECRETS_FILE:-$SCRIPT_DIR/fleet-secrets.env}
+# Host keys of the disposable test VMs are kept only here, never in the
+# operator's ~/.ssh/known_hosts. sweep.sh verifies the fleet against this file.
+FLEET_KNOWN_HOSTS=${FLEET_KNOWN_HOSTS:-$SCRIPT_DIR/results/known_hosts}
 WIN_MEDIA_DIR=$SCRIPT_DIR/windows
 WIN_MEDIA_NAME=atc-autounattend.iso
 WIN_SNAPSHOT=clean
@@ -113,6 +118,34 @@ guest_ssh() {
 vm_ip() { printf '%s.%s' "$FLEET_SUBNET" "$1"; }
 vm_hostname() { printf 'atc-test-%s' "$1"; }
 is_iso() { [[ ${F_KIND[$1]:-cloud} == iso ]]; }
+
+# Test VMs are disposable and reuse addresses, so their SSH host keys are
+# never pinned in the operator's known_hosts. The sweep keeps its own file
+# (FLEET_KNOWN_HOSTS, gitignored under results/) and verifies the fleet
+# against it; a VM's entries are dropped when the VM is created, reinstalled,
+# rolled back or destroyed. `recreate.sh forget <name>` does it by hand after
+# a host-key warning.
+forget_host_key() {
+  local name=$1 ip host before after
+  [[ -n ${F_IP[$name]:-} ]] || die "unknown fleet host: $name"
+  ip=$(vm_ip "${F_IP[$name]}")
+  host=$(vm_hostname "$name")
+  [[ -e $FLEET_KNOWN_HOSTS ]] || return 0
+  [[ -r $FLEET_KNOWN_HOSTS && -w $FLEET_KNOWN_HOSTS ]] ||
+    die "cannot read/write the fleet known_hosts: $FLEET_KNOWN_HOSTS"
+  command -v ssh-keygen >/dev/null 2>&1 ||
+    die "ssh-keygen is required to clear host keys from $FLEET_KNOWN_HOSTS"
+  mkdir -p -- "$(dirname -- "$FLEET_KNOWN_HOSTS")"
+  before=$(cksum <"$FLEET_KNOWN_HOSTS")
+  # -R understands plain and hashed entries; a no-op match is not an error.
+  ssh-keygen -R "$ip" -f "$FLEET_KNOWN_HOSTS" >/dev/null 2>&1 || true
+  ssh-keygen -R "$host" -f "$FLEET_KNOWN_HOSTS" >/dev/null 2>&1 || true
+  rm -f -- "$FLEET_KNOWN_HOSTS.old"
+  after=$(cksum <"$FLEET_KNOWN_HOSTS")
+  if [[ $before != "$after" ]]; then
+    echo "forgot SSH host keys for $name ($ip) in $FLEET_KNOWN_HOSTS"
+  fi
+}
 
 load_fleet() {
   [[ -r $FLEET_FILE ]] || die "fleet file not found: $FLEET_FILE"
@@ -441,6 +474,7 @@ create_vm() {
   if ip_in_use "$ip"; then
     die "refusing to create $name: $ip already answers ping/ARP"
   fi
+  forget_host_key "$name"
   quorum_begin
   copy_pubkey
   local image_path
@@ -505,6 +539,7 @@ install_windows_vm() {
   refresh_vm_list
   [[ -z ${VM_STATUS[$vmid]:-} ]] || die "VM $vmid ($name) already exists; run 'down $vmid' first"
   ip_in_use "$ip" && die "refusing to install $name: $ip already answers ping/ARP"
+  forget_host_key "$name"
   load_win_secret
   local win_iso virtio_iso
   win_iso=$(ensure_image "${F_IMAGE[$name]}")
@@ -718,6 +753,7 @@ cmd_reset() {
     remote qm shutdown "$vmid" --timeout 180 || remote qm stop "$vmid"
   fi
   remote qm rollback "$vmid" "$WIN_SNAPSHOT"
+  forget_host_key "$name"
   remote qm start "$vmid"
   wait_for_tcp "$ip" "$FLEET_WIN_PORT" "$FLEET_BOOT_TIMEOUT" || die "$name did not answer WinRM on $ip after the rollback"
   echo "$name rolled back to '$WIN_SNAPSHOT' and running at $ip"
@@ -859,6 +895,7 @@ cmd_down() {
   quorum_begin
   remote qm stop "$vmid" >/dev/null 2>&1 || true
   remote qm destroy "$vmid"
+  forget_host_key "$name"
   echo "VM $vmid destroyed"
 }
 
@@ -893,6 +930,12 @@ case $command in
     shift
     load_fleet
     cmd_verify "$@"
+    ;;
+  forget)
+    shift
+    load_fleet
+    (( $# == 1 )) || die "forget takes exactly one fleet name"
+    forget_host_key "$1"
     ;;
   down)
     shift
