@@ -135,6 +135,9 @@ func closedLocalPort(t *testing.T) int {
 
 func newSSHTestPool(t *testing.T) *atcssh.ClientPool {
 	t.Helper()
+	// Node SSH paths verify host keys by default (accept-new against
+	// ~/.ssh/known_hosts): keep tests from touching the real file.
+	t.Setenv("HOME", t.TempDir())
 	pool := atcssh.NewClientPool(atcssh.PoolConfig{HeartbeatInterval: time.Hour})
 	t.Cleanup(func() { _ = pool.Close() })
 	return pool

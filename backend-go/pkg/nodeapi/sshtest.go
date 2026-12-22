@@ -37,6 +37,22 @@ type sshTestResponse struct {
 
 const sshTestCommand = `printf 'user=%s\n' "$(id -un)"; printf 'host=%s\n' "$(uname -n)"`
 
+// newSSHTestConfig assembles the SSH transport config for a test connection.
+// Host key verification defaults to accept-new against ~/.ssh/known_hosts,
+// matching the node SSH paths in runner.go.
+func newSSHTestConfig(req sshTestRequest, timeout time.Duration) ssh.Config {
+	return ssh.Config{
+		Host:           req.Host,
+		Port:           req.Port,
+		User:           req.SSHUser,
+		VaultSecretID:  strings.TrimSpace(req.VaultSecretID),
+		AuthMethod:     strings.TrimSpace(req.AuthMethod),
+		Timeout:        timeout,
+		HostKeyPolicy:  ssh.HostKeyPolicyAcceptNew,
+		KnownHostsFile: defaultKnownHostsFile(),
+	}
+}
+
 // NewSSHTestHandler builds the POST /api/ssh/test handler. It resolves the
 // referenced vault secret, opens a real SSH connection, and reports the remote
 // identity. Failures return 502 with the exact transport error.
@@ -86,14 +102,7 @@ func NewSSHTestHandler(pool *ssh.ClientPool) http.HandlerFunc {
 			timeout = 10 * time.Second
 		}
 
-		cfg := ssh.Config{
-			Host:          req.Host,
-			Port:          req.Port,
-			User:          req.SSHUser,
-			VaultSecretID: strings.TrimSpace(req.VaultSecretID),
-			AuthMethod:    strings.TrimSpace(req.AuthMethod),
-			Timeout:       timeout,
-		}
+		cfg := newSSHTestConfig(req, timeout)
 		resp := sshTestResponse{
 			Host:          cfg.Host,
 			Port:          cfg.Port,

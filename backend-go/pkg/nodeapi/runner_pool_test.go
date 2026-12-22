@@ -25,6 +25,9 @@ func (runnerOfflineDialer) Dial(context.Context, string, string) (net.Conn, erro
 // handing the command to the client pool. The dial fails offline, which is the
 // expected transport error.
 func TestSSHRunnerRemotePoolCall(t *testing.T) {
+	// The node SSH path verifies host keys by default (accept-new against
+	// ~/.ssh/known_hosts): keep this test from touching the real file.
+	t.Setenv("HOME", t.TempDir())
 	p, ok := plugin.Get("connection/tailscale")
 	if !ok {
 		t.Fatal("connection/tailscale plugin is not registered")

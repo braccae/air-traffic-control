@@ -30,6 +30,14 @@ type Config struct {
 	AuthMethod    string
 	NodeType      types.NodeType
 	Timeout       time.Duration
+	// HostKeyPolicy selects host key verification: "accept-new", "strict" or
+	// "ignore" (see HostKeyCallback). An empty value is the legacy back-compat
+	// behavior, ssh.InsecureIgnoreHostKey; the node SSH paths in pkg/nodeapi
+	// always set a policy, defaulting to accept-new.
+	HostKeyPolicy string
+	// KnownHostsFile is the known_hosts file verified against. When empty,
+	// strict and accept-new default to ~/.ssh/known_hosts; ignore needs none.
+	KnownHostsFile string
 	// Dialer optionally transports the underlying TCP connection (for example
 	// over ATC's own tsnet node when the host has no local tailscaled route).
 	// When nil a direct TCP dial is used.
