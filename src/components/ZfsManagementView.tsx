@@ -26,6 +26,7 @@ import {
 } from '../utils/zfsParser.ts';
 import { safeFetchJson } from '../utils/apiDefensive.ts';
 import { ZfsSnapshotSchedulePanel } from './ZfsSnapshotSchedulePanel.tsx';
+import { ZfsSnapshotSendPanel } from './ZfsSnapshotSendPanel.tsx';
 import {
   buildSnapshotSchedulePayload,
   snapshotAutoOptions,
@@ -34,6 +35,12 @@ import {
   validateSnapshotScheduleForm,
   type SnapshotScheduleSummary,
 } from '../utils/zfsSnapshotSchedule.ts';
+import {
+  buildSendQueueTask,
+  snapshotSendOptions,
+  validateSnapshotSendForm,
+  type SnapshotSendForm,
+} from '../utils/zfsSnapshotSend.ts';
 
 export interface LvmPhysicalVolume {
   name: string;
@@ -475,6 +482,12 @@ const ZfsManagementViewContent: React.FC<ZfsManagementViewProps & { node: NodeIt
   const [snapshotSchedulesBusy, setSnapshotSchedulesBusy] = useState(false);
   const [snapshotSchedulesError, setSnapshotSchedulesError] = useState<string | null>(null);
   const snapshotSchedulesAbortRef = useRef<AbortController | null>(null);
+  // One-off `snapshot_send` replication: the compiled action is staged into the
+  // mutation queue, never executed here, so the host write stays a deliberate
+  // operator action in the Tasks log.
+  const [sendBusy, setSendBusy] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
+  const [sendNotice, setSendNotice] = useState<string | null>(null);
   // The plugin API and the cron scope both key off the node id in this view.
   const hostTarget = node.id;
 
@@ -553,6 +566,9 @@ const ZfsManagementViewContent: React.FC<ZfsManagementViewProps & { node: NodeIt
     setSnapshotSchedules([]);
     setSnapshotSchedulesError(null);
     setSnapshotSchedulesLoading(false);
+    setSendBusy(false);
+    setSendError(null);
+    setSendNotice(null);
     return () => {
       snapshotAbortRef.current?.abort();
       snapshotSchedulesAbortRef.current?.abort();
@@ -686,6 +702,71 @@ const ZfsManagementViewContent: React.FC<ZfsManagementViewProps & { node: NodeIt
       );
     } finally {
       setSnapshotSchedulesBusy(false);
+    }
+  };
+
+  const handleSendSnapshot = async (form: SnapshotSendForm) => {
+    const validation = validateSnapshotSendForm(form);
+    if (validation) {
+      setSendError(validation);
+      return;
+    }
+    setSendBusy(true);
+    setSendError(null);
+    setSendNotice(null);
+    try {
+      // 1. Compile the server-owned action into a declarative TaskSpec.
+      const actionRes = await fetch(
+        `/api/nodes/${encodeURIComponent(node.id)}/plugins/storage/zfs/actions/snapshot_send`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(snapshotSendOptions(form)),
+        }
+      );
+      const spec = (await actionRes.json().catch(() => ({}))) as { error?: string };
+      if (!actionRes.ok) {
+        throw new Error(spec?.error || `snapshot send action failed (HTTP ${actionRes.status})`);
+      }
+
+      const queuedTask = buildSendQueueTask(hostTarget, spec);
+      if (!queuedTask) throw new Error('snapshot send compiled no usable steps');
+
+      // 2. Stage it into the mutation queue; the operator runs it from there.
+      const res = await fetch('/api/queue/task', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: queuedTask.task.name,
+          targetNodeId: node.id,
+          targetNodeName: node.name,
+          targetHostRoute: node.tailscaleHost || node.tailscaleIp || node.ip || 'localhost',
+          targetSshUser: node.sshUser || 'core',
+          targetSshPort: node.port || 22,
+          category: 'storage',
+          primaryModule: queuedTask.task.steps[0]?.module || 'ansible.builtin.shell',
+          steps: queuedTask.task.steps,
+          become: true,
+          status: 'staged',
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        success?: boolean;
+        error?: string;
+        task?: { id?: string };
+      };
+      if (!res.ok || data?.success === false) {
+        throw new Error(data?.error || `failed to stage snapshot send (HTTP ${res.status})`);
+      }
+      setSendNotice(
+        `Replication staged into the mutation queue (Task ${data?.task?.id ?? 'staged'}). Review and run it from the Tasks log.`
+      );
+    } catch (err: any) {
+      setSendError(
+        shortErrorLine(err?.message || 'Snapshot send request failed', 'Snapshot send request failed.')
+      );
+    } finally {
+      setSendBusy(false);
     }
   };
 
@@ -886,6 +967,18 @@ const ZfsManagementViewContent: React.FC<ZfsManagementViewProps & { node: NodeIt
       ? 'Engine: LVM / XFS'
       : 'Engine: Standard Storage';
 
+  // Suggestions for the replication form only: dataset names from the parsed
+  // snapshot inventory and de-duplicated snapshot names. Both fields stay free
+  // text, since a receive target may not exist yet.
+  const sendDatasetNames = Array.from(
+    new Set(
+      (snapshotInventory?.snapshots ?? []).map(snapshot => snapshot.dataset).filter(Boolean)
+    )
+  );
+  const sendSnapshotNames = Array.from(
+    new Set((snapshotInventory?.snapshots ?? []).map(snapshot => snapshot.name).filter(Boolean))
+  );
+
   return (
     <section className="bg-[#171a2d] rounded-lg p-4 flex flex-col border border-[#313447] shadow-lg space-y-4">
       {/* Header */}
@@ -1081,6 +1174,16 @@ const ZfsManagementViewContent: React.FC<ZfsManagementViewProps & { node: NodeIt
               onCreate={handleCreateSnapshotSchedule}
               onDelete={handleDeleteSnapshotSchedule}
               onRunNow={handleRunSnapshotScheduleNow}
+            />
+          )}
+          {snapshotsLoaded && (
+            <ZfsSnapshotSendPanel
+              datasetNames={sendDatasetNames}
+              snapshotNames={sendSnapshotNames}
+              busy={sendBusy}
+              error={sendError}
+              notice={sendNotice}
+              onSend={handleSendSnapshot}
             />
           )}
         </div>
