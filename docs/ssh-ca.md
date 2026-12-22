@@ -58,6 +58,7 @@ status := ca.Status()  // CA public key, fingerprint and counters
 | `List()` | Stored metadata sorted by expiry then serial. |
 | `Status()` | CA public key, `SHA256:` fingerprint, issued and revoked counts. |
 | `KnownHostsAuthorityLine(pattern)` | The client-side trust line, see below. |
+| `KRL()` | The unsigned OpenSSH Key Revocation List of the unexpired revoked serials, see below. |
 
 ## HTTP API
 
@@ -73,6 +74,7 @@ running. All responses are `Cache-Control: no-store`.
 | `POST /api/sshca/certificates` | Issues a host certificate from `{"publicKey", "principals", "keyId", "ttlSeconds"}` and answers `{"serial", "authorizedKey", "principals", "keyId", "notAfter"}`. The private key is never returned. |
 | `DELETE /api/sshca/certificates/<serial>` | Revokes a decimal serial; an optional `reason` query is stored. An unknown serial is `404` and revoking twice is `200`. |
 | `GET /api/sshca/known-hosts` | The `@cert-authority` line as `text/plain`; an optional `host` pattern defaults to `*`. |
+| `GET /api/sshca/krl` | The unsigned OpenSSH KRL as binary `application/octet-stream`. |
 
 Request bodies are strict JSON (unknown fields and trailing data are rejected)
 capped at 4 KiB. Validation errors answer `400`, an unknown serial `404`, and an
@@ -156,15 +158,22 @@ falling back to `ignore`.
 
 ## Revocation
 
-Revocations are recorded in the state file and survive restarts. There is no
-Key Revocation List (KRL) yet, so consumers must check `List`/the state
-themselves until that increment lands; a revoked certificate still verifies
-cryptographically.
+Revocations are recorded in the state file and survive restarts.
+`CA.KRL()` (served as `GET /api/sshca/krl`) renders them as an unsigned OpenSSH
+Key Revocation List: the CA public key plus the serials of every revoked
+certificate that has not expired yet. Point the server's `sshd_config` at it
+with `RevokedKeys /path/to/krl`, and the client at it with
+`RevokedHostKeys /path/to/krl` (or `ssh -o RevokedHostKeys=...`), so a revoked
+host certificate is rejected instead of verifying cryptographically.
+
+The KRL is unsigned: OpenSSH 9.4 and later refuse signed KRLs, so it carries no
+signature section and must be transported over an authenticated channel (the
+daemon's API or an SSH session). A KRL fetched over an unauthenticated channel
+can be replaced with one that revokes nothing.
 
 ## Planned
 
 - A UI for issuing, listing and revoking host certificates (the HTTP API is
   mounted, but no frontend uses it yet).
-- Generate an OpenSSH KRL from the revocation state.
 - Wire host certificates into the SSH connection layer.
 - User certificates (a separate certificate profile).

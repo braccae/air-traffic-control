@@ -1,11 +1,13 @@
 package sshca
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -84,6 +86,7 @@ func TestAPINilCAAnswers503(t *testing.T) {
 		{http.MethodPost, "/api/sshca/certificates", `{"publicKey":"x","principals":["h"]}`},
 		{http.MethodDelete, "/api/sshca/certificates/1", ""},
 		{http.MethodGet, "/api/sshca/known-hosts", ""},
+		{http.MethodGet, "/api/sshca/krl", ""},
 	}
 	for _, tc := range cases {
 		rec := apiRequest(t, mux, tc.method, tc.path, tc.body)
@@ -262,6 +265,44 @@ func TestAPIKnownHosts(t *testing.T) {
 	}
 }
 
+func TestAPIKRL(t *testing.T) {
+	ca, mux := newAPITestMux(t)
+	rec := apiRequest(t, mux, http.MethodGet, "/api/sshca/krl", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code = %d, want 200, body %s", rec.Code, rec.Body)
+	}
+	if got := rec.Header().Get("Content-Type"); got != "application/octet-stream" {
+		t.Fatalf("Content-Type = %q, want application/octet-stream", got)
+	}
+	want, err := ca.KRL()
+	if err != nil {
+		t.Fatalf("KRL: %v", err)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), want) {
+		t.Fatalf("body = %x, want the CA KRL %x", rec.Body.Bytes(), want)
+	}
+}
+
+func TestAPIKRLError(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "sshca")
+	seedState(t, dir, caState{Revoked: map[string]revokedRecord{
+		"not-a-serial": {NotAfter: testNow.Add(time.Hour)},
+	}})
+	ca, err := Open(dir, fixedOptions())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	mux := http.NewServeMux()
+	NewAPI(APIOptions{CA: ca}).Register(mux)
+	rec := apiRequest(t, mux, http.MethodGet, "/api/sshca/krl", "")
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("code = %d, want 500, body %s", rec.Code, rec.Body)
+	}
+	if body := rec.Body.String(); strings.Contains(body, "not-a-serial") || strings.Contains(body, "uint64") {
+		t.Fatalf("body leaked the internal error: %s", body)
+	}
+}
+
 func TestAPIMethodNotAllowed(t *testing.T) {
 	_, mux := newAPITestMux(t)
 	cases := []struct{ method, path, allow string }{
@@ -269,6 +310,7 @@ func TestAPIMethodNotAllowed(t *testing.T) {
 		{http.MethodPut, "/api/sshca/certificates", http.MethodGet + ", " + http.MethodPost},
 		{http.MethodGet, "/api/sshca/certificates/1", http.MethodDelete},
 		{http.MethodPost, "/api/sshca/known-hosts", http.MethodGet},
+		{http.MethodPost, "/api/sshca/krl", http.MethodGet},
 	}
 	for _, tc := range cases {
 		rec := apiRequest(t, mux, tc.method, tc.path, "")

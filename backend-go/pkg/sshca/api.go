@@ -95,6 +95,16 @@ func (a *API) handleSubtree(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.knownHosts(w, r)
+	case path == "krl":
+		if !a.available(w) {
+			return
+		}
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		a.krl(w)
 	default:
 		writeError(w, http.StatusNotFound, "not found")
 	}
@@ -226,6 +236,20 @@ func (a *API) knownHosts(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.WriteString(w, a.ca.KnownHostsAuthorityLine(pattern))
+}
+
+// krl serves the unsigned revocation list as raw bytes.
+func (a *API) krl(w http.ResponseWriter) {
+	krl, err := a.ca.KRL()
+	if err != nil {
+		// The internal error may name state contents, so it is not echoed.
+		writeError(w, http.StatusInternalServerError, "could not generate the KRL")
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(krl)
 }
 
 // decodeBody decodes exactly one strict JSON object, capped at maxBodyBytes.
