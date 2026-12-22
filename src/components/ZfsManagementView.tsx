@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import type { NodeItem } from '../types/index.ts';
+import type { CronSchedule } from '../types/cron.ts';
 import {
   parseZfsPools,
   parseZfsDatasets,
@@ -24,6 +25,15 @@ import {
   type PoolStateTone,
 } from '../utils/zfsParser.ts';
 import { safeFetchJson } from '../utils/apiDefensive.ts';
+import { ZfsSnapshotSchedulePanel } from './ZfsSnapshotSchedulePanel.tsx';
+import {
+  buildSnapshotSchedulePayload,
+  snapshotAutoOptions,
+  snapshotStepsForSchedule,
+  summarizeSnapshotSchedules,
+  validateSnapshotScheduleForm,
+  type SnapshotScheduleSummary,
+} from '../utils/zfsSnapshotSchedule.ts';
 
 export interface LvmPhysicalVolume {
   name: string;
@@ -64,9 +74,12 @@ export interface ZfsSnapshotSectionProps {
 }
 
 /** Collapses a plain-text HTTP error body into one short line. */
-function shortErrorLine(message: string): string {
+function shortErrorLine(
+  message: string,
+  fallback = 'Snapshot inventory could not be read from the host.'
+): string {
   const firstLine = (message || '').split('\n')[0].replace(/\s+/g, ' ').trim();
-  if (!firstLine) return 'Snapshot inventory could not be read from the host.';
+  if (!firstLine) return fallback;
   return firstLine.length > 200 ? `${firstLine.slice(0, 197)}…` : firstLine;
 }
 
@@ -454,6 +467,16 @@ const ZfsManagementViewContent: React.FC<ZfsManagementViewProps & { node: NodeIt
   const [snapshotLoading, setSnapshotLoading] = useState(false);
   const [snapshotsLoaded, setSnapshotsLoaded] = useState(false);
   const snapshotAbortRef = useRef<AbortController | null>(null);
+  // Recurring `snapshot_auto` schedules for this host, read from the cron API
+  // once the snapshot card has loaded. The panel is display + callbacks; every
+  // request lives here.
+  const [snapshotSchedules, setSnapshotSchedules] = useState<SnapshotScheduleSummary[]>([]);
+  const [snapshotSchedulesLoading, setSnapshotSchedulesLoading] = useState(false);
+  const [snapshotSchedulesBusy, setSnapshotSchedulesBusy] = useState(false);
+  const [snapshotSchedulesError, setSnapshotSchedulesError] = useState<string | null>(null);
+  const snapshotSchedulesAbortRef = useRef<AbortController | null>(null);
+  // The plugin API and the cron scope both key off the node id in this view.
+  const hostTarget = node.id;
 
   const loadSnapshots = async () => {
     snapshotAbortRef.current?.abort();
@@ -486,18 +509,185 @@ const ZfsManagementViewContent: React.FC<ZfsManagementViewProps & { node: NodeIt
     }
   };
 
-  // Reset the snapshot card when the node changes and abort an in-flight read
-  // on node change or unmount.
+  // Read this host's ZFS snapshot schedules from the cron API and keep only the
+  // ones this panel owns. Aborts any previous read so a node switch can never
+  // show the old host's rows.
+  const loadSnapshotSchedules = async () => {
+    snapshotSchedulesAbortRef.current?.abort();
+    const controller = new AbortController();
+    snapshotSchedulesAbortRef.current = controller;
+    setSnapshotSchedulesLoading(true);
+    try {
+      const res = await fetch('/api/cron/schedules', { signal: controller.signal });
+      if (!res.ok) {
+        const body = await res.text().catch(() => '');
+        throw new Error(body || `Snapshot schedules read failed (HTTP ${res.status})`);
+      }
+      const json = (await res.json().catch(() => ({}))) as { schedules?: CronSchedule[] };
+      const schedules = Array.isArray(json?.schedules) ? json.schedules : [];
+      setSnapshotSchedules(summarizeSnapshotSchedules(schedules, hostTarget));
+      setSnapshotSchedulesError(null);
+    } catch (err: any) {
+      if (err?.name === 'AbortError') return;
+      setSnapshotSchedulesError(
+        shortErrorLine(
+          err?.message || 'Snapshot schedules read failed',
+          'Snapshot schedules could not be read from the host.'
+        )
+      );
+    } finally {
+      if (snapshotSchedulesAbortRef.current === controller) {
+        setSnapshotSchedulesLoading(false);
+      }
+    }
+  };
+
+  // Reset the snapshot card when the node changes and abort in-flight reads
+  // (inventory and schedules) on node change or unmount.
   useEffect(() => {
     setSnapshotInventory(null);
     setPoolStatus(null);
     setSnapshotError(null);
     setSnapshotLoading(false);
     setSnapshotsLoaded(false);
+    setSnapshotSchedules([]);
+    setSnapshotSchedulesError(null);
+    setSnapshotSchedulesLoading(false);
     return () => {
       snapshotAbortRef.current?.abort();
+      snapshotSchedulesAbortRef.current?.abort();
     };
   }, [node.id]);
+
+  // Load the schedules once the snapshot card has data; the cleanup drops the
+  // in-flight read when the card resets or the node changes.
+  useEffect(() => {
+    if (!snapshotsLoaded) return;
+    loadSnapshotSchedules();
+    return () => {
+      snapshotSchedulesAbortRef.current?.abort();
+    };
+  }, [snapshotsLoaded, node.id]);
+
+  // No role check here on purpose, following CronSchedulesPanel: the admin UI
+  // is operator-only and the API enforces authorization server-side.
+  const handleCreateSnapshotSchedule = async (input: {
+    dataset: string;
+    tag: string;
+    cronExpression: string;
+    enabled: boolean;
+  }) => {
+    const validation = validateSnapshotScheduleForm(input);
+    if (validation) {
+      setSnapshotSchedulesError(validation);
+      return;
+    }
+    setSnapshotSchedulesBusy(true);
+    setSnapshotSchedulesError(null);
+    try {
+      const options = snapshotAutoOptions(input.dataset, input.tag);
+      const actionRes = await fetch(
+        `/api/nodes/${encodeURIComponent(node.id)}/plugins/storage/zfs/actions/snapshot_auto`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ dataset: options.dataset, tag: options.tag }),
+        }
+      );
+      const spec = (await actionRes.json().catch(() => ({}))) as { error?: string };
+      if (!actionRes.ok) {
+        throw new Error(spec?.error || `snapshot action failed (HTTP ${actionRes.status})`);
+      }
+
+      const { body, error } = buildSnapshotSchedulePayload({
+        hostTarget,
+        dataset: options.dataset,
+        tag: options.tag,
+        cronExpression: input.cronExpression,
+        enabled: input.enabled,
+        steps: snapshotStepsForSchedule(spec),
+      });
+      if (error || !body) throw new Error(error || 'invalid snapshot schedule');
+
+      const res = await fetch('/api/cron/schedules', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = (await res.json().catch(() => ({}))) as { success?: boolean; error?: string };
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.error || `failed to create snapshot schedule (HTTP ${res.status})`);
+      }
+      await loadSnapshotSchedules();
+    } catch (err: any) {
+      setSnapshotSchedulesError(
+        shortErrorLine(
+          err?.message || 'Snapshot schedule request failed',
+          'Snapshot schedule request failed.'
+        )
+      );
+    } finally {
+      setSnapshotSchedulesBusy(false);
+    }
+  };
+
+  const handleDeleteSnapshotSchedule = async (id: string) => {
+    const name = snapshotSchedules.find(item => item.id === id)?.name || id;
+    if (typeof window !== 'undefined' && !window.confirm(`Delete ZFS snapshot schedule "${name}"?`)) {
+      return;
+    }
+    setSnapshotSchedulesBusy(true);
+    setSnapshotSchedulesError(null);
+    try {
+      const res = await fetch(`/api/cron/schedules/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      const data = (await res.json().catch(() => ({}))) as { success?: boolean; error?: string };
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.error || `failed to delete snapshot schedule (HTTP ${res.status})`);
+      }
+      await loadSnapshotSchedules();
+    } catch (err: any) {
+      setSnapshotSchedulesError(
+        shortErrorLine(
+          err?.message || 'Snapshot schedule delete failed',
+          'Snapshot schedule delete failed.'
+        )
+      );
+    } finally {
+      setSnapshotSchedulesBusy(false);
+    }
+  };
+
+  const handleRunSnapshotScheduleNow = async (id: string) => {
+    setSnapshotSchedulesBusy(true);
+    setSnapshotSchedulesError(null);
+    try {
+      const res = await fetch(`/api/cron/schedules/${encodeURIComponent(id)}/run`, {
+        method: 'POST',
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        success?: boolean;
+        error?: string;
+        run?: { error?: string };
+      };
+      if (!res.ok || !data?.success) {
+        throw new Error(
+          data?.run?.error || data?.error || `failed to run snapshot schedule (HTTP ${res.status})`
+        );
+      }
+      await loadSnapshotSchedules();
+    } catch (err: any) {
+      setSnapshotSchedulesError(
+        shortErrorLine(
+          err?.message || 'Snapshot schedule run failed',
+          'Snapshot schedule run failed.'
+        )
+      );
+    } finally {
+      setSnapshotSchedulesBusy(false);
+    }
+  };
 
   const handleScrubPool = async (poolName: string) => {
     try {
@@ -881,6 +1071,18 @@ const ZfsManagementViewContent: React.FC<ZfsManagementViewProps & { node: NodeIt
             />
           )}
           {snapshotsLoaded && poolStatus && <ZfsPoolStatusSection view={poolStatus} />}
+          {snapshotsLoaded && (
+            <ZfsSnapshotSchedulePanel
+              datasetNames={datasets.map(dataset => dataset.name)}
+              schedules={snapshotSchedules}
+              loading={snapshotSchedulesLoading}
+              busy={snapshotSchedulesBusy}
+              error={snapshotSchedulesError}
+              onCreate={handleCreateSnapshotSchedule}
+              onDelete={handleDeleteSnapshotSchedule}
+              onRunNow={handleRunSnapshotScheduleNow}
+            />
+          )}
         </div>
       )}
 
