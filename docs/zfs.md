@@ -253,14 +253,14 @@ snapshots of one dataset through the mutation queue:
   occurrence and the targets keep the input order.
 
 Nothing runs when the task is staged: the operator still has to execute it from
-the queue. The compiled task has exactly one `community.general.zfs` step per
-snapshot, in input order, with `name: dataset@snapshot` and `state: absent`, so
-a failure stops at the failing snapshot and the queue log shows exactly what
-was processed. The action never adds `-r`. Note that the current
-`community.general.zfs` destroy path runs `zfs destroy -R` internally, which
-also removes same-named snapshots in child datasets; replacing it with a
-non-recursive destroy is a follow-up. The action is idempotent because
-`state: absent` leaves a snapshot that no longer exists untouched.
+the queue. The compiled task has exactly one step per snapshot, in input order,
+and each step is a plain non-recursive `zfs destroy <dataset>@<snapshot>` run
+through `ansible.builtin.command` with an `argv` list - no shell, no quoting.
+`community.general.zfs` is deliberately not used: its destroy path always adds
+`-R`, which would also remove same-named snapshots in child datasets and
+dependents. The action is not idempotent: destroying a snapshot that no longer
+exists exits non-zero, so the step fails visibly instead of being silently
+skipped.
 
 The advisory retention plan's `PlanHash` is **not** verified by this action. It
 is a confirmation aid for the operator, not a security control: the compile

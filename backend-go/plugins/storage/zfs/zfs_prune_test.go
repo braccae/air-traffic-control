@@ -153,14 +153,22 @@ func TestZFSPlugin_CompileSnapshotPrune(t *testing.T) {
 		if step.Name != "Destroy snapshot "+want[i] {
 			t.Errorf("step %d name = %q", i, step.Name)
 		}
-		if step.Module != "community.general.zfs" {
-			t.Errorf("step %d module = %q", i, step.Module)
+		if step.Module == "community.general.zfs" {
+			t.Errorf("step %d must not use community.general.zfs: its destroy path adds -R", i)
 		}
-		if step.Params["name"] != want[i] {
-			t.Errorf("step %d name param = %v, want %q", i, step.Params["name"], want[i])
+		if step.Module != "ansible.builtin.command" {
+			t.Errorf("step %d module = %q, want ansible.builtin.command", i, step.Module)
 		}
-		if step.Params["state"] != "absent" {
-			t.Errorf("step %d state = %v, want absent", i, step.Params["state"])
+		argv, ok := step.Params["argv"].([]string)
+		if !ok {
+			t.Fatalf("step %d argv = %T, want []string", i, step.Params["argv"])
+		}
+		wantArgv := []string{"zfs", "destroy", want[i]}
+		if !reflect.DeepEqual(argv, wantArgv) {
+			t.Errorf("step %d argv = %v, want %v", i, argv, wantArgv)
+		}
+		if _, has := step.Params["name"]; has {
+			t.Errorf("step %d must not set a name param", i)
 		}
 		if step.Become == nil || !*step.Become {
 			t.Errorf("step %d become = %v, want true", i, step.Become)

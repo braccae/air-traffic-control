@@ -387,7 +387,7 @@ func (p *Plugin) ManagementActions() []newapi.ManagementActionSpec {
 			Category:         newapi.ActionCategoryLifecycle,
 			Dangerous:        true,
 			ConfirmPrompt:    "Permanently destroy these ZFS snapshots?",
-			Idempotent:       true,
+			Idempotent:       false,
 			InvalidatesKinds: []plugin.Kind{plugin.KindStorage},
 		},
 		{
@@ -576,9 +576,9 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 		for _, target := range targets {
 			steps = append(steps, plugin.TaskStep{
 				Name:   fmt.Sprintf("Destroy snapshot %s", target),
-				Module: "community.general.zfs",
+				Module: "ansible.builtin.command",
 				Become: plugin.BoolPtr(true),
-				Params: map[string]any{"name": target, "state": "absent"},
+				Params: map[string]any{"argv": []string{"zfs", "destroy", target}},
 			})
 		}
 		return plugin.TaskSpec{
