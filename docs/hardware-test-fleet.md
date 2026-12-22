@@ -83,9 +83,17 @@ ssh -i ~/.ssh/id_ed25519 atc-test@10.8.10.<suffix>
 The public key (`$FLEET_KEY.pub`, default `~/.ssh/id_ed25519.pub`) is injected by
 Proxmox cloud-init at creation time; there are no passwords. Cloud images
 disable root SSH login. Test VMs are disposable and reuse addresses, so
-`recreate.sh` does not pin their SSH host keys (it uses
+`recreate.sh` does not pin their SSH host keys (its own guest commands use
 `UserKnownHostsFile=/dev/null`); the connection to the Proxmox host itself keeps
 strict host-key checking.
+
+The recurring sweep does verify host keys, but against a fleet-owned file
+instead of yours: `results/known_hosts` (git-ignored, override with
+`FLEET_KNOWN_HOSTS`) with the `accept-new` policy. `recreate.sh` drops a VM's
+entries from that file when the VM is created, reinstalled (`install`), rolled
+back (`reset`) or destroyed (`down`); run `recreate.sh forget <name>` after a
+host-key warning. The sweep never reads or writes `~/.ssh/known_hosts`; clear
+stale personal entries for a fleet address with `ssh-keygen -R 10.8.10.<suffix>`.
 
 The Windows VM has no SSH server: it is reached over WinRM with the `atc-test`
 password from `fleet-secrets.env` (see the Windows section below).
@@ -119,7 +127,8 @@ Environment overrides: `FLEET_SSH` (`root@10.8.10.3`), `FLEET_KEY`,
 `FLEET_VIRTIO_ISO` (`virtio-win.iso`), `FLEET_WIN_USER` (`atc-test`),
 `FLEET_WIN_PORT` (`5985`), `FLEET_WIN_DISK_GB` (`40`),
 `FLEET_WIN_IMAGE_INDEX` (`2`), `FLEET_INSTALL_TIMEOUT` (`3600`),
-`FLEET_SECRETS_FILE` (`scripts/hwtest-fleet/fleet-secrets.env`).
+`FLEET_SECRETS_FILE` (`scripts/hwtest-fleet/fleet-secrets.env`),
+`FLEET_KNOWN_HOSTS` (`scripts/hwtest-fleet/results/known_hosts`).
 
 ### DNS on noodle
 
@@ -432,6 +441,15 @@ Requirements: `bash`, `go`, `curl`, `jq`, `flock`, `ssh`, `ssh-agent`/`ssh-add`
 and the fleet SSH key (default `~/.ssh/id_ed25519`, override with `FLEET_KEY`).
 The script is non-interactive and cleans up daemon, agent and temp dir in a trap.
 `FLEET_FILE`, `FLEET_SUBNET` and `FLEET_SSH_USER` work like in `recreate.sh`.
+
+Host key verification is `accept-new` against `FLEET_KNOWN_HOSTS` (default
+`results/known_hosts`, git-ignored), not the operator's `~/.ssh/known_hosts`.
+The file is the fleet's trust-on-first-use store: the first sweep of a host
+records the negotiated key type, and a later run reuses it. A VM recreated
+outside `recreate.sh` leaves a stale entry, which shows up as a changed host
+key on every plugin for that host; `recreate.sh forget <name>` clears it. Key
+types are recorded per type, so a host known only by a different type is
+rejected too - clear the entry rather than weakening the policy.
 
 `iso` entries are swept over WinRM instead of SSH; see "Windows host in the
 sweep" below.

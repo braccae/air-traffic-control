@@ -35,6 +35,10 @@ FLEET_WIN_USER=${FLEET_WIN_USER:-atc-test}
 FLEET_WIN_PORT=${FLEET_WIN_PORT:-5985}
 FLEET_SECRETS_FILE=${FLEET_SECRETS_FILE:-$SCRIPT_DIR/fleet-secrets.env}
 WIN_PASSWORD_ENV=ATC_WIN_PASSWORD
+# Host keys of the disposable test VMs live in a fleet-owned file, never in the
+# operator's ~/.ssh/known_hosts. recreate.sh drops a VM's entries when the VM is
+# created, reinstalled, rolled back or destroyed (`recreate.sh forget <name>`).
+FLEET_KNOWN_HOSTS=${FLEET_KNOWN_HOSTS:-$SCRIPT_DIR/results/known_hosts}
 
 # Shared build locks, held in the same order as every gate: main checkout
 # first, then this workspace. Overridable only so tests can use temp locks.
@@ -371,10 +375,15 @@ daemon_alive() {
 }
 
 register_host() {
-  local name=$1 id="hwtest-$1" ip=${HOST_IP[$1]} payload resp
+  local name=$1 id="hwtest-$1" ip=${HOST_IP[$1]} payload resp overrides=""
   if is_windows_host "$name"; then
     payload=$(printf '{"id":"%s","name":"%s","ip":"%s","port":%d,"sshUser":"%s","authMethod":"ntlm","nodeType":"windows"}' \
       "$id" "$id" "$ip" "$FLEET_WIN_PORT" "$WIN_USER")
+    # Same node update as the Windows E2E: the node names the environment
+    # variable carrying the password (password_env); the password itself is
+    # never sent over HTTP.
+    overrides=$(printf '"connection":"connection/winrm","winrm_port":"%d","winrm_transport":"ntlm","password_env":"%s",' \
+      "$FLEET_WIN_PORT" "$WIN_PASSWORD_ENV")
   else
     payload=$(printf '{"id":"%s","name":"%s","ip":"%s","port":22,"sshUser":"%s","nodeType":"linux"}' \
       "$id" "$id" "$ip" "$FLEET_SSH_USER")
@@ -383,17 +392,14 @@ register_host() {
     "$BASE_URL/api/nodes") || die "node registration transport failed for $name"
   [[ $(jq -r '.success // false' <<<"$resp" 2>/dev/null) == true ]] ||
     die "node registration failed for $name: $(printf '%s' "$resp" | sanitize)"
-  if is_windows_host "$name"; then
-    # Same node update as the Windows E2E: the node names the environment
-    # variable carrying the password (password_env); the password itself is
-    # never sent over HTTP.
-    payload=$(printf '{"pluginOverrides":{"connection":"connection/winrm","winrm_port":"%d","winrm_transport":"ntlm","password_env":"%s"}}' \
-      "$FLEET_WIN_PORT" "$WIN_PASSWORD_ENV")
-    resp=$(curl -sS --max-time 15 -X PUT -H 'Content-Type: application/json' --data "$payload" \
-      "$BASE_URL/api/nodes/$id") || die "node update transport failed for $name"
-    [[ $(jq -r '.success // false' <<<"$resp" 2>/dev/null) == true ]] ||
-      die "node update failed for $name: $(printf '%s' "$resp" | sanitize)"
-  fi
+  # Verify against the fleet-owned known_hosts (accept-new), not the
+  # operator's ~/.ssh/known_hosts: the VMs are disposable and reuse addresses.
+  payload=$(printf '{"pluginOverrides":{%s"knownHostsFile":%s}}' \
+    "$overrides" "$(json_str "$FLEET_KNOWN_HOSTS")")
+  resp=$(curl -sS --max-time 15 -X PUT -H 'Content-Type: application/json' --data "$payload" \
+    "$BASE_URL/api/nodes/$id") || die "node update transport failed for $name"
+  [[ $(jq -r '.success // false' <<<"$resp" 2>/dev/null) == true ]] ||
+    die "node update failed for $name: $(printf '%s' "$resp" | sanitize)"
 }
 
 preflight_host() {
@@ -749,6 +755,7 @@ write_report() {
     else
       printf -- '- Baseline: `%s`\n' "$BASELINE"
     fi
+    printf -- '- Host keys: `%s` (accept-new)\n' "$FLEET_KNOWN_HOSTS"
     printf -- '- Legend: pass = HTTP 200, fail = HTTP 500 or transport error, n/a = HTTP 400/404, `-` = host unreachable, `skip` = host skipped (no WinRM credentials or unreachable WinRM; not a failure). **bold** fail = regression.\n'
 
     printf '\n## Hosts\n\n'
