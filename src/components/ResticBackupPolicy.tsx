@@ -30,8 +30,10 @@ const drillRunStatusColor = (status?: string): string => {
   return 'text-[#d9b9ff]';
 };
 
+/** Every value the plugin read does not carry is shown as explicitly unknown. */
+const UNKNOWN = 'unknown';
+
 export const ResticBackupPolicy: React.FC<ResticBackupPolicyProps> = ({
-  nodeName,
   hasRestic = true,
   info,
   onIntegrityCheck,
@@ -45,11 +47,13 @@ export const ResticBackupPolicy: React.FC<ResticBackupPolicyProps> = ({
   onRunScheduleNow,
   onDeleteSchedule,
 }) => {
-  const repoUrl = info?.repoUrl || `s3://restic-homelab-vault/${nodeName || 'cluster'}`;
-  const lastSnapAgo = info?.lastSnapshotAgo || (hasRestic ? '38 mins ago' : 'Not configured');
-  const lastSnapId = info?.lastSnapshotId || (hasRestic ? 'b49f821c' : 'N/A');
-  const dedup = info?.dedupSize || (hasRestic ? 'Verified' : '0 B');
-  const newChunks = info?.newChunks || (hasRestic ? '0 B' : 'N/A');
+  const repoUrl = info?.repoUrl || UNKNOWN;
+  const lastSnapAgo = info?.lastSnapshotAgo || UNKNOWN;
+  const lastSnapId = info?.lastSnapshotId || UNKNOWN;
+  const dedup = info?.dedupSize || UNKNOWN;
+  const newChunks = info?.newChunks || UNKNOWN;
+  const objectLock =
+    info?.objectLock === undefined ? UNKNOWN : info.objectLock ? 'ON' : 'OFF';
   const drillStatus: DrillState = drill ?? { status: 'idle' };
   const drillEvidence =
     drillStatus.status === 'ok'
@@ -83,7 +87,7 @@ export const ResticBackupPolicy: React.FC<ResticBackupPolicyProps> = ({
               ? 'bg-[#8cd6cb]/20 text-[#8cd6cb] border-[#8cd6cb]/30'
               : 'bg-[#ffb4ab]/20 text-[#ffb4ab] border-[#ffb4ab]/30'
           }`}>
-            {hasRestic ? (info?.policy || 'GOLD POLICY') : 'AGENT MISSING'}
+            {hasRestic ? info?.policy || UNKNOWN : 'AGENT MISSING'}
           </span>
         </div>
 
@@ -93,15 +97,15 @@ export const ResticBackupPolicy: React.FC<ResticBackupPolicyProps> = ({
             <div className="flex items-center justify-between">
               <span className="text-[#8d909b] text-[10px]">TARGET REPOSITORY</span>
               <span className="text-[#8cd6cb] text-[10px] font-semibold">
-                {info?.encryption || 'AES-256 ENCRYPTED'}
+                {info?.encryption || UNKNOWN}
               </span>
             </div>
             <span className="text-[#b0c9ff] font-bold truncate">
               {repoUrl}
             </span>
             <div className="flex items-center justify-between text-[#8d909b] text-[10px]">
-              <span>Retention: {info?.retention || '7d, 4w, 12m'}</span>
-              <span>Immutable Object Lock: {info?.objectLock !== false ? 'ON' : 'OFF'}</span>
+              <span>Retention: {info?.retention || UNKNOWN}</span>
+              <span>Immutable Object Lock: {objectLock}</span>
             </div>
           </div>
 

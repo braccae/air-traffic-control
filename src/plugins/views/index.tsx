@@ -25,6 +25,7 @@ import { VirtualMachinesKVM } from '../../components/VirtualMachinesKVM.tsx';
 import { LxcContainers } from '../../components/LxcContainers.tsx';
 import { ProxmoxView } from '../../components/ProxmoxView.tsx';
 import { ResticBackupPolicy } from '../../components/ResticBackupPolicy.tsx';
+import { useResticInfo } from '../../hooks/useResticInfo.ts';
 import { RcloneRemotesView } from '../../components/RcloneRemotesView.tsx';
 import { SystemHealthTelemetry } from '../../components/SystemHealthTelemetry.tsx';
 import { SystemServicesView } from '../../components/SystemServicesView.tsx';
@@ -376,15 +377,24 @@ const ProxmoxViewAdapter: React.FC<PluginViewProps> = ({ node }) => (
   <ProxmoxView node={node} pluginId="vm/proxmox" />
 );
 
-const ResticBackupPolicyAdapter: React.FC<PluginViewProps> = ({ node }) => (
-  <ResticBackupPolicy
-    nodeName={node.name}
-    hasRestic={node.hasRestic}
-    onIntegrityCheck={() => {}}
-    onBrowseFiles={() => {}}
-    onSnapshot={() => {}}
-  />
-);
+const ResticBackupPolicyAdapter: React.FC<PluginViewProps> = ({ node }) => {
+  const { info, error } = useResticInfo(node.id);
+  return (
+    <div>
+      <ResticBackupPolicy
+        nodeName={node.name}
+        hasRestic={node.hasRestic}
+        info={info}
+        onIntegrityCheck={() => {}}
+        onBrowseFiles={() => {}}
+        onSnapshot={() => {}}
+      />
+      {error && (
+        <div className="mt-1 font-mono text-[10px] text-[#ffb4ab]">{error}</div>
+      )}
+    </div>
+  );
+};
 
 const RcloneRemotesViewAdapter: React.FC<PluginViewProps> = ({ node }) => (
   <RcloneRemotesView node={node} />

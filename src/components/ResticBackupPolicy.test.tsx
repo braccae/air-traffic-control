@@ -16,60 +16,48 @@ const handlers = {
   onSnapshot: noop,
 };
 
-test('renders the default policy card when only handlers are provided', () => {
+const FABRICATED = [
+  '38 mins ago',
+  'b49f821c',
+  'GOLD POLICY',
+  'AES-256 ENCRYPTED',
+  '7d, 4w, 12m',
+  's3://restic-homelab-vault/cluster',
+  'Verified',
+];
+
+test('renders explicit unknowns instead of fabricated values when info is absent', () => {
   const html = render(handlers);
 
-  // Repository fallbacks (no nodeName -> "cluster").
-  assert.ok(html.includes('s3://restic-homelab-vault/cluster'));
-  assert.ok(html.includes('AES-256 ENCRYPTED'));
-  assert.ok(html.includes('Retention: 7d, 4w, 12m'));
-  assert.ok(html.includes('Immutable Object Lock: ON'));
+  for (const fake of FABRICATED) {
+    assert.ok(!html.includes(fake), `expected no fabricated value ${fake}`);
+  }
 
-  // Snapshot/dedup fallbacks with hasRestic defaulting to true.
-  assert.ok(html.includes('38 mins ago'));
-  assert.ok(html.includes('b49f821c'));
-  assert.ok(html.includes('Verified'));
-  assert.ok(html.includes('New chunks: 0 B'));
-
-  // Healthy badge with the default policy label and success colors.
-  assert.ok(html.includes('GOLD POLICY'));
-  assert.ok(!html.includes('AGENT MISSING'));
-  assert.ok(html.includes('bg-[#8cd6cb]/20 text-[#8cd6cb] border-[#8cd6cb]/30'));
-  assert.ok(!html.includes('bg-[#ffb4ab]/20 text-[#ffb4ab] border-[#ffb4ab]/30'));
-
-  // Header and all three actions.
-  assert.ok(html.includes('Restic Immutable Backups'));
-  assert.ok(html.includes('Integrity Check'));
-  assert.ok(html.includes('Browse Files'));
-  assert.ok(html.includes('Snapshot'));
+  assert.ok(html.includes('Retention: unknown'));
+  assert.ok(html.includes('Immutable Object Lock: unknown'));
+  assert.ok(!html.includes('Immutable Object Lock: ON'));
+  assert.ok(!html.includes('Immutable Object Lock: OFF'));
+  assert.ok(html.includes('LAST SNAPSHOT'));
+  assert.ok(html.includes('DEDUPLICATION'));
 });
 
-test('renders the missing-agent state when hasRestic is false', () => {
+test('renders the missing-agent badge without inventing a policy', () => {
   const html = render({ ...handlers, hasRestic: false });
 
   assert.ok(html.includes('AGENT MISSING'));
   assert.ok(!html.includes('GOLD POLICY'));
   assert.ok(html.includes('bg-[#ffb4ab]/20 text-[#ffb4ab] border-[#ffb4ab]/30'));
   assert.ok(!html.includes('bg-[#8cd6cb]/20 text-[#8cd6cb] border-[#8cd6cb]/30'));
-
-  assert.ok(html.includes('Not configured'));
-  // N/A is used for both the snapshot id and the new chunks count.
-  assert.equal((html.match(/N\/A/g) || []).length, 2);
-  assert.ok(html.includes('New chunks: N/A'));
-  assert.ok(html.includes('0 B')); // dedupSize fallback
-  assert.ok(!html.includes('38 mins ago'));
-  assert.ok(!html.includes('b49f821c'));
-  assert.ok(!html.includes('Verified'));
 });
 
-test('renders every provided info value and an explicit objectLock false', () => {
+test('renders real info values and an explicit objectLock false', () => {
   const info: ResticBackupInfo = {
     repoUrl: 's3://restic-homelab-vault/prod-repo',
     encryption: 'AES-512 ENCRYPTED',
     policy: 'PLATINUM POLICY',
     retention: '30d, 8w, 24m',
     objectLock: false,
-    lastSnapshotAgo: '5 mins ago',
+    lastSnapshotAgo: '5m ago',
     lastSnapshotId: 'deadbeef',
     dedupSize: '12.5 GiB',
     newChunks: '1.2 MiB',
@@ -83,32 +71,28 @@ test('renders every provided info value and an explicit objectLock false', () =>
   }
   assert.ok(html.includes('Immutable Object Lock: OFF'));
 
-  // No fallback may leak when info supplies every field.
-  assert.ok(!html.includes('s3://restic-homelab-vault/cluster'));
-  assert.ok(!html.includes('38 mins ago'));
-  assert.ok(!html.includes('b49f821c'));
-  assert.ok(!html.includes('Verified'));
-  assert.ok(!html.includes('GOLD POLICY'));
-  assert.ok(!html.includes('AES-256 ENCRYPTED'));
-  assert.ok(!html.includes('Retention: 7d, 4w, 12m'));
-  assert.ok(!html.includes('Immutable Object Lock: ON'));
+  // No fabricated fallback may leak when info supplies every field.
+  for (const fake of FABRICATED) {
+    assert.ok(!html.includes(fake), `expected no fabricated value ${fake}`);
+  }
 });
 
-test('keeps the cluster-independent repo fallback for a named node with partial info', () => {
-  const html = render({ ...handlers, nodeName: 'core-1', info: { encryption: 'AES-128 ENCRYPTED' } });
+test('keeps unsupplied fields unknown for a named node with partial info', () => {
+  const html = render({
+    ...handlers,
+    nodeName: 'core-1',
+    info: { repoUrl: 's3://repo', encryption: 'AES-128 ENCRYPTED', objectLock: true },
+  });
 
-  assert.ok(html.includes('s3://restic-homelab-vault/core-1'));
-  assert.ok(!html.includes('s3://restic-homelab-vault/cluster'));
+  assert.ok(html.includes('s3://repo'));
+  assert.ok(!html.includes('s3://restic-homelab-vault/core-1'));
   assert.ok(html.includes('AES-128 ENCRYPTED'));
-
-  // Omitted fields fall back, and objectLock undefined still means ON.
-  assert.ok(html.includes('38 mins ago'));
-  assert.ok(html.includes('b49f821c'));
-  assert.ok(html.includes('Verified'));
-  assert.ok(html.includes('New chunks: 0 B'));
-  assert.ok(html.includes('GOLD POLICY'));
-  assert.ok(html.includes('Retention: 7d, 4w, 12m'));
   assert.ok(html.includes('Immutable Object Lock: ON'));
+
+  assert.ok(!html.includes('38 mins ago'));
+  assert.ok(!html.includes('b49f821c'));
+  assert.ok(html.includes('Retention: unknown'));
+  assert.ok(!html.includes('GOLD POLICY'));
 });
 
 test('renders all three action buttons as type="button" with their labels', () => {
