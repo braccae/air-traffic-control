@@ -300,3 +300,48 @@ func TestKRLSSHKeygen(t *testing.T) {
 		t.Fatalf("ssh-keygen rejected a certificate that was not revoked: exit %d, %s", code, out)
 	}
 }
+
+func TestKRLRevokedUserSerial(t *testing.T) {
+	ca, _ := newCA(t, fixedOptions())
+	user := issueUser(t, ca, Request{PublicKey: hostKey(t), Principals: []string{"alice"}})
+	host := issueHost(t, ca, Request{PublicKey: hostKey(t), Principals: []string{"web.home"}})
+	if err := ca.Revoke(context.Background(), user.Serial, "left"); err != nil {
+		t.Fatalf("Revoke(%s): %v", user.Serial, err)
+	}
+	var marked bool
+	for _, info := range ca.List() {
+		if info.Serial == user.Serial {
+			marked = info.Revoked && info.RevokedReason == "left" && info.CertType == "user"
+		}
+	}
+	if !marked {
+		t.Fatal("List does not mark the revoked user certificate")
+	}
+	data, err := ca.KRL()
+	if err != nil {
+		t.Fatalf("KRL: %v", err)
+	}
+	parsed := parseKRL(t, data)
+	if len(parsed.sections) != 1 || parsed.sections[0].typ != krlSectionCertificates {
+		t.Fatalf("sections = %+v, want one certificates section", parsed.sections)
+	}
+	_, serials := parseCertSection(t, parsed.sections[0].data)
+	userSerial, err := strconv.ParseUint(user.Serial, 10, 64)
+	if err != nil {
+		t.Fatalf("parse user serial %q: %v", user.Serial, err)
+	}
+	hostSerial, err := strconv.ParseUint(host.Serial, 10, 64)
+	if err != nil {
+		t.Fatalf("parse host serial %q: %v", host.Serial, err)
+	}
+	if !slices.Contains(serials, userSerial) {
+		t.Fatalf("serials = %v, want the revoked user serial %d", serials, userSerial)
+	}
+	if slices.Contains(serials, hostSerial) {
+		t.Fatalf("serials = %v, must not contain the live host serial %d", serials, hostSerial)
+	}
+	// Assert the serial's big-endian bytes inside the serial-list section.
+	if !bytes.Contains(parsed.sections[0].data, binary.BigEndian.AppendUint64(nil, userSerial)) {
+		t.Fatalf("serial-list section does not contain %d big-endian", userSerial)
+	}
+}

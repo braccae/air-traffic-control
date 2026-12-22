@@ -84,6 +84,8 @@ func TestAPINilCAAnswers503(t *testing.T) {
 		{http.MethodPost, "/api/sshca", ""},
 		{http.MethodGet, "/api/sshca/certificates", ""},
 		{http.MethodPost, "/api/sshca/certificates", `{"publicKey":"x","principals":["h"]}`},
+		{http.MethodPost, "/api/sshca/user-certificates", `{"publicKey":"x","principals":["alice"]}`},
+		{http.MethodGet, "/api/sshca/user-certificates", ""},
 		{http.MethodDelete, "/api/sshca/certificates/1", ""},
 		{http.MethodGet, "/api/sshca/known-hosts", ""},
 		{http.MethodGet, "/api/sshca/krl", ""},
@@ -309,6 +311,7 @@ func TestAPIMethodNotAllowed(t *testing.T) {
 		{http.MethodPost, "/api/sshca", http.MethodGet},
 		{http.MethodPut, "/api/sshca/certificates", http.MethodGet + ", " + http.MethodPost},
 		{http.MethodGet, "/api/sshca/certificates/1", http.MethodDelete},
+		{http.MethodGet, "/api/sshca/user-certificates", http.MethodPost},
 		{http.MethodPost, "/api/sshca/known-hosts", http.MethodGet},
 		{http.MethodPost, "/api/sshca/krl", http.MethodGet},
 	}
@@ -329,5 +332,68 @@ func TestAPIUnknownPathIs404(t *testing.T) {
 		if rec := apiRequest(t, mux, http.MethodGet, path, ""); rec.Code != http.StatusNotFound {
 			t.Fatalf("%s code = %d, want 404", path, rec.Code)
 		}
+	}
+}
+
+func TestAPIUserCertificates(t *testing.T) {
+	_, mux := newAPITestMux(t)
+	body := fmt.Sprintf(`{"publicKey":%q,"principals":["alice"],"keyId":"alice@corp","ttlSeconds":3600}`, validPublicKey(t))
+	rec := apiRequest(t, mux, http.MethodPost, "/api/sshca/user-certificates", body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("issue code = %d, body %s", rec.Code, rec.Body)
+	}
+	issued := decodeAPI[issueResponse](t, rec)
+	if issued.Serial == "" || issued.AuthorizedKey == "" || issued.KeyID != "alice@corp" || issued.NotAfter == "" {
+		t.Fatalf("issue response = %+v", issued)
+	}
+	key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(issued.AuthorizedKey))
+	if err != nil {
+		t.Fatalf("parse authorizedKey: %v", err)
+	}
+	cert, ok := key.(*ssh.Certificate)
+	if !ok || cert.CertType != ssh.UserCert {
+		t.Fatalf("authorizedKey = %T, want a user certificate", key)
+	}
+	if got := strings.Join(cert.ValidPrincipals, ","); got != "alice" {
+		t.Fatalf("certificate principals = %q", got)
+	}
+
+	hostBody := fmt.Sprintf(`{"publicKey":%q,"principals":["web.home"]}`, validPublicKey(t))
+	rec = apiRequest(t, mux, http.MethodPost, "/api/sshca/certificates", hostBody)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("host issue code = %d, body %s", rec.Code, rec.Body)
+	}
+	hostIssued := decodeAPI[issueResponse](t, rec)
+	rec = apiRequest(t, mux, http.MethodGet, "/api/sshca/certificates", "")
+	types := map[string]string{}
+	for _, info := range decodeAPI[certificateListResponse](t, rec).Certificates {
+		types[info.Serial] = info.CertType
+	}
+	if types[issued.Serial] != "user" || types[hostIssued.Serial] != "host" {
+		t.Fatalf("list types = %v, want user %q and host %q", types, issued.Serial, hostIssued.Serial)
+	}
+}
+
+func TestAPIUserIssueBadRequests(t *testing.T) {
+	ca, mux := newAPITestMux(t)
+	pub := validPublicKey(t)
+	certLine := string(issueUser(t, ca, Request{PublicKey: hostKey(t), Principals: []string{"alice"}}).AuthorizedKey)
+	cases := []struct{ name, body string }{
+		{"missing publicKey", `{"principals":["alice"]}`},
+		{"garbage publicKey", `{"publicKey":"not-a-key","principals":["alice"]}`},
+		{"certificate publicKey", fmt.Sprintf(`{"publicKey":%q,"principals":["alice"]}`, certLine)},
+		{"zero principals", fmt.Sprintf(`{"publicKey":%q}`, pub)},
+		{"comma principal", fmt.Sprintf(`{"publicKey":%q,"principals":["a,b"]}`, pub)},
+		{"zero ttl", fmt.Sprintf(`{"publicKey":%q,"principals":["alice"],"ttlSeconds":0}`, pub)},
+		{"malformed JSON", `{"publicKey":`},
+		{"unknown field", fmt.Sprintf(`{"publicKey":%q,"principals":["alice"],"nope":true}`, pub)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := apiRequest(t, mux, http.MethodPost, "/api/sshca/user-certificates", tc.body)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("code = %d, want 400, body %s", rec.Code, rec.Body)
+			}
+		})
 	}
 }
