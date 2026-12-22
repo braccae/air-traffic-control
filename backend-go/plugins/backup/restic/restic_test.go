@@ -154,8 +154,8 @@ func TestResticPlugin_V2InterfacesAndCapabilities(t *testing.T) {
 		t.Fatal("expected backup/restic to implement newapi.ManagementPlugin")
 	}
 	actions := mgmt.ManagementActions()
-	if len(actions) != 2 {
-		t.Fatalf("expected 2 management actions, got %d", len(actions))
+	if len(actions) != 3 {
+		t.Fatalf("expected 3 management actions, got %d", len(actions))
 	}
 	if len(p.(plugin.Actor).Actions()) != len(actions) {
 		t.Errorf("expected Actions() length %d to match ManagementActions() length %d", len(p.(plugin.Actor).Actions()), len(actions))

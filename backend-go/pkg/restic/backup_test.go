@@ -49,4 +49,3 @@ func TestCreateSnapshotAndIntegrityCheck(t *testing.T) {
 		t.Errorf("unexpected integrity check result: %v, %q", err, checkOut)
 	}
 }
-

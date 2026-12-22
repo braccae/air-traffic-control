@@ -21,7 +21,9 @@ type Manager struct {
 	repo   string
 }
 
-func escapeSingleQuotes(s string) string {
+// EscapeSingleQuotes makes s safe to embed inside a single-quoted POSIX shell
+// word: every quote is closed, escaped and reopened.
+func EscapeSingleQuotes(s string) string {
 	return strings.ReplaceAll(s, "'", "'\\''")
 }
 
@@ -35,7 +37,7 @@ func NewManager(sshMgr CommandRunner, cfg ssh.Config, repo string) *Manager {
 
 // ListSnapshots returns all snapshots stored in the restic repository
 func (m *Manager) ListSnapshots(password string) ([]types.ResticSnapshot, error) {
-	cmd := fmt.Sprintf("env RESTIC_PASSWORD='%s' restic -r '%s' snapshots --json", escapeSingleQuotes(password), escapeSingleQuotes(m.repo))
+	cmd := fmt.Sprintf("env RESTIC_PASSWORD='%s' restic -r '%s' snapshots --json", EscapeSingleQuotes(password), EscapeSingleQuotes(m.repo))
 	out, err := m.sshMgr.RunCommand(m.cfg, cmd)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list restic snapshots: %w", err)
@@ -81,19 +83,19 @@ func (m *Manager) ListSnapshots(password string) ([]types.ResticSnapshot, error)
 func (m *Manager) CreateSnapshot(password string, paths []string, tags []string) (string, error) {
 	tagArgs := ""
 	for _, t := range tags {
-		tagArgs += fmt.Sprintf(" --tag %s", escapeSingleQuotes(t))
+		tagArgs += fmt.Sprintf(" --tag %s", EscapeSingleQuotes(t))
 	}
 	pathArgs := ""
 	for _, p := range paths {
-		pathArgs += fmt.Sprintf(" '%s'", escapeSingleQuotes(p))
+		pathArgs += fmt.Sprintf(" '%s'", EscapeSingleQuotes(p))
 	}
 
-	cmd := fmt.Sprintf("env RESTIC_PASSWORD='%s' restic -r '%s' backup%s%s --json", escapeSingleQuotes(password), escapeSingleQuotes(m.repo), tagArgs, pathArgs)
+	cmd := fmt.Sprintf("env RESTIC_PASSWORD='%s' restic -r '%s' backup%s%s --json", EscapeSingleQuotes(password), EscapeSingleQuotes(m.repo), tagArgs, pathArgs)
 	return m.sshMgr.RunCommand(m.cfg, cmd)
 }
 
 // IntegrityCheck runs restic check to verify repository index and pack hashes
 func (m *Manager) IntegrityCheck(password string) (string, error) {
-	cmd := fmt.Sprintf("env RESTIC_PASSWORD='%s' restic -r '%s' check", escapeSingleQuotes(password), escapeSingleQuotes(m.repo))
+	cmd := fmt.Sprintf("env RESTIC_PASSWORD='%s' restic -r '%s' check", EscapeSingleQuotes(password), EscapeSingleQuotes(m.repo))
 	return m.sshMgr.RunCommand(m.cfg, cmd)
 }

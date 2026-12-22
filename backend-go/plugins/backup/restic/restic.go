@@ -3,6 +3,7 @@ package restic
 import (
 	"context"
 	"fmt"
+	"path"
 	"strings"
 
 	"air-traffic-control/backend/pkg/plugin"
@@ -342,6 +343,21 @@ func (p *Plugin) ManagementActions() []newapi.ManagementActionSpec {
 			Dangerous:        false,
 			InvalidatesKinds: []plugin.Kind{plugin.KindBackup},
 		},
+		{
+			ActionSpec: plugin.ActionSpec{
+				Name:        "restore-drill",
+				Label:       "Test Restore",
+				Description: "Restore a snapshot into a throwaway directory and verify the restored file contents",
+				Options: []plugin.OptionSchema{
+					{Name: "repo", Type: "string", Required: false, Description: "Restic repository path (default " + DefaultRepoPath + ")"},
+					{Name: "snapshot", Type: "string", Required: false, Description: "Snapshot ID or latest (default latest)"},
+					{Name: "targetParent", Type: "string", Required: false, Description: "Absolute parent directory for the temporary restore (default /var/tmp)"},
+				},
+			},
+			Category:   newapi.ActionCategoryDiagnostic,
+			Idempotent: true,
+			Dangerous:  false,
+		},
 	}
 }
 
@@ -359,7 +375,19 @@ func (p *Plugin) Actions() []plugin.ActionSpec {
 func (p *Plugin) ValidateAction(h plugin.HostFacts, action string, opts map[string]any) error {
 	for _, spec := range p.ManagementActions() {
 		if strings.EqualFold(spec.Name, action) {
-			return newapi.ValidateManagementOptions(spec, opts)
+			if err := newapi.ValidateManagementOptions(spec, opts); err != nil {
+				return err
+			}
+			declared := make(map[string]struct{}, len(spec.Options))
+			for _, opt := range spec.Options {
+				declared[opt.Name] = struct{}{}
+			}
+			for name := range opts {
+				if _, ok := declared[name]; !ok {
+					return fmt.Errorf("unknown option %q for restic action %q", name, spec.Name)
+				}
+			}
+			return nil
 		}
 	}
 	return fmt.Errorf("unsupported restic action: %s", action)
@@ -418,9 +446,66 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 			},
 		}, nil
 
+	case "restore-drill":
+		repo, err := drillStringOption(opts, "repo", DefaultRepoPath)
+		if err != nil {
+			return plugin.TaskSpec{}, err
+		}
+		snapshot, err := drillStringOption(opts, "snapshot", "latest")
+		if err != nil {
+			return plugin.TaskSpec{}, err
+		}
+		targetParent, err := drillStringOption(opts, "targetParent", "/var/tmp")
+		if err != nil {
+			return plugin.TaskSpec{}, err
+		}
+		if !path.IsAbs(targetParent) {
+			return plugin.TaskSpec{}, fmt.Errorf("restore drill targetParent must be an absolute path: %s", targetParent)
+		}
+
+		quote := pkgrestic.EscapeSingleQuotes
+		script := strings.Join([]string{
+			"set -eu",
+			fmt.Sprintf("mkdir -p '%s'", quote(targetParent)),
+			fmt.Sprintf("tmp=$(mktemp -d '%s/atc-restic-drill.XXXXXX')", quote(targetParent)),
+			`trap 'rm -rf "$tmp"' EXIT INT TERM HUP`,
+			fmt.Sprintf(`restic -r '%s' restore '%s' --target "$tmp" --verify`, quote(repo), quote(snapshot)),
+			`files=$(find "$tmp" -type f | wc -l)`,
+			`kib=$(du -sk "$tmp" | cut -f1)`,
+			fmt.Sprintf(`echo 'RESTIC_DRILL_OK snapshot=%s files='"$files"' kib='"$kib"`, quote(snapshot)),
+		}, "\n")
+
+		return plugin.TaskSpec{
+			Name: fmt.Sprintf("Restic restore drill of %s into %s", snapshot, targetParent),
+			Steps: []plugin.TaskStep{
+				{
+					Name:   fmt.Sprintf("Restore and verify snapshot %s", snapshot),
+					Module: "ansible.builtin.shell",
+					Params: map[string]any{
+						"cmd": script,
+					},
+				},
+			},
+		}, nil
+
 	default:
 		return plugin.TaskSpec{}, fmt.Errorf("unsupported restic action: %s", action)
 	}
+}
+
+// drillStringOption resolves an optional restore-drill string parameter.
+// Absent or nil values fall back to def; a present but blank value is an error
+// so a typo cannot silently drill the default repository or snapshot.
+func drillStringOption(opts map[string]any, name, def string) (string, error) {
+	raw, ok := opts[name]
+	if !ok || raw == nil {
+		return def, nil
+	}
+	s, _ := raw.(string)
+	if s = strings.TrimSpace(s); s == "" {
+		return "", fmt.Errorf("restore drill %s must not be empty", name)
+	}
+	return s, nil
 }
 
 // CompileTask implements newapi.TaskCompileProvider to compile typed TaskRequests into Ansible TaskSpecs.
