@@ -231,6 +231,19 @@ export interface ResticBackupInfo {
   lastSnapshotId: string;
   dedupSize: string;
   newChunks: string;
+  snapshotSize: string;
+}
+
+/** Mirrors the Go `types.ResticSnapshot` JSON payload. */
+export interface ResticSnapshot {
+  id: string;
+  shortId?: string;
+  time: string;
+  paths?: string[];
+  tags?: string[];
+  hostname?: string;
+  size?: string;
+  deduplication?: string;
 }
 
 export interface ServiceUser {

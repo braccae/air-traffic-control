@@ -36,6 +36,7 @@ import { getPluginView } from './plugins/views/index.ts';
 import { AssistantChatPanel } from './components/AssistantChatPanel.tsx';
 import { ToastNotification, type ToastItem } from './components/ToastNotification.tsx';
 import { useAuth } from './hooks/useAuth.tsx';
+import { useResticInfo } from './hooks/useResticInfo.ts';
 
 // Modals
 import { TerminalModal } from './components/modals/TerminalModal.tsx';
@@ -130,6 +131,7 @@ export default function App() {
   const resticHostTarget = selectedNode
     ? selectedNode.tailscaleHost || selectedNode.shortName || selectedNode.name || selectedNode.id
     : '';
+  const resticInfo = useResticInfo(selectedNode?.id);
   const [selectedHostGroup, setSelectedHostGroup] = useState('all');
   const [activeTopTab, setActiveTopTab] = useState('summary');
   const [activeOpTab, setActiveOpTab] = useState('overview');
@@ -1142,6 +1144,30 @@ export default function App() {
     return spec;
   };
 
+  // Best-effort removal of a queued drill task that never ran. A missing task
+  // (404) is already gone; any other failure is only worth a toast and must
+  // never mask the original execute error.
+  const deleteQueuedDrillTask = async (taskId: string): Promise<void> => {
+    try {
+      const res = await fetch(`/api/queue/task/${encodeURIComponent(taskId)}`, {
+        method: 'DELETE',
+      });
+      if (!res.ok && res.status !== 404) {
+        addToast({
+          type: 'error',
+          title: 'Restore drill',
+          message: `queued task ${taskId} could not be removed (${res.status})`,
+        });
+      }
+    } catch {
+      addToast({
+        type: 'error',
+        title: 'Restore drill',
+        message: `queued task ${taskId} could not be removed`,
+      });
+    }
+  };
+
   const runDrill = async () => {
     if (!canOperate) {
       denyRole('operator', 'run a restore drill');
@@ -1150,6 +1176,7 @@ export default function App() {
     if (!selectedNode || !resticHostTarget) return;
     setDrillBusy(true);
     setDrillState({ status: 'running' });
+    let queuedTaskId: string | undefined;
     try {
       const spec = await compileRestoreDrill();
       const queueRes = await fetch('/api/queue/task', {
@@ -1157,19 +1184,46 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(buildDrillQueueTask(resticHostTarget, spec)),
       });
-      const queued = await queueRes.json().catch(() => ({}));
-      const taskId = queued?.task?.id;
-      if (!queueRes.ok || !queued?.success || !taskId) {
-        throw new Error(queued?.error || `failed to enqueue restore drill (${queueRes.status})`);
+      const queued = (await queueRes.json().catch(() => ({}))) as {
+        success?: boolean;
+        error?: string;
+        task?: { id?: string };
+      };
+      const taskId = queued.task?.id;
+      if (!queueRes.ok || !queued.success || !taskId) {
+        throw new Error(queued.error || `failed to enqueue restore drill (${queueRes.status})`);
       }
+      queuedTaskId = taskId;
+
       const execRes = await fetch('/api/queue/execute', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ taskId }),
       });
-      const envelope = await execRes.json().catch(() => ({}));
-      setDrillState(drillStateFromQueueResult(envelope));
+      const envelope: unknown = await execRes.json().catch(() => ({}));
+      const execRecord =
+        envelope && typeof envelope === 'object'
+          ? (envelope as { success?: unknown })
+          : { success: undefined };
+      const execSucceeded = execRes.ok && execRecord.success === true;
+
+      if (!execSucceeded) {
+        // A failed execute must not leave its queued task behind for a later
+        // queue run to pick up unexpectedly.
+        await deleteQueuedDrillTask(taskId);
+        queuedTaskId = undefined;
+        const failedState = drillStateFromQueueResult(envelope);
+        setDrillState(
+          failedState.status === 'failed'
+            ? failedState
+            : { status: 'failed', error: `queue execute failed (${execRes.status})` }
+        );
+      } else {
+        queuedTaskId = undefined;
+        setDrillState(drillStateFromQueueResult(envelope));
+      }
     } catch (err) {
+      if (queuedTaskId) await deleteQueuedDrillTask(queuedTaskId);
       setDrillState({ status: 'failed', error: drillErrorLine(err) });
     } finally {
       setDrillBusy(false);
@@ -1588,6 +1642,7 @@ export default function App() {
                   <ResticBackupPolicy
                     nodeName={selectedNode.name}
                     hasRestic={selectedNode.hasRestic}
+                    info={resticInfo.info}
                     onIntegrityCheck={() =>
                       handleRunPlaybook('security-hardening.yml', selectedNode.tailscaleHost || selectedNode.ip || '')
                     }
@@ -1802,6 +1857,7 @@ export default function App() {
                               <ResticBackupPolicy
                                 nodeName={selectedNode.name}
                                 hasRestic={selectedNode.hasRestic}
+                                info={resticInfo.info}
                                 onIntegrityCheck={() =>
                                   handleRunPlaybook('security-hardening.yml', selectedNode.tailscaleHost)
                                 }
