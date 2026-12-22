@@ -49,6 +49,24 @@ const tableProps = {
   onCancelRevoke: noop,
 };
 
+const knownHostsProps = {
+  host: '',
+  onHostChange: noop,
+  line: null as string | null,
+  error: null as string | null,
+  loading: false,
+  copied: null as string | null,
+  onCopy: noop,
+  onFetch: noop,
+  trusting: false,
+  trustConfirm: false,
+  trustResult: null as { file: string; added: boolean } | null,
+  trustError: null as string | null,
+  onTrustStart: noop,
+  onTrustConfirm: noop,
+  onTrustCancel: noop,
+};
+
 test('the SSH CA catalog page renders its frame, cards and issue form without a secret field', () => {
   const html = renderToString(React.createElement(DatacenterSettingsView, { page: 'security/ssh-ca' }));
 
@@ -93,6 +111,11 @@ test('the page component renders the issue form and no issued panel before a res
   assert.ok(html.includes('data-testid="datacenter-ssh-ca"'));
   assert.ok(html.includes('Issue a Host Certificate'));
   assert.ok(!html.includes('data-testid="ssh-ca-issued-panel"'));
+  // The trust action renders disabled until a line was fetched; nothing is
+  // fetched or written on mount.
+  assert.ok(html.includes('Trust in known_hosts'));
+  assert.ok(!html.includes('data-testid="ssh-ca-trust-confirm"'));
+  assert.ok(!html.includes('data-testid="ssh-ca-trust-result"'));
   assert.ok(!html.includes('PRIVATE KEY'));
 });
 
@@ -133,14 +156,9 @@ test('the status card shows the CA key, fingerprint and counters', () => {
 test('the known_hosts card shows the fetched trust line with a copy control', () => {
   const html = renderToString(
     React.createElement(KnownHostsCard, {
+      ...knownHostsProps,
       host: '*.home',
-      onHostChange: noop,
       line: '@cert-authority *.home ssh-ed25519 AAAA ca@atc',
-      error: null,
-      loading: false,
-      copied: null,
-      onCopy: noop,
-      onFetch: noop,
     })
   );
   assert.ok(html.includes('value="*.home"'));
@@ -148,6 +166,53 @@ test('the known_hosts card shows the fetched trust line with a copy control', ()
   assert.ok(html.includes('data-testid="ssh-ca-known-hosts-line"'));
   assert.ok(html.includes('Copy line'));
   assert.ok(html.includes('Get trust line'));
+});
+
+test('the known_hosts trust control is gated behind an inline confirm', () => {
+  const line = '@cert-authority * ssh-ed25519 AAAA ca@atc';
+  const idle = renderToString(React.createElement(KnownHostsCard, { ...knownHostsProps, line }));
+  assert.ok(idle.includes('Trust in known_hosts'));
+  assert.ok(!idle.includes('data-testid="ssh-ca-trust-confirm"'));
+  assert.ok(!idle.includes('data-testid="ssh-ca-trust-result"'));
+
+  const confirming = renderToString(
+    React.createElement(KnownHostsCard, { ...knownHostsProps, line, trustConfirm: true })
+  );
+  assert.ok(confirming.includes('data-testid="ssh-ca-trust-confirm"'));
+  assert.ok(confirming.includes('~/.ssh/known_hosts'));
+  assert.ok(confirming.includes('Confirm'));
+  assert.ok(confirming.includes('Cancel'));
+});
+
+test('the trust button is disabled until a trust line was fetched', () => {
+  const html = renderToString(React.createElement(KnownHostsCard, knownHostsProps));
+  assert.match(html, /<button[^>]*disabled=""[^>]*>Trust in known_hosts<\/button>/);
+});
+
+test('the trust result names the file the daemon wrote', () => {
+  const file = '/home/atc/.ssh/known_hosts';
+  const appended = renderToString(
+    React.createElement(KnownHostsCard, { ...knownHostsProps, line: '@cert-authority * ssh-ed25519 AAAA', trustResult: { file, added: true } })
+  );
+  assert.ok(appended.includes('data-testid="ssh-ca-trust-result"'));
+  assert.ok(plain(appended).includes(`Appended to ${file}`));
+
+  const already = renderToString(
+    React.createElement(KnownHostsCard, { ...knownHostsProps, line: '@cert-authority * ssh-ed25519 AAAA', trustResult: { file, added: false } })
+  );
+  assert.ok(plain(already).includes(`Already trusted in ${file}`));
+});
+
+test('a trust error renders the error banner style', () => {
+  const html = renderToString(
+    React.createElement(KnownHostsCard, {
+      ...knownHostsProps,
+      line: '@cert-authority * ssh-ed25519 AAAA',
+      trustError: 'could not write the known_hosts file',
+    })
+  );
+  assert.ok(html.includes('role="alert"'));
+  assert.ok(html.includes('could not write the known_hosts file'));
 });
 
 test('certificate rows include principals, key id, fingerprint and the revoked reason', () => {

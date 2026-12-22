@@ -15,6 +15,7 @@ import {
   loadSshCaStatus,
   revokeSshCaCertificate,
   summarizeCertificates,
+  trustKnownHostsLine,
   validateIssueRequest,
   type CertificateExpiryState,
   type SshCaCertificate,
@@ -98,7 +99,7 @@ export const SshCaStatusCard: React.FC<{
   </section>
 );
 
-/** known_hosts card: a host pattern and the `@cert-authority` line to copy. */
+/** known_hosts card: a host pattern, the `@cert-authority` line to copy, and a confirm-gated trust action. */
 export const KnownHostsCard: React.FC<{
   host: string;
   onHostChange: (value: string) => void;
@@ -108,7 +109,14 @@ export const KnownHostsCard: React.FC<{
   copied: string | null;
   onCopy: (label: string, value: string) => void;
   onFetch: () => void;
-}> = ({ host, onHostChange, line, error, loading, copied, onCopy, onFetch }) => (
+  trusting: boolean;
+  trustConfirm: boolean;
+  trustResult: { file: string; added: boolean } | null;
+  trustError: string | null;
+  onTrustStart: () => void;
+  onTrustConfirm: () => void;
+  onTrustCancel: () => void;
+}> = ({ host, onHostChange, line, error, loading, copied, onCopy, onFetch, trusting, trustConfirm, trustResult, trustError, onTrustStart, onTrustConfirm, onTrustCancel }) => (
   <section data-testid="ssh-ca-known-hosts" className={CARD}>
     <div className="flex items-center gap-2">
       <span className="material-symbols-outlined text-[18px] text-[#d9b9ff]">dns</span>
@@ -134,6 +142,28 @@ export const KnownHostsCard: React.FC<{
         <pre data-testid="ssh-ca-known-hosts-line" className={MONO_BLOCK}>{line}</pre>
       </div>
     )}
+    <div className="flex flex-col gap-1.5">
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="button" onClick={onTrustStart} disabled={trusting || !line} className={`${BUTTON} bg-[#171a2d] text-[#d9b9ff] border-[#d9b9ff]/30`}>Trust in known_hosts</button>
+        <span className="text-[10px] font-mono text-[#8d909b]">Appends the line to the daemon user&apos;s ~/.ssh/known_hosts.</span>
+      </div>
+      {trustConfirm && (
+        <div data-testid="ssh-ca-trust-confirm" className="p-2.5 rounded border border-[#d9b9ff]/30 bg-[#1b1730] text-[11px] font-mono text-[#dfe1fa] flex flex-wrap items-center justify-between gap-2">
+          <span>The line is appended to the daemon user&apos;s ~/.ssh/known_hosts (created 0700/0600 if missing).</span>
+          <div className="flex items-center gap-1.5">
+            <button type="button" onClick={onTrustConfirm} disabled={trusting} className={`${BUTTON} bg-[#291e3b] text-[#d9b9ff] border-[#d9b9ff]/30`}>{trusting ? 'Appending…' : 'Confirm'}</button>
+            <button type="button" onClick={onTrustCancel} disabled={trusting} className={`${BUTTON} bg-[#171a2d] text-[#c3c6d2] border-[#26293c]`}>Cancel</button>
+          </div>
+        </div>
+      )}
+      {trustResult && (
+        <p data-testid="ssh-ca-trust-result" className="text-[11px] font-mono text-[#8cd6cb] break-all">
+          {trustResult.added ? 'Appended to ' : 'Already trusted in '}
+          {trustResult.file || 'known_hosts'}
+        </p>
+      )}
+      {trustError && <div role="alert" className={`${ERROR_BANNER} bg-[#311c1c] text-[#ffb4ab] border-[#ffb4ab]/30`}><span>{trustError}</span></div>}
+    </div>
   </section>
 );
 
@@ -283,6 +313,10 @@ export const DatacenterSshCaPage: React.FC = () => {
   const [knownHostsLine, setKnownHostsLine] = useState<string | null>(null);
   const [knownHostsError, setKnownHostsError] = useState<string | null>(null);
   const [knownHostsLoading, setKnownHostsLoading] = useState(false);
+  const [trusting, setTrusting] = useState(false);
+  const [trustConfirm, setTrustConfirm] = useState(false);
+  const [trustResult, setTrustResult] = useState<{ file: string; added: boolean } | null>(null);
+  const [trustError, setTrustError] = useState<string | null>(null);
 
   const [publicKeyText, setPublicKeyText] = useState('');
   const [principalsText, setPrincipalsText] = useState('');
@@ -332,6 +366,36 @@ export const DatacenterSshCaPage: React.FC = () => {
     }
     setKnownHostsLoading(false);
   }, [knownHostsHost]);
+
+  /** A different pattern invalidates every trust outcome shown for the old one. */
+  const changeKnownHostsHost = useCallback((value: string) => {
+    setKnownHostsHost(value);
+    setTrustConfirm(false);
+    setTrustResult(null);
+    setTrustError(null);
+  }, []);
+
+  const startTrust = useCallback(() => {
+    setTrustConfirm(true);
+    setTrustResult(null);
+    setTrustError(null);
+  }, []);
+
+  const confirmTrust = useCallback(async () => {
+    setTrusting(true);
+    setTrustError(null);
+    const result = await trustKnownHostsLine(knownHostsHost);
+    if (result.ok) {
+      setTrustResult({ file: result.file, added: result.added });
+      setTrustConfirm(false);
+    } else {
+      setTrustResult(null);
+      setTrustError(result.error);
+    }
+    setTrusting(false);
+  }, [knownHostsHost]);
+
+  const cancelTrust = useCallback(() => setTrustConfirm(false), []);
 
   const submitIssue = useCallback(async (event: React.FormEvent) => {
     event.preventDefault();
@@ -412,13 +476,20 @@ export const DatacenterSshCaPage: React.FC = () => {
 
       <KnownHostsCard
         host={knownHostsHost}
-        onHostChange={setKnownHostsHost}
+        onHostChange={changeKnownHostsHost}
         line={knownHostsLine}
         error={knownHostsError}
         loading={knownHostsLoading}
         copied={copied}
         onCopy={(label, value) => void copyText(label, value)}
         onFetch={() => void fetchKnownHosts()}
+        trusting={trusting}
+        trustConfirm={trustConfirm}
+        trustResult={trustResult}
+        trustError={trustError}
+        onTrustStart={startTrust}
+        onTrustConfirm={() => void confirmTrust()}
+        onTrustCancel={cancelTrust}
       />
 
       <CertificatesTable

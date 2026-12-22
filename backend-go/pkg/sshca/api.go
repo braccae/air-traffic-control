@@ -99,12 +99,15 @@ func (a *API) handleSubtree(w http.ResponseWriter, r *http.Request) {
 		if !a.available(w) {
 			return
 		}
-		if r.Method != http.MethodGet {
-			w.Header().Set("Allow", http.MethodGet)
+		switch r.Method {
+		case http.MethodGet:
+			a.knownHosts(w, r)
+		case http.MethodPost:
+			a.trustKnownHosts(w, r)
+		default:
+			w.Header().Set("Allow", http.MethodGet+", "+http.MethodPost)
 			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-			return
 		}
-		a.knownHosts(w, r)
 	case path == "krl":
 		if !a.available(w) {
 			return
@@ -249,6 +252,76 @@ func (a *API) knownHosts(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.WriteString(w, a.ca.KnownHostsAuthorityLine(pattern))
+}
+
+// trustKnownHostsRequest is the POST payload: the host pattern to trust.
+type trustKnownHostsRequest struct {
+	Host string `json:"host"`
+}
+
+// knownHostsPatternChars are the characters a known_hosts host pattern may
+// use in addition to ASCII letters and digits.
+const knownHostsPatternChars = ".-_:*?!,[]"
+
+// trustKnownHosts appends the CA trust line to the daemon user's
+// ~/.ssh/known_hosts. The target path is fixed server-side and never taken
+// from the request.
+func (a *API) trustKnownHosts(w http.ResponseWriter, r *http.Request) {
+	var body trustKnownHostsRequest
+	if err := decodeBody(w, r, &body); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("body: must be at most %d bytes", maxBodyBytes))
+			return
+		}
+		writeError(w, http.StatusBadRequest, "body: must be valid JSON")
+		return
+	}
+	pattern := strings.TrimSpace(body.Host)
+	if pattern == "" {
+		pattern = "*"
+	}
+	if len(pattern) > maxHostChars {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("host: must be at most %d characters", maxHostChars))
+		return
+	}
+	if !validKnownHostsPattern(pattern) {
+		writeError(w, http.StatusBadRequest, "host: must be a known_hosts pattern (letters, digits, . - _ : * ? ! , [ ])")
+		return
+	}
+	line := a.ca.KnownHostsAuthorityLine(pattern)
+	file, err := defaultKnownHostsFile()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not resolve the known_hosts file")
+		return
+	}
+	added, err := EnsureKnownHostsLine(file, line)
+	if err != nil {
+		if errors.Is(err, ErrConflictingAuthority) {
+			writeError(w, http.StatusConflict, "known_hosts already trusts a different CA for this pattern; edit the file by hand")
+			return
+		}
+		// The OS error may name the path, so it is not echoed.
+		writeError(w, http.StatusInternalServerError, "could not write the known_hosts file")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"file": file, "line": line, "added": added})
+}
+
+// validKnownHostsPattern reports whether pattern only uses characters a
+// known_hosts host pattern may contain: ASCII letters, digits and
+// ".-_:*?!,[]". Everything else (whitespace, #, quotes, backslash, $, ...) is
+// refused so a pattern can never forge a second field or a new line.
+func validKnownHostsPattern(pattern string) bool {
+	for _, c := range pattern {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case strings.ContainsRune(knownHostsPatternChars, c):
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // krl serves the unsigned revocation list as raw bytes.
