@@ -1,7 +1,7 @@
 // Package sshca implements the SSH certificate authority: it issues
-// short-lived host certificates signed by an Ed25519 CA key and tracks their
-// serials for listing and revocation. It is a library with no HTTP surface and
-// no host access of its own.
+// short-lived host and user certificates signed by one Ed25519 CA key and
+// tracks their serials for listing and revocation. It is a library with no
+// host access of its own; the HTTP surface lives in api.go.
 package sshca
 
 import (
@@ -13,6 +13,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -38,15 +39,15 @@ const (
 // ErrUnknownSerial reports a serial that this CA never issued.
 var ErrUnknownSerial = errors.New("sshca: unknown serial")
 
-// Request describes a host certificate to mint.
+// Request describes a certificate to mint, host or user.
 type Request struct {
-	PublicKey  ssh.PublicKey // the host key to certify; required
-	Principals []string      // hostnames/IPs the certificate is valid for; 1..50
-	KeyID      string        // optional; defaults to "atc-host:<first principal>"
+	PublicKey  ssh.PublicKey // the key to certify; required
+	Principals []string      // hostnames/IPs for a host cert, SSH usernames for a user cert; 1..50
+	KeyID      string        // optional; defaults to "atc-host:<first principal>" or "atc-user:<first principal>"
 	TTL        time.Duration // optional; clamped to [1h, Options.MaxTTL]
 }
 
-// Issued is a signed host certificate.
+// Issued is a signed certificate.
 type Issued struct {
 	Serial        string // decimal uint64, unique
 	Certificate   *ssh.Certificate
@@ -63,6 +64,7 @@ type CertificateInfo struct {
 	PublicKeyFingerprint string    `json:"publicKeyFingerprint"`
 	NotAfter             time.Time `json:"notAfter"`
 	IssuedAt             time.Time `json:"issuedAt"`
+	CertType             string    `json:"certType,omitempty"` // "user"; empty is a host certificate (legacy records)
 	Revoked              bool      `json:"-"`
 	RevokedReason        string    `json:"-"`
 }
@@ -197,20 +199,60 @@ func (c *CA) generate() error {
 	return nil
 }
 
+// certProfile describes one certificate profile. The host profile is the
+// historic default, so its stored type marker stays empty and old state files
+// stay valid.
+type certProfile struct {
+	label       string            // used in errors: "host" or "user"
+	certType    uint32            // ssh.HostCert or ssh.UserCert
+	keyIDPrefix string            // "atc-host" or "atc-user"
+	storedType  string            // CertificateInfo.CertType; empty for host
+	extensions  map[string]string // certificate extensions; nil for host
+}
+
+var (
+	hostProfile = certProfile{label: "host", certType: ssh.HostCert, keyIDPrefix: "atc-host"}
+	userProfile = certProfile{
+		label:       "user",
+		certType:    ssh.UserCert,
+		keyIDPrefix: "atc-user",
+		storedType:  "user",
+		extensions: map[string]string{
+			"permit-X11-forwarding":   "",
+			"permit-agent-forwarding": "",
+			"permit-port-forwarding":  "",
+			"permit-pty":              "",
+		},
+	}
+)
+
 // IssueHost mints a host certificate for req.PublicKey. Its metadata is
 // recorded before the certificate is returned, so a state write failure yields
 // no usable certificate.
 func (c *CA) IssueHost(ctx context.Context, req Request) (Issued, error) {
+	return c.issue(ctx, req, hostProfile)
+}
+
+// IssueUser mints a user certificate for req.PublicKey: the principals are SSH
+// usernames and the certificate carries the standard interactive-session
+// extensions. It shares the CA key, serial space, state and revocation path
+// with host certificates.
+func (c *CA) IssueUser(ctx context.Context, req Request) (Issued, error) {
+	return c.issue(ctx, req, userProfile)
+}
+
+// issue is the shared issuance path of both profiles.
+func (c *CA) issue(ctx context.Context, req Request, profile certProfile) (Issued, error) {
 	if err := ctx.Err(); err != nil {
 		return Issued{}, err
 	}
 	if req.PublicKey == nil {
-		return Issued{}, errors.New("sshca: issue host: public key is required")
+		return Issued{}, fmt.Errorf("sshca: issue %s: public key is required", profile.label)
 	}
 	if isCertificateKey(req.PublicKey) {
-		return Issued{}, fmt.Errorf("sshca: issue host: public key %q is already a certificate", req.PublicKey.Type())
+		return Issued{}, fmt.Errorf("sshca: issue %s: public key %q is already a certificate", profile.label, req.PublicKey.Type())
 	}
-	principals, err := normalizePrincipals(req.Principals)
+	principals, err := normalizePrincipals(req.Principals, profile.label)
 	if err != nil {
 		return Issued{}, err
 	}
@@ -223,14 +265,14 @@ func (c *CA) IssueHost(ctx context.Context, req Request) (Issued, error) {
 	notAfter := time.Unix(now.Add(ttl).Unix(), 0)
 	keyID := strings.TrimSpace(req.KeyID)
 	if keyID == "" {
-		keyID = "atc-host:" + principals[0]
+		keyID = profile.keyIDPrefix + ":" + principals[0]
 	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.pruneLocked(now)
 	if len(c.state.Issued) >= maxStored {
-		return Issued{}, fmt.Errorf("sshca: host certificate store is full: %d live certificates (max %d); revoke or wait for expiry", len(c.state.Issued), maxStored)
+		return Issued{}, fmt.Errorf("sshca: %s certificate store is full: %d live certificates (max %d); revoke or wait for expiry", profile.label, len(c.state.Issued), maxStored)
 	}
 	serial, err := c.nextSerialLocked()
 	if err != nil {
@@ -239,11 +281,12 @@ func (c *CA) IssueHost(ctx context.Context, req Request) (Issued, error) {
 	cert := &ssh.Certificate{
 		Key:             req.PublicKey,
 		Serial:          serial,
-		CertType:        ssh.HostCert,
+		CertType:        profile.certType,
 		KeyId:           keyID,
 		ValidPrincipals: principals,
 		ValidAfter:      uint64(now.Add(-time.Minute).Unix()),
 		ValidBefore:     uint64(notAfter.Unix()),
+		Extensions:      maps.Clone(profile.extensions),
 	}
 	cert.Nonce = make([]byte, 16)
 	if _, err := rand.Read(cert.Nonce); err != nil {
@@ -254,11 +297,11 @@ func (c *CA) IssueHost(ctx context.Context, req Request) (Issued, error) {
 	cert.SignatureKey = c.publicKey
 	data := cert.Marshal()
 	if len(data) < 4 {
-		return Issued{}, errors.New("sshca: issue host: short certificate payload")
+		return Issued{}, fmt.Errorf("sshca: issue %s: short certificate payload", profile.label)
 	}
 	sig, err := c.signer.Sign(rand.Reader, data[:len(data)-4])
 	if err != nil {
-		return Issued{}, fmt.Errorf("sshca: sign host certificate: %w", err)
+		return Issued{}, fmt.Errorf("sshca: sign %s certificate: %w", profile.label, err)
 	}
 	cert.Signature = sig
 	entry := CertificateInfo{
@@ -268,6 +311,7 @@ func (c *CA) IssueHost(ctx context.Context, req Request) (Issued, error) {
 		PublicKeyFingerprint: ssh.FingerprintSHA256(req.PublicKey),
 		NotAfter:             notAfter,
 		IssuedAt:             now,
+		CertType:             profile.storedType,
 	}
 	if err := ctx.Err(); err != nil {
 		return Issued{}, err
@@ -307,8 +351,8 @@ func isCertificateKey(key ssh.PublicKey) bool {
 }
 
 // normalizePrincipals trims, drops empty entries, de-duplicates and validates
-// the principal list.
-func normalizePrincipals(in []string) ([]string, error) {
+// the principal list; label names the certificate profile in errors.
+func normalizePrincipals(in []string, label string) ([]string, error) {
 	seen := make(map[string]bool, len(in))
 	out := make([]string, 0, len(in))
 	for _, p := range in {
@@ -317,7 +361,7 @@ func normalizePrincipals(in []string) ([]string, error) {
 			continue
 		}
 		if strings.Contains(p, ",") {
-			return nil, fmt.Errorf("sshca: issue host: principal %q contains a comma", p)
+			return nil, fmt.Errorf("sshca: issue %s: principal %q contains a comma", label, p)
 		}
 		if seen[p] {
 			continue
@@ -326,10 +370,10 @@ func normalizePrincipals(in []string) ([]string, error) {
 		out = append(out, p)
 	}
 	if len(out) == 0 {
-		return nil, errors.New("sshca: issue host: at least one principal is required")
+		return nil, fmt.Errorf("sshca: issue %s: at least one principal is required", label)
 	}
 	if len(out) > maxPrincipals {
-		return nil, fmt.Errorf("sshca: issue host: at most %d principals are allowed, got %d", maxPrincipals, len(out))
+		return nil, fmt.Errorf("sshca: issue %s: at most %d principals are allowed, got %d", label, maxPrincipals, len(out))
 	}
 	return out, nil
 }

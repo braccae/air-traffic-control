@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -412,5 +413,159 @@ func TestKnownHostsAuthorityLine(t *testing.T) {
 		if !bytes.Equal(key.Marshal(), caKey.Marshal()) {
 			t.Fatal("known_hosts line does not carry the CA public key")
 		}
+	}
+}
+
+func issueUser(t *testing.T, ca *CA, req Request) Issued {
+	t.Helper()
+	got, err := ca.IssueUser(context.Background(), req)
+	if err != nil {
+		t.Fatalf("IssueUser(%+v): %v", req, err)
+	}
+	return got
+}
+
+func TestIssueUserCertificate(t *testing.T) {
+	ca, _ := newCA(t, fixedOptions())
+	key := hostKey(t)
+	got := issueUser(t, ca, Request{PublicKey: key, Principals: []string{"alice", "bob"}})
+	cert := got.Certificate
+	if cert == nil || cert.CertType != ssh.UserCert {
+		t.Fatalf("cert = %+v, want a user certificate", cert)
+	}
+	if cert.KeyId != "atc-user:alice" {
+		t.Fatalf("key id = %q, want the first-principal default", cert.KeyId)
+	}
+	if cert.Serial == 0 || got.Serial != strconv.FormatUint(cert.Serial, 10) {
+		t.Fatalf("serial = %d / %q, want one non-zero decimal pair", cert.Serial, got.Serial)
+	}
+	if len(cert.Nonce) != 16 {
+		t.Fatalf("nonce length = %d, want 16", len(cert.Nonce))
+	}
+	if want := uint64(testNow.Add(-time.Minute).Unix()); cert.ValidAfter != want {
+		t.Fatalf("ValidAfter = %d, want %d (now - 1m)", cert.ValidAfter, want)
+	}
+	if want := uint64(testNow.Add(30 * 24 * time.Hour).Unix()); cert.ValidBefore != want {
+		t.Fatalf("ValidBefore = %d, want %d (now + default TTL)", cert.ValidBefore, want)
+	}
+	if len(cert.CriticalOptions) != 0 {
+		t.Fatalf("critical options = %v, want none", cert.CriticalOptions)
+	}
+	wantExt := []string{"permit-X11-forwarding", "permit-agent-forwarding", "permit-port-forwarding", "permit-pty"}
+	if len(cert.Extensions) != len(wantExt) {
+		t.Fatalf("extensions = %v, want exactly %v", cert.Extensions, wantExt)
+	}
+	for _, name := range wantExt {
+		if value, ok := cert.Extensions[name]; !ok || value != "" {
+			t.Fatalf("extension %q = %q (present %v), want an empty value", name, value, ok)
+		}
+	}
+	if !bytes.Equal(cert.Key.Marshal(), key.Marshal()) {
+		t.Fatal("certificate does not certify the requested key")
+	}
+
+	authority := caPublicKey(t, ca)
+	checker := &ssh.CertChecker{
+		IsUserAuthority: func(auth ssh.PublicKey) bool { return bytes.Equal(auth.Marshal(), authority.Marshal()) },
+		Clock:           func() time.Time { return testNow },
+	}
+	if err := checker.CheckCert("alice", cert); err != nil {
+		t.Fatalf("CheckCert(alice): %v", err)
+	}
+	if err := checker.CheckCert("mallory", cert); err == nil {
+		t.Fatal("CheckCert accepted a user that was never certified")
+	}
+
+	list := ca.List()
+	if len(list) != 1 || list[0].CertType != "user" {
+		t.Fatalf("list = %+v, want one record marked user", list)
+	}
+	custom := issueUser(t, ca, Request{PublicKey: hostKey(t), Principals: []string{"carol"}, KeyID: " custom "})
+	if custom.Certificate.KeyId != "custom" {
+		t.Fatalf("key id = %q, want the trimmed explicit value", custom.Certificate.KeyId)
+	}
+}
+
+func TestIssueUserTTLClamping(t *testing.T) {
+	ca, _ := newCA(t, Options{MaxTTL: 48 * time.Hour, Now: func() time.Time { return testNow }})
+	for name, tc := range map[string]struct {
+		ttl  time.Duration
+		want time.Duration
+	}{
+		"under min": {30 * time.Minute, time.Hour},
+		"over max":  {100 * time.Hour, 48 * time.Hour},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := issueUser(t, ca, Request{PublicKey: hostKey(t), Principals: []string{"alice"}, TTL: tc.ttl})
+			if want := time.Unix(testNow.Add(tc.want).Unix(), 0); !got.NotAfter.Equal(want) {
+				t.Fatalf("NotAfter = %s, want %s", got.NotAfter, want)
+			}
+		})
+	}
+}
+
+func TestIssueUserValidation(t *testing.T) {
+	ca, _ := newCA(t, fixedOptions())
+	issued := issueUser(t, ca, Request{PublicKey: hostKey(t), Principals: []string{"alice"}})
+	many := make([]string, maxPrincipals+1)
+	for i := range many {
+		many[i] = fmt.Sprintf("user%d", i)
+	}
+	cases := map[string]Request{
+		"nil key":             {Principals: []string{"alice"}},
+		"certified key":       {PublicKey: issued.Certificate, Principals: []string{"alice"}},
+		"empty principals":    {PublicKey: hostKey(t), Principals: []string{" ", ""}},
+		"too many principals": {PublicKey: hostKey(t), Principals: many},
+		"comma principal":     {PublicKey: hostKey(t), Principals: []string{"a,b"}},
+	}
+	for name, req := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := ca.IssueUser(context.Background(), req); err == nil {
+				t.Fatalf("IssueUser(%+v) succeeded, want an error", req)
+			}
+		})
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := ca.IssueUser(ctx, Request{PublicKey: hostKey(t), Principals: []string{"alice"}}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled context: err = %v, want context.Canceled", err)
+	}
+}
+
+func TestIssueUserSerialsDistinctFromHost(t *testing.T) {
+	ca, _ := newCA(t, fixedOptions())
+	seen := map[string]bool{}
+	for i := 0; i < 5; i++ {
+		host := issueHost(t, ca, Request{PublicKey: hostKey(t), Principals: []string{"h"}})
+		user := issueUser(t, ca, Request{PublicKey: hostKey(t), Principals: []string{"alice"}})
+		for _, serial := range []string{host.Serial, user.Serial} {
+			if seen[serial] {
+				t.Fatalf("duplicate serial %s across the host and user profiles", serial)
+			}
+			seen[serial] = true
+		}
+	}
+	if got := len(ca.List()); got != 10 {
+		t.Fatalf("stored certificates = %d, want 10", got)
+	}
+}
+
+func TestIssueUserSSHKeygen(t *testing.T) {
+	keygen, err := exec.LookPath("ssh-keygen")
+	if err != nil {
+		t.Skip("ssh-keygen is not installed")
+	}
+	ca, _ := newCA(t, fixedOptions())
+	issued := issueUser(t, ca, Request{PublicKey: hostKey(t), Principals: []string{"alice"}})
+	path := filepath.Join(t.TempDir(), "user-cert.pub")
+	if err := os.WriteFile(path, issued.AuthorizedKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(keygen, "-L", "-f", path).CombinedOutput()
+	if err != nil {
+		t.Fatalf("ssh-keygen -L: %v (%s)", err, out)
+	}
+	if !strings.Contains(string(out), "user certificate") {
+		t.Fatalf("ssh-keygen -L output = %q, want it to say user certificate", out)
 	}
 }

@@ -224,6 +224,10 @@ func TestStateCapRefusal(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "full") {
 		t.Fatalf("issue at the cap: err = %v, want a store-full error", err)
 	}
+	_, err = ca.IssueUser(context.Background(), Request{PublicKey: hostKey(t), Principals: []string{"alice"}})
+	if err == nil || !strings.Contains(err.Error(), "full") {
+		t.Fatalf("user issue at the cap: err = %v, want a store-full error", err)
+	}
 	if got := len(ca.List()); got != maxStored {
 		t.Fatalf("live records after refusal = %d, want %d", got, maxStored)
 	}
@@ -234,5 +238,50 @@ func TestStateCapRefusal(t *testing.T) {
 	}
 	if got := len(reopened.List()); got != maxStored {
 		t.Fatalf("live records after reopen = %d, want %d", got, maxStored)
+	}
+}
+
+func TestStateUserCertPersists(t *testing.T) {
+	ca, dir := newCA(t, fixedOptions())
+	user := issueUser(t, ca, Request{PublicKey: hostKey(t), Principals: []string{"alice"}})
+	host := issueHost(t, ca, Request{PublicKey: hostKey(t), Principals: []string{"web.home"}})
+	reopened, err := Open(dir, fixedOptions())
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	types := map[string]string{}
+	for _, info := range reopened.List() {
+		types[info.Serial] = info.CertType
+	}
+	if types[user.Serial] != "user" || types[host.Serial] != "" {
+		t.Fatalf("types after reload = %v, want user %q marked and host %q empty", types, user.Serial, host.Serial)
+	}
+
+	// A legacy state file has no certType field: it loads and reads as a host.
+	legacyDir := filepath.Join(t.TempDir(), "sshca")
+	seedState(t, legacyDir, caState{
+		Issued:  []CertificateInfo{{Serial: "7", Principals: []string{"old.home"}, NotAfter: testNow.Add(time.Hour), IssuedAt: testNow}},
+		Revoked: map[string]revokedRecord{},
+	})
+	legacy, err := Open(legacyDir, fixedOptions())
+	if err != nil {
+		t.Fatalf("Open legacy state: %v", err)
+	}
+	if list := legacy.List(); len(list) != 1 || list[0].CertType != "" {
+		t.Fatalf("legacy list = %+v, want one host record with an empty marker", list)
+	}
+}
+
+func TestStatePruneExpiredUser(t *testing.T) {
+	clock := newClock()
+	ca, dir := newCA(t, Options{Now: clock.Now})
+	issueUser(t, ca, Request{PublicKey: hostKey(t), Principals: []string{"alice"}, TTL: time.Hour})
+	clock.Advance(2 * time.Hour)
+	reopened, err := Open(dir, Options{Now: clock.Now})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	if st := reopened.Status(); st.IssuedCount != 0 {
+		t.Fatalf("status after expiry = %+v, want the user record pruned", st)
 	}
 }

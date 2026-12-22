@@ -1,12 +1,13 @@
 # SSH CA
 
-The SSH certificate authority issues short-lived **host certificates**: instead
-of trusting every host's static key, clients trust one CA key and accept any
-host certificate that key signed. It is implemented in
-`backend-go/pkg/sshca` and is mounted in the daemon as an HTTP API
-(`/api/sshca`); there is no UI yet and no host access: hosts still authenticate
-with static keys resolved from the vault (`backend-go/pkg/secrets`), and the CA
-is not wired into them yet.
+The SSH certificate authority issues short-lived **host and user
+certificates** signed by one CA key: instead of trusting every host's static
+key, clients trust one CA key and accept any host certificate that key signed,
+and hosts that trust the same key through `TrustedUserCAKeys` accept short-lived
+user certificates. It is implemented in `backend-go/pkg/sshca` and is mounted in
+the daemon as an HTTP API (`/api/sshca`) consumed by the operator UI. Hosts still
+authenticate with static keys resolved from the vault
+(`backend-go/pkg/secrets`), and the CA is not wired into them yet.
 
 It is a separate CA from the Internal TLS CA (`backend-go/pkg/tlsca`) and the
 agent mTLS CA (`backend-go/pkg/agent/ca.go`): this one signs OpenSSH
@@ -54,6 +55,7 @@ status := ca.Status()  // CA public key, fingerprint and counters
 | --- | --- |
 | `Open(dir, opts)` | Loads or creates the CA and restores state. Options tune the default TTL (30 days), the maximum TTL (90 days) and the clock (`Now`, for tests). |
 | `IssueHost(ctx, req)` | Mints an `ssh.HostCert`. Rejects a nil key, an already-certified key and invalid principals. Metadata is saved before the certificate is returned, so a failed save returns no certificate. |
+| `IssueUser(ctx, req)` | Mints an `ssh.UserCert` for SSH usernames: the same validation and TTL clamp as `IssueHost`, the four standard session extensions and no critical options. |
 | `Revoke(ctx, serial, reason)` | Marks a serial revoked; unknown serials return `ErrUnknownSerial`, revoking twice is a no-op. |
 | `List()` | Stored metadata sorted by expiry then serial. |
 | `Status()` | CA public key, `SHA256:` fingerprint, issued and revoked counts. |
@@ -72,6 +74,7 @@ running. All responses are `Cache-Control: no-store`.
 | `GET /api/sshca` | CA public key, fingerprint, issued and revoked counts. |
 | `GET /api/sshca/certificates` | `{"certificates": [...]}`; revoked records carry `revoked` and `revokedReason`. |
 | `POST /api/sshca/certificates` | Issues a host certificate from `{"publicKey", "principals", "keyId", "ttlSeconds"}` and answers `{"serial", "authorizedKey", "principals", "keyId", "notAfter"}`. The private key is never returned. |
+| `POST /api/sshca/user-certificates` | Issues a user certificate from the same body (principals are SSH usernames) and answers the same shape. Any other method is `405` with `Allow: POST`. |
 | `DELETE /api/sshca/certificates/<serial>` | Revokes a decimal serial; an optional `reason` query is stored. An unknown serial is `404` and revoking twice is `200`. |
 | `GET /api/sshca/known-hosts` | The `@cert-authority` line as `text/plain`; an optional `host` pattern defaults to `*`. |
 | `GET /api/sshca/krl` | The unsigned OpenSSH KRL as binary `application/octet-stream`. |
@@ -92,6 +95,20 @@ The CA public key is the trust anchor. `KnownHostsAuthorityLine` renders the
 With that line in `~/.ssh/known_hosts`, OpenSSH accepts a host certificate
 signed by this CA for any matching host, and `ssh-keygen -L` shows its
 principals, key ID, serial and validity.
+
+### User certificates
+
+The same CA key signs user certificates (`IssueUser`,
+`POST /api/sshca/user-certificates`). The principals are SSH usernames, the key
+ID defaults to `atc-user:<first principal>`, and the certificate carries the
+four standard interactive-session extensions with empty values
+(`permit-X11-forwarding`, `permit-agent-forwarding`, `permit-port-forwarding`,
+`permit-pty`) and no critical options. A host accepts them by listing the CA
+public key in `TrustedUserCAKeys` (for example
+`/etc/ssh/trusted-user-ca-keys.pub`) and the user presents the certificate as
+their identity. Host and user certificates share the CA key, the serial space,
+the state file and the revocation/KRL path, so a user serial is revoked exactly
+like a host serial.
 
 ### Connection layer
 
@@ -146,14 +163,16 @@ falling back to `ignore`.
 
 - Principals: 1 to 50 per certificate, trimmed, de-duplicated, non-empty, and
   no commas (the wire separator). Key IDs default to
-  `atc-host:<first principal>`.
+  `atc-host:<first principal>` for host certificates and
+  `atc-user:<first principal>` for user certificates.
 - TTL is clamped into `[1 hour, MaxTTL]` (default maximum 90 days). The
   certificate is valid from one minute before issuance (clock skew) to
   `now + TTL`.
 - Serials are random non-zero `uint64` values, stored and returned as decimal
   strings; they are unique across issued and revoked records.
-- Certificates are `HostCert`s with no extensions and no critical options, and
-  carry a 16-byte nonce.
+- Certificates carry a 16-byte nonce and no critical options. Host
+  certificates are `HostCert`s with no extensions; user certificates are
+  `UserCert`s with the four session extensions described above.
 - Errors are wrapped with context and never contain the private key.
 
 ## Revocation
@@ -173,7 +192,4 @@ can be replaced with one that revokes nothing.
 
 ## Planned
 
-- A UI for issuing, listing and revoking host certificates (the HTTP API is
-  mounted, but no frontend uses it yet).
 - Wire host certificates into the SSH connection layer.
-- User certificates (a separate certificate profile).

@@ -70,11 +70,21 @@ func (a *API) handleSubtree(w http.ResponseWriter, r *http.Request) {
 		case http.MethodGet:
 			writeJSON(w, http.StatusOK, map[string]any{"certificates": certificateList(a.ca.List())})
 		case http.MethodPost:
-			a.issue(w, r)
+			a.issue(w, r, "host", a.ca.IssueHost)
 		default:
 			w.Header().Set("Allow", http.MethodGet+", "+http.MethodPost)
 			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		}
+	case path == "user-certificates":
+		if !a.available(w) {
+			return
+		}
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		a.issue(w, r, "user", a.ca.IssueUser)
 	case strings.HasPrefix(path, "certificates/"):
 		if !a.available(w) {
 			return
@@ -121,6 +131,9 @@ type certificateInfo struct {
 func certificateList(in []CertificateInfo) []certificateInfo {
 	out := make([]certificateInfo, 0, len(in))
 	for _, c := range in {
+		if c.CertType == "" {
+			c.CertType = "host" // legacy records carry no marker
+		}
 		out = append(out, certificateInfo{CertificateInfo: c, Revoked: c.Revoked, RevokedReason: c.RevokedReason})
 	}
 	return out
@@ -144,8 +157,8 @@ type issueResponse struct {
 }
 
 // issue is the only route that returns a certificate; the private key never
-// leaves the host.
-func (a *API) issue(w http.ResponseWriter, r *http.Request) {
+// leaves the host. issue mints the profile named by label.
+func (a *API) issue(w http.ResponseWriter, r *http.Request, label string, mint func(context.Context, Request) (Issued, error)) {
 	var body issueRequest
 	if err := decodeBody(w, r, &body); err != nil {
 		var tooLarge *http.MaxBytesError
@@ -165,7 +178,7 @@ func (a *API) issue(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "publicKey: must not be a certificate")
 		return
 	}
-	principals, err := normalizePrincipals(body.Principals)
+	principals, err := normalizePrincipals(body.Principals, label)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -178,7 +191,7 @@ func (a *API) issue(w http.ResponseWriter, r *http.Request) {
 		}
 		ttl = time.Duration(*body.TTLSeconds) * time.Second
 	}
-	issued, err := a.ca.IssueHost(r.Context(), Request{PublicKey: pub, Principals: principals, KeyID: body.KeyID, TTL: ttl})
+	issued, err := mint(r.Context(), Request{PublicKey: pub, Principals: principals, KeyID: body.KeyID, TTL: ttl})
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			writeError(w, http.StatusBadRequest, "request canceled")
