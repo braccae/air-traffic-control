@@ -37,6 +37,7 @@ type mockSSHServer struct {
 	listener  net.Listener
 	stopCh    chan struct{}
 	closeOnce sync.Once
+	signer    ssh.Signer
 
 	mu    sync.Mutex
 	conns []net.Conn
@@ -68,6 +69,14 @@ func startMockSSHServerControlled(t *testing.T, noClientAuth bool) *mockSSHServe
 	if err != nil {
 		t.Fatalf("failed to create signer: %v", err)
 	}
+	return startMockSSHServerWithSigner(t, noClientAuth, signer)
+}
+
+// startMockSSHServerWithSigner starts a mock SSH server presenting signer as
+// its host key. signer may be a plain host key or a certificate signer, and is
+// exposed on the returned server for known_hosts assertions.
+func startMockSSHServerWithSigner(t *testing.T, noClientAuth bool, signer ssh.Signer) *mockSSHServer {
+	t.Helper()
 
 	srvConfig := &ssh.ServerConfig{
 		NoClientAuth: noClientAuth,
@@ -90,6 +99,7 @@ func startMockSSHServerControlled(t *testing.T, noClientAuth bool) *mockSSHServe
 	srv := &mockSSHServer{
 		listener: listener,
 		stopCh:   make(chan struct{}),
+		signer:   signer,
 	}
 	go func() {
 		for {
