@@ -108,6 +108,15 @@ host) selects the behavior:
 - `ignore`: no host key verification at all. Explicitly insecure; it exists
   only for hosts where verification is impossible.
 
+The Tailscale connection plugin (`backend-go/plugins/connection/tailscale`)
+verifies host keys the same way: it reads the same per-host
+`hostKeyPolicy`/`knownHostsFile` overrides and the datacenter-wide
+`connection/ssh` `hostKeyPolicy` setting, defaulting to `accept-new` against
+`~/.ssh/known_hosts`. Set a per-host `hostKeyPolicy: ignore` only when
+verification is impossible for that host. `backend-go/cmd/spike-tsnet` is a
+developer spike CLI and remains the one connection path that does not verify
+host keys.
+
 The `@cert-authority` line must be in the same file the connection layer reads
 (`~/.ssh/known_hosts` unless overridden), otherwise a host certificate is not
 trusted. New `.ssh` directories are created `0700` and `known_hosts` `0600`.

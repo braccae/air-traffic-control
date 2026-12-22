@@ -169,6 +169,7 @@ func TestGetClientReturnsCachedLiveClient(t *testing.T) {
 
 func TestGetClientReportsDialFailure(t *testing.T) {
 	t.Setenv("SSH_AUTH_SOCK", t.TempDir()+"/absent")
+	t.Setenv("HOME", t.TempDir())
 
 	p := New()
 	p.SetDialer(failingDialer{err: errors.New("dial boom")})
@@ -181,6 +182,7 @@ func TestGetClientReportsDialFailure(t *testing.T) {
 
 func TestGetClientReportsHandshakeFailure(t *testing.T) {
 	t.Setenv("SSH_AUTH_SOCK", t.TempDir()+"/absent")
+	t.Setenv("HOME", t.TempDir())
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
