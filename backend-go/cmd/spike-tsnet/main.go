@@ -9,10 +9,14 @@ import (
 	"log"
 	"net"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"golang.org/x/crypto/ssh"
 	"tailscale.com/tsnet"
+
+	atcssh "air-traffic-control/backend/pkg/ssh"
 )
 
 func main() {
@@ -23,21 +27,27 @@ func main() {
 	useTsnet := flag.Bool("tsnet", false, "Use embedded tsnet server (requires TS_AUTHKEY or existing state)")
 	hostname := flag.String("ts-hostname", "atc-spike-tester", "tsnet hostname to advertise")
 	dir := flag.String("ts-dir", "/tmp/atc-spike-tsnet", "Directory for tsnet state")
+	hostKeyPolicy := flag.String("hostkey-policy", atcssh.HostKeyPolicyAcceptNew, "SSH host key policy: accept-new, strict or ignore")
+	knownHosts := flag.String("known-hosts", "", "Path to the known_hosts file used for host key verification (default ~/.ssh/known_hosts)")
 	flag.Parse()
 
 	if *targetHost == "" {
 		fmt.Println("ATC Tailscale tsnet & Pure-Go SSH Spike Runner")
-		fmt.Println("Usage: go run ./cmd/spike-tsnet -host <100.x.y.z> [-tsnet] [-user <user>] [-key <keypath>]")
+		fmt.Println("Usage: go run ./cmd/spike-tsnet -host <100.x.y.z> [-tsnet] [-user <user>] [-key <keypath>] [-hostkey-policy <policy>] [-known-hosts <path>]")
 		fmt.Println("Running local loopback self-test mode...")
 		runLoopbackSelfTest()
 		return
+	}
+
+	hostKeyCB, err := buildHostKeyCallback(*hostKeyPolicy, *knownHosts)
+	if err != nil {
+		log.Fatalf("Host key verification setup failed: %v", err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	var conn net.Conn
-	var err error
 
 	if *useTsnet {
 		log.Printf("Initializing tsnet server in %s (hostname: %s)...", *dir, *hostname)
@@ -85,7 +95,7 @@ func main() {
 	clientConfig := &ssh.ClientConfig{
 		User:            *user,
 		Auth:            authMethods,
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		HostKeyCallback: hostKeyCB,
 		Timeout:         10 * time.Second,
 	}
 
@@ -180,12 +190,7 @@ func runLoopbackSelfTest() {
 	}
 	defer conn.Close()
 
-	clientConfig := &ssh.ClientConfig{
-		User:            "root",
-		Auth:            []ssh.AuthMethod{},
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
-		Timeout:         2 * time.Second,
-	}
+	clientConfig := loopbackClientConfig(signer.PublicKey())
 
 	c, chans, reqs, err := ssh.NewClientConn(conn, addr, clientConfig)
 	if err != nil {
@@ -207,4 +212,60 @@ func runLoopbackSelfTest() {
 		log.Fatalf("Command execution failed: %v", err)
 	}
 	log.Printf("Loopback test successful! Received: %s", string(out))
+}
+
+// loopbackClientConfig builds the self-test client config. The mock server
+// generates a new host key on every run, so it is pinned with FixedHostKey:
+// the client still verifies the exact key the server presents instead of
+// trusting any key.
+func loopbackClientConfig(hostKey ssh.PublicKey) *ssh.ClientConfig {
+	return &ssh.ClientConfig{
+		User:            "root",
+		Auth:            []ssh.AuthMethod{},
+		HostKeyCallback: ssh.FixedHostKey(hostKey),
+		Timeout:         2 * time.Second,
+	}
+}
+
+// parseHostKeyPolicy validates a -hostkey-policy value. An empty value keeps
+// the documented default of accept-new; anything unrecognized is an error so a
+// typo can never silently disable verification.
+func parseHostKeyPolicy(value string) (string, error) {
+	switch policy := strings.TrimSpace(value); policy {
+	case "", atcssh.HostKeyPolicyAcceptNew:
+		return atcssh.HostKeyPolicyAcceptNew, nil
+	case atcssh.HostKeyPolicyStrict, atcssh.HostKeyPolicyIgnore:
+		return policy, nil
+	default:
+		return "", fmt.Errorf("unknown host key policy %q: must be %q, %q or %q",
+			value, atcssh.HostKeyPolicyAcceptNew, atcssh.HostKeyPolicyStrict, atcssh.HostKeyPolicyIgnore)
+	}
+}
+
+// resolveKnownHostsFile returns the known_hosts file used for verification,
+// defaulting to ~/.ssh/known_hosts. A missing home directory is an error: a
+// verification policy must never degrade into an unverified dial.
+func resolveKnownHostsFile(value string) (string, error) {
+	if file := strings.TrimSpace(value); file != "" {
+		return file, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve the default known_hosts file (~/.ssh/known_hosts): %w", err)
+	}
+	return filepath.Join(home, ".ssh", "known_hosts"), nil
+}
+
+// buildHostKeyCallback resolves the host key flags into a callback. Invalid
+// input is returned as an error, never replaced by an insecure fallback.
+func buildHostKeyCallback(policyValue, knownHostsValue string) (ssh.HostKeyCallback, error) {
+	policy, err := parseHostKeyPolicy(policyValue)
+	if err != nil {
+		return nil, err
+	}
+	knownHostsFile, err := resolveKnownHostsFile(knownHostsValue)
+	if err != nil {
+		return nil, err
+	}
+	return atcssh.HostKeyCallback(policy, knownHostsFile, nil)
 }
