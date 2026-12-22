@@ -188,6 +188,28 @@ This increment is read-only. Still to come for snapshot and replication policy:
 schedule execution, `zfs send` replication, and a prune action that destroys
 snapshots through the mutation queue.
 
+## Timestamped snapshot action
+
+The `snapshot_auto` management action takes a snapshot whose name carries the
+run timestamp:
+
+```sh
+zfs snapshot '<dataset>@<tag>'-$(date -u +%Y%m%d-%H%M%S)
+```
+
+`dataset` is required and must be a plain ZFS path (`tank/data`,
+`rpool/ROOT/pve-1`, `tank/vm:disks`); `tag` defaults to `auto` and accepts
+letters, digits, dot, underscore and dash. Both are validated before the shell
+string is built, and only the literal `dataset@tag` is single-quoted, so the
+date substitution is expanded by the shell at execution time.
+
+The timestamp is UTC at second resolution (`YYYYMMDD-HHMMSS`). Two runs inside
+the same second produce the same snapshot name: the second `zfs snapshot` fails
+with `dataset already exists` and the task fails visibly instead of silently
+reusing the first snapshot. The action is not idempotent - every run is meant to
+create a new snapshot - and the schedule panel that drives it is a follow-up
+increment.
+
 ## Hosts without root
 
 The plugin runs `sudo -n zpool status ... || zpool status ... || echo NO_ZPOOL`.
