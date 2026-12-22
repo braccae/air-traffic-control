@@ -21,6 +21,14 @@ const (
 	HostKeyPolicyIgnore    = "ignore"
 )
 
+// Datacenter-wide SSH transport settings page and the host key field read from
+// it. The page is declared by the SSH connection plugin; every SSH client
+// resolves these names from here so there is no second literal to drift.
+const (
+	SettingsPageID       = "connection/ssh"
+	SettingHostKeyPolicy = "hostKeyPolicy"
+)
+
 // Per-host override keys read by the connection layer in addition to the
 // datacenter-wide settings page values.
 const (

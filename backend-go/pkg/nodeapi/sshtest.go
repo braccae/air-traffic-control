@@ -38,8 +38,9 @@ type sshTestResponse struct {
 const sshTestCommand = `printf 'user=%s\n' "$(id -un)"; printf 'host=%s\n' "$(uname -n)"`
 
 // newSSHTestConfig assembles the SSH transport config for a test connection.
-// Host key verification defaults to accept-new against ~/.ssh/known_hosts,
-// matching the node SSH paths in runner.go.
+// Host key verification honors the same datacenter-wide connection/ssh
+// hostKeyPolicy setting as the node SSH paths in runner.go, defaulting to
+// accept-new against ~/.ssh/known_hosts.
 func newSSHTestConfig(req sshTestRequest, timeout time.Duration) ssh.Config {
 	return ssh.Config{
 		Host:           req.Host,
@@ -48,7 +49,7 @@ func newSSHTestConfig(req sshTestRequest, timeout time.Duration) ssh.Config {
 		VaultSecretID:  strings.TrimSpace(req.VaultSecretID),
 		AuthMethod:     strings.TrimSpace(req.AuthMethod),
 		Timeout:        timeout,
-		HostKeyPolicy:  ssh.HostKeyPolicyAcceptNew,
+		HostKeyPolicy:  resolveHostKeyPolicy(""),
 		KnownHostsFile: defaultKnownHostsFile(),
 	}
 }
