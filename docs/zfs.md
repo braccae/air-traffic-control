@@ -185,8 +185,8 @@ fields `snapshotKeepLast`, `snapshotKeepDaily`, `snapshotKeepWeekly` and
 ### What remains for the epic
 
 This increment is read-only. Still to come for snapshot and replication policy:
-schedule execution, `zfs send` replication, and a prune action that destroys
-snapshots through the mutation queue.
+schedule execution, replication to remote hosts, and a prune action that
+destroys snapshots through the mutation queue.
 
 ## Timestamped snapshot action
 
@@ -209,6 +209,35 @@ with `dataset already exists` and the task fails visibly instead of silently
 reusing the first snapshot. The action is not idempotent - every run is meant to
 create a new snapshot - and the schedule panel that drives it is a follow-up
 increment.
+
+## Snapshot send replication
+
+The `snapshot_send` management action replicates one snapshot to another
+dataset **on the same host** with `zfs send | zfs receive`:
+
+```sh
+set -o pipefail; zfs send 'tank/data@auto-1' | zfs receive 'tank/backup'
+```
+
+`dataset`, `snapshot` (without `@`) and `target` are required. `dataset` and
+`target` are validated component by component like the timestamped snapshot
+dataset, `snapshot` accepts letters, digits, dot, underscore, colon and dash,
+and the target must not be the source dataset or a child of it. Every
+interpolated literal is single-quoted and was validated first.
+
+- **Full vs incremental:** with no `from` the whole snapshot stream is sent.
+  Setting `from` sends only the delta with `-i` and requires that base snapshot
+  to exist on both the source and the target.
+- **`force`:** the default receive refuses to clobber a target that has
+  diverged. `force: true` adds `-F`, which rolls the target back to the last
+  common snapshot first - **discarding newer target state** - so it is only for
+  an explicit operator decision.
+- **Failure is visible:** `set -o pipefail` makes a failed send fail the whole
+  step instead of being masked by a successful receive.
+- **Privilege:** the step runs as root (`become: true`).
+
+Replication to a remote host over ssh is a follow-up; this action never leaves
+the host.
 
 ## Hosts without root
 

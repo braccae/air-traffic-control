@@ -29,13 +29,8 @@ var (
 // action safe for recurring schedules. Errors name the offending field and the
 // accepted charset, never the rejected value.
 func TimestampedSnapshotCommand(dataset, tag string) (string, error) {
-	if dataset == "" {
-		return "", fmt.Errorf("invalid dataset: must be non-empty and each path component must match %s", datasetComponentPattern)
-	}
-	for _, component := range strings.Split(dataset, "/") {
-		if component == "." || component == ".." || !datasetComponentPattern.MatchString(component) {
-			return "", fmt.Errorf("invalid dataset: each path component must match %s and must not be . or ..", datasetComponentPattern)
-		}
+	if err := validateDatasetPath(dataset); err != nil {
+		return "", fmt.Errorf("invalid dataset: %w", err)
 	}
 
 	if tag == "" {
@@ -46,4 +41,22 @@ func TimestampedSnapshotCommand(dataset, tag string) (string, error) {
 	}
 
 	return "zfs snapshot '" + dataset + "@" + tag + "'-$(date -u +%Y%m%d-%H%M%S)", nil
+}
+
+// validateDatasetPath checks a ZFS dataset path component by component. Every
+// component must match datasetComponentPattern and must not be . or .., so
+// whitespace, quotes, shell metacharacters, a leading dash (option injection)
+// and relative path segments are rejected. The returned error is only the
+// reason: callers prefix it with the offending field name, and it never
+// contains the rejected value.
+func validateDatasetPath(dataset string) error {
+	if dataset == "" {
+		return fmt.Errorf("must be non-empty and each path component must match %s", datasetComponentPattern)
+	}
+	for _, component := range strings.Split(dataset, "/") {
+		if component == "." || component == ".." || !datasetComponentPattern.MatchString(component) {
+			return fmt.Errorf("each path component must match %s and must not be . or ..", datasetComponentPattern)
+		}
+	}
+	return nil
 }

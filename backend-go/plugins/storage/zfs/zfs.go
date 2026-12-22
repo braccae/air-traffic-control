@@ -359,6 +359,23 @@ func (p *Plugin) ManagementActions() []newapi.ManagementActionSpec {
 		},
 		{
 			ActionSpec: plugin.ActionSpec{
+				Name:        "snapshot_send",
+				Label:       "Replicate Snapshot",
+				Description: "Send a snapshot to another dataset on this host (zfs send | zfs receive)",
+				Options: []plugin.OptionSchema{
+					{Name: "dataset", Type: "string", Required: true, Description: "Source dataset (e.g. tank/data)"},
+					{Name: "snapshot", Type: "string", Required: true, Description: "Source snapshot name without @ (e.g. auto-20261222-180000)"},
+					{Name: "target", Type: "string", Required: true, Description: "Destination dataset (e.g. tank/backup/data)"},
+					{Name: "from", Type: "string", Required: false, Description: "Base snapshot for an incremental send (it must exist on both sides)"},
+					{Name: "force", Type: "bool", Required: false, Default: false, Description: "Roll the target back to the last common snapshot before receiving (-F)"},
+				},
+			},
+			Category:         newapi.ActionCategoryLifecycle,
+			Idempotent:       false,
+			InvalidatesKinds: []plugin.Kind{plugin.KindStorage},
+		},
+		{
+			ActionSpec: plugin.ActionSpec{
 				Name:        "create_dataset",
 				Label:       "Create Dataset",
 				Description: "Create a new ZFS filesystem dataset",
@@ -504,6 +521,32 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 					Params: map[string]any{"cmd": cmd},
 				},
 			},
+		}, nil
+
+	case "snapshot_send":
+		dataset, _ := opts["dataset"].(string)
+		snapshot, _ := opts["snapshot"].(string)
+		target, _ := opts["target"].(string)
+		from, _ := opts["from"].(string)
+		force := false
+		switch v := opts["force"].(type) {
+		case bool:
+			force = v
+		case string:
+			force = v == "true"
+		}
+		cmd, err := SnapshotSendCommand(dataset, snapshot, target, from, force)
+		if err != nil {
+			return plugin.TaskSpec{}, err
+		}
+		return plugin.TaskSpec{
+			Name: fmt.Sprintf("Replicate ZFS snapshot %s@%s to %s", dataset, snapshot, target),
+			Steps: []plugin.TaskStep{{
+				Name:   fmt.Sprintf("Send snapshot to %s", target),
+				Module: "ansible.builtin.shell",
+				Become: plugin.BoolPtr(true),
+				Params: map[string]any{"cmd": cmd, "executable": "/bin/bash"},
+			}},
 		}, nil
 
 	case "create_dataset":
