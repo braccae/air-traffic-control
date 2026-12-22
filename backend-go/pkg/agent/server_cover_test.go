@@ -420,11 +420,15 @@ func TestServerConnectRejectsCertificateRevokedAfterHandshake(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
-	if err := stream.Send(&agentv1.AgentMessage{Payload: &agentv1.AgentMessage_Hello{Hello: testHello("node-revoked", "1")}}); err != nil {
-		t.Fatalf("send hello: %v", err)
-	}
+	// The server rejects the revoked peer as soon as Connect reads the
+	// ClientHello, so Send can race the stream teardown and return io.EOF
+	// before the status is readable. The rejection always surfaces on Recv.
+	_ = stream.Send(&agentv1.AgentMessage{Payload: &agentv1.AgentMessage_Hello{Hello: testHello("node-revoked", "1")}})
 	_, err = stream.Recv()
 	assertGRPCError(t, err, codes.Unauthenticated, "certificate revoked")
+	if _, ok := env.server.Registry().Get("node-revoked"); ok {
+		t.Fatal("a revoked peer must not be registered as a session")
+	}
 }
 
 func TestServerRevokeHostRejectsEmptyHostID(t *testing.T) {
