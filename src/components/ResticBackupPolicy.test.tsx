@@ -127,3 +127,74 @@ test('renders all three action buttons as type="button" with their labels', () =
     );
   }
 });
+
+test('does not render the restore drill block without onRunDrill', () => {
+  const html = render(handlers);
+
+  assert.ok(!html.includes('RESTORE DRILL'));
+  assert.ok(!html.includes('Test restore'));
+  assert.ok(!html.includes('No drill yet'));
+});
+
+test('renders ok drill evidence with a schedule row and its actions', () => {
+  const html = render({
+    ...handlers,
+    onRunDrill: noop,
+    drill: { status: 'ok', evidence: { snapshot: 'latest', files: 12, kib: 340 } },
+    drillSchedules: [
+      {
+        id: 'sched-1',
+        name: 'Restic restore drill: core-1',
+        cronExpression: '0 4 1 * *',
+        enabled: true,
+        lastRunStatus: 'OK',
+        lastRunAt: 1700000000000,
+        nextRunAt: null,
+      },
+    ],
+    onRunScheduleNow: noop,
+    onDeleteSchedule: noop,
+  });
+
+  assert.ok(html.includes('RESTORE DRILL'));
+  assert.ok(html.includes('Last drill OK · snapshot latest · 12 files · 340 KiB'));
+  assert.ok(html.includes('0 4 1 * *'));
+  assert.ok(html.includes('enabled'));
+  assert.ok(html.includes('OK ·'));
+  assert.ok(html.includes('Run now'));
+  assert.ok(html.includes('Delete'));
+  assert.ok(html.includes('Test restore'));
+  // A drill schedule already exists, so the create action is hidden.
+  assert.ok(!html.includes('Schedule monthly drill'));
+});
+
+test('renders a failed drill in the alarm color with a monthly schedule action', () => {
+  const html = render({
+    ...handlers,
+    onRunDrill: noop,
+    onScheduleDrill: noop,
+    drill: { status: 'failed', error: 'restic restore exited 1' },
+  });
+
+  assert.ok(html.includes('restic restore exited 1'));
+  assert.ok(html.includes('text-[#ffb4ab]'));
+  assert.ok(html.includes('Schedule monthly drill'));
+  assert.ok(html.includes('Test restore'));
+});
+
+test('renders idle and running drill states and disables the button while running', () => {
+  const idle = render({ ...handlers, onRunDrill: noop });
+  assert.ok(idle.includes('No drill yet'));
+  assert.ok(!idle.includes('disabled=""'));
+
+  const running = render({
+    ...handlers,
+    onRunDrill: noop,
+    drill: { status: 'running' },
+  });
+  assert.ok(running.includes('Testing…'));
+  assert.ok(running.includes('disabled=""'));
+
+  const busy = render({ ...handlers, onRunDrill: noop, drillBusy: true });
+  assert.ok(busy.includes('disabled=""'));
+});

@@ -10,6 +10,16 @@ import { TailscaleMeshCard } from './components/TailscaleMeshCard.tsx';
 import { PodmanManager } from './components/PodmanManager.tsx';
 import { VirtualMachinesKVM } from './components/VirtualMachinesKVM.tsx';
 import { ResticBackupPolicy } from './components/ResticBackupPolicy.tsx';
+import { buildSchedulePayload, type ScheduleFormState } from './components/CronSchedulesPanel.tsx';
+import {
+  DEFAULT_DRILL_CRON,
+  buildDrillQueueTask,
+  drillStateFromQueueResult,
+  drillStepsForSchedule,
+  summarizeDrillSchedules,
+  type DrillScheduleSummary,
+  type DrillState,
+} from './utils/resticDrill.ts';
 import { ServiceIdentitiesTable } from './components/ServiceIdentitiesTable.tsx';
 import { GlobalTasksExecutionLog } from './components/GlobalTasksExecutionLog.tsx';
 import { NetworkInterfacesView } from './components/NetworkInterfacesView.tsx';
@@ -114,6 +124,12 @@ export default function App() {
   const canAdmin = can('admin');
   const [nodesList, setNodesList] = useState<NodeItem[]>([]);
   const [selectedNode, setSelectedNode] = useState<NodeItem | null>(null);
+  // Restic drill host target: the snapshot handler addresses tailscaleHost,
+  // while cron host scopes are matched by id/shortName/name, so take the first
+  // identifier this node actually has and use it consistently for both.
+  const resticHostTarget = selectedNode
+    ? selectedNode.tailscaleHost || selectedNode.shortName || selectedNode.name || selectedNode.id
+    : '';
   const [selectedHostGroup, setSelectedHostGroup] = useState('all');
   const [activeTopTab, setActiveTopTab] = useState('summary');
   const [activeOpTab, setActiveOpTab] = useState('overview');
@@ -188,6 +204,11 @@ export default function App() {
   const [nodeStorageEngines, setNodeStorageEngines] = useState<Record<string, StorageEngineType>>({});
   const [chunks, setChunks] = useState<TagInventoryChunk[]>([]);
   const [folders, setFolders] = useState<CustomFolder[]>([]);
+
+  // Restic restore drill state for the selected node (see the restic tab).
+  const [drillState, setDrillState] = useState<DrillState>({ status: 'idle' });
+  const [drillBusy, setDrillBusy] = useState(false);
+  const [drillSchedules, setDrillSchedules] = useState<DrillScheduleSummary[]>([]);
 
   // Theme state: system | macchiato | latte with OS auto-preference
   const [themeChoice, setThemeChoice] = useState<ThemeChoice>(() => getStoredTheme());
@@ -673,6 +694,27 @@ export default function App() {
       .catch(() => {});
   }, [selectedNode?.id]);
 
+  // Restic restore drill schedules for the selected node.
+  const loadDrillSchedules = useCallback((hostTarget: string) => {
+    if (!hostTarget) {
+      setDrillSchedules([]);
+      return;
+    }
+    fetch('/api/cron/schedules')
+      .then(res => res.json())
+      .then(data => {
+        const schedules = Array.isArray(data?.schedules) ? data.schedules : [];
+        setDrillSchedules(summarizeDrillSchedules(schedules, hostTarget));
+      })
+      .catch(() => setDrillSchedules([]));
+  }, []);
+
+  // Reload drill state whenever the selected host changes.
+  useEffect(() => {
+    setDrillState({ status: 'idle' });
+    loadDrillSchedules(resticHostTarget);
+  }, [resticHostTarget, loadDrillSchedules]);
+
   // WebSocket Connection for real-time telemetry ticks and task progress
   useEffect(() => {
     let ws: WebSocket | null = null;
@@ -1074,6 +1116,146 @@ export default function App() {
     }).catch(() => {});
   };
 
+  // Collapse any fetch/API failure to a single readable line.
+  const drillErrorLine = (err: unknown): string => {
+    const message =
+      err instanceof Error ? err.message : typeof err === 'string' ? err : 'restore drill failed';
+    return message.split(/\r?\n/).map(line => line.trim()).find(Boolean) || 'restore drill failed';
+  };
+
+  // Compile the restore-drill plugin action; both the run and schedule paths
+  // start from the same declarative steps.
+  const compileRestoreDrill = async (): Promise<unknown> => {
+    if (!selectedNode) throw new Error('no host selected');
+    const res = await fetch(
+      `/api/nodes/${encodeURIComponent(selectedNode.id)}/plugins/backup/restic/actions/restore-drill`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }
+    );
+    const spec = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(
+        typeof (spec as { error?: unknown })?.error === 'string'
+          ? (spec as { error: string }).error
+          : `restore drill compile failed (${res.status})`
+      );
+    }
+    return spec;
+  };
+
+  const runDrill = async () => {
+    if (!canOperate) {
+      denyRole('operator', 'run a restore drill');
+      return;
+    }
+    if (!selectedNode || !resticHostTarget) return;
+    setDrillBusy(true);
+    setDrillState({ status: 'running' });
+    try {
+      const spec = await compileRestoreDrill();
+      const queueRes = await fetch('/api/queue/task', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(buildDrillQueueTask(resticHostTarget, spec)),
+      });
+      const queued = await queueRes.json().catch(() => ({}));
+      const taskId = queued?.task?.id;
+      if (!queueRes.ok || !queued?.success || !taskId) {
+        throw new Error(queued?.error || `failed to enqueue restore drill (${queueRes.status})`);
+      }
+      const execRes = await fetch('/api/queue/execute', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ taskId }),
+      });
+      const envelope = await execRes.json().catch(() => ({}));
+      setDrillState(drillStateFromQueueResult(envelope));
+    } catch (err) {
+      setDrillState({ status: 'failed', error: drillErrorLine(err) });
+    } finally {
+      setDrillBusy(false);
+      loadDrillSchedules(resticHostTarget);
+    }
+  };
+
+  const scheduleDrill = async () => {
+    if (!canOperate) {
+      denyRole('operator', 'schedule a restore drill');
+      return;
+    }
+    if (!selectedNode || !resticHostTarget) return;
+    setDrillBusy(true);
+    try {
+      const spec = await compileRestoreDrill();
+      const form: ScheduleFormState = {
+        name: `Restic restore drill: ${selectedNode.name}`,
+        cronExpression: DEFAULT_DRILL_CRON,
+        enabled: true,
+        scopeKind: 'host',
+        scopeTarget: resticHostTarget,
+        taskKind: 'ansible_steps',
+        playbook: '',
+        stepsJson: JSON.stringify(drillStepsForSchedule(spec)),
+      };
+      const { body, error } = buildSchedulePayload(form);
+      if (error || !body) throw new Error(error || 'invalid drill schedule');
+      const res = await fetch('/api/cron/schedules', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.error || `failed to create drill schedule (${res.status})`);
+      }
+    } catch (err) {
+      addToast({ type: 'error', title: 'Restore drill schedule', message: drillErrorLine(err) });
+    } finally {
+      setDrillBusy(false);
+      loadDrillSchedules(resticHostTarget);
+    }
+  };
+
+  const runDrillScheduleNow = async (id: string) => {
+    if (!canOperate) {
+      denyRole('operator', 'run a restore drill');
+      return;
+    }
+    try {
+      const res = await fetch(`/api/cron/schedules/${encodeURIComponent(id)}/run`, { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        const apiError =
+          typeof data?.run?.error === 'string'
+            ? data.run.error
+            : typeof data?.error === 'string'
+              ? data.error
+              : '';
+        throw new Error(apiError || `failed to run drill schedule (${res.status})`);
+      }
+    } catch (err) {
+      addToast({ type: 'error', title: 'Restore drill schedule', message: drillErrorLine(err) });
+    } finally {
+      loadDrillSchedules(resticHostTarget);
+    }
+  };
+
+  const deleteDrillSchedule = async (id: string) => {
+    if (!canOperate) {
+      denyRole('operator', 'delete a restore drill schedule');
+      return;
+    }
+    const name = drillSchedules.find(item => item.id === id)?.name || id;
+    if (typeof window !== 'undefined' && !window.confirm(`Delete schedule "${name}"?`)) return;
+    try {
+      const res = await fetch(`/api/cron/schedules/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      if (!res.ok) throw new Error(`failed to delete drill schedule (${res.status})`);
+    } catch (err) {
+      addToast({ type: 'error', title: 'Restore drill schedule', message: drillErrorLine(err) });
+    } finally {
+      loadDrillSchedules(resticHostTarget);
+    }
+  };
+
   const handleRestartPod = (podName: string) => {
     if (!canOperate) {
       denyRole('operator', 'restart containers');
@@ -1411,6 +1593,13 @@ export default function App() {
                     }
                     onBrowseFiles={() => setLogsTarget('restic-repo-browser')}
                     onSnapshot={handleTriggerRestic}
+                    drill={drillState}
+                    drillBusy={drillBusy}
+                    drillSchedules={drillSchedules}
+                    onRunDrill={runDrill}
+                    onScheduleDrill={scheduleDrill}
+                    onRunScheduleNow={runDrillScheduleNow}
+                    onDeleteSchedule={deleteDrillSchedule}
                   />
                 )}
 
