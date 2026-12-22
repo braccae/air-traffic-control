@@ -1,5 +1,6 @@
 import React from 'react';
 import type { ResticBackupInfo } from '../types/index.ts';
+import { summarizeDrillSchedules, type DrillState } from '../utils/resticDrill.ts';
 
 interface ResticBackupPolicyProps {
   nodeName?: string;
@@ -8,7 +9,26 @@ interface ResticBackupPolicyProps {
   onIntegrityCheck: () => void;
   onBrowseFiles: () => void;
   onSnapshot: () => void;
+  drill?: DrillState;
+  drillBusy?: boolean;
+  drillSchedules?: ReturnType<typeof summarizeDrillSchedules>;
+  onRunDrill?: () => void;
+  onScheduleDrill?: () => void;
+  onRunScheduleNow?: (id: string) => void;
+  onDeleteSchedule?: (id: string) => void;
 }
+
+const formatDrillTime = (value?: number | null): string => {
+  if (!value) return '—';
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString();
+};
+
+const drillRunStatusColor = (status?: string): string => {
+  if (status === 'OK') return 'text-[#8cd6cb]';
+  if (status === 'FAILED') return 'text-[#ffb4ab]';
+  return 'text-[#d9b9ff]';
+};
 
 export const ResticBackupPolicy: React.FC<ResticBackupPolicyProps> = ({
   nodeName,
@@ -17,12 +37,33 @@ export const ResticBackupPolicy: React.FC<ResticBackupPolicyProps> = ({
   onIntegrityCheck,
   onBrowseFiles,
   onSnapshot,
+  drill,
+  drillBusy = false,
+  drillSchedules,
+  onRunDrill,
+  onScheduleDrill,
+  onRunScheduleNow,
+  onDeleteSchedule,
 }) => {
   const repoUrl = info?.repoUrl || `s3://restic-homelab-vault/${nodeName || 'cluster'}`;
   const lastSnapAgo = info?.lastSnapshotAgo || (hasRestic ? '38 mins ago' : 'Not configured');
   const lastSnapId = info?.lastSnapshotId || (hasRestic ? 'b49f821c' : 'N/A');
   const dedup = info?.dedupSize || (hasRestic ? 'Verified' : '0 B');
   const newChunks = info?.newChunks || (hasRestic ? '0 B' : 'N/A');
+  const drillStatus: DrillState = drill ?? { status: 'idle' };
+  const drillEvidence =
+    drillStatus.status === 'ok'
+      ? `Last drill OK · snapshot ${drillStatus.evidence.snapshot} · ${drillStatus.evidence.files} files · ${drillStatus.evidence.kib} KiB`
+      : drillStatus.status === 'failed'
+        ? drillStatus.error
+        : 'No drill yet';
+  const drillEvidenceColor =
+    drillStatus.status === 'ok'
+      ? 'text-[#8cd6cb]'
+      : drillStatus.status === 'failed'
+        ? 'text-[#ffb4ab]'
+        : 'text-[#8d909b]';
+  const drillRunning = drillBusy || drillStatus.status === 'running';
 
   return (
     <section className="md:col-span-6 bg-[#171a2d] rounded p-3 flex flex-col justify-between border border-[#26293c]">
@@ -79,6 +120,86 @@ export const ResticBackupPolicy: React.FC<ResticBackupPolicyProps> = ({
             </div>
           </div>
         </div>
+
+        {/* Restore drill: only rendered when the host view wires an action. */}
+        {onRunDrill && (
+          <div className="mt-2 bg-[#0a0d1f]/60 p-2 rounded border border-[#26293c]/40 font-mono text-xs">
+            <div className="flex items-center justify-between">
+              <span className="text-[#8d909b] text-[10px]">RESTORE DRILL</span>
+              <span className="text-[#8d909b] text-[10px]">
+                {drillSchedules && drillSchedules.length > 0
+                  ? `${drillSchedules.length} scheduled`
+                  : 'no schedule'}
+              </span>
+            </div>
+            <div className={`mt-1 ${drillEvidenceColor}`}>{drillEvidence}</div>
+            <div className="mt-1.5 flex flex-wrap items-center gap-1">
+              <button
+                type="button"
+                onClick={onRunDrill}
+                disabled={drillRunning}
+                className="flex items-center justify-center gap-1 bg-[#26293c] hover:bg-[#35384c] text-[#8cd6cb] px-2 py-1 rounded text-xs transition-colors cursor-pointer border border-[#434750]/30 disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                <span className="material-symbols-outlined text-[14px]">restore</span>
+                <span>{drillRunning ? 'Testing…' : 'Test restore'}</span>
+              </button>
+              {onScheduleDrill && !(drillSchedules && drillSchedules.length > 0) && (
+                <button
+                  type="button"
+                  onClick={onScheduleDrill}
+                  disabled={drillBusy}
+                  className="flex items-center justify-center gap-1 bg-[#1f2238] hover:bg-[#2c304d] text-[#d9b9ff] px-2 py-1 rounded text-xs transition-colors cursor-pointer border border-[#d9b9ff]/30 disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <span className="material-symbols-outlined text-[14px]">schedule</span>
+                  <span>Schedule monthly drill</span>
+                </button>
+              )}
+            </div>
+            {drillSchedules && drillSchedules.length > 0 && (
+              <ul className="mt-1.5 space-y-1">
+                {drillSchedules.map(item => (
+                  <li
+                    key={item.id}
+                    className="flex flex-wrap items-center justify-between gap-1 bg-[#1b1e31] px-1.5 py-1 rounded border border-[#26293c]/50"
+                  >
+                    <div className="flex flex-col">
+                      <span className="text-[#b0c9ff]">
+                        {item.cronExpression} · {item.enabled ? 'enabled' : 'paused'}
+                      </span>
+                      <span className={drillRunStatusColor(item.lastRunStatus)}>
+                        {item.lastRunStatus
+                          ? `${item.lastRunStatus} · ${formatDrillTime(item.lastRunAt)}`
+                          : 'never run'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1">
+                      {onRunScheduleNow && (
+                        <button
+                          type="button"
+                          onClick={() => onRunScheduleNow(item.id)}
+                          disabled={drillBusy}
+                          className="px-1.5 py-0.5 rounded bg-[#1f3a2d] hover:bg-[#25483a] text-[#8cd6cb] border border-[#8cd6cb]/30 cursor-pointer disabled:opacity-50"
+                        >
+                          Run now
+                        </button>
+                      )}
+                      {onDeleteSchedule && (
+                        <button
+                          type="button"
+                          onClick={() => onDeleteSchedule(item.id)}
+                          disabled={drillBusy}
+                          className="px-1.5 py-0.5 rounded bg-[#311c1c] hover:bg-[#3d2222] text-[#ffb4ab] border border-[#ffb4ab]/30 cursor-pointer disabled:opacity-50"
+                        >
+                          Delete
+                        </button>
+                      )}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Buttons */}
