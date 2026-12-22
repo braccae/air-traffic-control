@@ -14,6 +14,7 @@ import (
 
 	"air-traffic-control/backend/pkg/cockpit"
 	"air-traffic-control/backend/pkg/plugin"
+	"air-traffic-control/backend/pkg/plugin/settingsframework"
 	"air-traffic-control/backend/pkg/ssh"
 )
 
@@ -94,16 +95,36 @@ func defaultKnownHostsFile() string {
 	return filepath.Join(home, ".ssh", "known_hosts")
 }
 
+// resolveHostKeyPolicy returns the effective host key policy for an SSH
+// connection, matching the connection plugin's precedence: a valid per-node
+// override wins; a non-empty but unknown override fails safe to accept-new
+// without consulting the stored value; otherwise the datacenter-wide
+// connection/ssh setting applies, validated the same way.
+func resolveHostKeyPolicy(override string) string {
+	if override = strings.TrimSpace(override); override != "" {
+		switch override {
+		case ssh.HostKeyPolicyAcceptNew, ssh.HostKeyPolicyStrict, ssh.HostKeyPolicyIgnore:
+			return override
+		}
+		return ssh.HostKeyPolicyAcceptNew
+	}
+
+	stored := settingsframework.NewStoreAdapter(nil).StringOrDefault(
+		ssh.SettingsPageID, ssh.SettingHostKeyPolicy, ssh.HostKeyPolicyAcceptNew)
+	switch stored {
+	case ssh.HostKeyPolicyAcceptNew, ssh.HostKeyPolicyStrict, ssh.HostKeyPolicyIgnore:
+		return stored
+	}
+	return ssh.HostKeyPolicyAcceptNew
+}
+
 // resolveNodeHostKey returns the host key policy and known_hosts file for a
-// node's SSH connections. Both default to accept-new against
-// ~/.ssh/known_hosts; pluginOverrides (then legacy overrides) may set
-// hostKeyPolicy and knownHostsFile.
+// node's SSH connections. The policy honors a per-node override first, then the
+// datacenter-wide connection/ssh hostKeyPolicy setting, defaulting to
+// accept-new. The known_hosts file is the override or ~/.ssh/known_hosts.
 func resolveNodeHostKey(node *Object) (policy, knownHostsFile string) {
 	overrides := nodeStringOverrides(node)
-	policy = strings.TrimSpace(overrides[ssh.OverrideHostKeyPolicy])
-	if policy == "" {
-		policy = ssh.HostKeyPolicyAcceptNew
-	}
+	policy = resolveHostKeyPolicy(overrides[ssh.OverrideHostKeyPolicy])
 	knownHostsFile = strings.TrimSpace(overrides[ssh.OverrideKnownHostsFile])
 	if knownHostsFile == "" {
 		knownHostsFile = defaultKnownHostsFile()

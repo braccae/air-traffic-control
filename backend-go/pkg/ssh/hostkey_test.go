@@ -272,3 +272,14 @@ func TestHostKeyCallbackMalformedKnownHosts(t *testing.T) {
 	_, err := atcssh.HostKeyCallback(atcssh.HostKeyPolicyStrict, file, &sync.Mutex{})
 	requireErrContains(t, err, file)
 }
+
+// The datacenter-wide settings names are defined once in pkg/ssh; the SSH
+// connection plugin aliases these exact constants.
+func TestSettingsConstants(t *testing.T) {
+	if atcssh.SettingsPageID != "connection/ssh" {
+		t.Errorf("SettingsPageID = %q, want %q", atcssh.SettingsPageID, "connection/ssh")
+	}
+	if atcssh.SettingHostKeyPolicy != "hostKeyPolicy" {
+		t.Errorf("SettingHostKeyPolicy = %q, want %q", atcssh.SettingHostKeyPolicy, "hostKeyPolicy")
+	}
+}

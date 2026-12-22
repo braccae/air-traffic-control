@@ -23,7 +23,7 @@ import (
 )
 
 // SettingsPageID is the route slug of the datacenter-wide SSH transport settings page.
-const SettingsPageID = "connection/ssh"
+const SettingsPageID = atcssh.SettingsPageID
 
 // Default SSH transport values when no per-host override or persisted setting is configured.
 const (
@@ -38,7 +38,7 @@ const (
 	FieldDefaultPort        = "defaultPort"
 	FieldConnectTimeoutSecs = "connectTimeoutSeconds"
 	FieldAgentForwarding    = "agentForwarding"
-	FieldHostKeyPolicy      = "hostKeyPolicy"
+	FieldHostKeyPolicy      = atcssh.SettingHostKeyPolicy
 	FieldPrivateKeyVaultVar = "privateKeyVaultVar"
 )
 

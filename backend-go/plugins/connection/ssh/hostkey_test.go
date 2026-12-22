@@ -12,6 +12,7 @@ import (
 	"golang.org/x/crypto/ssh/knownhosts"
 
 	"air-traffic-control/backend/pkg/plugin"
+	atcssh "air-traffic-control/backend/pkg/ssh"
 	sshplugin "air-traffic-control/backend/plugins/connection/ssh"
 )
 
@@ -93,6 +94,17 @@ func requireErrContains(t *testing.T, err error, want ...string) {
 		if !strings.Contains(err.Error(), w) {
 			t.Errorf("expected error to contain %q, got %v", w, err)
 		}
+	}
+}
+
+// The plugin's settings names are aliases of the shared pkg/ssh definitions,
+// so the datacenter-wide page and field cannot drift between SSH clients.
+func TestHostKeySettingsAliases(t *testing.T) {
+	if sshplugin.SettingsPageID != atcssh.SettingsPageID {
+		t.Errorf("SettingsPageID = %q, want %q", sshplugin.SettingsPageID, atcssh.SettingsPageID)
+	}
+	if sshplugin.FieldHostKeyPolicy != atcssh.SettingHostKeyPolicy {
+		t.Errorf("FieldHostKeyPolicy = %q, want %q", sshplugin.FieldHostKeyPolicy, atcssh.SettingHostKeyPolicy)
 	}
 }
 

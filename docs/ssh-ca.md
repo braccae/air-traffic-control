@@ -125,11 +125,14 @@ trusted. New `.ssh` directories are created `0700` and `known_hosts` `0600`.
 
 The node command runner and the `/api/ssh/test` endpoint use
 `backend-go/pkg/ssh`, which shares the same host key implementation (the policy
-constants and callback live in `backend-go/pkg/ssh/hostkey.go`). Both default to
-`accept-new` against `~/.ssh/known_hosts` and read
-`hostKeyPolicy`/`knownHostsFile` from the node's `pluginOverrides` (or legacy
-`overrides`) map, so a managed host is verified by default even when the
-connection plugin is not involved. Other `pkg/ssh` callers (the cockpit terminal
+constants and callback live in `backend-go/pkg/ssh/hostkey.go`). Both resolve
+the policy with the connection plugin's precedence: a per-node `hostKeyPolicy`
+override from the node's `pluginOverrides` (or legacy `overrides`) map wins,
+then the datacenter-wide `connection/ssh` `hostKeyPolicy` setting applies, and
+anything unset or invalid falls back to `accept-new`. They verify against
+`~/.ssh/known_hosts` (or the per-node `knownHostsFile` override), so a managed
+host is verified by default even when the connection plugin is not involved.
+Other `pkg/ssh` callers (the cockpit terminal
 bridge, the docker/podman/restic managers) verify only when their caller passes
 a policy; one that leaves it empty keeps the historical
 `ssh.InsecureIgnoreHostKey` behavior for back-compat. An unknown policy is
