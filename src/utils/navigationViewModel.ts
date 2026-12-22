@@ -387,6 +387,7 @@ export type DatacenterSettingPageId =
   | 'sensors'
   | 'auth/oidc'
   | 'security/tls-ca'
+  | 'security/ssh-ca'
   | 'security-posture'
   | 'assistant-provider'
   | 'ssh-vault';
@@ -722,6 +723,14 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'verified_user',
         description: 'Issue, list and revoke internal TLS server certificates, and download the trust bundle and signed CRL',
         slug: 'tls-ca',
+      },
+      {
+        id: 'security/ssh-ca',
+        category: 'security',
+        title: 'SSH CA',
+        icon: 'key',
+        description: 'Issue, list and revoke SSH host certificates and copy the known_hosts trust line',
+        slug: 'ssh-ca',
       },
       {
         id: 'security-posture',
