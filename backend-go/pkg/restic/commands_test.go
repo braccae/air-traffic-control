@@ -72,8 +72,8 @@ func TestEscapeSingleQuotes(t *testing.T) {
 		"no quotes!": "no quotes!",
 	}
 	for in, want := range cases {
-		if got := escapeSingleQuotes(in); got != want {
-			t.Errorf("escapeSingleQuotes(%q) = %q, want %q", in, got, want)
+		if got := EscapeSingleQuotes(in); got != want {
+			t.Errorf("EscapeSingleQuotes(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
