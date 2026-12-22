@@ -112,7 +112,7 @@ export function resticInfoFromRead(payload: unknown): Partial<ResticBackupInfo> 
   const ago = relativeAgo(snapshot.time);
   if (ago) info.lastSnapshotAgo = ago;
   if (snapshot.deduplication) info.dedupSize = snapshot.deduplication;
-  if (snapshot.size) info.newChunks = snapshot.size;
+  if (snapshot.size) info.snapshotSize = snapshot.size;
 
   return info;
 }

@@ -35,6 +35,8 @@ test('renders explicit unknowns instead of fabricated values when info is absent
 
   assert.ok(html.includes('Retention: unknown'));
   assert.ok(html.includes('Immutable Object Lock: unknown'));
+  assert.ok(html.includes('Snapshot size: unknown'));
+  assert.ok(html.includes('New chunks: unknown'));
   assert.ok(!html.includes('Immutable Object Lock: ON'));
   assert.ok(!html.includes('Immutable Object Lock: OFF'));
   assert.ok(html.includes('LAST SNAPSHOT'));
@@ -61,6 +63,7 @@ test('renders real info values and an explicit objectLock false', () => {
     lastSnapshotId: 'deadbeef',
     dedupSize: '12.5 GiB',
     newChunks: '1.2 MiB',
+    snapshotSize: '3.4 GiB',
   };
   const html = render({ ...handlers, info });
 
@@ -92,7 +95,19 @@ test('keeps unsupplied fields unknown for a named node with partial info', () =>
   assert.ok(!html.includes('38 mins ago'));
   assert.ok(!html.includes('b49f821c'));
   assert.ok(html.includes('Retention: unknown'));
+  assert.ok(html.includes('Snapshot size: unknown'));
+  assert.ok(html.includes('New chunks: unknown'));
   assert.ok(!html.includes('GOLD POLICY'));
+});
+
+test('labels a snapshot size as size, never as new chunks', () => {
+  const html = render({
+    ...handlers,
+    info: { snapshotSize: '3.4 GiB' },
+  });
+
+  assert.ok(html.includes('Snapshot size: 3.4 GiB'));
+  assert.ok(html.includes('New chunks: unknown'));
 });
 
 test('renders all three action buttons as type="button" with their labels', () => {

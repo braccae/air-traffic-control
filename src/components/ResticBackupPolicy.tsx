@@ -52,6 +52,7 @@ export const ResticBackupPolicy: React.FC<ResticBackupPolicyProps> = ({
   const lastSnapId = info?.lastSnapshotId || UNKNOWN;
   const dedup = info?.dedupSize || UNKNOWN;
   const newChunks = info?.newChunks || UNKNOWN;
+  const snapshotSize = info?.snapshotSize || UNKNOWN;
   const objectLock =
     info?.objectLock === undefined ? UNKNOWN : info.objectLock ? 'ON' : 'OFF';
   const drillStatus: DrillState = drill ?? { status: 'idle' };
@@ -121,6 +122,7 @@ export const ResticBackupPolicy: React.FC<ResticBackupPolicyProps> = ({
               <span className="text-[#8d909b] text-[10px] block">DEDUPLICATION</span>
               <span className="text-[#dfe1fa] font-bold">{dedup}</span>
               <span className="text-[#8d909b] text-[10px] block">New chunks: {newChunks}</span>
+              <span className="text-[#8d909b] text-[10px] block">Snapshot size: {snapshotSize}</span>
             </div>
           </div>
         </div>

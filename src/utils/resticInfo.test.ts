@@ -87,7 +87,9 @@ test('resticInfoFromRead maps a full payload from the newest snapshot', () => {
   assert.equal(info.lastSnapshotId, 'ffffffff');
   assert.equal(info.lastSnapshotAgo, '2h ago');
   assert.equal(info.dedupSize, 'verified');
-  assert.equal(info.newChunks, '1.5 GiB');
+  assert.equal(info.snapshotSize, '1.5 GiB');
+  // restic's size is bytes processed, not new chunks: that label stays unsourced.
+  assert.equal(info.newChunks, undefined);
 
   // Fields with no source anywhere in the read stay unsourced.
   assert.equal(info.policy, undefined);
@@ -105,6 +107,7 @@ test('resticInfoFromRead falls back to the full id when shortId is absent', () =
   assert.equal(info.lastSnapshotId, 'abcdef012345');
   assert.equal(info.lastSnapshotAgo, 'just now');
   assert.equal(info.dedupSize, undefined);
+  assert.equal(info.snapshotSize, undefined);
   assert.equal(info.newChunks, undefined);
 });
 
