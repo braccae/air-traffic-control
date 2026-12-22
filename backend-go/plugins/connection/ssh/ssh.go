@@ -2,10 +2,12 @@ package ssh
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,6 +15,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
+	"golang.org/x/crypto/ssh/knownhosts"
 
 	"air-traffic-control/backend/pkg/plugin"
 	"air-traffic-control/backend/pkg/plugin/newapi"
@@ -39,6 +42,25 @@ const (
 	FieldHostKeyPolicy      = "hostKeyPolicy"
 	FieldPrivateKeyVaultVar = "privateKeyVaultVar"
 )
+
+// Host key verification policies for SSH connections. They mirror the
+// hostKeyPolicy settings field and the OpenSSH StrictHostKeyChecking values.
+const (
+	HostKeyPolicyAcceptNew = "accept-new"
+	HostKeyPolicyStrict    = "strict"
+	HostKeyPolicyIgnore    = "ignore"
+)
+
+// Per-host override keys read by the connection layer in addition to the
+// datacenter-wide settings page values.
+const (
+	OverrideHostKeyPolicy  = "hostKeyPolicy"
+	OverrideKnownHostsFile = "knownHostsFile"
+)
+
+// hostKeyWriteMu serializes known_hosts appends for callers that build a
+// client config outside a Plugin. A Plugin uses its own mu instead.
+var hostKeyWriteMu sync.Mutex
 
 var (
 	_ plugin.Plugin                      = (*Plugin)(nil)
@@ -195,6 +217,144 @@ func defaultAgentForwarding() bool {
 	return settingsframework.NewStoreAdapter(nil).BoolOrDefault(SettingsPageID, FieldAgentForwarding, true)
 }
 
+// resolveHostKeyPolicy returns the effective host key policy for a host. A
+// non-empty per-host override wins over the datacenter-wide setting; an empty
+// or unknown value falls back to the declared default, accept-new.
+func resolveHostKeyPolicy(h plugin.HostFacts) string {
+	if override := strings.TrimSpace(h.Overrides[OverrideHostKeyPolicy]); override != "" {
+		switch override {
+		case HostKeyPolicyAcceptNew, HostKeyPolicyStrict, HostKeyPolicyIgnore:
+			return override
+		default:
+			return HostKeyPolicyAcceptNew
+		}
+	}
+
+	stored := settingsframework.NewStoreAdapter(nil).StringOrDefault(SettingsPageID, FieldHostKeyPolicy, HostKeyPolicyAcceptNew)
+	switch stored {
+	case HostKeyPolicyAcceptNew, HostKeyPolicyStrict, HostKeyPolicyIgnore:
+		return stored
+	default:
+		return HostKeyPolicyAcceptNew
+	}
+}
+
+// resolveKnownHostsFile returns the known_hosts file used to verify host keys:
+// the per-host knownHostsFile override when set, otherwise ~/.ssh/known_hosts.
+func resolveKnownHostsFile(h plugin.HostFacts) (string, error) {
+	if override := strings.TrimSpace(h.Overrides[OverrideKnownHostsFile]); override != "" {
+		return override, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve the default known_hosts file (~/.ssh/known_hosts): %w", err)
+	}
+	return filepath.Join(home, ".ssh", "known_hosts"), nil
+}
+
+// hostKeyCallback builds the ssh.HostKeyCallback for the given policy.
+//
+//   - ignore: accepts any host key. Explicitly insecure; it exists only for
+//     hosts where verification is impossible, and it is the only branch that
+//     may use ssh.InsecureIgnoreHostKey.
+//   - strict: verifies against known_hosts and rejects unknown hosts as well as
+//     changed keys.
+//   - accept-new: verifies against known_hosts, but an unknown host key is
+//     appended to the file and accepted. A changed key is always rejected and
+//     nothing is written. If the new key cannot be persisted the connection
+//     fails closed instead of silently degrading to ignore (a deliberate
+//     deviation from OpenSSH, which only warns).
+//
+// @cert-authority lines are honored by knownhosts.New, so a host certificate
+// signed by a trusted CA is accepted in strict and accept-new mode alike.
+func hostKeyCallback(policy, knownHostsFile string, mu *sync.Mutex) (ssh.HostKeyCallback, error) {
+	switch policy {
+	case HostKeyPolicyIgnore:
+		// Deliberately insecure: no host key verification.
+		return ssh.InsecureIgnoreHostKey(), nil
+	case HostKeyPolicyStrict, HostKeyPolicyAcceptNew:
+	default:
+		policy = HostKeyPolicyAcceptNew
+	}
+
+	verify, err := knownhosts.New(knownHostsFile)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("failed to load known_hosts file %s: %w", knownHostsFile, err)
+		}
+		if policy == HostKeyPolicyStrict {
+			return nil, fmt.Errorf(
+				"known_hosts file %s does not exist: add the host key (for example with ssh-keyscan) or set hostKeyPolicy=%s",
+				knownHostsFile, HostKeyPolicyAcceptNew,
+			)
+		}
+		// accept-new treats a missing file as an empty trust store: the first
+		// verified connection creates it.
+		return func(hostname string, _ net.Addr, key ssh.PublicKey) error {
+			if appendErr := appendKnownHost(knownHostsFile, hostname, key, mu); appendErr != nil {
+				return fmt.Errorf("host key for %s is not trusted and could not be saved to %s: %w (refusing to connect)", hostname, knownHostsFile, appendErr)
+			}
+			return nil
+		}, nil
+	}
+
+	if policy == HostKeyPolicyStrict {
+		return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+			if err := verify(hostname, remote, key); err != nil {
+				return fmt.Errorf("host key verification failed for %s against %s: %w", hostname, knownHostsFile, err)
+			}
+			return nil
+		}, nil
+	}
+
+	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+		err := verify(hostname, remote, key)
+		if err == nil {
+			return nil
+		}
+
+		var keyErr *knownhosts.KeyError
+		if errors.As(err, &keyErr) {
+			if len(keyErr.Want) > 0 {
+				return fmt.Errorf("host key verification failed for %s: the key differs from the one recorded in %s (possible man-in-the-middle); refusing to connect and not updating the file: %w", hostname, knownHostsFile, err)
+			}
+			if appendErr := appendKnownHost(knownHostsFile, hostname, key, mu); appendErr != nil {
+				return fmt.Errorf("host key for %s is not trusted and could not be saved to %s: %w (refusing to connect)", hostname, knownHostsFile, appendErr)
+			}
+			return nil
+		}
+
+		return fmt.Errorf("host key verification failed for %s against %s: %w", hostname, knownHostsFile, err)
+	}, nil
+}
+
+// appendKnownHost records a newly trusted host key in known_hosts. The parent
+// directory is created 0700 and the file 0600 (OpenSSH expectations), and
+// appends are serialized by mu so concurrent handshakes cannot interleave.
+func appendKnownHost(file, hostname string, key ssh.PublicKey, mu *sync.Mutex) error {
+	line := knownhosts.Line([]string{knownhosts.Normalize(hostname)}, key)
+	dir := filepath.Dir(file)
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create known_hosts directory %s: %w", dir, err)
+	}
+	f, err := os.OpenFile(file, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", file, err)
+	}
+	if _, err := io.WriteString(f, line+"\n"); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("append to %s: %w", file, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close %s: %w", file, err)
+	}
+	return nil
+}
+
 // ContextMenuEntries provides node-level SSH context menu actions for compatible hosts.
 func (p *Plugin) ContextMenuEntries(ctx context.Context, h plugin.HostFacts) []newapi.ContextMenuEntry {
 	if !p.Compatible(h) {
@@ -325,6 +485,18 @@ func resolveEffectivePort(h plugin.HostFacts) int {
 
 // BuildClientConfig builds an ssh.ClientConfig from HostFacts.
 func BuildClientConfig(h plugin.HostFacts) (*ssh.ClientConfig, error) {
+	return buildClientConfig(h, &hostKeyWriteMu)
+}
+
+// buildClientConfig on a Plugin uses the plugin mutex to serialize
+// known_hosts appends made by accept-new handshakes.
+func (p *Plugin) buildClientConfig(h plugin.HostFacts) (*ssh.ClientConfig, error) {
+	return buildClientConfig(h, &p.mu)
+}
+
+// buildClientConfig is BuildClientConfig with an explicit mutex guarding
+// known_hosts appends; Plugin calls it with its own mu.
+func buildClientConfig(h plugin.HostFacts, hostKeyMu *sync.Mutex) (*ssh.ClientConfig, error) {
 	user := resolveEffectiveUser(h)
 
 	var authMethods []ssh.AuthMethod
@@ -389,10 +561,19 @@ func BuildClientConfig(h plugin.HostFacts) (*ssh.ClientConfig, error) {
 		}
 	}
 
+	knownHostsFile, err := resolveKnownHostsFile(h)
+	if err != nil {
+		return nil, err
+	}
+	hostKeyCB, err := hostKeyCallback(resolveHostKeyPolicy(h), knownHostsFile, hostKeyMu)
+	if err != nil {
+		return nil, err
+	}
+
 	return &ssh.ClientConfig{
 		User:            user,
 		Auth:            authMethods,
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(), // Known-hosts accept-new / zero-mock
+		HostKeyCallback: hostKeyCB,
 		Timeout:         timeout,
 	}, nil
 }
@@ -475,7 +656,7 @@ func (p *Plugin) GetClient(h plugin.HostFacts) (*ssh.Client, error) {
 			}
 		}
 
-		cfg, err := BuildClientConfig(h)
+		cfg, err := p.buildClientConfig(h)
 		if err != nil {
 			return nil, err
 		}

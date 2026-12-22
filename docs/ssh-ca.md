@@ -91,6 +91,27 @@ With that line in `~/.ssh/known_hosts`, OpenSSH accepts a host certificate
 signed by this CA for any matching host, and `ssh-keygen -L` shows its
 principals, key ID, serial and validity.
 
+### Connection layer
+
+The SSH connection plugin (`backend-go/plugins/connection/ssh`) verifies host
+keys against `~/.ssh/known_hosts`; a per-host `knownHostsFile` override can
+point it at another file. The `hostKeyPolicy` setting (also overridable per
+host) selects the behavior:
+
+- `accept-new` (default): an unknown host key is appended to the file and
+  accepted, while a changed key is rejected and nothing is written. If the new
+  key cannot be persisted (read-only file system, full disk) the connection
+  fails closed instead of proceeding - a deliberate deviation from OpenSSH,
+  which only warns.
+- `strict`: unknown hosts and changed keys are both rejected, and a missing
+  file is an error that tells the operator to add the key or use `accept-new`.
+- `ignore`: no host key verification at all. Explicitly insecure; it exists
+  only for hosts where verification is impossible.
+
+The `@cert-authority` line must be in the same file the connection layer reads
+(`~/.ssh/known_hosts` unless overridden), otherwise a host certificate is not
+trusted. New `.ssh` directories are created `0700` and `known_hosts` `0600`.
+
 ## Limits and validation
 
 - Principals: 1 to 50 per certificate, trimmed, de-duplicated, non-empty, and
