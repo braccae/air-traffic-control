@@ -145,9 +145,9 @@ snapshots are destroyed together.
 
 The read payload also carries `snapshotRetention`: a deterministic, **advisory**
 prune plan computed from every parsed snapshot, never only from the capped 200.
-The plan deletes nothing - there is no destroy action, no API and no UI for it
-yet. Snapshot destruction is a destructive host action reserved for a later,
-owner-gated increment.
+The plan itself deletes nothing: it only proposes candidates. Destroying
+snapshots is a separate, explicit operator action (`snapshot_prune` below)
+staged through the mutation queue.
 
 The policy is generational and applied per dataset. A snapshot is kept when
 **any** enabled window keeps it:
@@ -185,8 +185,7 @@ fields `snapshotKeepLast`, `snapshotKeepDaily`, `snapshotKeepWeekly` and
 ### What remains for the epic
 
 This increment is read-only. Still to come for snapshot and replication policy:
-schedule execution, replication to remote hosts, and a prune action that
-destroys snapshots through the mutation queue.
+schedule execution and replication to remote hosts.
 
 ## Timestamped snapshot action
 
@@ -238,6 +237,35 @@ interpolated literal is single-quoted and was validated first.
 
 Replication to a remote host over ssh is a follow-up; this action never leaves
 the host.
+
+## Snapshot prune
+
+The `snapshot_prune` management action permanently destroys an explicit list of
+snapshots of one dataset through the mutation queue:
+
+- `dataset` is required and is validated component by component like every
+  other ZFS dataset path.
+- `snapshots` is required: a comma or newline separated list of snapshot names
+  without `@`, at most 200 after duplicates are removed. Each name must start
+  with a letter or digit followed by letters, digits, dot, underscore, colon or
+  dash - the same charset as the send action - so `@`, `/`, whitespace, quotes,
+  `$`, backticks and a leading dash are rejected. Duplicates keep their first
+  occurrence and the targets keep the input order.
+
+Nothing runs when the task is staged: the operator still has to execute it from
+the queue. The compiled task has exactly one `community.general.zfs` step per
+snapshot, in input order, with `name: dataset@snapshot` and `state: absent`, so
+a failure stops at the failing snapshot and the queue log shows exactly what
+was processed. The action never adds `-r`. Note that the current
+`community.general.zfs` destroy path runs `zfs destroy -R` internally, which
+also removes same-named snapshots in child datasets; replacing it with a
+non-recursive destroy is a follow-up. The action is idempotent because
+`state: absent` leaves a snapshot that no longer exists untouched.
+
+The advisory retention plan's `PlanHash` is **not** verified by this action. It
+is a confirmation aid for the operator, not a security control: the compile
+step has no snapshot inventory, so it cannot check that the submitted list
+still matches the plan that was reviewed.
 
 ## Hosts without root
 
