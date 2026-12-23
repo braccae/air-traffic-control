@@ -257,6 +257,12 @@ func (a *API) refreshCandidates(nodes []hostcache.NodeRecord, q Query) ([]string
 		}
 		entry, ok, err := a.store.GetHostSection(node.ID, sectionName)
 		if err != nil {
+			// Release the claims made so far: the error aborts the search
+			// before fanOut would have settled them, and a leaked claim would
+			// stop every later request from refreshing that host.
+			for _, claimed := range candidates {
+				a.releaseInFlight(claimed)
+			}
 			return nil, fmt.Errorf("read logs section for %s: %w", node.ID, err)
 		}
 		switch {

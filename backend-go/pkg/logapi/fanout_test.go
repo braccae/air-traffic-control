@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"air-traffic-control/backend/pkg/hostcache"
+	"air-traffic-control/backend/pkg/plugin"
 )
 
 // newTestStore opens a temp host cache for the fan-out tests.
@@ -403,5 +404,57 @@ func TestFanOutTimeoutKeepsCachedRecords(t *testing.T) {
 	}
 	if host.Refreshed {
 		t.Fatalf("host = %+v, want no refreshed flag after a timeout", host)
+	}
+}
+
+// TestRefreshCandidatesReleasesClaimsOnReadError pins the pre-pass cleanup: a
+// section read error after some hosts were already claimed must not leave
+// those claims in inFlight, or no later request would ever refresh them.
+func TestRefreshCandidatesReleasesClaimsOnReadError(t *testing.T) {
+	store := newTestStore(t)
+	api := newRefreshAPI(t, store, func(context.Context, string) (bool, error) {
+		t.Error("Refresh ran even though the pre-pass failed")
+		return false, nil
+	})
+	// Sorted order is alpha then beta, so node-a is claimed before node-b's
+	// read fails.
+	seedHost(t, store, `{"id":"node-a","name":"alpha"}`)
+	seedLogs(t, store, "node-a", `{"lines":["a"]}`)
+	ageLogs(t, store, "node-a")
+	seedHost(t, store, `{"id":"node-b","name":"beta"}`)
+	seedLogs(t, store, "node-b", `{"lines":["b"]}`)
+	ageLogs(t, store, "node-b")
+
+	// The real schema declares data_json NOT NULL, so a NULL blob cannot be
+	// stored; a non-numeric updated_at is the deterministic scan failure:
+	// GetHostSection reads updated_at into an int64.
+	if _, err := store.SQLDB().Exec(
+		`UPDATE host_section_cache SET updated_at = 'not-an-integer' WHERE host_id = 'node-b' AND section = ?`,
+		sectionName,
+	); err != nil {
+		t.Fatalf("corrupt node-b section: %v", err)
+	}
+
+	_, err := api.Snapshot(context.Background(), Query{})
+	if err == nil {
+		t.Fatal("Snapshot succeeded, want the section read error")
+	}
+	if !strings.Contains(err.Error(), "node-b") {
+		t.Fatalf("Snapshot error = %v, want it to name node-b", err)
+	}
+
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	if len(api.inFlight) != 0 {
+		t.Fatalf("inFlight = %v, want empty after a pre-pass error", api.inFlight)
+	}
+}
+
+// TestStaleAfterMatchesPluginRefreshInterval pins the mirror comment: a change
+// to plugin.SectionRefreshInterval must update staleAfter too.
+func TestStaleAfterMatchesPluginRefreshInterval(t *testing.T) {
+	if staleAfter != plugin.SectionRefreshInterval {
+		t.Fatalf("staleAfter = %s, want plugin.SectionRefreshInterval = %s",
+			staleAfter, plugin.SectionRefreshInterval)
 	}
 }
