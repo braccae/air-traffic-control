@@ -2,8 +2,11 @@
 
 The `logs/journald` plugin reads a systemd journal tail from a host and the
 daemon caches it as the `logs` host section. `GET /api/logs/search` searches
-those cached sections across hosts. It is read-only: it never probes a host,
-opens SSH or runs a command, and it never invents a log line.
+those cached sections across hosts. It is read-only and never invents a log
+line; the package itself never probes a host, opens SSH or runs a command. The
+daemon may wire an optional live refresh hook (see
+[Live refresh on search](#live-refresh-on-search)) that re-reads a stale
+section through the same plugin path as the background sweep.
 
 ## The cached `logs` section
 
@@ -79,10 +82,11 @@ Example: `GET /api/logs/search?q=error&host=web-1&priority=4&unit=nginx&since=17
       ],
       "matched": 1,
       "truncated": false,
-      "warnings": []
+      "warnings": [],
+      "refreshed": false
     }
   ],
-  "totals": { "hosts": 1, "hostsWithLogs": 1, "lines": 1, "matched": 1, "truncated": false }
+  "totals": { "hosts": 1, "hostsWithLogs": 1, "lines": 1, "matched": 1, "truncated": false, "refreshed": 0 }
 }
 ```
 
@@ -96,6 +100,9 @@ Example: `GET /api/logs/search?q=error&host=web-1&priority=4&unit=nginx&since=17
   matching records and the `limit` budget is shared across hosts in response
   order, so `truncated` (per host and in `totals`) is exactly "some matching
   records were dropped".
+- `refreshed` is `true` when a live read stored a new section for that host
+  during this search; `totals.refreshed` counts those hosts. Without a wired
+  refresher both are always `false`/`0`.
 - `totals.hostsWithLogs` counts hosts whose section decoded with at least one
   record, whether or not the query matched it. `totals.matched` counts every
   matching record before the caps and `totals.lines` the returned records.
@@ -111,6 +118,33 @@ Example: `GET /api/logs/search?q=error&host=web-1&priority=4&unit=nginx&since=17
 - The handler has a 5 second request timeout, checked between store reads
   (`hostcache` does not take a context).
 
+## Live refresh on search
+
+When the daemon has a node resolver, a search first refreshes the hosts it
+needs through the same bounded plugin path as the background sweep (no shell
+and no probing code in `logapi`; the `logs/journald` read is bounded like any
+other section read):
+
+- A cached `logs` section at least five minutes old (`staleAfter`, mirroring
+  `plugin.SectionRefreshInterval`) is re-read before searching. The callback
+  re-checks the operator's real interval, so this is only a cheap pre-filter.
+- A host with no cached section is read only when the request names it
+  (`host=...`): a named host is fetched on demand, while an unnamed host that
+  never had a section is left to the background sweep, so a host without
+  journald is not dialed on every search.
+- At most 8 hosts are refreshed per request, at most 4 at a time, and the
+  whole fan-out is bounded by 3 seconds. A host already being refreshed by
+  another request is skipped, not waited for.
+- A failed or timed-out refresh never fails the search: the cached section is
+  searched as before and the host carries a `live refresh failed: ...`
+  warning. A host whose refresh failed and that has no cached section stays
+  absent.
+- `ATC_SECTION_REFRESH_DISABLE=logs` or a zero
+  `ATC_SECTION_REFRESH_INTERVAL` also turns the live reads off, because the
+  same path re-checks them.
+
+Without a resolver the search stays cached-only.
+
 ## Log Search in the UI
 
 The console drawer has a **Log Search** tab (`CrossHostLogSearch`,
@@ -123,13 +157,8 @@ time bound or a since after until before fetching anything. Results are grouped
 per host with unit, cache timestamp, truncation badges and warnings; each
 record row shows its UTC timestamp, priority chip, unit and message. Legacy
 line-only payloads are synthesized as info records, so older daemons still
-render. It is read-only - nothing runs on a host and nothing is written - and a
-stale response can never overwrite a newer search.
-
-## Follow-ups
-
-- An on-demand fan-out query that reads a host live when its section is stale.
-
+render. It triggers no mutation, and a stale response can never overwrite a
+newer search.
 
 ## Related
 
