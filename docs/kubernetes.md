@@ -258,8 +258,8 @@ above, reachable from **Datacenter Settings → System & Clock → Kubernetes /
 K3s** (`#/datacenter/settings/system/kubernetes`).
 
 - **Summary cards:** hosts reporting (with the cached host count),
-  nodes, nodes ready, nodes outdated, workloads, workloads ready and
-  unavailable replicas.
+  nodes, nodes ready, nodes outdated, workloads, workloads ready,
+  unavailable replicas and upgrade plans.
 - **Per-host cards:** server version and context, one row per node (name,
   ready badge, roles, kubelet version, internal IP, abnormal conditions) and one
   row per workload (kind, namespace, name, desired/ready/available with a
@@ -304,6 +304,16 @@ or a malformed entry cannot break the view:
 The plan is advisory and read-only: it carries no drain, cordon, reboot or
 upgrade command, and the view offers no cluster action.
 
+### Upgrade plans
+
+When a host has cached `system-upgrade-controller` plans, its card renders an
+`Upgrade plans` block: one row per plan with `namespace/name`,
+`version → latestVersion` (or the one value that exists), `×concurrency`, a
+`Complete` or `Progressing` badge and the service account when set. The rows
+are normalized by `parseKubernetesUpgradePlan` and sorted by
+`(namespace, name)`, and the summary's `Upgrade plans` counter totals them -
+the block is read-only and offers no apply, pause or resume action.
+
 The view is strictly read-only: it displays cached state and offers no cluster
 action.
 
@@ -313,8 +323,6 @@ action.
 
 - Per-node kubeconfig overrides (the cluster selector groups by the active
   context, it does not switch contexts per host).
-- Render the cached `system-upgrade-controller` plans in the Kubernetes view
-  (the daemon already collects and aggregates them).
 - Mutations (cordon, drain, scale) only behind an approval gate with the
   Ansible mutation queue.
 - Live cluster queries from the UI (the current view is cached-only).

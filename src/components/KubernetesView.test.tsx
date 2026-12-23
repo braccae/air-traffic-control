@@ -14,8 +14,10 @@ import {
   parseKubernetesHost,
   parseKubernetesResponse,
   parseKubernetesUpgrade,
+  parseKubernetesUpgradePlan,
   type KubernetesData,
   type KubernetesHost,
+  type KubernetesUpgradePlan,
   type KubernetesUpgradeState,
 } from './KubernetesView.tsx';
 
@@ -29,8 +31,18 @@ const host = (
 ): KubernetesHost => ({
   nodes: [],
   workloads: [],
+  upgradePlans: [],
   upgrade: EMPTY_KUBERNETES_UPGRADE,
   warnings: [],
+  ...overrides,
+});
+
+const plan = (overrides: Partial<KubernetesUpgradePlan> = {}): KubernetesUpgradePlan => ({
+  name: 'k3s-server',
+  namespace: 'system-upgrade',
+  concurrency: 1,
+  complete: false,
+  progressing: false,
   ...overrides,
 });
 
@@ -84,6 +96,7 @@ const fullData: KubernetesData = {
     workloads: 2,
     workloadsReady: 1,
     workloadsUnavailable: 1,
+    upgradePlans: 0,
   },
   warnings: [],
 };
@@ -256,6 +269,7 @@ test('computeKubernetesTotals and filterKubernetesHosts agree on real entries', 
     workloads: 2,
     workloadsReady: 1,
     workloadsUnavailable: 3,
+    upgradePlans: 0,
   });
 
   const filterHosts: KubernetesHost[] = [
@@ -591,4 +605,235 @@ test('renders a distinct empty state with a clear action when selection and quer
   assert.ok(html.includes('No hosts match the selected clusters and query.'));
   assert.ok(!html.includes('data-testid="kubernetes-host-card"'));
   assert.ok(!html.includes('data-testid="kubernetes-empty"'));
+});
+
+// --- system-upgrade-controller plans ---------------------------------------
+
+test('parseKubernetesUpgradePlan keeps every wire field and defaults concurrency to 1', () => {
+  const parsed = parseKubernetesUpgradePlan({
+    name: ' k3s-server ',
+    namespace: ' system-upgrade ',
+    concurrency: 2,
+    version: ' v1.29.4+k3s1 ',
+    latestVersion: 'v1.30.1+k3s1',
+    latestHash: 'abc123',
+    complete: 'true',
+    progressing: true,
+    serviceAccountName: 'system-upgrade',
+  });
+  assert.ok(parsed);
+  assert.deepEqual(parsed, {
+    name: 'k3s-server',
+    namespace: 'system-upgrade',
+    concurrency: 2,
+    version: 'v1.29.4+k3s1',
+    latestVersion: 'v1.30.1+k3s1',
+    latestHash: 'abc123',
+    complete: true,
+    progressing: true,
+    serviceAccountName: 'system-upgrade',
+  });
+
+  const defaults = parseKubernetesUpgradePlan({ name: 'agent' });
+  assert.ok(defaults);
+  assert.equal(defaults.concurrency, 1);
+  assert.equal(defaults.namespace, '');
+  assert.equal(defaults.version, undefined);
+  assert.equal(defaults.latestVersion, undefined);
+  assert.equal(defaults.serviceAccountName, undefined);
+  assert.equal(defaults.complete, false);
+  assert.equal(defaults.progressing, false);
+});
+
+test('parseKubernetesUpgradePlan accepts a numeric string concurrency', () => {
+  const parsed = parseKubernetesUpgradePlan({ name: 'agent', concurrency: '3' });
+  assert.ok(parsed);
+  assert.equal(parsed.concurrency, 3);
+});
+
+test('parseKubernetesUpgradePlan drops nameless entries and never throws', () => {
+  for (const raw of [null, undefined, 'nope', 42, [], { namespace: 'system-upgrade' }, { name: '   ' }]) {
+    assert.equal(parseKubernetesUpgradePlan(raw), null);
+  }
+});
+
+test('parseKubernetesHost parses plans, drops invalid entries and sorts by namespace then name', () => {
+  const parsed = parseKubernetesHost({
+    hostId: 'h1',
+    hostname: 'alpha',
+    upgradePlans: [
+      { name: 'worker', namespace: 'system-upgrade' },
+      { name: 'k3s-server', namespace: 'system-upgrade' },
+      { name: 'agent', namespace: 'apps' },
+      { namespace: 'system-upgrade' },
+      null,
+      'nope',
+    ],
+  });
+  assert.ok(parsed);
+  assert.deepEqual(
+    parsed.upgradePlans.map(entry => `${entry.namespace}/${entry.name}`),
+    ['apps/agent', 'system-upgrade/k3s-server', 'system-upgrade/worker'],
+  );
+
+  const wrongType = parseKubernetesHost({ hostId: 'h2', hostname: 'beta', upgradePlans: 'nope' });
+  assert.ok(wrongType);
+  assert.deepEqual(wrongType.upgradePlans, []);
+
+  const absent = parseKubernetesHost({ hostId: 'h3', hostname: 'gamma' });
+  assert.ok(absent);
+  assert.deepEqual(absent.upgradePlans, []);
+});
+
+test('computeKubernetesTotals sums plans and counts a plans-only host as reporting', () => {
+  const totals = computeKubernetesTotals([
+    host({
+      hostId: 'a',
+      hostname: 'a',
+      upgradePlans: [plan(), plan({ name: 'worker' })],
+    }),
+    host({
+      hostId: 'b',
+      hostname: 'b',
+      upgradePlans: [plan({ namespace: 'apps', name: 'agent' })],
+    }),
+    host({ hostId: 'c', hostname: 'c' }),
+  ]);
+
+  assert.equal(totals.upgradePlans, 3);
+  // a and b have only plans, c has nothing: both plan hosts still report a cluster.
+  assert.equal(totals.hostsWithCluster, 2);
+});
+
+test('parseKubernetesResponse prefers the daemon upgradePlans total and falls back to the computed count', () => {
+  const hosts = [
+    {
+      hostId: 'h1',
+      hostname: 'alpha',
+      upgradePlans: [{ name: 'k3s-server', namespace: 'system-upgrade' }],
+    },
+    {
+      hostId: 'h2',
+      hostname: 'beta',
+      upgradePlans: [{ name: 'worker', namespace: 'system-upgrade' }],
+    },
+  ];
+
+  const computed = parseKubernetesResponse({ hosts });
+  assert.equal(computed.totals.upgradePlans, 2);
+
+  const raw = parseKubernetesResponse({ hosts, totals: { upgradePlans: 5 } });
+  assert.equal(raw.totals.upgradePlans, 5);
+});
+
+const upgradePlanData: KubernetesData = parseKubernetesResponse({
+  hosts: [
+    {
+      hostId: 'node-a',
+      hostname: 'alpha',
+      upgradePlans: [
+        {
+          name: 'k3s-server',
+          namespace: 'system-upgrade',
+          concurrency: 2,
+          version: 'v1.29.4+k3s1',
+          latestVersion: 'v1.30.1+k3s1',
+          latestHash: 'abc123',
+          complete: false,
+          progressing: true,
+          serviceAccountName: 'system-upgrade',
+        },
+      ],
+    },
+  ],
+});
+
+test('renders one upgrade plan row with every displayed field', () => {
+  const html = text(renderToString(<KubernetesOverview data={upgradePlanData} />));
+
+  assert.equal(occurrences(html, 'data-testid="kubernetes-upgrade-plans"'), 1);
+  assert.ok(html.includes('Upgrade plans'));
+  assert.equal(occurrences(html, 'data-testid="kubernetes-upgrade-plan-row"'), 1);
+  assert.ok(html.includes('system-upgrade/k3s-server'));
+  assert.ok(html.includes('v1.29.4+k3s1 → v1.30.1+k3s1'));
+  assert.ok(html.includes('×2'));
+  assert.ok(html.includes('data-testid="kubernetes-upgrade-plan-progressing"'));
+  assert.ok(html.includes('Progressing'));
+  assert.ok(!html.includes('data-testid="kubernetes-upgrade-plan-complete"'));
+  assert.ok(html.includes('sa system-upgrade'));
+
+  // Read-only: the block has no button, link or click handler.
+  const start = html.indexOf('data-testid="kubernetes-upgrade-plans"');
+  const end = html.indexOf('Workloads (', start);
+  const block = html.slice(start, end);
+  assert.ok(!block.includes('<button'));
+  assert.ok(!block.includes('<a '));
+  assert.ok(!block.includes('onclick'));
+});
+
+test('renders no upgrade plan block when a host has no plans', () => {
+  const html = text(renderToString(<KubernetesOverview data={fullData} />));
+  assert.equal(occurrences(html, 'data-testid="kubernetes-upgrade-plans"'), 0);
+  assert.equal(occurrences(html, 'data-testid="kubernetes-upgrade-plan-row"'), 0);
+});
+
+test('renders the complete badge and only the version that exists', () => {
+  const data: KubernetesData = {
+    hosts: [
+      host({
+        hostId: 'node-p',
+        hostname: 'plans',
+        upgradePlans: [
+          plan({ name: 'done', complete: true, progressing: true, latestVersion: 'v1.30.1+k3s1' }),
+          plan({ name: 'target', version: 'v1.31.0+k3s1' }),
+        ],
+      }),
+    ],
+    totals: EMPTY_KUBERNETES_TOTALS,
+    warnings: [],
+  };
+  const html = text(renderToString(<KubernetesOverview data={data} />));
+
+  assert.equal(occurrences(html, 'data-testid="kubernetes-upgrade-plan-row"'), 2);
+  assert.equal(occurrences(html, 'data-testid="kubernetes-upgrade-plan-complete"'), 1);
+  assert.equal(occurrences(html, 'data-testid="kubernetes-upgrade-plan-progressing"'), 0);
+  assert.ok(html.includes('v1.30.1+k3s1'));
+  assert.ok(html.includes('v1.31.0+k3s1'));
+  // A one-sided version renders alone, without an arrow or a placeholder.
+  assert.ok(!html.includes('→'));
+  assert.ok(!html.includes('undefined'));
+});
+
+test('summary shows the upgrade plans total', () => {
+  const data: KubernetesData = {
+    hosts: [],
+    totals: { ...EMPTY_KUBERNETES_TOTALS, upgradePlans: 4 },
+    warnings: [],
+  };
+  const html = text(renderToString(<KubernetesOverview data={data} />));
+
+  assert.ok(html.includes('Upgrade plans'));
+  assert.match(html, /data-testid="kubernetes-totals-upgrade-plans"[^>]*>4</);
+});
+
+test('the query filter matches plan names, namespaces and versions', () => {
+  const data: KubernetesData = {
+    hosts: [
+      host({
+        hostId: 'p1',
+        hostname: 'one',
+        upgradePlans: [
+          plan({ name: 'k3s-server', namespace: 'system-upgrade', version: 'v1.29.4+k3s1' }),
+        ],
+      }),
+      host({ hostId: 'p2', hostname: 'two' }),
+    ],
+    totals: EMPTY_KUBERNETES_TOTALS,
+    warnings: [],
+  };
+
+  for (const query of ['k3s-server', 'system-upgrade', 'v1.29.4']) {
+    const html = text(renderToString(<KubernetesOverview data={data} initialQuery={query} />));
+    assert.equal(occurrences(html, 'data-testid="kubernetes-host-card"'), 1, `query ${query}`);
+  }
 });
