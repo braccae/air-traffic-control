@@ -4,9 +4,9 @@
 //
 // Reads are READ-ONLY: the plugin only runs `kubectl version`, `kubectl get`
 // and `kubectl config current-context`. The only declared actions are `cordon`,
-// `uncordon` and `drain`: each compiles one declarative
+// `uncordon`, `drain` and `scale`: each compiles one declarative
 // `ansible.builtin.command` step with a fixed argv (`kubectl`, the literal
-// action and a validated DNS-1123 node name, plus drain's fixed flags) for the
+// subcommand and validated names and numbers, plus drain's fixed flags) for the
 // operator to stage in the mutation queue and confirm. The plugin itself
 // executes nothing.
 package kubernetes
@@ -587,8 +587,15 @@ func intOr(v *int, fallback int) int {
 // kubectl itself. The TaskSpec is staged in the mutation queue and run by the
 // queue executor only after the operator confirms it.
 
-// maxNodeNameLen is the DNS-1123 subdomain limit for a Kubernetes node name.
+// maxNodeNameLen is the DNS-1123 subdomain limit shared by Kubernetes node and
+// workload names.
 const maxNodeNameLen = 253
+
+// maxNamespaceNameLen is the DNS-1123 label limit for a Kubernetes namespace.
+const maxNamespaceNameLen = 63
+
+// scaleMaxReplicas bounds the scale replica count.
+const scaleMaxReplicas = 1000
 
 // drainTimeoutMin, drainTimeoutMax and drainDefaultTimeout bound and default
 // the drain --timeout flag.
@@ -599,9 +606,10 @@ const (
 )
 
 // ManagementActions returns the only mutations this plugin declares: cordon,
-// uncordon and drain. All three are maintenance actions that take one required
-// node name; cordon and uncordon are reversible, drain evicts pods and leaves
-// the node unschedulable until it is uncordoned.
+// uncordon, drain and scale. The node actions are maintenance actions that take
+// one required node name; cordon and uncordon are reversible, drain evicts pods
+// and leaves the node unschedulable until it is uncordoned. Scale sets a
+// workload's declarative desired replica count.
 func (p *Plugin) ManagementActions() []newapi.ManagementActionSpec {
 	return []newapi.ManagementActionSpec{
 		{
@@ -652,6 +660,24 @@ func (p *Plugin) ManagementActions() []newapi.ManagementActionSpec {
 			ConfirmPrompt:    "Drain this node? Its pods will be evicted and rescheduled elsewhere; the node stays unschedulable until uncordoned.",
 			InvalidatesKinds: []plugin.Kind{plugin.KindSystem},
 		},
+		{
+			ActionSpec: plugin.ActionSpec{
+				Name:        "scale",
+				Label:       "Scale Workload",
+				Description: "Set a Deployment's or StatefulSet's desired replica count",
+				Options: []plugin.OptionSchema{
+					{Name: "kind", Type: "select", Default: "deployment", Enum: []string{"deployment", "statefulset"}, Description: "Workload kind to scale"},
+					{Name: "namespace", Type: "string", Required: true, Description: "Kubernetes namespace (DNS-1123 label)"},
+					{Name: "name", Type: "string", Required: true, Description: "Workload name (DNS-1123 subdomain)"},
+					{Name: "replicas", Type: "int", Required: true, Description: "Desired replica count, 0-1000"},
+				},
+			},
+			Category:         newapi.ActionCategoryConfiguration,
+			Idempotent:       true,
+			Dangerous:        true,
+			ConfirmPrompt:    "Scale this workload? Every pod above the new replica count is stopped immediately; scaling to zero stops all of them.",
+			InvalidatesKinds: []plugin.Kind{plugin.KindSystem},
+		},
 	}
 }
 
@@ -677,16 +703,19 @@ func (p *Plugin) managementAction(action string) (newapi.ManagementActionSpec, b
 	return newapi.ManagementActionSpec{}, false
 }
 
-// ValidateAction validates one node action request: the action must be
-// declared, the required node option present, its value a Go string and a
-// valid Kubernetes node name. The last check is what keeps shell syntax such
-// as "--all", "; rm -rf /" or "$(id)" out of the compiled argv. Drain's
-// optional flags are type- and range-checked here too, before anything is
-// compiled.
+// ValidateAction validates one action request: the action must be declared,
+// the required options present, their values Go strings and the names valid
+// Kubernetes names. The last check is what keeps shell syntax such as "--all",
+// "; rm -rf /" or "$(id)" out of the compiled argv. Drain's optional flags and
+// scale's kind and replica count are type- and range-checked here too, before
+// anything is compiled.
 func (p *Plugin) ValidateAction(h plugin.HostFacts, action string, opts map[string]any) error {
 	spec, ok := p.managementAction(action)
 	if !ok {
 		return fmt.Errorf("unsupported kubernetes action: %s", action)
+	}
+	if action == "scale" {
+		return validateScaleOptions(spec, opts)
 	}
 	if err := newapi.ValidateManagementOptions(spec, opts); err != nil {
 		return err
@@ -696,11 +725,46 @@ func (p *Plugin) ValidateAction(h plugin.HostFacts, action string, opts map[stri
 	if !ok {
 		return fmt.Errorf("option %q for action %q must be a string, got %T", "node", spec.Name, raw)
 	}
-	if !validNodeName(node) {
+	if !validDNS1123Subdomain(node) {
 		return fmt.Errorf("invalid Kubernetes node name %q: must be a DNS-1123 subdomain (lowercase alphanumerics, '-' or '.', at most %d characters, each dot-separated label non-empty and starting/ending with an alphanumeric)", node, maxNodeNameLen)
 	}
 	if action == "drain" {
 		return validateDrainOptions(opts)
+	}
+	return nil
+}
+
+// validateScaleOptions checks scale's options after their declaration: kind is
+// a Go string from the declared enum, namespace a DNS-1123 label, name a
+// DNS-1123 subdomain and replicas a whole number in [0, scaleMaxReplicas]. The
+// kind type is checked before ValidateManagementOptions because that check
+// stringifies enum values.
+func validateScaleOptions(spec newapi.ManagementActionSpec, opts map[string]any) error {
+	if raw, ok := opts["kind"]; ok {
+		if _, ok := raw.(string); !ok {
+			return fmt.Errorf("option %q for action %q must be a string, got %T", "kind", spec.Name, raw)
+		}
+	}
+	if err := newapi.ValidateManagementOptions(spec, opts); err != nil {
+		return err
+	}
+	namespace, ok := opts["namespace"].(string)
+	if !ok {
+		return fmt.Errorf("option %q for action %q must be a string, got %T", "namespace", spec.Name, opts["namespace"])
+	}
+	if !validNamespaceName(namespace) {
+		return fmt.Errorf("invalid Kubernetes namespace %q: must be a DNS-1123 label (lowercase alphanumerics and '-', at most %d characters, starting and ending with an alphanumeric)", namespace, maxNamespaceNameLen)
+	}
+	name, ok := opts["name"].(string)
+	if !ok {
+		return fmt.Errorf("option %q for action %q must be a string, got %T", "name", spec.Name, opts["name"])
+	}
+	if !validDNS1123Subdomain(name) {
+		return fmt.Errorf("invalid Kubernetes workload name %q: must be a DNS-1123 subdomain (lowercase alphanumerics, '-' or '.', at most %d characters, each dot-separated label non-empty and starting/ending with an alphanumeric)", name, maxNodeNameLen)
+	}
+	raw := opts["replicas"]
+	if _, ok := boundedWholeNumber(raw, 0, scaleMaxReplicas); !ok {
+		return fmt.Errorf("option %q for action %q must be a whole number between %d and %d, got %v (%T)", "replicas", spec.Name, 0, scaleMaxReplicas, raw, raw)
 	}
 	return nil
 }
@@ -726,23 +790,29 @@ func validateDrainOptions(opts map[string]any) error {
 	return nil
 }
 
-// drainSeconds resolves a timeoutSeconds value to an int. Only int, int64 and
-// integral float64 (JSON numbers decode to float64) within
-// [drainTimeoutMin, drainTimeoutMax] are accepted.
+// drainSeconds resolves a timeoutSeconds value to an int within
+// [drainTimeoutMin, drainTimeoutMax].
 func drainSeconds(value any) (int, bool) {
+	return boundedWholeNumber(value, drainTimeoutMin, drainTimeoutMax)
+}
+
+// boundedWholeNumber coerces an option value to a whole number within
+// [min, max]. Only int, int64 and integral float64 (JSON numbers decode to
+// float64) are accepted; a string, bool, nil or fractional value is rejected.
+func boundedWholeNumber(value any, min, max int) (int, bool) {
 	switch v := value.(type) {
 	case int:
-		if v < drainTimeoutMin || v > drainTimeoutMax {
+		if v < min || v > max {
 			return 0, false
 		}
 		return v, true
 	case int64:
-		if v < drainTimeoutMin || v > drainTimeoutMax {
+		if v < int64(min) || v > int64(max) {
 			return 0, false
 		}
 		return int(v), true
 	case float64:
-		if math.Trunc(v) != v || v < drainTimeoutMin || v > drainTimeoutMax {
+		if math.Trunc(v) != v || v < float64(min) || v > float64(max) {
 			return 0, false
 		}
 		return int(v), true
@@ -750,13 +820,17 @@ func drainSeconds(value any) (int, bool) {
 	return 0, false
 }
 
-// Compile turns a validated node action into exactly one declarative
+// Compile turns a validated action into exactly one declarative
 // ansible.builtin.command step. Cordon/uncordon use a fixed three-element
-// argv; drain adds its fixed flags and the resolved timeout. No shell is
-// involved and no other option is interpolated.
+// argv; drain adds its fixed flags and the resolved timeout; scale renders the
+// validated kind, name, replica count and namespace. No shell is involved and
+// no other option is interpolated.
 func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any) (plugin.TaskSpec, error) {
 	if err := p.ValidateAction(h, action, opts); err != nil {
 		return plugin.TaskSpec{}, err
+	}
+	if action == "scale" {
+		return scaleTask(opts), nil
 	}
 	node, _ := opts["node"].(string) // ValidateAction proved the type
 	if action == "drain" {
@@ -813,11 +887,42 @@ func drainTask(node string, opts map[string]any) plugin.TaskSpec {
 	}
 }
 
-// validNodeName reports whether name is a DNS-1123 subdomain, the only shape a
-// Kubernetes node name can have: lowercase alphanumerics, '-' and '.', at most
-// 253 characters, and every dot-separated label non-empty and starting and
-// ending with an alphanumeric.
-func validNodeName(name string) bool {
+// scaleTask builds scale's single-step task. ValidateAction already proved the
+// option types, the kind enum and the replica range, so this only resolves the
+// kind default and the fixed argv order.
+func scaleTask(opts map[string]any) plugin.TaskSpec {
+	kind := "deployment"
+	if raw, ok := opts["kind"].(string); ok && raw != "" {
+		kind = raw
+	}
+	namespace, _ := opts["namespace"].(string) // ValidateAction proved the type
+	name, _ := opts["name"].(string)           // ValidateAction proved the type
+	replicas, _ := boundedWholeNumber(opts["replicas"], 0, scaleMaxReplicas)
+	argv := []string{
+		kubectlBinary,
+		"scale",
+		kind,
+		name,
+		"--replicas=" + strconv.Itoa(replicas),
+		"--namespace=" + namespace,
+	}
+	return plugin.TaskSpec{
+		Name: fmt.Sprintf("Scale Kubernetes %s %s/%s", kind, namespace, name),
+		Steps: []plugin.TaskStep{
+			{
+				Name:   fmt.Sprintf("kubectl scale %s %s", kind, name),
+				Module: "ansible.builtin.command",
+				Params: map[string]any{"argv": argv},
+			},
+		},
+	}
+}
+
+// validDNS1123Subdomain reports whether name is a DNS-1123 subdomain, the
+// shape Kubernetes node and workload names have: lowercase alphanumerics, '-'
+// and '.', at most 253 characters, and every dot-separated label non-empty and
+// starting and ending with an alphanumeric.
+func validDNS1123Subdomain(name string) bool {
 	if len(name) > maxNodeNameLen {
 		return false
 	}
@@ -836,6 +941,22 @@ func validNodeName(name string) bool {
 		}
 	}
 	return true
+}
+
+// validNamespaceName reports whether name is a DNS-1123 label, the shape a
+// Kubernetes namespace has: 1 to 63 lowercase alphanumerics or '-', starting
+// and ending with an alphanumeric. A namespace never contains a dot.
+func validNamespaceName(name string) bool {
+	if len(name) == 0 || len(name) > maxNamespaceNameLen {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !isLowerAlnum(c) && c != '-' {
+			return false
+		}
+	}
+	return isLowerAlnum(name[0]) && isLowerAlnum(name[len(name)-1])
 }
 
 // isLowerAlnum reports whether c is a lowercase ASCII letter or a digit.

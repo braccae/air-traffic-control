@@ -2,8 +2,8 @@
 
 `system/kubernetes` is a Go plugin that inventories a Kubernetes or K3s
 cluster through the portable `kubectl` client running on the managed host, and
-declares exactly three gated maintenance actions (`cordon`, `uncordon` and
-`drain`). The read path only reports cluster nodes, workload health and the versions the
+declares exactly four gated actions (`cordon`, `uncordon`, `drain` and
+`scale`). The read path only reports cluster nodes, workload health and the versions the
 cluster runs; the actions only compile a declarative task that the operator
 stages and runs through the mutation queue after confirming it (section 4).
 
@@ -108,6 +108,8 @@ as the rest of the host commands, so it inherits that user's environment:
   three workload kinds is enough for the read path. The `cordon`/`uncordon`
   actions additionally need `patch` on nodes. `drain` also needs `list`/`delete`
   on pods plus `create` on pods/evictions, because it evicts the node's pods.
+  `scale` needs `patch` on `deployments` and `statefulsets` (apps group) in the
+  target namespaces.
 
 `Requirements()` declares no host package and no Ansible Galaxy collection:
 `kubectl` installation varies by distribution (and K3s provides it through the
@@ -135,22 +137,24 @@ as the rest of the host commands, so it inherits that user's environment:
 
 The read path is unchanged and still read-only: `Read`, `Probe` and the
 aggregation API only run `version`, `get` and `config current-context`. The
-plugin additionally implements `newapi.ManagementPlugin` with **exactly three**
-actions, each taking one required option:
+plugin additionally implements `newapi.ManagementPlugin` with **exactly four**
+actions:
 
 | Action | Label | Confirmation prompt |
 | --- | --- | --- |
 | `cordon` | Cordon Node | Cordon this node? New pods will no longer be scheduled on it. |
 | `uncordon` | Uncordon Node | Uncordon this node? New pods may be scheduled on it again. |
 | `drain` | Drain Node | Drain this node? Its pods will be evicted and rescheduled elsewhere; the node stays unschedulable until uncordoned. |
+| `scale` | Scale Workload | Scale this workload? Every pod above the new replica count is stopped immediately; scaling to zero stops all of them. |
 
-All three are `maintenance`, marked dangerous (they mutate cluster state, so
-the UI confirmation is the gate) and invalidate the `system` cache. `cordon`
-and `uncordon` are idempotent and reversible; `drain` is not idempotent (a
-second run can evict more pods). No other mutation exists: the plugin declares
-no `scale`, `delete`, `apply` or upgrade action. `cordon`/`uncordon` never
-evict pods; `drain` does, which is exactly why it is dangerous and
-operator-confirmed.
+The node actions are `maintenance`; `scale` is `configuration`. All four are
+marked dangerous (they mutate cluster state, so the UI confirmation is the
+gate) and invalidate the `system` cache. `cordon`, `uncordon` and `scale` are
+idempotent (the replica count is declarative desired state); `drain` is not
+idempotent (a second run can evict more pods). No other mutation exists: the
+plugin declares no `delete`, `apply` or upgrade action. `cordon`/`uncordon`
+never evict pods; `drain` and a scale-down do, which is exactly why they are
+dangerous and operator-confirmed.
 
 ### Node name validation
 
@@ -180,6 +184,25 @@ integral `float64` are accepted (JSON numbers decode to `float64`), while a
 string, a bool, `nil`, a fractional value (`30.5`) and out-of-range values
 (`29`, `1801`) are rejected with an error naming the option and its range.
 
+### Scale options
+
+`scale` sets a Deployment's or StatefulSet's desired replica count:
+
+| Option | Type | Required | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `kind` | `select` | no | `deployment` | Workload kind to scale: `deployment` or `statefulset` |
+| `namespace` | `string` | yes | - | Kubernetes namespace (DNS-1123 label) |
+| `name` | `string` | yes | - | Workload name (DNS-1123 subdomain) |
+| `replicas` | `int` | yes | - | Desired replica count, 0-1000 |
+
+`ValidateAction` requires `namespace`, `name` and `replicas`, then checks:
+`kind`, when present, is a Go string from the declared enum; `namespace` is a
+DNS-1123 label (1-63 lowercase alphanumerics or `-`, starting and ending with an
+alphanumeric, no dot); `name` is a DNS-1123 subdomain, the same rule as a node
+name; and `replicas` is a whole number in `[0, 1000]` (`int`, `int64` and an
+integral `float64` are accepted; a string, bool, `nil`, fractional or
+out-of-range value is rejected with an error naming the option and its range).
+
 ### Compiled task
 
 `Compile` re-runs `ValidateAction` and returns exactly one step:
@@ -187,9 +210,9 @@ string, a bool, `nil`, a fractional value (`30.5`) and out-of-range values
 | Field | Value |
 | --- | --- |
 | Module | `ansible.builtin.command` (never `ansible.builtin.shell`) |
-| Params | `argv: ["kubectl", "<cordon or uncordon>", "<node>"]` for cordon/uncordon; drain argv below |
+| Params | `argv: ["kubectl", "<cordon or uncordon>", "<node>"]` for cordon/uncordon; drain and scale argv below |
 | Become | unset (inherits the play setting) |
-| Task name | `Cordon Kubernetes node <node>` / `Uncordon Kubernetes node <node>` / `Drain Kubernetes node <node>` |
+| Task name | `Cordon Kubernetes node <node>` / `Uncordon Kubernetes node <node>` / `Drain Kubernetes node <node>` / `Scale Kubernetes <kind> <namespace>/<name>` |
 
 For `drain` the single step is named `kubectl drain <node>` and its argv is
 `["kubectl", "drain", "<node>", "--ignore-daemonsets", "--timeout=<N>s"]`,
@@ -198,6 +221,11 @@ followed by `--delete-emptydir-data` when `deleteEmptyDirData` is true and then
 present because daemonset pods are node-local and stay. `<N>` is the resolved
 integer (default 300) rendered with `strconv.Itoa`: no user string reaches the
 timeout.
+
+For `scale` the single step is named `kubectl scale <kind> <name>` and its argv
+is `["kubectl", "scale", "<kind>", "<name>", "--replicas=<N>", "--namespace=<namespace>"]`;
+`<kind>` defaults to `deployment`, `<N>` is the validated integer rendered with
+`strconv.Itoa`, and the flag order is fixed and deterministic.
 
 No other option is interpolated into the argv, so extra options never reach the
 command.
@@ -212,8 +240,8 @@ command.
 4. The API audit log records the calls.
 
 The plugin executes nothing itself: it starts no kubectl process, no SSH
-session and no Ansible run. `cordon`, `uncordon` and `drain` pair with the
-advisory upgrade plan in section 5, which remains read-only.
+session and no Ansible run. The actions pair with the advisory upgrade plan in
+section 5, which remains read-only.
 
 ---
 
@@ -333,7 +361,7 @@ no SSH, no mutation:
   are ordered control plane first (sorted by node name), then workers, then
   unknown roles, with a dense 1-based `order` - the documented K3s upgrade
   order encoding "one node at a time". It is advisory only: no drain, reboot
-  or upgrade command, and nothing here touches a cluster (cordon/uncordon/drain
+  or upgrade command, and nothing here touches a cluster (cordon/uncordon/drain/scale
   are separate gated actions, section 4).
 - **Totals.** `totals.nodesOutdated` sums the behind and unknown nodes across
   all hosts; an ahead node is excluded.
@@ -397,8 +425,8 @@ or a malformed entry cannot break the view:
 
 The plan is advisory and read-only: it carries no drain, reboot or upgrade
 command. Cordon/uncordon are the only actions the view offers today (the plugin
-also declares drain, section 4), and they only stage a task (see "Node actions
-from the view" below).
+also declares drain and scale, section 4), and they only stage a task (see
+"Node actions from the view" below).
 
 ### Upgrade plans
 
@@ -434,8 +462,8 @@ Each node row has a `Cordon` and an `Uncordon` button. They compile the action t
 
 - Per-node kubeconfig overrides (the cluster selector groups by the active
   context, it does not switch contexts per host).
-- Remaining mutations (scale) behind the same approval gate with the Ansible
-  mutation queue.
+- View buttons for `drain` and `scale` behind the same approval gate (the
+  plugin declares both; the view offers cordon/uncordon only).
 - Live cluster queries from the UI (the current view is cached-only).
 
 ---
@@ -456,16 +484,17 @@ cancellation (before, during and after each section), upgrade plan parsing
 (sorting, default concurrency, condition mapping, malformed items), the
 optional Plan CRD failure and the 500-entry truncation caps.
 
-The action tests (`kubernetes_actions_test.go`) cover the three declared specs
-and their metadata (including drain's four option schemas, defaults and
-non-idempotency), the accepted node names (`worker-1`, a FQDN-like
-`node1.k3s.local`, a 253-character name), the rejected ones (empty, missing,
-nil, int, uppercase, space, `; rm -rf /`, `$(id)`, backticks, `--all`, `-node`,
-`node-`, `a/b`, `..`, 254 characters, newline), drain's accepted option types
-(`bool`, `int`, `int64`, integral `float64`) and every rejection class (a
-string, number or nil for a bool flag; a string, bool, nil, fractional or
-out-of-range timeout), the exact argv for cordon/uncordon and drain (defaults,
-both conditional flags and determinism), the zero `TaskSpec` on invalid input,
+The action tests (`kubernetes_actions_test.go`) cover the four declared specs
+and their metadata (drain's and scale's option schemas, defaults, enum and
+non-idempotency), the accepted node names (`worker-1`, `node1.k3s.local`, a
+253-character name), the rejected ones (empty, missing, nil, int, uppercase,
+space, `; rm -rf /`, `$(id)`, backticks, `--all`, `-node`, `node-`, `a/b`, `..`,
+254 characters, newline), drain's and scale's accepted option types (`bool`,
+`int`, `int64`, integral `float64`) and every rejection class (bad bool flag,
+timeout or replicas type/range, bad namespace label, bad workload name, unknown
+or non-string kind), the exact argv for cordon/uncordon, drain and scale
+(defaults, conditional drain flags, kind default and determinism), the DNS-1123
+subdomain and namespace label edge cases, the zero `TaskSpec` on invalid input,
 extra options never reaching the argv and no compiled step using a shell.
 
 The aggregation API is tested over a seeded SQLite store in a temp directory
