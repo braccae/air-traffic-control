@@ -79,7 +79,7 @@ func TestJournaldPlugin_ProbeAndRead(t *testing.T) {
 	runner := &mockRunner{
 		responses: map[string]string{
 			"command -v journalctl": "/usr/bin/journalctl",
-			"journalctl":            "Oct 19 12:00:00 host systemd[1]: Started Caddy.\nOct 19 12:00:01 host caddy[123]: [INFO] Server listening on :443",
+			"journalctl":            "{\"MESSAGE\":\"Started Caddy.\",\"_SYSTEMD_UNIT\":\"systemd\",\"PRIORITY\":\"6\"}\n{\"MESSAGE\":\"[INFO] Server listening on :443\",\"_SYSTEMD_UNIT\":\"caddy\",\"PRIORITY\":\"6\"}",
 		},
 	}
 
@@ -109,16 +109,15 @@ func TestJournaldPlugin_ProbeAndRead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read failed: %v", err)
 	}
-	if !strings.Contains(runner.lastCmd, "journalctl --user -n 50 --no-pager -u 'caddy' -p info") {
+	if !strings.Contains(runner.lastCmd, "journalctl --user -n 50 --no-pager -o json -u 'caddy' -p info") {
 		t.Errorf("unexpected journalctl command: %q", runner.lastCmd)
 	}
-	m := data.(map[string]any)
-	lines := m["lines"].([]string)
-	if len(lines) != 2 {
-		t.Fatalf("expected 2 lines, got %d", len(lines))
+	m := decodeJournalPayload(t, data)
+	if len(m.Records) != 2 {
+		t.Fatalf("expected 2 records, got %d", len(m.Records))
 	}
-	if m["unit"] != "caddy" || m["count"] != 2 {
-		t.Errorf("unexpected read map fields: %+v", m)
+	if m.Unit != "caddy" || m.Count != 2 || m.Skipped != 0 {
+		t.Errorf("unexpected read payload fields: %+v", m)
 	}
 
 	// 5. Reject unsafe filter overrides

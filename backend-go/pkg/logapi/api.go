@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -20,10 +21,12 @@ import (
 const (
 	sectionName = "logs" // host_section_cache section written by logs/journald
 	// DefaultLimit is the total cap when limit is absent; MaxLimit is the
-	// largest accepted limit; perHostLimit caps one host's matching lines.
+	// largest accepted limit; perHostLimit caps one host's matching records.
 	DefaultLimit = 200
 	MaxLimit     = 1000
 	perHostLimit = 200
+	// defaultPriority is the syslog "info" level for records without one.
+	defaultPriority = 6
 	// requestTimeout is checked between store reads: hostcache takes no context.
 	requestTimeout = 5 * time.Second
 )
@@ -48,11 +51,24 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/api/logs/search", a.handleSearch)
 }
 
+// Record is one structured log entry: the message plus the journald fields
+// searches filter on.
+type Record struct {
+	Message   string `json:"message"`
+	Unit      string `json:"unit"`
+	Priority  int    `json:"priority"`
+	Timestamp int64  `json:"timestamp"` // Unix milliseconds; 0 when unknown.
+}
+
 // Query is one parsed search request.
 type Query struct {
-	Text  string // case-insensitive substring; empty keeps every line
-	Host  string // node id or name filter; empty keeps every host
-	Limit int    // total line cap across hosts
+	Text     string // case-insensitive substring on the message; empty keeps every record
+	Host     string // node id or name filter; empty keeps every host
+	Limit    int    // total record cap across hosts
+	Priority int    // -1 = unset; otherwise keeps records with Priority <= Priority (0 is most severe)
+	Unit     string // case-insensitive substring on the record unit; empty keeps every unit
+	Since    int64  // Unix milliseconds, inclusive; 0 = unset
+	Until    int64  // Unix milliseconds, inclusive; 0 = unset
 }
 
 // Host is one host with a cached logs section.
@@ -61,8 +77,9 @@ type Host struct {
 	Hostname   string   `json:"hostname"`
 	Datacenter string   `json:"datacenter"`
 	Unit       string   `json:"unit"`
-	UpdatedAt  int64    `json:"updatedAt"`
+	UpdatedAt  int64    `json:"updatedAt"` // Unix milliseconds.
 	Lines      []string `json:"lines"`
+	Records    []Record `json:"records"`
 	Matched    int      `json:"matched"`
 	Truncated  bool     `json:"truncated"`
 	Warnings   []string `json:"warnings"`
@@ -128,18 +145,24 @@ func (a *API) Snapshot(ctx context.Context, q Query) (Result, error) {
 		}
 
 		payload, warnings := decodePayload(entry.DataJSON)
-		if len(payload.Lines) > 0 {
+		if len(payload.Records) > 0 {
 			result.Totals.HostsWithLogs++
 		}
-		matched := filterLines(payload.Lines, q.Text)
+		matched := filterRecords(payload.Records, q)
 		keep := min(len(matched), perHostLimit, remaining)
+		kept := matched[:keep]
+		lines := make([]string, len(kept))
+		for i, record := range kept {
+			lines[i] = record.Message
+		}
 		host := Host{
 			HostID:     node.ID,
 			Hostname:   hostname(node),
 			Datacenter: datacenter(node.NodeJSON),
 			Unit:       payload.Unit,
 			UpdatedAt:  entry.UpdatedAt,
-			Lines:      append([]string{}, matched[:keep]...),
+			Lines:      lines,
+			Records:    append([]Record{}, kept...),
 			Matched:    len(matched),
 			Truncated:  keep < len(matched),
 			Warnings:   warnings,
@@ -155,10 +178,17 @@ func (a *API) Snapshot(ctx context.Context, q Query) (Result, error) {
 	return result, nil
 }
 
-// parseQuery reads q, host and limit; unknown parameters are ignored.
+// parseQuery reads q, host, limit, priority, unit, since and until; unknown
+// parameters are ignored.
 func parseQuery(r *http.Request) (Query, error) {
 	values := r.URL.Query()
-	q := Query{Text: values.Get("q"), Host: strings.TrimSpace(values.Get("host")), Limit: DefaultLimit}
+	q := Query{
+		Text:     values.Get("q"),
+		Host:     strings.TrimSpace(values.Get("host")),
+		Limit:    DefaultLimit,
+		Priority: -1,
+		Unit:     strings.TrimSpace(values.Get("unit")),
+	}
 	if raw := strings.TrimSpace(values.Get("limit")); raw != "" {
 		limit, err := strconv.Atoi(raw)
 		if err != nil || limit < 1 || limit > MaxLimit {
@@ -166,7 +196,46 @@ func parseQuery(r *http.Request) (Query, error) {
 		}
 		q.Limit = limit
 	}
+	if raw := strings.TrimSpace(values.Get("priority")); raw != "" {
+		priority, err := strconv.Atoi(raw)
+		if err != nil || priority < 0 || priority > 7 {
+			return Query{}, fmt.Errorf("priority must be an integer between 0 and 7")
+		}
+		q.Priority = priority
+	}
+	since, err := parseTimeParam("since", values.Get("since"))
+	if err != nil {
+		return Query{}, err
+	}
+	until, err := parseTimeParam("until", values.Get("until"))
+	if err != nil {
+		return Query{}, err
+	}
+	if since != 0 && until != 0 && since > until {
+		return Query{}, fmt.Errorf("since must not be after until")
+	}
+	q.Since, q.Until = since, until
 	return q, nil
+}
+
+// parseTimeParam accepts Unix seconds (integer) or RFC 3339 and returns Unix
+// milliseconds; an empty value is 0 (unset).
+func parseTimeParam(name, raw string) (int64, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, nil
+	}
+	if seconds, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		if seconds > math.MaxInt64/1000 || seconds < math.MinInt64/1000 {
+			return 0, fmt.Errorf("%s is out of range", name)
+		}
+		return seconds * 1000, nil
+	}
+	parsed, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be Unix seconds or an RFC 3339 timestamp", name)
+	}
+	return parsed.UnixMilli(), nil
 }
 
 func (a *API) handleSearch(w http.ResponseWriter, r *http.Request) {
@@ -200,29 +269,52 @@ func matchesHost(node hostcache.NodeRecord, filter string) bool {
 	return strings.EqualFold(node.Name, filter) || strings.EqualFold(node.ShortName, filter)
 }
 
-// filterLines keeps lines containing text, case-insensitively; empty keeps all.
-func filterLines(lines []string, text string) []string {
-	out := make([]string, 0, len(lines))
-	needle := strings.ToLower(text)
-	for _, line := range lines {
-		if needle == "" || strings.Contains(strings.ToLower(line), needle) {
-			out = append(out, line)
+// filterRecords keeps the records matching every set filter: the text
+// substring, the priority ceiling, the unit substring and the time range.
+func filterRecords(records []Record, q Query) []Record {
+	out := make([]Record, 0, len(records))
+	needle := strings.ToLower(q.Text)
+	unit := strings.ToLower(q.Unit)
+	timeFilter := q.Since != 0 || q.Until != 0
+	for _, record := range records {
+		if needle != "" && !strings.Contains(strings.ToLower(record.Message), needle) {
+			continue
 		}
+		if q.Priority >= 0 && record.Priority > q.Priority {
+			continue
+		}
+		if unit != "" && (record.Unit == "" || !strings.Contains(strings.ToLower(record.Unit), unit)) {
+			continue
+		}
+		if timeFilter {
+			// An unknown timestamp cannot be proven in range.
+			if record.Timestamp == 0 {
+				continue
+			}
+			if q.Since != 0 && record.Timestamp < q.Since {
+				continue
+			}
+			if q.Until != 0 && record.Timestamp > q.Until {
+				continue
+			}
+		}
+		out = append(out, record)
 	}
 	return out
 }
 
 // payload is the decoded subset of one host's cached logs section.
 type payload struct {
-	Lines []string
-	Unit  string
+	Records []Record
+	Unit    string
 }
 
-// decodePayload tolerantly decodes the plugin payload {"lines":[...],"unit":..}
-// or a bare array of lines: non-string entries are dropped, unit defaults to ""
-// and anything undecodable yields a warning, never an error.
+// decodePayload tolerantly decodes the plugin payload {"records":[...],"unit":..},
+// a legacy {"lines":[...],"unit":..} object or a bare array of lines: malformed
+// entries are dropped, unit defaults to "" and anything undecodable yields a
+// warning, never an error.
 func decodePayload(raw json.RawMessage) (payload, []string) {
-	out := payload{Lines: []string{}}
+	out := payload{Records: []Record{}}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return out, []string{"logs section is empty"}
@@ -233,7 +325,7 @@ func decodePayload(raw json.RawMessage) (payload, []string) {
 		if err := json.Unmarshal(trimmed, &entries); err != nil {
 			return out, []string{"logs section is not a JSON object or line list"}
 		}
-		out.Lines = decodeLines(entries)
+		out.Records = recordsFromLines(entries, "")
 		return out, nil
 	}
 
@@ -242,34 +334,111 @@ func decodePayload(raw json.RawMessage) (payload, []string) {
 		return out, []string{"logs section is not a JSON object or line list"}
 	}
 	warnings := []string{}
-	if linesRaw, ok := obj["lines"]; !ok {
-		warnings = append(warnings, "logs section has no lines list")
-	} else if err := json.Unmarshal(linesRaw, &entries); err != nil {
-		warnings = append(warnings, "logs lines field is not a list")
-	} else {
-		out.Lines = decodeLines(entries)
-	}
 	if unitRaw, ok := obj["unit"]; ok {
 		if err := json.Unmarshal(unitRaw, &out.Unit); err != nil {
 			warnings = append(warnings, "logs unit field is not a string")
 		}
 	}
+	if recordsRaw, ok := obj["records"]; ok {
+		if err := json.Unmarshal(recordsRaw, &entries); err != nil {
+			warnings = append(warnings, "logs records field is not a list")
+		} else {
+			out.Records = decodeRecords(entries)
+		}
+	} else if linesRaw, ok := obj["lines"]; ok {
+		if err := json.Unmarshal(linesRaw, &entries); err != nil {
+			warnings = append(warnings, "logs lines field is not a list")
+		} else {
+			out.Records = recordsFromLines(entries, out.Unit)
+		}
+	} else {
+		warnings = append(warnings, "logs section has no lines list")
+	}
 	return out, warnings
 }
 
-// decodeLines keeps only string entries.
-func decodeLines(entries []json.RawMessage) []string {
-	lines := make([]string, 0, len(entries))
+// decodeRecords keeps entries with a non-empty message and defaults the filter
+// fields: priority 6 (clamped to 0..7), unit "" and timestamp 0.
+func decodeRecords(entries []json.RawMessage) []Record {
+	records := make([]Record, 0, len(entries))
 	for _, entry := range entries {
-		var value any
-		if err := json.Unmarshal(entry, &value); err != nil {
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(entry, &obj); err != nil {
 			continue
 		}
-		if line, ok := value.(string); ok {
-			lines = append(lines, line)
+		message, ok := rawString(obj["message"])
+		if !ok || message == "" {
+			continue
 		}
+		unit, _ := rawString(obj["unit"])
+		records = append(records, Record{
+			Message:   message,
+			Unit:      unit,
+			Priority:  rawPriority(obj["priority"]),
+			Timestamp: rawInt64(obj["timestamp"]),
+		})
 	}
-	return lines
+	return records
+}
+
+// recordsFromLines wraps legacy plain lines as info-priority records carrying
+// the section's unit; they have no timestamp.
+func recordsFromLines(entries []json.RawMessage, unit string) []Record {
+	records := make([]Record, 0, len(entries))
+	for _, entry := range entries {
+		line, ok := rawString(entry)
+		if !ok {
+			continue
+		}
+		records = append(records, Record{Message: line, Unit: unit, Priority: defaultPriority})
+	}
+	return records
+}
+
+// rawString returns raw's string value and whether it decoded as one; null and
+// non-string values are rejected.
+func rawString(raw json.RawMessage) (string, bool) {
+	if len(raw) == 0 {
+		return "", false
+	}
+	var value any
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "", false
+	}
+	s, ok := value.(string)
+	return s, ok
+}
+
+// rawPriority decodes an integer priority clamped to 0..7, defaulting to 6.
+func rawPriority(raw json.RawMessage) int {
+	var n int
+	if err := json.Unmarshal(raw, &n); err == nil {
+		return clampPriority(n)
+	}
+	var f float64
+	if err := json.Unmarshal(raw, &f); err == nil && f == math.Trunc(f) {
+		return clampPriority(int(f))
+	}
+	return defaultPriority
+}
+
+func clampPriority(n int) int {
+	if n < 0 {
+		return 0
+	}
+	if n > 7 {
+		return 7
+	}
+	return n
+}
+
+// rawInt64 decodes an int64, defaulting to 0.
+func rawInt64(raw json.RawMessage) int64 {
+	var n int64
+	if err := json.Unmarshal(raw, &n); err != nil {
+		return 0
+	}
+	return n
 }
 
 // hostname is the display name: name, then short name, then id.

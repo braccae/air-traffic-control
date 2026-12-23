@@ -53,10 +53,10 @@ func TestJournaldRead_DefaultLinesSetting(t *testing.T) {
 		stored string
 		want   string
 	}{
-		{name: "in range value is used", stored: "250", want: "journalctl -n 250 --no-pager"},
-		{name: "zero falls back to default", stored: "0", want: "journalctl -n 100 --no-pager"},
-		{name: "too large falls back to default", stored: "100000", want: "journalctl -n 100 --no-pager"},
-		{name: "non numeric falls back to default", stored: "not-a-number", want: "journalctl -n 100 --no-pager"},
+		{name: "in range value is used", stored: "250", want: "journalctl -n 250 --no-pager -o json"},
+		{name: "zero falls back to default", stored: "0", want: "journalctl -n 100 --no-pager -o json"},
+		{name: "too large falls back to default", stored: "100000", want: "journalctl -n 100 --no-pager -o json"},
+		{name: "non numeric falls back to default", stored: "not-a-number", want: "journalctl -n 100 --no-pager -o json"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -80,7 +80,7 @@ func TestJournaldRead_DefaultPriorityIsNormalized(t *testing.T) {
 	if _, err := reader.Read(context.Background(), runner, plugin.HostFacts{OSFamily: "linux"}); err != nil {
 		t.Fatalf("Read: %v", err)
 	}
-	if want := "journalctl -n 100 --no-pager -p warning"; runner.lastCmd != want {
+	if want := "journalctl -n 100 --no-pager -o json -p warning"; runner.lastCmd != want {
 		t.Errorf("command = %q, want %q", runner.lastCmd, want)
 	}
 }
