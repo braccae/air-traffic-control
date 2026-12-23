@@ -73,6 +73,11 @@ export type SshCaIssueValidation =
 
 export type KnownHostsResult = { ok: true; line: string } | { ok: false; error: string };
 
+/** `POST /api/sshca/known-hosts`: the daemon appended (or already had) the line. */
+export type TrustKnownHostsResult =
+  | { ok: true; file: string; line: string; added: boolean }
+  | { ok: false; error: string };
+
 export const SSH_CA_STATUS_ENDPOINT = '/api/sshca';
 export const SSH_CA_CERTIFICATES_ENDPOINT = '/api/sshca/certificates';
 export const SSH_CA_KNOWN_HOSTS_ENDPOINT = '/api/sshca/known-hosts';
@@ -352,5 +357,34 @@ export async function loadKnownHostsLine(host: string): Promise<KnownHostsResult
     return { ok: true, line };
   } catch (err: any) {
     return { ok: false, error: err?.message || 'Network error fetching the known_hosts line' };
+  }
+}
+
+/**
+ * `POST /api/sshca/known-hosts` appends the CA trust line for `host` to the
+ * daemon user's `~/.ssh/known_hosts`. The path is chosen server-side and only
+ * reported back. Never throws: failures become `{ok:false, error}`.
+ */
+export async function trustKnownHostsLine(host: string): Promise<TrustKnownHostsResult> {
+  const pattern = (host || '').trim();
+  try {
+    const res = await safeFetchJson<unknown>(SSH_CA_KNOWN_HOSTS_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ host: pattern }),
+    });
+    const record = asRecord(res.data);
+    if (!res.success) {
+      const error = asText(record.error) || (res.status > 0 ? `HTTP ${res.status}` : res.error);
+      return { ok: false, error: error || 'Network error trusting the known_hosts line' };
+    }
+    return {
+      ok: true,
+      file: asText(record.file),
+      line: asText(record.line),
+      added: record.added === true,
+    };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Network error trusting the known_hosts line' };
   }
 }
