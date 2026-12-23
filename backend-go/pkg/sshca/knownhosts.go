@@ -21,11 +21,14 @@ var ErrConflictingAuthority = errors.New("sshca: known_hosts already trusts a di
 // hostKeyWriteMu in pkg/ssh serializes the connection layer's writes.
 var knownHostsWriteMu sync.Mutex
 
-// EnsureKnownHostsLine appends line to file unless it is already present.
-// It returns added=false when the exact line already exists and
-// ErrConflictingAuthority (wrapped) when another @cert-authority line for the
-// same pattern exists. Appends are serialized; the parent directory is created
-// 0700 and the file 0600 (OpenSSH expectations).
+// EnsureKnownHostsLine appends line to file unless the same CA key is already
+// trusted for its host pattern. A trust is identified by (pattern, CA key), so
+// an existing line with a trailing comment or extra whitespace is not appended
+// again. It returns added=false when the trust already exists and
+// ErrConflictingAuthority (wrapped) when a different @cert-authority key is
+// trusted for the same pattern; a conflict wins over an existing trust.
+// Appends are serialized; the parent directory is created 0700 and the file
+// 0600 (OpenSSH expectations).
 func EnsureKnownHostsLine(file, line string) (added bool, err error) {
 	if strings.TrimSpace(file) == "" {
 		return false, errors.New("sshca: known_hosts file is required")
@@ -37,6 +40,10 @@ func EnsureKnownHostsLine(file, line string) (added bool, err error) {
 	if pattern == "" {
 		return false, errors.New("sshca: known_hosts line has no host pattern")
 	}
+	wantKey, ok := authorityKey(strings.Fields(line))
+	if !ok {
+		return false, errors.New("sshca: known_hosts line has no CA key")
+	}
 
 	knownHostsWriteMu.Lock()
 	defer knownHostsWriteMu.Unlock()
@@ -45,19 +52,23 @@ func EnsureKnownHostsLine(file, line string) (added bool, err error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false, fmt.Errorf("read known_hosts file %s: %w", file, err)
 	}
-	conflict := false
+	conflict, trusted := false, false
 	for _, raw := range strings.Split(string(existing), "\n") {
-		entry := strings.TrimSuffix(raw, "\r")
-		if entry == line {
-			return false, nil
+		fields := strings.Fields(strings.TrimSuffix(raw, "\r"))
+		if len(fields) < 2 || fields[0] != "@cert-authority" || fields[1] != pattern {
+			continue
 		}
-		fields := strings.Fields(entry)
-		if len(fields) >= 2 && fields[0] == "@cert-authority" && fields[1] == pattern {
-			conflict = true
+		if key, ok := authorityKey(fields); ok && key == wantKey {
+			trusted = true
+			continue
 		}
+		conflict = true
 	}
 	if conflict {
 		return false, fmt.Errorf("%w: %s", ErrConflictingAuthority, pattern)
+	}
+	if trusted {
+		return false, nil
 	}
 
 	dir := filepath.Dir(file)
@@ -89,6 +100,15 @@ func authorityPattern(line string) string {
 		return ""
 	}
 	return fields[1]
+}
+
+// authorityKey returns the CA key identity of a @cert-authority line's fields,
+// "<key type> <base64 key>". It reports false when the line carries no key.
+func authorityKey(fields []string) (string, bool) {
+	if len(fields) < 4 {
+		return "", false
+	}
+	return fields[2] + " " + fields[3], true
 }
 
 // defaultKnownHostsFile is the file pkg/ssh reads by default.
