@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"air-traffic-control/backend/pkg/hostcache"
@@ -29,13 +30,40 @@ const (
 	defaultPriority = 6
 	// requestTimeout is checked between store reads: hostcache takes no context.
 	requestTimeout = 5 * time.Second
+
+	// staleAfter is the cheap pre-filter for a live read: it mirrors
+	// plugin.SectionRefreshInterval. The refresh callback re-checks the
+	// operator's real interval and disable list, so a wrong guess only costs
+	// one no-op call.
+	staleAfter = 5 * time.Minute
+	// fanOutLimit caps live reads per request, fanOutParallel how many run at
+	// once, and fanOutTimeout bounds the whole fan-out phase.
+	fanOutLimit    = 8
+	fanOutParallel = 4
+	fanOutTimeout  = 3 * time.Second
 )
 
 // Options configures the log search API; Store is the shared host cache.
-type Options struct{ Store *hostcache.Store }
+type Options struct {
+	Store *hostcache.Store
+	// Refresh reads one host's logs section live when it is stale. Nil keeps
+	// the cached-only behavior; it must honor ctx and return whether a read
+	// was stored.
+	Refresh func(ctx context.Context, nodeID string) (bool, error)
+}
 
 // API serves the read-only cross-host log search.
-type API struct{ store *hostcache.Store }
+type API struct {
+	store *hostcache.Store
+	// refresh optionally re-reads one host's logs section live; nil keeps the
+	// cached-only behavior.
+	refresh func(ctx context.Context, nodeID string) (bool, error)
+	// fanOutTimeout bounds the whole fan-out phase; a field so tests shrink it.
+	fanOutTimeout time.Duration
+	// mu guards inFlight only. It is never held across a refresh.
+	mu       sync.Mutex
+	inFlight map[string]struct{}
+}
 
 // NewAPI builds the log search API. A nil store is a configuration error so
 // the daemon fails loudly at startup instead of serving an empty search.
@@ -43,7 +71,12 @@ func NewAPI(opts Options) (*API, error) {
 	if opts.Store == nil {
 		return nil, fmt.Errorf("logapi: store is required")
 	}
-	return &API{store: opts.Store}, nil
+	return &API{
+		store:         opts.Store,
+		refresh:       opts.Refresh,
+		fanOutTimeout: fanOutTimeout,
+		inFlight:      make(map[string]struct{}),
+	}, nil
 }
 
 // Register mounts the log search route on mux.
@@ -83,6 +116,7 @@ type Host struct {
 	Matched    int      `json:"matched"`
 	Truncated  bool     `json:"truncated"`
 	Warnings   []string `json:"warnings"`
+	Refreshed  bool     `json:"refreshed"` // a live read stored a new section
 }
 
 // Totals aggregates one search: Matched counts lines before the caps, Lines
@@ -93,6 +127,7 @@ type Totals struct {
 	Lines         int  `json:"lines"`
 	Matched       int  `json:"matched"`
 	Truncated     bool `json:"truncated"`
+	Refreshed     int  `json:"refreshed"`
 }
 
 // Result is one search response; lists are non-nil so the wire payload is [].
@@ -127,6 +162,14 @@ func (a *API) Snapshot(ctx context.Context, q Query) (Result, error) {
 		}
 		return nodes[i].ID < nodes[j].ID
 	})
+
+	// Refresh stale (or explicitly requested) hosts before searching so the
+	// loop below reads the fresh payload. A nil hook keeps the cached-only path.
+	candidates, err := a.refreshCandidates(nodes, q)
+	if err != nil {
+		return Result{}, err
+	}
+	outcomes := a.fanOut(ctx, candidates)
 
 	remaining := limit
 	for _, node := range nodes {
@@ -167,6 +210,17 @@ func (a *API) Snapshot(ctx context.Context, q Query) (Result, error) {
 			Truncated:  keep < len(matched),
 			Warnings:   warnings,
 		}
+		if outcome, attempted := outcomes[node.ID]; attempted {
+			if outcome.refreshed {
+				host.Refreshed = true
+				result.Totals.Refreshed++
+			}
+			// A failed or timed-out live read never fails the search: the
+			// cached section is still searched, with the failure as a warning.
+			if outcome.err != nil {
+				host.Warnings = append(host.Warnings, "live refresh failed: "+outcome.err.Error())
+			}
+		}
 		sort.Strings(host.Warnings)
 		remaining -= keep
 		result.Totals.Hosts++
@@ -176,6 +230,119 @@ func (a *API) Snapshot(ctx context.Context, q Query) (Result, error) {
 		result.Hosts = append(result.Hosts, host)
 	}
 	return result, nil
+}
+
+// refreshOutcome is one host's live read result: whether a read was stored and
+// the error that stopped it, if any.
+type refreshOutcome struct {
+	refreshed bool
+	err       error
+}
+
+// refreshCandidates decides which matching hosts get a live read: a cached
+// section at least staleAfter old, or - only when the request names a host - a
+// host with no cached section at all (a never-cached, unnamed host is left to
+// the background sweep so a host without journald is not dialed on every
+// search). Hosts another request is already refreshing are skipped, not
+// waited for, and the list is capped at fanOutLimit in the sorted node order.
+// A section read error is returned as the search's store error.
+func (a *API) refreshCandidates(nodes []hostcache.NodeRecord, q Query) ([]string, error) {
+	if a.refresh == nil {
+		return nil, nil
+	}
+	candidates := make([]string, 0, fanOutLimit)
+	for _, node := range nodes {
+		if !matchesHost(node, q.Host) {
+			continue
+		}
+		entry, ok, err := a.store.GetHostSection(node.ID, sectionName)
+		if err != nil {
+			return nil, fmt.Errorf("read logs section for %s: %w", node.ID, err)
+		}
+		switch {
+		case ok && time.Since(time.UnixMilli(entry.UpdatedAt)) < staleAfter:
+			continue // fresh enough for the cheap pre-filter
+		case !ok && q.Host == "":
+			continue // never cached and not named: leave it to the sweep
+		}
+		if !a.claimInFlight(node.ID) {
+			continue // another request is already refreshing it
+		}
+		candidates = append(candidates, node.ID)
+		if len(candidates) == fanOutLimit {
+			break
+		}
+	}
+	return candidates, nil
+}
+
+// claimInFlight reserves nodeID for one live read, reporting false when another
+// request already holds it.
+func (a *API) claimInFlight(nodeID string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if _, busy := a.inFlight[nodeID]; busy {
+		return false
+	}
+	a.inFlight[nodeID] = struct{}{}
+	return true
+}
+
+// releaseInFlight clears nodeID's reservation.
+func (a *API) releaseInFlight(nodeID string) {
+	a.mu.Lock()
+	delete(a.inFlight, nodeID)
+	a.mu.Unlock()
+}
+
+// fanOut runs the live reads, at most fanOutParallel at a time, and waits for
+// all of them. The phase is bounded by fanOutTimeout: once the deadline passes
+// no further refresh starts and a waiting one is settled as timed out. The
+// per-node outcome is returned; a refresh error is never the search's error.
+func (a *API) fanOut(ctx context.Context, nodeIDs []string) map[string]refreshOutcome {
+	outcomes := make(map[string]refreshOutcome, len(nodeIDs))
+	if a.refresh == nil || len(nodeIDs) == 0 {
+		return outcomes
+	}
+
+	fanOutCtx, cancel := context.WithTimeout(ctx, a.fanOutTimeout)
+	defer cancel()
+
+	var (
+		outcomesMu sync.Mutex
+		sem        = make(chan struct{}, fanOutParallel)
+		wg         sync.WaitGroup
+	)
+	settle := func(nodeID string, outcome refreshOutcome) {
+		a.releaseInFlight(nodeID)
+		outcomesMu.Lock()
+		outcomes[nodeID] = outcome
+		outcomesMu.Unlock()
+	}
+
+	for _, nodeID := range nodeIDs {
+		wg.Add(1)
+		go func(nodeID string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-fanOutCtx.Done():
+				settle(nodeID, refreshOutcome{err: fanOutCtx.Err()})
+				return
+			}
+			// The deadline may have passed while waiting for a slot: do not
+			// start another live read then.
+			if err := fanOutCtx.Err(); err != nil {
+				settle(nodeID, refreshOutcome{err: err})
+				return
+			}
+			refreshed, err := a.refresh(fanOutCtx, nodeID)
+			settle(nodeID, refreshOutcome{refreshed: refreshed, err: err})
+		}(nodeID)
+	}
+	wg.Wait()
+	return outcomes
 }
 
 // parseQuery reads q, host, limit, priority, unit, since and until; unknown

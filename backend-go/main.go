@@ -648,10 +648,31 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 			mAPI.Register(mux)
 		}
 
-		// Mount the read-only cross-host log search. It reads only the cached
-		// "logs" sections written by the logs/journald plugin: no host is
-		// probed, no command runs and nothing is mutated.
-		if lAPI, err := logapi.NewAPI(logapi.Options{Store: store}); err != nil {
+		// Mount the cross-host log search. It is cached-only by default: it
+		// reads the "logs" sections written by the logs/journald plugin, and
+		// when a resolver is wired a stale section is refreshed live through
+		// the sweep's own bounded path. logapi itself contains no shell or
+		// probing code; the same disable list and interval apply, so
+		// ATC_SECTION_REFRESH_DISABLE=logs or a zero interval turns the live
+		// reads off too.
+		logOpts := logapi.Options{Store: store}
+		if nr, rr := pluginAPI.NodeResolver(), pluginAPI.RunnerResolver(); nr != nil && rr != nil {
+			logOpts.Refresh = func(ctx context.Context, nodeID string) (bool, error) {
+				facts, ok, err := nr.ResolveNode(nodeID)
+				if err != nil {
+					return false, err
+				}
+				if !ok {
+					return false, fmt.Errorf("node %s not found", nodeID)
+				}
+				runner, err := rr.ResolveRunner(ctx, facts)
+				if err != nil {
+					return false, err
+				}
+				return pluginAPI.CacheSectionRead(ctx, facts, runner, "logs/journald")
+			}
+		}
+		if lAPI, err := logapi.NewAPI(logOpts); err != nil {
 			log.Printf("logs API disabled: %v", err)
 		} else {
 			lAPI.Register(mux)
