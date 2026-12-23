@@ -37,6 +37,7 @@ import {
 } from '../utils/zfsSnapshotSchedule.ts';
 import {
   buildSendQueueTask,
+  snapshotSendAction,
   snapshotSendOptions,
   validateSnapshotSendForm,
   type SnapshotSendForm,
@@ -715,9 +716,12 @@ const ZfsManagementViewContent: React.FC<ZfsManagementViewProps & { node: NodeIt
     setSendError(null);
     setSendNotice(null);
     try {
-      // 1. Compile the server-owned action into a declarative TaskSpec.
+      // 1. Compile the server-owned action into a declarative TaskSpec. The
+      // form's mode picks snapshot_send or snapshot_send_remote; the body is
+      // the same shaped option object either way.
+      const action = snapshotSendAction(form);
       const actionRes = await fetch(
-        `/api/nodes/${encodeURIComponent(node.id)}/plugins/storage/zfs/actions/snapshot_send`,
+        `/api/nodes/${encodeURIComponent(node.id)}/plugins/storage/zfs/actions/${action}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },

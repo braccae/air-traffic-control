@@ -1,5 +1,10 @@
 import React, { useState } from 'react';
-import { validateSnapshotSendForm, type SnapshotSendForm } from '../utils/zfsSnapshotSend.ts';
+import {
+  showsRemoteSendFields,
+  validateSnapshotSendForm,
+  type SnapshotSendForm,
+  type SnapshotSendMode,
+} from '../utils/zfsSnapshotSend.ts';
 
 export interface ZfsSnapshotSendPanelProps {
   datasetNames: string[];
@@ -62,11 +67,70 @@ const SendField: React.FC<SendFieldProps> = ({
   </label>
 );
 
+export interface ZfsSendRemoteFieldsProps {
+  remoteHost: string;
+  remoteUser: string;
+  remotePort: string;
+  onRemoteHostChange(value: string): void;
+  onRemoteUserChange(value: string): void;
+  onRemotePortChange(value: string): void;
+}
+
+/**
+ * Remote ssh destination inputs for `snapshot_send_remote`. Exported and
+ * presentational so the SSR suite can assert it directly: under
+ * react-dom/server the mode radio cannot be clicked.
+ */
+export const ZfsSendRemoteFields: React.FC<ZfsSendRemoteFieldsProps> = ({
+  remoteHost,
+  remoteUser,
+  remotePort,
+  onRemoteHostChange,
+  onRemoteUserChange,
+  onRemotePortChange,
+}) => (
+  <>
+    <label className={labelClass}>
+      Remote host
+      <input
+        aria-label="Send remote host"
+        value={remoteHost}
+        onChange={event => onRemoteHostChange(event.target.value)}
+        placeholder="backup.example"
+        required
+        className={fieldClass}
+      />
+    </label>
+    <label className={labelClass}>
+      Remote user (optional)
+      <input
+        aria-label="Send remote user"
+        value={remoteUser}
+        onChange={event => onRemoteUserChange(event.target.value)}
+        placeholder="leave blank for the ssh config user"
+        className={fieldClass}
+      />
+    </label>
+    <label className={labelClass}>
+      Remote port (optional)
+      <input
+        aria-label="Send remote port"
+        value={remotePort}
+        onChange={event => onRemotePortChange(event.target.value)}
+        placeholder="22"
+        inputMode="numeric"
+        className={fieldClass}
+      />
+    </label>
+  </>
+);
+
 /**
  * Presentational ZFS snapshot replication panel: a form for
- * `zfs send | zfs receive` on this host. It takes every value and callback as
- * a prop and never fetches - ZfsManagementView owns the requests, so the panel
- * can be rendered and asserted under react-dom/server without a DOM.
+ * `zfs send | zfs receive` on this host or over ssh to another one. It takes
+ * every value and callback as a prop and never fetches - ZfsManagementView
+ * owns the requests, so the panel can be rendered and asserted under
+ * react-dom/server without a DOM.
  *
  * Datalists are suggestions only: every field stays free text because a
  * target may be a dataset that does not exist yet.
@@ -84,6 +148,10 @@ export const ZfsSnapshotSendPanel: React.FC<ZfsSnapshotSendPanelProps> = ({
   const [target, setTarget] = useState('');
   const [from, setFrom] = useState('');
   const [force, setForce] = useState(false);
+  const [mode, setMode] = useState<SnapshotSendMode>('local');
+  const [remoteHost, setRemoteHost] = useState('');
+  const [remoteUser, setRemoteUser] = useState('');
+  const [remotePort, setRemotePort] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
 
   const submit = (event: React.FormEvent) => {
@@ -95,6 +163,10 @@ export const ZfsSnapshotSendPanel: React.FC<ZfsSnapshotSendPanelProps> = ({
       target: target.trim(),
       from: from.trim(),
       force,
+      mode,
+      remoteHost: remoteHost.trim(),
+      remoteUser: remoteUser.trim(),
+      remotePort: remotePort.trim(),
     };
     const validation = validateSnapshotSendForm(form);
     if (validation) {
@@ -105,6 +177,7 @@ export const ZfsSnapshotSendPanel: React.FC<ZfsSnapshotSendPanelProps> = ({
     onSend(form);
   };
 
+  const remote = showsRemoteSendFields(mode);
   const errorLine = oneLine(error);
   const noticeLine = oneLine(notice);
 
@@ -119,11 +192,39 @@ export const ZfsSnapshotSendPanel: React.FC<ZfsSnapshotSendPanelProps> = ({
           <span>Snapshot Replication</span>
         </h5>
         <span className="text-[10px] text-[#8d909b]">
-          zfs send | zfs receive to another dataset on this host.
+          {remote
+            ? 'zfs send | ssh ... zfs receive to another host.'
+            : 'zfs send | zfs receive to another dataset on this host.'}
         </span>
       </div>
 
       <form onSubmit={submit} className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-2">
+        <div
+          role="radiogroup"
+          aria-label="Send mode"
+          className="md:col-span-2 xl:col-span-4 flex flex-wrap items-center gap-3 text-[#c3c6d2] text-[11px]"
+        >
+          <label className="flex items-center gap-1.5">
+            <input
+              type="radio"
+              name="zfs-send-mode"
+              aria-label="Send mode same host"
+              checked={mode === 'local'}
+              onChange={() => setMode('local')}
+            />
+            Same host
+          </label>
+          <label className="flex items-center gap-1.5">
+            <input
+              type="radio"
+              name="zfs-send-mode"
+              aria-label="Send mode remote"
+              checked={remote}
+              onChange={() => setMode('remote')}
+            />
+            Remote over ssh
+          </label>
+        </div>
         <SendField
           label="Source dataset"
           ariaLabel="Send source dataset"
@@ -143,11 +244,11 @@ export const ZfsSnapshotSendPanel: React.FC<ZfsSnapshotSendPanelProps> = ({
           onChange={setSnapshot}
         />
         <SendField
-          label="Target dataset"
+          label={remote ? 'Target dataset on the remote host' : 'Target dataset'}
           ariaLabel="Send target dataset"
           listId="zfs-send-target-names"
           value={target}
-          placeholder="tank/backup/data"
+          placeholder={remote ? 'backup/tank/data' : 'tank/backup/data'}
           names={datasetNames}
           onChange={setTarget}
         />
@@ -160,6 +261,16 @@ export const ZfsSnapshotSendPanel: React.FC<ZfsSnapshotSendPanelProps> = ({
           names={snapshotNames}
           onChange={setFrom}
         />
+        {remote && (
+          <ZfsSendRemoteFields
+            remoteHost={remoteHost}
+            remoteUser={remoteUser}
+            remotePort={remotePort}
+            onRemoteHostChange={setRemoteHost}
+            onRemoteUserChange={setRemoteUser}
+            onRemotePortChange={setRemotePort}
+          />
+        )}
         <div className="md:col-span-2 xl:col-span-4 flex flex-wrap items-center justify-between gap-2">
           <label className="flex items-center gap-1.5 text-[#c3c6d2] text-[11px]">
             <input
@@ -168,7 +279,8 @@ export const ZfsSnapshotSendPanel: React.FC<ZfsSnapshotSendPanelProps> = ({
               checked={force}
               onChange={event => setForce(event.target.checked)}
             />
-            Force (-F): rolls the target back to the last common snapshot and can discard newer data on the target.
+            Force (-F): rolls the target back to the last common snapshot and can discard newer
+            data on the {remote ? 'remote target' : 'target'}.
           </label>
           <button
             type="submit"

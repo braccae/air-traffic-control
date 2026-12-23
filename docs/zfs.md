@@ -185,9 +185,9 @@ fields `snapshotKeepLast`, `snapshotKeepDaily`, `snapshotKeepWeekly` and
 ### What remains for the epic
 
 This increment is read-only. Still to come for snapshot and replication policy:
-schedule execution, the prune UI that stages the action from the retention
-plan, and the remote replication fields in the send panel (the backend actions
-exist).
+schedule execution and the prune UI that stages the action from the retention
+plan. The send UI panel stages both the local and the remote over-ssh
+replication action.
 
 ## Timestamped snapshot action
 
