@@ -102,8 +102,12 @@ test('kubernetesNodeActionTitle capitalizes uncordon and trims the node name', (
   );
 });
 
-test('KUBERNETES_NODE_ACTIONS lists exactly cordon and uncordon', () => {
-  assert.deepEqual([...KUBERNETES_NODE_ACTIONS], ['cordon', 'uncordon']);
+test('kubernetesNodeActionTitle handles drain', () => {
+  assert.equal(kubernetesNodeActionTitle('drain', ' worker-1 ', ' alpha '), 'Drain node worker-1 on alpha');
+});
+
+test('KUBERNETES_NODE_ACTIONS lists exactly cordon, uncordon and drain', () => {
+  assert.deepEqual([...KUBERNETES_NODE_ACTIONS], ['cordon', 'uncordon', 'drain']);
 });
 
 // --- stageKubernetesNodeAction -------------------------------------------
@@ -128,6 +132,30 @@ test('stageKubernetesNodeAction compiles system/kubernetes with the trimmed node
   assert.equal(kind, 'system');
   assert.equal(plugin, 'kubernetes');
   assert.equal(action, 'cordon');
+  assert.deepEqual(options, { node: 'worker-1' });
+});
+
+test('stageKubernetesNodeAction sends only the node option for drain', async () => {
+  const node = makeNode();
+  const calls: Parameters<typeof compileDaemonPluginMutation>[] = [];
+  const compile: typeof compileDaemonPluginMutation = async (...args) => {
+    calls.push(args);
+    return makeTask();
+  };
+  const stage: typeof stageTaskInQueue = async taskOrPromise => ({
+    success: true,
+    task: await Promise.resolve(taskOrPromise),
+  });
+
+  await stageKubernetesNodeAction(node, 'drain', '  worker-1  ', { compile, stage });
+
+  assert.equal(calls.length, 1);
+  const [, kind, plugin, action, options] = calls[0];
+  assert.equal(kind, 'system');
+  assert.equal(plugin, 'kubernetes');
+  assert.equal(action, 'drain');
+  // The daemon applies its own drain defaults; the view never adds force or
+  // deleteEmptyDirData.
   assert.deepEqual(options, { node: 'worker-1' });
 });
 

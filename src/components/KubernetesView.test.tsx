@@ -18,6 +18,7 @@ import {
   parseKubernetesUpgrade,
   parseKubernetesUpgradePlan,
   parseNodeList,
+  workloadKey,
   type KubernetesData,
   type KubernetesHost,
   type KubernetesUpgradePlan,
@@ -1081,11 +1082,12 @@ const actionData: KubernetesData = {
   warnings: [],
 };
 
-test('renders a Cordon and an Uncordon button for every node row', () => {
+test('renders a Cordon, an Uncordon and a Drain button for every node row', () => {
   const html = text(renderToString(<KubernetesOverview data={fullData} />));
 
   assert.equal(occurrences(html, 'data-testid="kubernetes-node-action-cordon"'), 2);
   assert.equal(occurrences(html, 'data-testid="kubernetes-node-action-uncordon"'), 2);
+  assert.equal(occurrences(html, 'data-testid="kubernetes-node-action-drain"'), 2);
   assert.ok(html.includes('>Actions</th>'));
   assert.ok(html.includes('data-node-name="cp-1"'));
   assert.ok(html.includes('data-node-name="worker-1"'));
@@ -1168,6 +1170,102 @@ test('initialActionNotices seeds one per-host notice', () => {
   assert.equal(occurrences(html, 'data-testid="kubernetes-node-action-notice"'), 1);
   assert.ok(html.includes('data-kind="err"'));
   assert.ok(html.includes('daemon unreachable'));
+});
+
+// --- workload actions -----------------------------------------------------
+
+const workloadButtonTag = (html: string, workloadName: string): string | undefined =>
+  buttonTags(html, 'kubernetes-workload-action-scale').find(tag =>
+    tag.includes(`data-workload-name="${workloadName}"`),
+  );
+
+const workloadInputTag = (html: string, workloadName: string): string | undefined =>
+  (html.match(/<input[^>]*>/g) || []).find(
+    tag =>
+      tag.includes('data-testid="kubernetes-workload-replicas-input"') &&
+      tag.includes(`data-workload-name="${workloadName}"`),
+  );
+
+test('workloadKey combines the host id with the workload identity', () => {
+  assert.equal(
+    workloadKey({ hostId: 'node-a' }, { kind: 'Deployment', namespace: 'apps', name: 'web' }),
+    'node-a:Deployment:apps:web',
+  );
+  assert.equal(
+    workloadKey({ hostId: 'node-b' }, { kind: 'DaemonSet', namespace: 'kube-system', name: 'agent' }),
+    'node-b:DaemonSet:kube-system:agent',
+  );
+});
+
+test('a deployment workload row renders a seeded replica input and an enabled Scale button', () => {
+  const html = text(
+    renderToString(
+      <KubernetesOverview
+        data={fullData}
+        nodes={[makeNode({ id: 'node-a', name: 'alpha', shortName: 'alpha' })]}
+      />,
+    ),
+  );
+
+  const input = workloadInputTag(html, 'web');
+  assert.ok(input);
+  assert.equal(input.match(/value="([^"]*)"/)?.[1], '3');
+  assert.ok(!isDisabled(input));
+
+  const scale = workloadButtonTag(html, 'web');
+  assert.ok(scale);
+  assert.ok(!isDisabled(scale));
+  assert.ok(scale.includes('Scale deployment apps/web to 3 on alpha'));
+});
+
+test('a daemonset workload row renders a disabled Scale button and no input', () => {
+  const html = text(
+    renderToString(
+      <KubernetesOverview
+        data={fullData}
+        nodes={[makeNode({ id: 'node-a', name: 'alpha', shortName: 'alpha' })]}
+      />,
+    ),
+  );
+
+  assert.equal(workloadInputTag(html, 'agent'), undefined);
+  const scale = workloadButtonTag(html, 'agent');
+  assert.ok(scale);
+  assert.ok(isDisabled(scale));
+  assert.ok(scale.includes('DaemonSets cannot be scaled'));
+});
+
+test('workload scale controls are disabled with a hint when the host is not in the node list', () => {
+  const html = text(renderToString(<KubernetesOverview data={fullData} />));
+
+  const input = workloadInputTag(html, 'web');
+  assert.ok(input);
+  assert.ok(isDisabled(input));
+
+  const scale = workloadButtonTag(html, 'web');
+  assert.ok(scale);
+  assert.ok(isDisabled(scale));
+  assert.ok(scale.includes('not in the node list'));
+});
+
+test('initialWorkloadNotices seeds one notice per workload row key', () => {
+  const html = text(
+    renderToString(
+      <KubernetesOverview
+        data={fullData}
+        initialWorkloadNotices={{
+          'node-a:Deployment:apps:web': { kind: 'ok', text: 'Scale deployment apps/web staged' },
+          'node-a:DaemonSet:kube-system:agent': { kind: 'err', text: 'queue offline' },
+        }}
+      />,
+    ),
+  );
+
+  assert.equal(occurrences(html, 'data-testid="kubernetes-workload-action-notice"'), 2);
+  assert.ok(html.includes('data-kind="ok"'));
+  assert.ok(html.includes('data-kind="err"'));
+  assert.ok(html.includes('Scale deployment apps/web staged'));
+  assert.ok(html.includes('queue offline'));
 });
 
 test('parseNodeList accepts the array and {nodes} shapes and drops non-node entries', () => {

@@ -8,6 +8,12 @@ import {
   stageKubernetesNodeAction,
   type KubernetesNodeAction,
 } from '../utils/kubernetesNodeActions.ts';
+import {
+  kubernetesScaleActionTitle,
+  parseReplicaInput,
+  scalableWorkloadKind,
+  stageKubernetesWorkloadScale,
+} from '../utils/kubernetesWorkloadActions.ts';
 
 /**
  * Cross-host Kubernetes / K3s overview as returned by `GET /api/kubernetes`.
@@ -494,22 +500,62 @@ const readyBadge = 'bg-[#1b2a38] text-[#8cd6cb] border-[#8cd6cb]/30';
 const notReadyBadge = 'bg-[#311c1c] text-[#ffb4ab] border-[#ffb4ab]/30';
 const warnBadge = 'bg-[#2d281b] text-[#ffd580] border-[#ffd580]/30';
 
+// Per-action presentation as data, so adding a fourth action is a table entry
+// instead of another nested ternary in the row renderer.
+const nodeActionLabels: Record<KubernetesNodeAction, string> = {
+  cordon: 'Cordon',
+  uncordon: 'Uncordon',
+  drain: 'Drain',
+};
+
+const nodeActionColors: Record<KubernetesNodeAction, string> = {
+  cordon: 'bg-[#2d281b] text-[#ffd580] border-[#ffd580]/30 hover:bg-[#3a3422]',
+  uncordon: 'bg-[#1b2a38] text-[#8cd6cb] border-[#8cd6cb]/30 hover:bg-[#223444]',
+  drain: 'bg-[#2d281b] text-[#ffd580] border-[#ffd580]/30 hover:bg-[#3a3422]',
+};
+
+const workloadActionClass = 'bg-[#2d281b] text-[#ffd580] border-[#ffd580]/30 hover:bg-[#3a3422]';
+
+const workloadInputClass =
+  'bg-[#0a0d1f] border border-[#26293c] rounded px-1.5 py-0.5 text-[#dfe1fa] text-[10px] font-mono w-14 focus:border-[#b0c9ff] outline-none disabled:opacity-50 disabled:cursor-not-allowed';
+
+const hostMissingHint = 'Host is not in the node list; cannot stage an action';
+
+/** Why a workload row's scale button is disabled, by cached kind. */
+function unsupportedScaleHint(kind: string): string {
+  return (kind || '').trim().toLowerCase() === 'daemonset'
+    ? 'DaemonSets cannot be scaled'
+    : 'This workload kind cannot be scaled';
+}
+
 export interface KubernetesNodeActionNoticeState {
   kind: 'ok' | 'err';
   text: string;
 }
 
 /**
- * Per-host result of a staged cordon/uncordon. Small and presentational so an
- * SSR test can assert both kinds with `renderToString` and no DOM.
+ * Stable row key for a workload's staging notice: host id plus the workload's
+ * cached identity, so two hosts reporting the same workload stay independent.
+ */
+export function workloadKey(
+  host: { hostId: string },
+  workload: { kind: string; namespace: string; name: string },
+): string {
+  return `${host.hostId}:${workload.kind}:${workload.namespace}:${workload.name}`;
+}
+
+/**
+ * Per-host or per-workload result of a staged action. Small and presentational
+ * so an SSR test can assert both kinds with `renderToString` and no DOM.
  */
 export const KubernetesNodeActionNotice: React.FC<{
   notice?: KubernetesNodeActionNoticeState;
-}> = ({ notice }) => {
+  testId?: string;
+}> = ({ notice, testId = 'kubernetes-node-action-notice' }) => {
   if (!notice) return null;
   return (
     <div
-      data-testid="kubernetes-node-action-notice"
+      data-testid={testId}
       data-kind={notice.kind}
       className={`text-[10px] font-mono rounded border px-2 py-1 flex items-center gap-1.5 ${
         notice.kind === 'ok'
@@ -529,8 +575,9 @@ export const KubernetesNodeActionNotice: React.FC<{
  * Presentational cross-host overview. Takes already-parsed data plus the
  * loading/error flags so it renders (and is asserted) without a DOM, fetch or
  * effects. `initialQuery`/`initialNotReadyOnly` seed the filter state for deep
- * links and SSR tests; `initialActionNotices` does the same for the staging
- * notices so both kinds can be asserted without a click.
+ * links and SSR tests; `initialActionNotices` and `initialWorkloadNotices` do
+ * the same for the staging notices so both kinds can be asserted without a
+ * click.
  */
 export const KubernetesOverview: React.FC<{
   data: KubernetesData;
@@ -541,6 +588,7 @@ export const KubernetesOverview: React.FC<{
   initialNotReadyOnly?: boolean;
   initialSelectedClusters?: string[];
   initialActionNotices?: Record<string, KubernetesNodeActionNoticeState>;
+  initialWorkloadNotices?: Record<string, KubernetesNodeActionNoticeState>;
 }> = ({
   data,
   loading = false,
@@ -550,6 +598,7 @@ export const KubernetesOverview: React.FC<{
   initialNotReadyOnly = false,
   initialSelectedClusters,
   initialActionNotices,
+  initialWorkloadNotices,
 }) => {
   const [query, setQuery] = useState(initialQuery);
   const [notReadyOnly, setNotReadyOnly] = useState(initialNotReadyOnly);
@@ -557,11 +606,18 @@ export const KubernetesOverview: React.FC<{
   const [actionNotices, setActionNotices] = useState<Record<string, KubernetesNodeActionNoticeState>>(
     () => initialActionNotices ?? {},
   );
+  const [workloadNotices, setWorkloadNotices] = useState<Record<string, KubernetesNodeActionNoticeState>>(
+    () => initialWorkloadNotices ?? {},
+  );
   const [pendingAction, setPendingAction] = useState<{
     hostId: string;
     nodeName: string;
     action: KubernetesNodeAction;
   } | null>(null);
+  // Edited replica inputs by workload row key. A row without an entry shows its
+  // cached desired count, so a payload arriving after mount still seeds them.
+  const [replicaInputs, setReplicaInputs] = useState<Record<string, string>>({});
+  const [pendingScale, setPendingScale] = useState<string | null>(null);
 
   const clusterCounts = new Map<string, number>();
   for (const host of data.hosts) {
@@ -617,6 +673,40 @@ export const KubernetesOverview: React.FC<{
             } staged in the mutation queue. Run it from the Global Tasks drawer.`,
           }
         : { kind: 'err', text: result.error || 'Failed to stage the Kubernetes node action' },
+    }));
+  };
+
+  // Stages only, like the node actions: nothing runs until the operator
+  // executes the task in the Global Tasks drawer. A host missing from the node
+  // list cannot stage, and one staging at a time keeps the queue order clear.
+  const stageWorkloadScale = async (
+    host: KubernetesHost,
+    workload: KubernetesWorkload,
+    replicas: number,
+  ) => {
+    const key = workloadKey(host, workload);
+    const target = findNodeForHost(nodes, host.hostId);
+    if (!target || pendingScale) return;
+    setPendingScale(key);
+    const result = await stageKubernetesWorkloadScale(target, workload, replicas);
+    setPendingScale(null);
+    setWorkloadNotices(prev => ({
+      ...prev,
+      [key]: result.success
+        ? {
+            kind: 'ok',
+            text: `${
+              result.title ||
+              kubernetesScaleActionTitle(
+                workload.kind,
+                workload.namespace,
+                workload.name,
+                replicas,
+                target.shortName || target.name,
+              )
+            } staged in the mutation queue. Run it from the Global Tasks drawer.`,
+          }
+        : { kind: 'err', text: result.error || 'Failed to stage the Kubernetes workload scale' },
     }));
   };
 
@@ -962,7 +1052,6 @@ export const KubernetesOverview: React.FC<{
                                   <div className="flex items-center gap-1">
                                     {KUBERNETES_NODE_ACTIONS.map(action => {
                                       const pending = rowPending && pendingAction?.action === action;
-                                      const label = action === 'cordon' ? 'Cordon' : 'Uncordon';
                                       return (
                                         <button
                                           key={action}
@@ -972,7 +1061,7 @@ export const KubernetesOverview: React.FC<{
                                           disabled={!hostNode || rowPending}
                                           title={
                                             !hostNode
-                                              ? 'Host is not in the node list; cannot stage an action'
+                                              ? hostMissingHint
                                               : kubernetesNodeActionTitle(
                                                   action,
                                                   node.name,
@@ -984,13 +1073,9 @@ export const KubernetesOverview: React.FC<{
                                               void stageNodeAction(host, node.name, action);
                                             }
                                           }}
-                                          className={`px-1.5 py-0.5 rounded text-[9px] font-mono border transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
-                                            action === 'cordon'
-                                              ? 'bg-[#2d281b] text-[#ffd580] border-[#ffd580]/30 hover:bg-[#3a3422]'
-                                              : 'bg-[#1b2a38] text-[#8cd6cb] border-[#8cd6cb]/30 hover:bg-[#223444]'
-                                          } ${hostNode ? 'cursor-pointer' : 'cursor-not-allowed'}`}
+                                          className={`px-1.5 py-0.5 rounded text-[9px] font-mono border transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${nodeActionColors[action]} ${hostNode ? 'cursor-pointer' : 'cursor-not-allowed'}`}
                                         >
-                                          {pending ? 'Staging...' : label}
+                                          {pending ? 'Staging...' : nodeActionLabels[action]}
                                         </button>
                                       );
                                     })}
@@ -1173,14 +1258,34 @@ export const KubernetesOverview: React.FC<{
                             <th className="py-1.5 px-2">Ready</th>
                             <th className="py-1.5 px-2">Available</th>
                             <th className="py-1.5 px-2">Health</th>
+                            <th className="py-1.5 px-2">Actions</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-[#26293c]/60">
                           {host.workloads.map(workload => {
                             const degraded = workloadDegraded(workload);
+                            const rowKey = workloadKey(host, workload);
+                            const scalable = scalableWorkloadKind(workload.kind);
+                            const inputValue = replicaInputs[rowKey] ?? String(workload.desired);
+                            const parsedReplicas = parseReplicaInput(inputValue);
+                            const rowPending = pendingScale === rowKey;
+                            const hostNode = findNodeForHost(nodes, host.hostId);
+                            const scaleTitle = !hostNode
+                              ? hostMissingHint
+                              : !scalable
+                                ? unsupportedScaleHint(workload.kind)
+                                : parsedReplicas === null
+                                  ? 'Replicas must be a whole number between 0 and 1000'
+                                  : kubernetesScaleActionTitle(
+                                      scalable,
+                                      workload.namespace,
+                                      workload.name,
+                                      parsedReplicas,
+                                      hostNode.shortName || hostNode.name,
+                                    );
                             return (
                               <tr
-                                key={`${workload.kind}:${workload.namespace}:${workload.name}`}
+                                key={rowKey}
                                 data-testid="kubernetes-workload-row"
                                 data-workload-name={workload.name}
                               >
@@ -1206,6 +1311,42 @@ export const KubernetesOverview: React.FC<{
                                     </span>
                                   )}
                                 </td>
+                                <td className="py-1.5 px-2">
+                                  <div className="flex items-center gap-1">
+                                    {scalable && (
+                                      <input
+                                        type="number"
+                                        min={0}
+                                        max={1000}
+                                        step={1}
+                                        data-testid="kubernetes-workload-replicas-input"
+                                        data-workload-name={workload.name}
+                                        aria-label={`Replicas for ${workload.namespace}/${workload.name}`}
+                                        value={inputValue}
+                                        disabled={!hostNode || rowPending}
+                                        onChange={e =>
+                                          setReplicaInputs(prev => ({ ...prev, [rowKey]: e.target.value }))
+                                        }
+                                        className={workloadInputClass}
+                                      />
+                                    )}
+                                    <button
+                                      type="button"
+                                      data-testid="kubernetes-workload-action-scale"
+                                      data-workload-name={workload.name}
+                                      disabled={!hostNode || rowPending || !scalable || parsedReplicas === null}
+                                      title={scaleTitle}
+                                      onClick={() => {
+                                        if (hostNode && !rowPending && scalable && parsedReplicas !== null) {
+                                          void stageWorkloadScale(host, workload, parsedReplicas);
+                                        }
+                                      }}
+                                      className={`px-1.5 py-0.5 rounded text-[9px] font-mono border transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${workloadActionClass} ${hostNode ? 'cursor-pointer' : 'cursor-not-allowed'}`}
+                                    >
+                                      {rowPending ? 'Staging...' : 'Scale'}
+                                    </button>
+                                  </div>
+                                </td>
                               </tr>
                             );
                           })}
@@ -1213,6 +1354,16 @@ export const KubernetesOverview: React.FC<{
                       </table>
                     </div>
                   )}
+                  {host.workloads.map(workload => {
+                    const key = workloadKey(host, workload);
+                    return (
+                      <KubernetesNodeActionNotice
+                        key={key}
+                        notice={workloadNotices[key]}
+                        testId="kubernetes-workload-action-notice"
+                      />
+                    );
+                  })}
                 </div>
               </div>
             ))}

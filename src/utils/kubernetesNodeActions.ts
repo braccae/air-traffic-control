@@ -1,10 +1,20 @@
 import type { NodeItem } from '../types/index.ts';
 import { compileDaemonPluginMutation, stageTaskInQueue } from './drivers/index.ts';
 
-/** The only two Kubernetes node actions the daemon plugin declares. */
-export type KubernetesNodeAction = 'cordon' | 'uncordon';
+/** The three Kubernetes node actions the daemon plugin declares. */
+export type KubernetesNodeAction = 'cordon' | 'uncordon' | 'drain';
 
-export const KUBERNETES_NODE_ACTIONS: readonly KubernetesNodeAction[] = ['cordon', 'uncordon'];
+export const KUBERNETES_NODE_ACTIONS: readonly KubernetesNodeAction[] = [
+  'cordon',
+  'uncordon',
+  'drain',
+];
+
+const NODE_ACTION_VERBS: Record<KubernetesNodeAction, string> = {
+  cordon: 'Cordon',
+  uncordon: 'Uncordon',
+  drain: 'Drain',
+};
 
 /**
  * Resolves the host's node record by its id. The Kubernetes API's
@@ -27,7 +37,7 @@ export function kubernetesNodeActionTitle(
   clusterNode: string,
   hostLabel: string,
 ): string {
-  const verb = action === 'uncordon' ? 'Uncordon' : 'Cordon';
+  const verb = NODE_ACTION_VERBS[action] || 'Cordon';
   return `${verb} node ${clusterNode.trim()} on ${hostLabel.trim()}`;
 }
 
@@ -37,10 +47,12 @@ export interface StageKubernetesNodeActionDeps {
 }
 
 /**
- * Compiles one cordon/uncordon action through the daemon and stages the
- * resulting task in the mutation queue. It never executes anything and never
- * throws: every failure (empty node name, unreachable daemon, rejected action,
- * queue error) comes back as `{success:false, error}`.
+ * Compiles one node action through the daemon and stages the resulting task in
+ * the mutation queue. Every action sends only `{node}`: for drain the daemon
+ * applies its documented defaults (`--ignore-daemonsets`, 300s timeout) and the
+ * view never passes `force` or `deleteEmptyDirData`. It never executes anything
+ * and never throws: every failure (empty node name, unreachable daemon, rejected
+ * action, queue error) comes back as `{success:false, error}`.
  */
 export async function stageKubernetesNodeAction(
   node: NodeItem,
