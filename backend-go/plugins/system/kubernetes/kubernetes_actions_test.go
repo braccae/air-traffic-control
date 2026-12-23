@@ -14,16 +14,18 @@ func longName(n int) string { return strings.Repeat("a", n) }
 
 func TestManagementActions(t *testing.T) {
 	actions := New().ManagementActions()
-	if len(actions) != 2 {
-		t.Fatalf("ManagementActions() = %d entries, want exactly cordon and uncordon", len(actions))
+	if len(actions) != 3 {
+		t.Fatalf("ManagementActions() = %d entries, want exactly cordon, uncordon and drain", len(actions))
 	}
 
 	want := map[string]struct {
-		label  string
-		prompt string
+		label      string
+		prompt     string
+		idempotent bool
 	}{
-		"cordon":   {label: "Cordon Node", prompt: "Cordon this node? New pods will no longer be scheduled on it."},
-		"uncordon": {label: "Uncordon Node", prompt: "Uncordon this node? New pods may be scheduled on it again."},
+		"cordon":   {label: "Cordon Node", prompt: "Cordon this node? New pods will no longer be scheduled on it.", idempotent: true},
+		"uncordon": {label: "Uncordon Node", prompt: "Uncordon this node? New pods may be scheduled on it again.", idempotent: true},
+		"drain":    {label: "Drain Node", prompt: "Drain this node? Its pods will be evicted and rescheduled elsewhere; the node stays unschedulable until uncordoned.", idempotent: false},
 	}
 	for _, spec := range actions {
 		expected, ok := want[spec.Name]
@@ -41,14 +43,18 @@ func TestManagementActions(t *testing.T) {
 		if spec.Category != newapi.ActionCategoryMaintenance {
 			t.Errorf("%s category = %q, want maintenance", spec.Name, spec.Category)
 		}
-		if !spec.Idempotent {
-			t.Errorf("%s must be idempotent", spec.Name)
+		if spec.Idempotent != expected.idempotent {
+			t.Errorf("%s idempotent = %v, want %v", spec.Name, spec.Idempotent, expected.idempotent)
 		}
 		if !spec.Dangerous {
 			t.Errorf("%s must be marked dangerous (the UI confirmation is the gate)", spec.Name)
 		}
 		if !slices.Equal(spec.InvalidatesKinds, []plugin.Kind{plugin.KindSystem}) {
 			t.Errorf("%s invalidates = %v, want [system]", spec.Name, spec.InvalidatesKinds)
+		}
+		if spec.Name == "drain" {
+			assertDrainOptions(t, spec.Options)
+			continue
 		}
 		if len(spec.Options) != 1 {
 			t.Fatalf("%s options = %+v, want exactly node", spec.Name, spec.Options)
@@ -60,6 +66,32 @@ func TestManagementActions(t *testing.T) {
 	}
 	if len(want) != 0 {
 		t.Errorf("missing actions: %v", want)
+	}
+}
+
+// assertDrainOptions checks drain's option schemas: the four declared options,
+// in order, with their types, required flags and defaults.
+func assertDrainOptions(t *testing.T, options []plugin.OptionSchema) {
+	t.Helper()
+	want := []struct {
+		name     string
+		typ      string
+		required bool
+		def      any
+	}{
+		{name: "node", typ: "string", required: true},
+		{name: "deleteEmptyDirData", typ: "bool", def: false},
+		{name: "force", typ: "bool", def: false},
+		{name: "timeoutSeconds", typ: "int", def: 300},
+	}
+	if len(options) != len(want) {
+		t.Fatalf("drain options = %+v, want exactly %d", options, len(want))
+	}
+	for i, w := range want {
+		got := options[i]
+		if got.Name != w.name || got.Type != w.typ || got.Required != w.required || got.Default != w.def {
+			t.Errorf("drain option[%d] = %+v, want name=%q type=%q required=%v default=%v", i, got, w.name, w.typ, w.required, w.def)
+		}
 	}
 }
 
@@ -83,7 +115,7 @@ func TestValidateActionAcceptsNodeNames(t *testing.T) {
 		"node1.k3s.local",
 		longName(253),
 	}
-	for _, action := range []string{"cordon", "uncordon"} {
+	for _, action := range []string{"cordon", "uncordon", "drain"} {
 		for _, name := range names {
 			if err := New().ValidateAction(linuxFacts(), action, map[string]any{"node": name}); err != nil {
 				t.Errorf("%s(%d-char %q) = %v, want accepted", action, len(name), name, err)
@@ -115,7 +147,7 @@ func TestValidateActionRejectsBadNodeNames(t *testing.T) {
 		{"too long", map[string]any{"node": longName(254)}},
 		{"newline", map[string]any{"node": "node\n1"}},
 	}
-	for _, action := range []string{"cordon", "uncordon"} {
+	for _, action := range []string{"cordon", "uncordon", "drain"} {
 		for _, tc := range cases {
 			if err := New().ValidateAction(linuxFacts(), action, tc.opts); err == nil {
 				t.Errorf("%s with %s: expected an error", action, tc.name)
@@ -132,8 +164,8 @@ func TestValidateActionNamesTheNodeNameRule(t *testing.T) {
 }
 
 func TestValidateActionUnknownAction(t *testing.T) {
-	err := New().ValidateAction(linuxFacts(), "drain", map[string]any{"node": "worker-1"})
-	if err == nil || !strings.Contains(err.Error(), "drain") {
+	err := New().ValidateAction(linuxFacts(), "delete", map[string]any{"node": "worker-1"})
+	if err == nil || !strings.Contains(err.Error(), "delete") {
 		t.Errorf("err = %v, want the unknown action named", err)
 	}
 }
@@ -195,22 +227,170 @@ func TestCompileInvalidNodeReturnsZeroTaskSpec(t *testing.T) {
 	}
 }
 
-func TestCompileExtraOptionsNeverReachArgv(t *testing.T) {
-	task, err := New().Compile(linuxFacts(), "uncordon", map[string]any{"node": "worker-1", "extra": "x"})
+func TestValidateActionDrainOptions(t *testing.T) {
+	accepted := []map[string]any{
+		{"node": "worker-1"},
+		{"node": "worker-1", "deleteEmptyDirData": true, "force": true, "timeoutSeconds": 30},
+		{"node": "worker-1", "timeoutSeconds": 1800.0},
+		{"node": "worker-1", "timeoutSeconds": int64(60)},
+		{"node": "worker-1", "deleteEmptyDirData": false, "force": false},
+	}
+	for _, opts := range accepted {
+		if err := New().ValidateAction(linuxFacts(), "drain", opts); err != nil {
+			t.Errorf("drain(%v) = %v, want accepted", opts, err)
+		}
+	}
+	rejected := []struct {
+		name string
+		opts map[string]any
+	}{
+		{"deleteEmptyDirData string", map[string]any{"node": "worker-1", "deleteEmptyDirData": "true"}},
+		{"deleteEmptyDirData int", map[string]any{"node": "worker-1", "deleteEmptyDirData": 1}},
+		{"deleteEmptyDirData nil", map[string]any{"node": "worker-1", "deleteEmptyDirData": nil}},
+		{"force string", map[string]any{"node": "worker-1", "force": "false"}},
+		{"force int", map[string]any{"node": "worker-1", "force": 0}},
+		{"timeout string", map[string]any{"node": "worker-1", "timeoutSeconds": "300"}},
+		{"timeout bool", map[string]any{"node": "worker-1", "timeoutSeconds": true}},
+		{"timeout nil", map[string]any{"node": "worker-1", "timeoutSeconds": nil}},
+		{"timeout below range", map[string]any{"node": "worker-1", "timeoutSeconds": 29}},
+		{"timeout above range", map[string]any{"node": "worker-1", "timeoutSeconds": 1801}},
+		{"timeout fractional", map[string]any{"node": "worker-1", "timeoutSeconds": 30.5}},
+		{"timeout negative", map[string]any{"node": "worker-1", "timeoutSeconds": -1}},
+		{"timeout int64 below range", map[string]any{"node": "worker-1", "timeoutSeconds": int64(29)}},
+		{"timeout float above range", map[string]any{"node": "worker-1", "timeoutSeconds": 1801.0}},
+	}
+	for _, tc := range rejected {
+		if err := New().ValidateAction(linuxFacts(), "drain", tc.opts); err == nil {
+			t.Errorf("drain with %s: expected an error", tc.name)
+		}
+	}
+}
+
+func TestValidateActionDrainErrorsNameOptionAndRange(t *testing.T) {
+	err := New().ValidateAction(linuxFacts(), "drain", map[string]any{"node": "worker-1", "timeoutSeconds": 29})
+	if err == nil || !strings.Contains(err.Error(), "timeoutSeconds") ||
+		!strings.Contains(err.Error(), "30") || !strings.Contains(err.Error(), "1800") {
+		t.Errorf("err = %v, want the option and its allowed range named", err)
+	}
+	err = New().ValidateAction(linuxFacts(), "drain", map[string]any{"node": "worker-1", "force": "false"})
+	if err == nil || !strings.Contains(err.Error(), "force") {
+		t.Errorf("err = %v, want the bool option named", err)
+	}
+}
+
+func TestCompileDrain(t *testing.T) {
+	cases := []struct {
+		name string
+		opts map[string]any
+		argv []string
+	}{
+		{
+			name: "defaults",
+			opts: map[string]any{"node": "worker-1"},
+			argv: []string{"kubectl", "drain", "worker-1", "--ignore-daemonsets", "--timeout=300s"},
+		},
+		{
+			name: "all options",
+			opts: map[string]any{"node": "worker-1", "deleteEmptyDirData": true, "force": true, "timeoutSeconds": 45},
+			argv: []string{"kubectl", "drain", "worker-1", "--ignore-daemonsets", "--timeout=45s", "--delete-emptydir-data", "--force"},
+		},
+		{
+			name: "explicit false flags and float timeout",
+			opts: map[string]any{"node": "worker-1", "deleteEmptyDirData": false, "force": false, "timeoutSeconds": 1800.0},
+			argv: []string{"kubectl", "drain", "worker-1", "--ignore-daemonsets", "--timeout=1800s"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			task, err := New().Compile(linuxFacts(), "drain", tc.opts)
+			if err != nil {
+				t.Fatalf("Compile: %v", err)
+			}
+			if task.Name != "Drain Kubernetes node worker-1" {
+				t.Errorf("task name = %q, want %q", task.Name, "Drain Kubernetes node worker-1")
+			}
+			if len(task.Steps) != 1 {
+				t.Fatalf("steps = %+v, want exactly one", task.Steps)
+			}
+			step := task.Steps[0]
+			if step.Name != "kubectl drain worker-1" {
+				t.Errorf("step name = %q, want %q", step.Name, "kubectl drain worker-1")
+			}
+			if step.Module != "ansible.builtin.command" {
+				t.Errorf("module = %q, want ansible.builtin.command", step.Module)
+			}
+			if step.Become != nil {
+				t.Errorf("become = %v, want unset", *step.Become)
+			}
+			argv, ok := step.Params["argv"].([]string)
+			if !ok {
+				t.Fatalf("argv = %T, want []string", step.Params["argv"])
+			}
+			if !slices.Equal(argv, tc.argv) {
+				t.Errorf("argv = %v, want %v", argv, tc.argv)
+			}
+		})
+	}
+}
+
+func TestCompileDrainDeterministic(t *testing.T) {
+	opts := map[string]any{"node": "worker-1", "deleteEmptyDirData": true, "force": true, "timeoutSeconds": 45}
+	first, err := New().Compile(linuxFacts(), "drain", opts)
 	if err != nil {
 		t.Fatalf("Compile: %v", err)
 	}
-	argv := task.Steps[0].Params["argv"].([]string)
-	if slices.Contains(argv, "x") || slices.Contains(argv, "extra") {
-		t.Errorf("argv = %v, want no extra option", argv)
+	second, err := New().Compile(linuxFacts(), "drain", opts)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
 	}
-	if want := []string{"kubectl", "uncordon", "worker-1"}; !slices.Equal(argv, want) {
-		t.Errorf("argv = %v, want %v", argv, want)
+	firstArgv := first.Steps[0].Params["argv"].([]string)
+	secondArgv := second.Steps[0].Params["argv"].([]string)
+	if !slices.Equal(firstArgv, secondArgv) {
+		t.Errorf("argv changed between compilations: %v != %v", firstArgv, secondArgv)
+	}
+}
+
+func TestCompileDrainInvalidOptionsReturnsZeroTaskSpec(t *testing.T) {
+	for _, opts := range []map[string]any{
+		{"node": "--all"},
+		{"node": 42},
+		{"node": "worker-1", "deleteEmptyDirData": "true"},
+		{"node": "worker-1", "force": 0},
+		{"node": "worker-1", "timeoutSeconds": "300"},
+		{"node": "worker-1", "timeoutSeconds": 29},
+		{"node": "worker-1", "timeoutSeconds": 30.5},
+	} {
+		task, err := New().Compile(linuxFacts(), "drain", opts)
+		if err == nil {
+			t.Errorf("Compile(%v) = %+v, want an error", opts, task)
+			continue
+		}
+		if task.Name != "" || len(task.Steps) != 0 || len(task.SecretsMasked) != 0 {
+			t.Errorf("Compile(%v) = %+v, want the zero TaskSpec", opts, task)
+		}
+	}
+}
+
+func TestCompileExtraOptionsNeverReachArgv(t *testing.T) {
+	for _, action := range []string{"uncordon", "drain"} {
+		task, err := New().Compile(linuxFacts(), action, map[string]any{"node": "worker-1", "extra": "x"})
+		if err != nil {
+			t.Fatalf("%s Compile: %v", action, err)
+		}
+		argv := task.Steps[0].Params["argv"].([]string)
+		if slices.Contains(argv, "x") || slices.Contains(argv, "extra") {
+			t.Errorf("%s argv = %v, want no extra option", action, argv)
+		}
+		if action == "uncordon" {
+			if want := []string{"kubectl", "uncordon", "worker-1"}; !slices.Equal(argv, want) {
+				t.Errorf("argv = %v, want %v", argv, want)
+			}
+		}
 	}
 }
 
 func TestCompiledStepsNeverUseShell(t *testing.T) {
-	for _, action := range []string{"cordon", "uncordon"} {
+	for _, action := range []string{"cordon", "uncordon", "drain"} {
 		task, err := New().Compile(linuxFacts(), action, map[string]any{"node": "worker-1"})
 		if err != nil {
 			t.Fatalf("%s: %v", action, err)

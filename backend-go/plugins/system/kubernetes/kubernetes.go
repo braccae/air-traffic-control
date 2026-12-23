@@ -3,18 +3,21 @@
 // portable kubectl client (K3s ships the same client as `k3s kubectl`).
 //
 // Reads are READ-ONLY: the plugin only runs `kubectl version`, `kubectl get`
-// and `kubectl config current-context`. The only declared actions are `cordon`
-// and `uncordon`: each compiles one declarative `ansible.builtin.command` step
-// with a fixed argv (`kubectl`, the literal action and a validated DNS-1123
-// node name) for the operator to stage in the mutation queue and confirm. The
-// plugin itself executes nothing.
+// and `kubectl config current-context`. The only declared actions are `cordon`,
+// `uncordon` and `drain`: each compiles one declarative
+// `ansible.builtin.command` step with a fixed argv (`kubectl`, the literal
+// action and a validated DNS-1123 node name, plus drain's fixed flags) for the
+// operator to stage in the mutation queue and confirm. The plugin itself
+// executes nothing.
 package kubernetes
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
+	"strconv"
 	"strings"
 
 	"air-traffic-control/backend/pkg/plugin"
@@ -580,16 +583,25 @@ func intOr(v *int, fallback int) int {
 
 // --- Gated node actions ---
 //
-// The two actions below only COMPILE a declarative task: this package never
-// runs kubectl itself. The TaskSpec is staged in the mutation queue and run by
-// the queue executor only after the operator confirms it.
+// The actions below only COMPILE a declarative task: this package never runs
+// kubectl itself. The TaskSpec is staged in the mutation queue and run by the
+// queue executor only after the operator confirms it.
 
 // maxNodeNameLen is the DNS-1123 subdomain limit for a Kubernetes node name.
 const maxNodeNameLen = 253
 
-// ManagementActions returns the only two mutations this plugin declares:
-// cordon and uncordon. Both are reversible maintenance actions that take one
-// required node name.
+// drainTimeoutMin, drainTimeoutMax and drainDefaultTimeout bound and default
+// the drain --timeout flag.
+const (
+	drainTimeoutMin     = 30
+	drainTimeoutMax     = 1800
+	drainDefaultTimeout = 300
+)
+
+// ManagementActions returns the only mutations this plugin declares: cordon,
+// uncordon and drain. All three are maintenance actions that take one required
+// node name; cordon and uncordon are reversible, drain evicts pods and leaves
+// the node unschedulable until it is uncordoned.
 func (p *Plugin) ManagementActions() []newapi.ManagementActionSpec {
 	return []newapi.ManagementActionSpec{
 		{
@@ -622,6 +634,24 @@ func (p *Plugin) ManagementActions() []newapi.ManagementActionSpec {
 			ConfirmPrompt:    "Uncordon this node? New pods may be scheduled on it again.",
 			InvalidatesKinds: []plugin.Kind{plugin.KindSystem},
 		},
+		{
+			ActionSpec: plugin.ActionSpec{
+				Name:        "drain",
+				Label:       "Drain Node",
+				Description: "Evict a node's pods and mark it unschedulable for maintenance",
+				Options: []plugin.OptionSchema{
+					{Name: "node", Type: "string", Required: true, Description: "Kubernetes node name (DNS-1123 subdomain)"},
+					{Name: "deleteEmptyDirData", Type: "bool", Default: false, Description: "Delete pods whose only storage is emptyDir (passes --delete-emptydir-data)"},
+					{Name: "force", Type: "bool", Default: false, Description: "Continue even when a pod is not managed by a controller (passes --force)"},
+					{Name: "timeoutSeconds", Type: "int", Default: drainDefaultTimeout, Description: "Seconds before the drain gives up, 30-1800"},
+				},
+			},
+			Category:         newapi.ActionCategoryMaintenance,
+			Idempotent:       false,
+			Dangerous:        true,
+			ConfirmPrompt:    "Drain this node? Its pods will be evicted and rescheduled elsewhere; the node stays unschedulable until uncordoned.",
+			InvalidatesKinds: []plugin.Kind{plugin.KindSystem},
+		},
 	}
 }
 
@@ -647,10 +677,12 @@ func (p *Plugin) managementAction(action string) (newapi.ManagementActionSpec, b
 	return newapi.ManagementActionSpec{}, false
 }
 
-// ValidateAction validates one cordon/uncordon request: the action must be
+// ValidateAction validates one node action request: the action must be
 // declared, the required node option present, its value a Go string and a
 // valid Kubernetes node name. The last check is what keeps shell syntax such
-// as "--all", "; rm -rf /" or "$(id)" out of the compiled argv.
+// as "--all", "; rm -rf /" or "$(id)" out of the compiled argv. Drain's
+// optional flags are type- and range-checked here too, before anything is
+// compiled.
 func (p *Plugin) ValidateAction(h plugin.HostFacts, action string, opts map[string]any) error {
 	spec, ok := p.managementAction(action)
 	if !ok {
@@ -667,18 +699,69 @@ func (p *Plugin) ValidateAction(h plugin.HostFacts, action string, opts map[stri
 	if !validNodeName(node) {
 		return fmt.Errorf("invalid Kubernetes node name %q: must be a DNS-1123 subdomain (lowercase alphanumerics, '-' or '.', at most %d characters, each dot-separated label non-empty and starting/ending with an alphanumeric)", node, maxNodeNameLen)
 	}
+	if action == "drain" {
+		return validateDrainOptions(opts)
+	}
 	return nil
 }
 
-// Compile turns a validated cordon/uncordon request into exactly one
-// declarative ansible.builtin.command step with a fixed argv: kubectl, the
-// literal action and the node name. No shell is involved and no other option
-// is interpolated.
+// validateDrainOptions checks drain's optional flags after the node name:
+// deleteEmptyDirData and force must be Go bools, and timeoutSeconds a whole
+// number of seconds in [drainTimeoutMin, drainTimeoutMax].
+func validateDrainOptions(opts map[string]any) error {
+	for _, name := range []string{"deleteEmptyDirData", "force"} {
+		if raw, ok := opts[name]; ok {
+			if _, ok := raw.(bool); !ok {
+				return fmt.Errorf("option %q for action %q must be a bool, got %T", name, "drain", raw)
+			}
+		}
+	}
+	raw, ok := opts["timeoutSeconds"]
+	if !ok {
+		return nil
+	}
+	if _, ok := drainSeconds(raw); !ok {
+		return fmt.Errorf("option %q for action %q must be a whole number of seconds between %d and %d, got %v (%T)", "timeoutSeconds", "drain", drainTimeoutMin, drainTimeoutMax, raw, raw)
+	}
+	return nil
+}
+
+// drainSeconds resolves a timeoutSeconds value to an int. Only int, int64 and
+// integral float64 (JSON numbers decode to float64) within
+// [drainTimeoutMin, drainTimeoutMax] are accepted.
+func drainSeconds(value any) (int, bool) {
+	switch v := value.(type) {
+	case int:
+		if v < drainTimeoutMin || v > drainTimeoutMax {
+			return 0, false
+		}
+		return v, true
+	case int64:
+		if v < drainTimeoutMin || v > drainTimeoutMax {
+			return 0, false
+		}
+		return int(v), true
+	case float64:
+		if math.Trunc(v) != v || v < drainTimeoutMin || v > drainTimeoutMax {
+			return 0, false
+		}
+		return int(v), true
+	}
+	return 0, false
+}
+
+// Compile turns a validated node action into exactly one declarative
+// ansible.builtin.command step. Cordon/uncordon use a fixed three-element
+// argv; drain adds its fixed flags and the resolved timeout. No shell is
+// involved and no other option is interpolated.
 func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any) (plugin.TaskSpec, error) {
 	if err := p.ValidateAction(h, action, opts); err != nil {
 		return plugin.TaskSpec{}, err
 	}
 	node, _ := opts["node"].(string) // ValidateAction proved the type
+	if action == "drain" {
+		return drainTask(node, opts), nil
+	}
 	verb := "Cordon"
 	if action == "uncordon" {
 		verb = "Uncordon"
@@ -693,6 +776,41 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 			},
 		},
 	}, nil
+}
+
+// drainTask builds drain's single-step task. ValidateAction already proved
+// every option's type and range, so this only resolves the defaults and the
+// argv order: --delete-emptydir-data before --force.
+func drainTask(node string, opts map[string]any) plugin.TaskSpec {
+	timeout := drainDefaultTimeout
+	if raw, ok := opts["timeoutSeconds"]; ok {
+		if seconds, ok := drainSeconds(raw); ok {
+			timeout = seconds
+		}
+	}
+	argv := []string{
+		kubectlBinary,
+		"drain",
+		node,
+		"--ignore-daemonsets",
+		"--timeout=" + strconv.Itoa(timeout) + "s",
+	}
+	if deleteEmptyDir, _ := opts["deleteEmptyDirData"].(bool); deleteEmptyDir {
+		argv = append(argv, "--delete-emptydir-data")
+	}
+	if force, _ := opts["force"].(bool); force {
+		argv = append(argv, "--force")
+	}
+	return plugin.TaskSpec{
+		Name: fmt.Sprintf("Drain Kubernetes node %s", node),
+		Steps: []plugin.TaskStep{
+			{
+				Name:   fmt.Sprintf("kubectl drain %s", node),
+				Module: "ansible.builtin.command",
+				Params: map[string]any{"argv": argv},
+			},
+		},
+	}
 }
 
 // validNodeName reports whether name is a DNS-1123 subdomain, the only shape a
