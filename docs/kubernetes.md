@@ -2,8 +2,8 @@
 
 `system/kubernetes` is a Go plugin that inventories a Kubernetes or K3s
 cluster through the portable `kubectl` client running on the managed host, and
-declares exactly two gated maintenance actions (`cordon` and `uncordon`). The
-read path only reports cluster nodes, workload health and the versions the
+declares exactly three gated maintenance actions (`cordon`, `uncordon` and
+`drain`). The read path only reports cluster nodes, workload health and the versions the
 cluster runs; the actions only compile a declarative task that the operator
 stages and runs through the mutation queue after confirming it (section 4).
 
@@ -106,8 +106,8 @@ as the rest of the host commands, so it inherits that user's environment:
   user-scoped copy, since the original is root-only).
 - **Permissions**: a ServiceAccount or user with `get`/`list` on nodes and the
   three workload kinds is enough for the read path. The `cordon`/`uncordon`
-  actions additionally need `patch` on nodes (nothing needs `delete`, and no
-  pod is evicted).
+  actions additionally need `patch` on nodes. `drain` also needs `list`/`delete`
+  on pods plus `create` on pods/evictions, because it evicts the node's pods.
 
 `Requirements()` declares no host package and no Ansible Galaxy collection:
 `kubectl` installation varies by distribution (and K3s provides it through the
@@ -135,18 +135,22 @@ as the rest of the host commands, so it inherits that user's environment:
 
 The read path is unchanged and still read-only: `Read`, `Probe` and the
 aggregation API only run `version`, `get` and `config current-context`. The
-plugin additionally implements `newapi.ManagementPlugin` with **exactly two**
-actions, both reversible maintenance actions that take one required option:
+plugin additionally implements `newapi.ManagementPlugin` with **exactly three**
+actions, each taking one required option:
 
 | Action | Label | Confirmation prompt |
 | --- | --- | --- |
 | `cordon` | Cordon Node | Cordon this node? New pods will no longer be scheduled on it. |
 | `uncordon` | Uncordon Node | Uncordon this node? New pods may be scheduled on it again. |
+| `drain` | Drain Node | Drain this node? Its pods will be evicted and rescheduled elsewhere; the node stays unschedulable until uncordoned. |
 
-Both are `maintenance`, idempotent and marked dangerous (they mutate cluster
-state, so the UI confirmation is the gate), and both invalidate the `system`
-cache. No other mutation exists: the plugin declares no `drain`, `scale`,
-`delete`, `apply` or upgrade action, and it never evicts pods.
+All three are `maintenance`, marked dangerous (they mutate cluster state, so
+the UI confirmation is the gate) and invalidate the `system` cache. `cordon`
+and `uncordon` are idempotent and reversible; `drain` is not idempotent (a
+second run can evict more pods). No other mutation exists: the plugin declares
+no `scale`, `delete`, `apply` or upgrade action. `cordon`/`uncordon` never
+evict pods; `drain` does, which is exactly why it is dangerous and
+operator-confirmed.
 
 ### Node name validation
 
@@ -158,6 +162,24 @@ rule before anything is compiled, which is what keeps `--all`,
 `; rm -rf /`, `$(id)`, backticks and spaces out of the argv. Anything else is
 rejected with an error naming the rule.
 
+### Drain options
+
+`drain` declares three optional flags next to the required `node`:
+
+| Option | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `deleteEmptyDirData` | `bool` | `false` | Delete pods whose only storage is emptyDir (passes `--delete-emptydir-data`) |
+| `force` | `bool` | `false` | Continue even when a pod is not managed by a controller (passes `--force`) |
+| `timeoutSeconds` | `int` | `300` | Seconds before the drain gives up, 30-1800 |
+
+`ValidateAction` checks the node name exactly as for cordon/uncordon (the same
+DNS-1123 rule and error text) and then: the two booleans must be Go `bool`
+values (a string such as `"true"`, a number, or `nil` is rejected), and
+`timeoutSeconds` must be a whole number in `[30, 1800]` - `int`, `int64` and an
+integral `float64` are accepted (JSON numbers decode to `float64`), while a
+string, a bool, `nil`, a fractional value (`30.5`) and out-of-range values
+(`29`, `1801`) are rejected with an error naming the option and its range.
+
 ### Compiled task
 
 `Compile` re-runs `ValidateAction` and returns exactly one step:
@@ -165,9 +187,17 @@ rejected with an error naming the rule.
 | Field | Value |
 | --- | --- |
 | Module | `ansible.builtin.command` (never `ansible.builtin.shell`) |
-| Params | `argv: ["kubectl", "<cordon or uncordon>", "<node>"]` |
+| Params | `argv: ["kubectl", "<cordon or uncordon>", "<node>"]` for cordon/uncordon; drain argv below |
 | Become | unset (inherits the play setting) |
-| Task name | `Cordon Kubernetes node <node>` / `Uncordon Kubernetes node <node>` |
+| Task name | `Cordon Kubernetes node <node>` / `Uncordon Kubernetes node <node>` / `Drain Kubernetes node <node>` |
+
+For `drain` the single step is named `kubectl drain <node>` and its argv is
+`["kubectl", "drain", "<node>", "--ignore-daemonsets", "--timeout=<N>s"]`,
+followed by `--delete-emptydir-data` when `deleteEmptyDirData` is true and then
+`--force` when `force` is true (a fixed order). `--ignore-daemonsets` is always
+present because daemonset pods are node-local and stay. `<N>` is the resolved
+integer (default 300) rendered with `strconv.Itoa`: no user string reaches the
+timeout.
 
 No other option is interpolated into the argv, so extra options never reach the
 command.
@@ -182,8 +212,8 @@ command.
 4. The API audit log records the calls.
 
 The plugin executes nothing itself: it starts no kubectl process, no SSH
-session and no Ansible run. `cordon` and `uncordon` pair with the advisory
-upgrade plan in section 5, which remains read-only.
+session and no Ansible run. `cordon`, `uncordon` and `drain` pair with the
+advisory upgrade plan in section 5, which remains read-only.
 
 ---
 
@@ -303,8 +333,8 @@ no SSH, no mutation:
   are ordered control plane first (sorted by node name), then workers, then
   unknown roles, with a dense 1-based `order` - the documented K3s upgrade
   order encoding "one node at a time". It is advisory only: no drain, reboot
-  or upgrade command, and nothing here touches a cluster (cordon/uncordon are
-  separate gated actions, section 4).
+  or upgrade command, and nothing here touches a cluster (cordon/uncordon/drain
+  are separate gated actions, section 4).
 - **Totals.** `totals.nodesOutdated` sums the behind and unknown nodes across
   all hosts; an ahead node is excluded.
 
@@ -366,8 +396,9 @@ or a malformed entry cannot break the view:
   never renumbers or reorders the entries beyond sorting by `order` for safety.
 
 The plan is advisory and read-only: it carries no drain, reboot or upgrade
-command. Cordon/uncordon are the only actions offered, and they only stage a
-task (see "Node actions from the view" below).
+command. Cordon/uncordon are the only actions the view offers today (the plugin
+also declares drain, section 4), and they only stage a task (see "Node actions
+from the view" below).
 
 ### Upgrade plans
 
@@ -403,8 +434,8 @@ Each node row has a `Cordon` and an `Uncordon` button. They compile the action t
 
 - Per-node kubeconfig overrides (the cluster selector groups by the active
   context, it does not switch contexts per host).
-- Remaining mutations (drain, scale) behind the same approval gate with the
-  Ansible mutation queue.
+- Remaining mutations (scale) behind the same approval gate with the Ansible
+  mutation queue.
 - Live cluster queries from the UI (the current view is cached-only).
 
 ---
@@ -425,13 +456,17 @@ cancellation (before, during and after each section), upgrade plan parsing
 (sorting, default concurrency, condition mapping, malformed items), the
 optional Plan CRD failure and the 500-entry truncation caps.
 
-The action tests (`kubernetes_actions_test.go`) cover the two declared specs
-and their metadata, the accepted node names (`worker-1`, a FQDN-like
+The action tests (`kubernetes_actions_test.go`) cover the three declared specs
+and their metadata (including drain's four option schemas, defaults and
+non-idempotency), the accepted node names (`worker-1`, a FQDN-like
 `node1.k3s.local`, a 253-character name), the rejected ones (empty, missing,
 nil, int, uppercase, space, `; rm -rf /`, `$(id)`, backticks, `--all`, `-node`,
-`node-`, `a/b`, `..`, 254 characters, newline), the exact argv for both
-actions, the zero `TaskSpec` on invalid input, extra options never reaching the
-argv and no compiled step using a shell.
+`node-`, `a/b`, `..`, 254 characters, newline), drain's accepted option types
+(`bool`, `int`, `int64`, integral `float64`) and every rejection class (a
+string, number or nil for a bool flag; a string, bool, nil, fractional or
+out-of-range timeout), the exact argv for cordon/uncordon and drain (defaults,
+both conditional flags and determinism), the zero `TaskSpec` on invalid input,
+extra options never reaching the argv and no compiled step using a shell.
 
 The aggregation API is tested over a seeded SQLite store in a temp directory
 (empty store, sorted healthy hosts, malformed and partial sections, a host
