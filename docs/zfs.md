@@ -186,8 +186,8 @@ fields `snapshotKeepLast`, `snapshotKeepDaily`, `snapshotKeepWeekly` and
 
 This increment is read-only. Still to come for snapshot and replication policy:
 schedule execution and a prune action that destroys snapshots through the
-mutation queue. The remote replication action exists on the backend; its
-fields in the send UI panel are a follow-up.
+mutation queue. The send UI panel stages both the local and the remote
+over-ssh replication action.
 
 ## Timestamped snapshot action
 

@@ -2,9 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   SNAPSHOT_SEND_ACTION,
+  SNAPSHOT_SEND_REMOTE_ACTION,
   SNAPSHOT_SEND_FALLBACK_NAME,
   buildSendQueueTask,
   sendStepsForQueue,
+  showsRemoteSendFields,
+  snapshotSendAction,
   snapshotSendOptions,
   validateSnapshotSendForm,
   type SnapshotSendForm,
@@ -12,8 +15,9 @@ import {
 
 /**
  * Offline coverage for the replication view-model. Every case mirrors a
- * rejection or shaping rule of the Go `SnapshotSendCommand` helper, but the
- * plugin stays the authority: these tests pin the UX contract only.
+ * rejection or shaping rule of the Go `SnapshotSendCommand` /
+ * `SnapshotSendRemoteCommand` helpers, but the plugin stays the authority:
+ * these tests pin the UX contract only.
  */
 
 function form(overrides: Partial<SnapshotSendForm> = {}): SnapshotSendForm {
@@ -23,16 +27,26 @@ function form(overrides: Partial<SnapshotSendForm> = {}): SnapshotSendForm {
     target: 'tank/backup/data',
     from: '',
     force: false,
+    mode: 'local',
+    remoteHost: '',
+    remoteUser: '',
+    remotePort: '',
     ...overrides,
   };
+}
+
+/** A valid remote form: the same source, received over ssh on another host. */
+function remoteForm(overrides: Partial<SnapshotSendForm> = {}): SnapshotSendForm {
+  return form({ mode: 'remote', remoteHost: 'backup.example', ...overrides });
 }
 
 // ---------------------------------------------------------------------------
 // Constants and accepted forms
 // ---------------------------------------------------------------------------
 
-test('exports the action name and the queue fallback title', () => {
+test('exports the action names and the queue fallback title', () => {
   assert.equal(SNAPSHOT_SEND_ACTION, 'snapshot_send');
+  assert.equal(SNAPSHOT_SEND_REMOTE_ACTION, 'snapshot_send_remote');
   assert.equal(SNAPSHOT_SEND_FALLBACK_NAME, 'Replicate ZFS snapshot');
 });
 
@@ -138,8 +152,135 @@ test('reports the first error in field order: dataset, target, snapshot, from', 
 });
 
 // ---------------------------------------------------------------------------
+// Remote destination (snapshot_send_remote)
+// ---------------------------------------------------------------------------
+
+test('snapshotSendAction picks the action from the mode', () => {
+  assert.equal(snapshotSendAction(form()), SNAPSHOT_SEND_ACTION);
+  assert.equal(snapshotSendAction(form({ mode: 'remote' })), SNAPSHOT_SEND_REMOTE_ACTION);
+});
+
+test('showsRemoteSendFields is true only for remote mode', () => {
+  assert.equal(showsRemoteSendFields('local'), false);
+  assert.equal(showsRemoteSendFields('remote'), true);
+});
+
+test('accepts a remote form with host only, with user and port, and with a base', () => {
+  assert.equal(validateSnapshotSendForm(remoteForm()), null);
+  assert.equal(validateSnapshotSendForm(remoteForm({ remoteUser: 'zfs', remotePort: '2222' })), null);
+  assert.equal(validateSnapshotSendForm(remoteForm({ from: 'auto-20261221-180000' })), null);
+});
+
+test('local mode ignores the remote fields', () => {
+  assert.equal(
+    validateSnapshotSendForm(form({ remoteHost: '-bad host', remoteUser: '!', remotePort: 'x' })),
+    null
+  );
+});
+
+test('rejects an empty or malformed remote host without echoing it', () => {
+  const badHosts = [
+    '',
+    '-oProxyCommand=sh',
+    'root@backup.example',
+    'backup example',
+    'backup.example:2222',
+    'a'.repeat(256),
+  ];
+  for (const value of badHosts) {
+    const error = validateSnapshotSendForm(remoteForm({ remoteHost: value }));
+    assert.notEqual(error, null, `remote host ${JSON.stringify(value)} must be rejected`);
+    assert.match(error!, /remote host/i);
+    if (value) assert.equal(error!.includes(value), false, 'the rejected value is never echoed back');
+  }
+  assert.match(validateSnapshotSendForm(remoteForm({ remoteHost: '' })) || '', /required/i);
+  assert.match(validateSnapshotSendForm(remoteForm({ remoteHost: 'a'.repeat(256) })) || '', /255/);
+});
+
+test('accepts the remote host shapes the plugin accepts but trims first', () => {
+  for (const value of ['backup.example', 'backup', '10.0.0.12', 'my-host.example.com', 'a']) {
+    assert.equal(validateSnapshotSendForm(remoteForm({ remoteHost: value })), null, value);
+    assert.equal(validateSnapshotSendForm(remoteForm({ remoteHost: ` ${value} ` })), null, value);
+  }
+});
+
+test('rejects an invalid remote user without echoing it', () => {
+  for (const value of ['-root', '1user', 'bad user', 'root@host', 'a'.repeat(33)]) {
+    const error = validateSnapshotSendForm(remoteForm({ remoteUser: value }));
+    assert.notEqual(error, null, `remote user ${JSON.stringify(value)} must be rejected`);
+    assert.match(error!, /remote user/i);
+    assert.equal(error!.includes(value), false, 'the rejected value is never echoed back');
+  }
+});
+
+test('rejects an invalid remote port', () => {
+  for (const value of ['22a', '1.5', '-1', '0', '65536']) {
+    const error = validateSnapshotSendForm(remoteForm({ remotePort: value }));
+    assert.notEqual(error, null, `remote port ${value} must be rejected`);
+    assert.match(error!, /remote port/i);
+  }
+  for (const value of ['1', '22', '65535', '00022']) {
+    assert.equal(validateSnapshotSendForm(remoteForm({ remotePort: value })), null, value);
+  }
+});
+
+test('a remote form still rejects a target equal to or nested under the source', () => {
+  assert.match(validateSnapshotSendForm(remoteForm({ target: 'tank/data' })) || '', /target/i);
+  assert.match(validateSnapshotSendForm(remoteForm({ target: 'tank/data/child' })) || '', /target/i);
+  assert.equal(validateSnapshotSendForm(remoteForm({ target: 'tank/data2' })), null);
+});
+
+test('reports the target error before a remote destination error', () => {
+  assert.match(
+    validateSnapshotSendForm(remoteForm({ target: 'tank/data', remoteHost: '' })) || '',
+    /target/i
+  );
+});
+
+// ---------------------------------------------------------------------------
 // snapshotSendOptions
 // ---------------------------------------------------------------------------
+
+test('a local form emits no remote keys even when the fields are set', () => {
+  const options = snapshotSendOptions(
+    form({ remoteHost: 'backup.example', remoteUser: 'root', remotePort: '22' })
+  );
+  for (const key of ['remote_host', 'remote_user', 'remote_port']) {
+    assert.equal(key in options, false, `${key} must not be sent in local mode`);
+  }
+});
+
+test('a remote form emits the host and omits a blank user and port', () => {
+  assert.deepEqual(
+    snapshotSendOptions(remoteForm({ remoteHost: ' backup.example ', remoteUser: '  ', remotePort: '' })),
+    {
+      dataset: 'tank/data',
+      snapshot: 'auto-20261222-180000',
+      target: 'tank/backup/data',
+      force: false,
+      remote_host: 'backup.example',
+    }
+  );
+  assert.equal(
+    'remote_user' in snapshotSendOptions(remoteForm({ remoteUser: '' })),
+    false,
+    'an empty user lets the ssh config decide'
+  );
+  assert.equal(
+    'remote_port' in snapshotSendOptions(remoteForm({ remotePort: '   ' })),
+    false,
+    'an empty port lets ssh default to 22'
+  );
+});
+
+test('a remote form emits the trimmed user and port', () => {
+  const options = snapshotSendOptions(
+    remoteForm({ remoteHost: 'backup.example', remoteUser: ' zfs ', remotePort: ' 2222 ' })
+  );
+  assert.equal(options.remote_host, 'backup.example');
+  assert.equal(options.remote_user, 'zfs');
+  assert.equal(options.remote_port, '2222');
+});
 
 test('snapshotSendOptions omits an empty from and always sends a boolean force', () => {
   assert.deepEqual(snapshotSendOptions(form()), {
@@ -164,13 +305,9 @@ test('snapshotSendOptions omits an empty from and always sends a boolean force',
 
 test('snapshotSendOptions trims every field', () => {
   assert.deepEqual(
-    snapshotSendOptions({
-      dataset: ' tank/data ',
-      snapshot: ' snap ',
-      target: ' tank/backup ',
-      from: '',
-      force: false,
-    }),
+    snapshotSendOptions(
+      form({ dataset: ' tank/data ', snapshot: ' snap ', target: ' tank/backup ', from: '' })
+    ),
     { dataset: 'tank/data', snapshot: 'snap', target: 'tank/backup', force: false }
   );
 });

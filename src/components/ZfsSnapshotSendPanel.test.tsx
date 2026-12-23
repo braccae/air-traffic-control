@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { ZfsSnapshotSendPanel } from './ZfsSnapshotSendPanel.tsx';
+import { ZfsSnapshotSendPanel, ZfsSendRemoteFields } from './ZfsSnapshotSendPanel.tsx';
 
 /**
  * Offline SSR coverage for the replication panel. The suite has no DOM, so
@@ -104,6 +104,61 @@ test('renders no error or notice slots for empty strings', () => {
   const html = render({ error: '   ', notice: '' });
   assert.strictEqual(html.includes('bg-[#311c1c]'), false);
   assert.strictEqual(html.includes('rounded p-2 text-[11px] text-[#8cd6cb]'), false);
+});
+
+test('defaults to local mode with the mode selector and no remote inputs', () => {
+  const html = render();
+
+  assert.ok(html.includes('aria-label="Send mode same host"'));
+  assert.ok(html.includes('aria-label="Send mode remote"'));
+  assert.ok(html.includes('Same host'));
+  assert.ok(html.includes('Remote over ssh'));
+  assert.match(html, /aria-label="Send mode same host"[^>]*checked=""/, 'local is the default');
+  assert.doesNotMatch(html, /aria-label="Send mode remote"[^>]*checked=""/);
+  for (const label of ['Send remote host', 'Send remote user', 'Send remote port']) {
+    assert.strictEqual(html.includes(`aria-label="${label}"`), false, `${label} is remote only`);
+  }
+  assert.ok(html.includes('zfs send | zfs receive to another dataset on this host.'));
+});
+
+test('ZfsSendRemoteFields renders the three labelled inputs and placeholders', () => {
+  const html = renderToStaticMarkup(
+    <ZfsSendRemoteFields
+      remoteHost="backup.example"
+      remoteUser="zfs"
+      remotePort="2222"
+      onRemoteHostChange={noop}
+      onRemoteUserChange={noop}
+      onRemotePortChange={noop}
+    />
+  );
+
+  for (const label of ['Send remote host', 'Send remote user', 'Send remote port']) {
+    assert.ok(html.includes(`aria-label="${label}"`), `${label} must render`);
+  }
+  assert.ok(html.includes('placeholder="backup.example"'));
+  assert.ok(html.includes('placeholder="22"'));
+  assert.ok(html.includes('value="backup.example"'));
+  assert.ok(html.includes('value="zfs"'));
+  assert.ok(html.includes('value="2222"'));
+  assert.match(html, /aria-label="Send remote host"[^>]*required=""/, 'the host is required');
+  assert.ok(html.includes('placeholder="22"'));
+});
+
+test('ZfsSendRemoteFields accepts empty optional values', () => {
+  const html = renderToStaticMarkup(
+    <ZfsSendRemoteFields
+      remoteHost=""
+      remoteUser=""
+      remotePort=""
+      onRemoteHostChange={noop}
+      onRemoteUserChange={noop}
+      onRemotePortChange={noop}
+    />
+  );
+  assert.ok(html.includes('aria-label="Send remote host"'));
+  assert.ok(html.includes('value=""'));
+  assert.strictEqual(html.includes('checked'), false);
 });
 
 test('markup is deterministic for identical props', () => {
