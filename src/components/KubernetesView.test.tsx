@@ -2,10 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToString } from 'react-dom/server';
+import type { NodeItem } from '../types/index.ts';
 import {
   EMPTY_KUBERNETES_DATA,
   EMPTY_KUBERNETES_TOTALS,
   EMPTY_KUBERNETES_UPGRADE,
+  KubernetesNodeActionNotice,
   KubernetesOverview,
   KubernetesView,
   clusterKey,
@@ -15,6 +17,7 @@ import {
   parseKubernetesResponse,
   parseKubernetesUpgrade,
   parseKubernetesUpgradePlan,
+  parseNodeList,
   type KubernetesData,
   type KubernetesHost,
   type KubernetesUpgradePlan,
@@ -1014,4 +1017,165 @@ test('the query filter matches plan names, namespaces and versions', () => {
     const html = text(renderToString(<KubernetesOverview data={data} initialQuery={query} />));
     assert.equal(occurrences(html, 'data-testid="kubernetes-host-card"'), 1, `query ${query}`);
   }
+});
+
+// --- node actions ---------------------------------------------------------
+
+function makeNode(overrides: Partial<NodeItem> = {}): NodeItem {
+  return {
+    id: 'node-1',
+    name: 'node-one',
+    shortName: 'n1',
+    group: 'infra',
+    datacenter: 'dc1',
+    nodeType: 'linux',
+    ip: '10.0.0.5',
+    port: 22,
+    tailscaleIp: '100.64.0.5',
+    tailscaleHost: 'n1.tailnet.ts.net',
+    osDescription: 'Fedora CoreOS',
+    status: 'online',
+    uptime: '1d 2h',
+    hasGlances: true,
+    hasCockpit: true,
+    hasPodman: true,
+    hasRestic: false,
+    specs: {
+      cpu: 'CPU',
+      vcpus: 4,
+      ramGiB: 8,
+      motherboard: '',
+      bios: '',
+      ipmi: '',
+      ecc: '',
+      secureBoot: '',
+      iommu: '',
+    },
+    ...overrides,
+  };
+}
+
+const buttonTags = (html: string, testId: string): string[] =>
+  (html.match(/<button[^>]*>/g) || []).filter(tag => tag.includes(`data-testid="${testId}"`));
+
+const buttonTag = (html: string, testId: string, nodeName: string): string | undefined =>
+  buttonTags(html, testId).find(tag => tag.includes(`data-node-name="${nodeName}"`));
+
+/** Matches the disabled attribute, not the `disabled:` Tailwind variants. */
+const isDisabled = (tag: string): boolean => /\sdisabled(=|\s|>)/.test(tag);
+
+const actionData: KubernetesData = {
+  hosts: [
+    host({
+      hostId: 'node-a',
+      hostname: 'alpha',
+      nodes: [{ name: 'worker-1', ready: true, roles: ['worker'], conditions: [] }],
+    }),
+    host({
+      hostId: 'node-b',
+      hostname: 'beta',
+      nodes: [{ name: 'worker-2', ready: true, roles: ['worker'], conditions: [] }],
+    }),
+  ],
+  totals: EMPTY_KUBERNETES_TOTALS,
+  warnings: [],
+};
+
+test('renders a Cordon and an Uncordon button for every node row', () => {
+  const html = text(renderToString(<KubernetesOverview data={fullData} />));
+
+  assert.equal(occurrences(html, 'data-testid="kubernetes-node-action-cordon"'), 2);
+  assert.equal(occurrences(html, 'data-testid="kubernetes-node-action-uncordon"'), 2);
+  assert.ok(html.includes('>Actions</th>'));
+  assert.ok(html.includes('data-node-name="cp-1"'));
+  assert.ok(html.includes('data-node-name="worker-1"'));
+});
+
+test('node action buttons are enabled when the host resolves to a NodeItem', () => {
+  const html = text(
+    renderToString(
+      <KubernetesOverview
+        data={fullData}
+        nodes={[makeNode({ id: 'node-a', name: 'alpha', shortName: 'alpha' })]}
+      />,
+    ),
+  );
+
+  const cordon = buttonTag(html, 'kubernetes-node-action-cordon', 'worker-1');
+  assert.ok(cordon);
+  assert.ok(!isDisabled(cordon));
+  assert.ok(cordon.includes('Cordon node worker-1 on alpha'));
+});
+
+test('node action buttons are disabled with a hint when the host is not in the node list', () => {
+  const html = text(renderToString(<KubernetesOverview data={fullData} />));
+
+  const cordon = buttonTag(html, 'kubernetes-node-action-cordon', 'worker-1');
+  assert.ok(cordon);
+  assert.ok(isDisabled(cordon));
+  assert.ok(cordon.includes('not in the node list'));
+
+  assert.equal(buttonTags(html, 'kubernetes-node-action-cordon').filter(tag => !isDisabled(tag)).length, 0);
+});
+
+test('only the host with a matching NodeItem gets enabled buttons', () => {
+  const html = text(
+    renderToString(
+      <KubernetesOverview
+        data={actionData}
+        nodes={[makeNode({ id: 'node-a', name: 'alpha', shortName: 'alpha' })]}
+      />,
+    ),
+  );
+
+  const enabled = buttonTag(html, 'kubernetes-node-action-cordon', 'worker-1');
+  const disabled = buttonTag(html, 'kubernetes-node-action-cordon', 'worker-2');
+  assert.ok(enabled);
+  assert.ok(disabled);
+  assert.ok(!isDisabled(enabled));
+  assert.ok(isDisabled(disabled));
+});
+
+test('the notice child renders both ok and err kinds', () => {
+  const ok = text(
+    renderToString(
+      <KubernetesNodeActionNotice notice={{ kind: 'ok', text: 'Cordon node worker-1 on alpha staged' }} />,
+    ),
+  );
+  assert.ok(ok.includes('data-testid="kubernetes-node-action-notice"'));
+  assert.ok(ok.includes('data-kind="ok"'));
+  assert.ok(ok.includes('Cordon node worker-1 on alpha staged'));
+
+  const err = text(
+    renderToString(<KubernetesNodeActionNotice notice={{ kind: 'err', text: 'queue offline' }} />),
+  );
+  assert.ok(err.includes('data-kind="err"'));
+  assert.ok(err.includes('queue offline'));
+
+  assert.equal(renderToString(<KubernetesNodeActionNotice />), '');
+});
+
+test('initialActionNotices seeds one per-host notice', () => {
+  const html = text(
+    renderToString(
+      <KubernetesOverview
+        data={fullData}
+        initialActionNotices={{ 'node-a': { kind: 'err', text: 'daemon unreachable' } }}
+      />,
+    ),
+  );
+
+  assert.equal(occurrences(html, 'data-testid="kubernetes-node-action-notice"'), 1);
+  assert.ok(html.includes('data-kind="err"'));
+  assert.ok(html.includes('daemon unreachable'));
+});
+
+test('parseNodeList accepts the array and {nodes} shapes and drops non-node entries', () => {
+  assert.deepEqual(
+    parseNodeList([{ id: 'a' }, null, 'nope', {}, { id: '   ' }, { id: 'b' }]).map(node => node.id),
+    ['a', 'b'],
+  );
+  assert.deepEqual(parseNodeList({ nodes: [{ id: 'c' }] }).map(node => node.id), ['c']);
+  assert.deepEqual(parseNodeList({ nodes: 'nope' }), []);
+  assert.deepEqual(parseNodeList(null), []);
 });

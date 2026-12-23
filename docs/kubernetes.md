@@ -366,8 +366,8 @@ or a malformed entry cannot break the view:
   never renumbers or reorders the entries beyond sorting by `order` for safety.
 
 The plan is advisory and read-only: it carries no drain, reboot or upgrade
-command, and the view offers no cluster action (the cordon/uncordon actions
-from section 4 have no UI yet).
+command. Cordon/uncordon are the only actions offered, and they only stage a
+task (see "Node actions from the view" below).
 
 ### Upgrade plans
 
@@ -379,8 +379,23 @@ are normalized by `parseKubernetesUpgradePlan` and sorted by
 `(namespace, name)`, and the summary's `Upgrade plans` counter totals them -
 the block is read-only and offers no apply, pause or resume action.
 
-The view is strictly read-only: it displays cached state and offers no cluster
-action.
+The view never executes a cluster action: it displays cached state and, at
+most, stages a cordon/uncordon task for the operator to run.
+
+### Node actions from the view
+
+Each node row has a `Cordon` and an `Uncordon` button. They compile the action through
+`POST /api/nodes/<nodeId>/plugins/system/kubernetes/actions/<action>` with
+`{"options":{"node":"<cluster node>"}}` and stage the returned task in the mutation queue
+(`POST /api/queue/task`) on the host that runs `kubectl`.
+
+- Nothing runs from the view: the operator confirms and executes the task in the Global Tasks
+  drawer (`POST /api/queue/execute`).
+- Staging and execution are recorded by the queue and the API audit log.
+- The host is resolved by exact id match against `GET /api/nodes`; a host missing from that
+  list cannot stage, and its buttons render disabled with a hint.
+- The cluster node name is sent as-is: the daemon validates it as a DNS-1123 subdomain, so the
+  client does not duplicate that rule.
 
 ---
 
@@ -388,8 +403,6 @@ action.
 
 - Per-node kubeconfig overrides (the cluster selector groups by the active
   context, it does not switch contexts per host).
-- Kubernetes view buttons for the `cordon`/`uncordon` actions (this increment
-  adds no frontend change; the actions are already compiled by the plugin).
 - Remaining mutations (drain, scale) behind the same approval gate with the
   Ansible mutation queue.
 - Live cluster queries from the UI (the current view is cached-only).
@@ -431,9 +444,10 @@ cd backend-go && go test -race -count=1 -cover ./pkg/kubernetesapi/
 ```
 
 The datacenter view is tested with `renderToString` fixtures (loading shell,
-full overview, empty, error, no-match, partial host and the parser/filter
-helpers):
+full overview, empty, error, no-match, partial host, node action buttons and
+notices, and the parser/filter helpers), and the node-action helper with
+injected compile/stage fakes:
 
 ```bash
-node --import tsx --test src/components/KubernetesView.test.tsx
+node --import tsx --test src/utils/kubernetesNodeActions.test.ts src/components/KubernetesView.test.tsx
 ```
