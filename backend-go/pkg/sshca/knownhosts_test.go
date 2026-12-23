@@ -120,6 +120,99 @@ func TestEnsureKnownHostsLineRefusesConflictingAuthority(t *testing.T) {
 	}
 }
 
+func TestEnsureKnownHostsLineTrustsSameAuthority(t *testing.T) {
+	ca, _ := newCA(t, fixedOptions())
+	line := ca.KnownHostsAuthorityLine("*.home")
+	cases := []struct{ name, seed string }{
+		{"trailing comment", line + " # managed by atc"},
+		{"extra spaces", strings.ReplaceAll(line, " ", "   ")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "known_hosts")
+			seed := tc.seed + "\n"
+			if err := os.WriteFile(file, []byte(seed), 0o600); err != nil {
+				t.Fatalf("seed file: %v", err)
+			}
+
+			added, err := EnsureKnownHostsLine(file, line)
+			if err != nil || added {
+				t.Fatalf("EnsureKnownHostsLine = added %v, err %v; want false, nil", added, err)
+			}
+			if got := readFile(t, file); got != seed {
+				t.Fatalf("file = %q, want unchanged %q", got, seed)
+			}
+		})
+	}
+}
+
+func TestEnsureKnownHostsLineConflictWinsOverTrust(t *testing.T) {
+	ca, _ := newCA(t, fixedOptions())
+	line := ca.KnownHostsAuthorityLine("*.home")
+	other := authorityLineFor(t, "*.home")
+	file := filepath.Join(t.TempDir(), "known_hosts")
+	seed := line + "\n" + other + "\n"
+	if err := os.WriteFile(file, []byte(seed), 0o600); err != nil {
+		t.Fatalf("seed file: %v", err)
+	}
+
+	added, err := EnsureKnownHostsLine(file, line)
+	if added || !errors.Is(err, ErrConflictingAuthority) {
+		t.Fatalf("EnsureKnownHostsLine = added %v, err %v; want false, ErrConflictingAuthority", added, err)
+	}
+	if got := readFile(t, file); got != seed {
+		t.Fatalf("conflicting file changed to %q", got)
+	}
+}
+
+func TestEnsureKnownHostsLineRefusesMalformedAuthority(t *testing.T) {
+	ca, _ := newCA(t, fixedOptions())
+	line := ca.KnownHostsAuthorityLine("*.home")
+	file := filepath.Join(t.TempDir(), "known_hosts")
+	seed := "@cert-authority *.home\n"
+	if err := os.WriteFile(file, []byte(seed), 0o600); err != nil {
+		t.Fatalf("seed file: %v", err)
+	}
+
+	added, err := EnsureKnownHostsLine(file, line)
+	if added || !errors.Is(err, ErrConflictingAuthority) {
+		t.Fatalf("EnsureKnownHostsLine = added %v, err %v; want false, ErrConflictingAuthority", added, err)
+	}
+	if got := readFile(t, file); got != seed {
+		t.Fatalf("conflicting file changed to %q", got)
+	}
+}
+
+func TestEnsureKnownHostsLineRejectsLineWithoutKey(t *testing.T) {
+	line := "@cert-authority *.home"
+	cases := []struct{ name, seed string }{
+		{"empty file", ""},
+		{"existing content", "host.example ssh-ed25519 AAAA\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "known_hosts")
+			if tc.seed != "" {
+				if err := os.WriteFile(file, []byte(tc.seed), 0o600); err != nil {
+					t.Fatalf("seed file: %v", err)
+				}
+			}
+
+			added, err := EnsureKnownHostsLine(file, line)
+			if added || err == nil {
+				t.Fatalf("EnsureKnownHostsLine = added %v, err %v; want false, an error", added, err)
+			}
+			if tc.seed == "" {
+				if _, err := os.Stat(file); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("an invalid line created the file: %v", err)
+				}
+			} else if got := readFile(t, file); got != tc.seed {
+				t.Fatalf("file = %q, want unchanged %q", got, tc.seed)
+			}
+		})
+	}
+}
+
 func TestEnsureKnownHostsLineRejectsInvalidInput(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "known_hosts")
 	line := authorityLineFor(t, "*")
