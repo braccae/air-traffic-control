@@ -8,8 +8,8 @@ import (
 )
 
 // TestReadContextCancelledAfterEachSection cancels the context from inside the
-// runner as each kubectl section finishes, exercising the three post-section
-// ctx.Err() checks (nodes, workloads and current-context).
+// runner as each kubectl section finishes, exercising the four post-section
+// ctx.Err() checks (nodes, workloads, plans and current-context).
 func TestReadContextCancelledAfterEachSection(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -18,6 +18,7 @@ func TestReadContextCancelledAfterEachSection(t *testing.T) {
 	}{
 		{"after nodes", cmdNodes.String(), nodesFixture},
 		{"after workloads", cmdWorkloads.String(), workloadsFixture},
+		{"after plans", cmdPlans.String(), plansFixture},
 		{"after current context", cmdCurrentContext.String(), "k3s-default\n"},
 	}
 	for _, tc := range cases {

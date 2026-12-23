@@ -17,7 +17,7 @@ The plugin is blank-imported in `backend-go/plugins/all/all.go`.
 
 ## 1. What it reads
 
-One `Read` runs four fixed, constant-argv commands (joined with spaces, never
+One `Read` runs five fixed, constant-argv commands (joined with spaces, never
 built from host or cluster data):
 
 | Section | Command | Fields |
@@ -25,6 +25,7 @@ built from host or cluster data):
 | Server version | `kubectl version -o json` | `serverVersion` (`gitVersion`, falling back to `major.minor`) |
 | Nodes | `kubectl get nodes -o json` | name, ready, roles, kubelet version, OS image, container runtime, internal IP, abnormal conditions |
 | Workloads | `kubectl get deployments,statefulsets,daemonsets --all-namespaces -o json` | kind, namespace, name, desired/ready/available replicas |
+| Upgrade plans | `kubectl get plans -A -o json` | name, namespace, concurrency, target version, latest version/hash, complete/progressing, service account |
 | Context | `kubectl config current-context` | active kubeconfig context (empty when unavailable) |
 
 The payload is a JSON-serializable `State`:
@@ -47,6 +48,9 @@ The payload is a JSON-serializable `State`:
   ],
   "workloads": [
     { "kind": "Deployment", "namespace": "apps", "name": "web", "desired": 3, "ready": 2, "available": 2 }
+  ],
+  "upgradePlans": [
+    { "name": "k3s-server", "namespace": "system-upgrade", "concurrency": 1, "version": "v1.30.1+k3s1", "latestVersion": "v1.29.4+k3s1", "complete": false, "progressing": true }
   ]
 }
 ```
@@ -63,15 +67,24 @@ Parsing rules:
 - **Workloads**: Deployments and StatefulSets use `spec.replicas` (default 1)
   with `readyReplicas`/`availableReplicas`; DaemonSets use
   `desiredNumberScheduled`, `numberReady` and `numberAvailable`.
-- Nodes are sorted by name and workloads by `(kind, namespace, name)`, so the
-  output never depends on map iteration order.
+- **Upgrade plans** are the `system-upgrade-controller`
+  `plans.upgrade.cattle.io` resources: `concurrency` defaults to 1 when absent
+  or below 1, and `complete`/`progressing` are true when the matching
+  condition's status is `True`. An item without a name is skipped, a missing
+  namespace is `""`, and a single malformed item is skipped instead of
+  discarding the list. The CRD is optional: on a cluster without
+  `system-upgrade-controller` the command fails and is reported as a warning
+  while every other section is kept.
+- Nodes are sorted by name, workloads by `(kind, namespace, name)` and plans
+  by `(namespace, name)`, so the output never depends on map iteration order.
 - Each section is parsed independently. A command that fails or returns
   malformed JSON is skipped with one warning carrying the real error text, and
   the other sections are kept. If no section yields data, `Read` returns an
   error instead of an empty "healthy" payload, and context cancellation always
-  returns the context error.
-- Nodes and workloads are each capped at 500 entries with a truncation warning,
-  so a very large cluster cannot blow up the payload.
+  returns the context error. Plans are supplementary: a payload where only
+  they succeeded is still an error.
+- Nodes, workloads and plans are each capped at 500 entries with a truncation
+  warning, so a very large cluster cannot blow up the payload.
 
 ---
 
@@ -82,7 +95,8 @@ as the rest of the host commands, so it inherits that user's environment:
 
 - **Kubernetes**: `kubectl` on `PATH`, with a kubeconfig at `$KUBECONFIG` or
   `~/.kube/config` that points at the cluster and grants read access to nodes,
-  deployments, statefulsets, daemonsets and version.
+  deployments, statefulsets, daemonsets, plans (when the CRD exists) and
+  version.
 - **K3s**: K3s ships the same client as `k3s kubectl`. Either make `kubectl`
   available (K3s normally installs a `kubectl` symlink) or point
   `KUBECONFIG` at `/etc/rancher/k3s/k3s.yaml` (world-readable copy or a
@@ -158,6 +172,9 @@ Response shape:
       "workloads": [
         { "kind": "Deployment", "namespace": "apps", "name": "web", "desired": 3, "ready": 2, "available": 2 }
       ],
+      "upgradePlans": [
+        { "name": "k3s-server", "namespace": "system-upgrade", "concurrency": 1, "version": "v1.30.1+k3s1", "latestVersion": "v1.29.4+k3s1", "complete": false, "progressing": true }
+      ],
       "upgrade": { "targetVersion": "v1.29.4+k3s1", "nodesTotal": 1, "nodesCurrent": 1, "nodesBehind": 0, "nodesAhead": 0, "nodesUnknown": 0, "outdated": false, "plan": [] },
       "warnings": ["workloads: invalid character 'o' in literal null"]
     }
@@ -170,7 +187,8 @@ Response shape:
     "nodesOutdated": 0,
     "workloads": 1,
     "workloadsReady": 0,
-    "workloadsUnavailable": 1
+    "workloadsUnavailable": 1,
+    "upgradePlans": 1
   },
   "warnings": []
 }
@@ -190,8 +208,13 @@ Parsing and aggregation rules:
   cached section, even a malformed one) and `hostsWithCluster` the subset that
   yielded usable cluster data. `nodes`/`nodesReady` count node entries,
   `workloads`/`workloadsReady` count workload entries whose ready replicas
-  cover the desired ones, and `workloadsUnavailable` sums the missing available
-  replicas (`max(desired - available, 0)`).
+  cover the desired ones, `workloadsUnavailable` sums the missing available
+  replicas (`max(desired - available, 0)`) and `upgradePlans` counts the
+  cached `system-upgrade-controller` plans.
+- **Upgrade plans.** `hosts[].upgradePlans` is decoded into the API's own
+  `UpgradePlan` type (nameless entries dropped, concurrency at least 1, sorted
+  by `(namespace, name)`); an absent key is an empty slice, a wrong-typed one a
+  per-host warning, never a failed snapshot.
 - **Deterministic output.** Hosts are sorted by hostname (case-insensitive)
   then host id, nodes by name and workloads by `(kind, namespace, name)`; no
   map iteration reaches the JSON, so the same cache contents produce
@@ -290,7 +313,8 @@ action.
 
 - Per-node kubeconfig overrides (the cluster selector groups by the active
   context, it does not switch contexts per host).
-- K3s upgrade plan based on `system-upgrade-controller` `Plan` resources.
+- Render the cached `system-upgrade-controller` plans in the Kubernetes view
+  (the daemon already collects and aggregates them).
 - Mutations (cordon, drain, scale) only behind an approval gate with the
   Ansible mutation queue.
 - Live cluster queries from the UI (the current view is cached-only).
@@ -309,11 +333,15 @@ The tests cover positive and negative probes (nil runner, missing kubectl,
 unreachable cluster), the happy path with deterministic sorting, nodes without
 a `Ready` condition, role extraction from labels, malformed JSON in one
 section, one failing command, every command failing, empty output, context
-cancellation (before and during a read), and the 500-entry truncation caps.
+cancellation (before, during and after each section), upgrade plan parsing
+(sorting, default concurrency, condition mapping, malformed items), the
+optional Plan CRD failure and the 500-entry truncation caps.
 
 The aggregation API is tested over a seeded SQLite store in a temp directory
 (empty store, sorted healthy hosts, malformed and partial sections, a host
-without a section, 405/500 paths and byte-identical repeated responses):
+without a section, upgrade plans surfaced in the host and totals, an absent or
+malformed `upgradePlans` key, 405/500 paths and byte-identical repeated
+responses):
 
 ```bash
 cd backend-go && go test -race -count=1 -cover ./pkg/kubernetesapi/

@@ -77,17 +77,33 @@ type Workload struct {
 	Available int    `json:"available"`
 }
 
+// UpgradePlan is one system-upgrade-controller Plan from the cached payload:
+// the target version and concurrency the upgrade controller is configured with
+// and whether its rollout is complete or progressing.
+type UpgradePlan struct {
+	Name               string `json:"name"`
+	Namespace          string `json:"namespace"`
+	Concurrency        int    `json:"concurrency"`
+	Version            string `json:"version,omitempty"`
+	LatestVersion      string `json:"latestVersion,omitempty"`
+	LatestHash         string `json:"latestHash,omitempty"`
+	Complete           bool   `json:"complete"`
+	Progressing        bool   `json:"progressing"`
+	ServiceAccountName string `json:"serviceAccountName,omitempty"`
+}
+
 // Host is one inventory host that has a cached Kubernetes section.
 type Host struct {
-	HostID        string       `json:"hostId"`
-	Hostname      string       `json:"hostname"`
-	Datacenter    string       `json:"datacenter,omitempty"`
-	ServerVersion string       `json:"serverVersion,omitempty"`
-	Context       string       `json:"context,omitempty"`
-	Nodes         []Node       `json:"nodes"`
-	Workloads     []Workload   `json:"workloads"`
-	Upgrade       UpgradeState `json:"upgrade"`
-	Warnings      []string     `json:"warnings,omitempty"`
+	HostID        string        `json:"hostId"`
+	Hostname      string        `json:"hostname"`
+	Datacenter    string        `json:"datacenter,omitempty"`
+	ServerVersion string        `json:"serverVersion,omitempty"`
+	Context       string        `json:"context,omitempty"`
+	Nodes         []Node        `json:"nodes"`
+	Workloads     []Workload    `json:"workloads"`
+	UpgradePlans  []UpgradePlan `json:"upgradePlans"`
+	Upgrade       UpgradeState  `json:"upgrade"`
+	Warnings      []string      `json:"warnings,omitempty"`
 }
 
 // Totals aggregates the whole inventory.
@@ -101,6 +117,7 @@ type Host struct {
 //   - Workloads counts workload entries, WorkloadsReady those whose ready
 //     replicas cover the desired ones and WorkloadsUnavailable the summed
 //     missing available replicas.
+//   - UpgradePlans counts the cached system-upgrade-controller Plan entries.
 type Totals struct {
 	Hosts                int `json:"hosts"`
 	HostsWithCluster     int `json:"hostsWithCluster"`
@@ -110,6 +127,7 @@ type Totals struct {
 	Workloads            int `json:"workloads"`
 	WorkloadsReady       int `json:"workloadsReady"`
 	WorkloadsUnavailable int `json:"workloadsUnavailable"`
+	UpgradePlans         int `json:"upgradePlans"`
 }
 
 // Result is the payload of GET /api/kubernetes.
@@ -156,17 +174,19 @@ func (a *API) Snapshot(ctx context.Context) (Result, error) {
 		}
 
 		host := Host{
-			HostID:     h.ID,
-			Hostname:   hostnameOf(h),
-			Datacenter: datacenterOf(h.NodeJSON),
-			Nodes:      []Node{},
-			Workloads:  []Workload{},
+			HostID:       h.ID,
+			Hostname:     hostnameOf(h),
+			Datacenter:   datacenterOf(h.NodeJSON),
+			Nodes:        []Node{},
+			Workloads:    []Workload{},
+			UpgradePlans: []UpgradePlan{},
 		}
 		state, warnings := decodeSection(entry.DataJSON)
 		host.ServerVersion = state.ServerVersion
 		host.Context = state.Context
 		host.Nodes = state.Nodes
 		host.Workloads = state.Workloads
+		host.UpgradePlans = state.UpgradePlans
 		host.Upgrade = buildUpgradeState(host.ServerVersion, host.Nodes)
 		host.Warnings = warnings
 		result.Hosts = append(result.Hosts, host)
@@ -265,6 +285,7 @@ func totalsFor(hosts []Host) Totals {
 				t.WorkloadsUnavailable += w.Desired - w.Available
 			}
 		}
+		t.UpgradePlans += len(h.UpgradePlans)
 	}
 	return t
 }
@@ -283,6 +304,7 @@ type state struct {
 	Context       string
 	Nodes         []Node
 	Workloads     []Workload
+	UpgradePlans  []UpgradePlan
 }
 
 // cachedNode is the subset of a cached node entry we consume. Unknown fields
@@ -308,11 +330,24 @@ type cachedWorkload struct {
 	Available int    `json:"available"`
 }
 
+// cachedPlan is the subset of a cached upgrade plan entry we consume.
+type cachedPlan struct {
+	Name               string `json:"name"`
+	Namespace          string `json:"namespace"`
+	Concurrency        int    `json:"concurrency"`
+	Version            string `json:"version"`
+	LatestVersion      string `json:"latestVersion"`
+	LatestHash         string `json:"latestHash"`
+	Complete           bool   `json:"complete"`
+	Progressing        bool   `json:"progressing"`
+	ServiceAccountName string `json:"serviceAccountName"`
+}
+
 // decodeSection decodes one cached section defensively. Every top-level field
 // is decoded independently so a malformed list does not discard the rest, and
 // each failure becomes a warning instead of an error.
 func decodeSection(raw json.RawMessage) (state, []string) {
-	out := state{Nodes: []Node{}, Workloads: []Workload{}}
+	out := state{Nodes: []Node{}, Workloads: []Workload{}, UpgradePlans: []UpgradePlan{}}
 	warnings := []string{}
 
 	var fields map[string]json.RawMessage
@@ -351,6 +386,15 @@ func decodeSection(raw json.RawMessage) (state, []string) {
 			warnings = append(warnings, fmt.Sprintf("workloads: %v", err))
 		} else {
 			out.Workloads = normalizeWorkloads(workloads)
+		}
+	}
+
+	if value, ok := fields["upgradePlans"]; ok {
+		var plans []cachedPlan
+		if err := json.Unmarshal(value, &plans); err != nil {
+			warnings = append(warnings, fmt.Sprintf("upgradePlans: %v", err))
+		} else {
+			out.UpgradePlans = normalizePlans(plans)
 		}
 	}
 
@@ -408,6 +452,40 @@ func normalizeWorkloads(in []cachedWorkload) []Workload {
 			return a.Namespace < b.Namespace
 		}
 		return a.Name < b.Name
+	})
+	return out
+}
+
+// normalizePlans trims entries, drops nameless ones, defaults the concurrency
+// to 1 and sorts by (namespace, name).
+func normalizePlans(in []cachedPlan) []UpgradePlan {
+	out := make([]UpgradePlan, 0, len(in))
+	for _, p := range in {
+		name := strings.TrimSpace(p.Name)
+		if name == "" {
+			continue
+		}
+		concurrency := p.Concurrency
+		if concurrency < 1 {
+			concurrency = 1
+		}
+		out = append(out, UpgradePlan{
+			Name:               name,
+			Namespace:          strings.TrimSpace(p.Namespace),
+			Concurrency:        concurrency,
+			Version:            strings.TrimSpace(p.Version),
+			LatestVersion:      strings.TrimSpace(p.LatestVersion),
+			LatestHash:         strings.TrimSpace(p.LatestHash),
+			Complete:           p.Complete,
+			Progressing:        p.Progressing,
+			ServiceAccountName: strings.TrimSpace(p.ServiceAccountName),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Namespace != out[j].Namespace {
+			return out[i].Namespace < out[j].Namespace
+		}
+		return out[i].Name < out[j].Name
 	})
 	return out
 }

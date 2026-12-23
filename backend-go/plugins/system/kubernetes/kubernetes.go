@@ -44,6 +44,7 @@ var (
 	cmdVersion        = fixedCommand{kubectlBinary, "version", "-o", "json"}
 	cmdNodes          = fixedCommand{kubectlBinary, "get", "nodes", "-o", "json"}
 	cmdWorkloads      = fixedCommand{kubectlBinary, "get", "deployments,statefulsets,daemonsets", "--all-namespaces", "-o", "json"}
+	cmdPlans          = fixedCommand{kubectlBinary, "get", "plans", "-A", "-o", "json"}
 	cmdCurrentContext = fixedCommand{kubectlBinary, "config", "current-context"}
 )
 
@@ -85,13 +86,29 @@ type Workload struct {
 	Available int    `json:"available"`
 }
 
+// UpgradePlan is one system-upgrade-controller Plan (plans.upgrade.cattle.io):
+// the target version and concurrency the cluster's upgrade controller is
+// configured with, plus whether its rollout is complete or progressing.
+type UpgradePlan struct {
+	Name               string `json:"name"`
+	Namespace          string `json:"namespace"`
+	Concurrency        int    `json:"concurrency"` // spec.concurrency, at least 1
+	Version            string `json:"version,omitempty"`
+	LatestVersion      string `json:"latestVersion,omitempty"`
+	LatestHash         string `json:"latestHash,omitempty"`
+	Complete           bool   `json:"complete"`
+	Progressing        bool   `json:"progressing"`
+	ServiceAccountName string `json:"serviceAccountName,omitempty"`
+}
+
 // State is the JSON-serializable snapshot returned by Read.
 type State struct {
-	ServerVersion string     `json:"serverVersion,omitempty"`
-	Context       string     `json:"context,omitempty"` // kubectl config current-context, empty if unavailable
-	Nodes         []Node     `json:"nodes"`
-	Workloads     []Workload `json:"workloads"`
-	Warnings      []string   `json:"warnings,omitempty"`
+	ServerVersion string        `json:"serverVersion,omitempty"`
+	Context       string        `json:"context,omitempty"` // kubectl config current-context, empty if unavailable
+	Nodes         []Node        `json:"nodes"`
+	Workloads     []Workload    `json:"workloads"`
+	UpgradePlans  []UpgradePlan `json:"upgradePlans,omitempty"`
+	Warnings      []string      `json:"warnings,omitempty"`
 }
 
 // Meta returns metadata for the Kubernetes/K3s inventory plugin.
@@ -228,11 +245,31 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 		return nil, err
 	}
 
+	out, err = r.RunCommand(ctx, cmdPlans.String())
+	if err != nil {
+		// The Plan CRD is optional: a cluster without system-upgrade-controller
+		// fails this command, which is a warning and keeps every other section.
+		warn("plans", err)
+	} else if plans, parseErr := parsePlans(out); parseErr != nil {
+		warn("plans", parseErr)
+	} else {
+		if len(plans) > maxItems {
+			state.Warnings = append(state.Warnings, fmt.Sprintf("plans: truncated to %d of %d", maxItems, len(plans)))
+			plans = plans[:maxItems]
+		}
+		state.UpgradePlans = plans
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	state.Context = currentContext(ctx, r)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
+	// Plans are supplementary: a cluster whose version, nodes and workloads all
+	// failed is not "healthy" just because the Plan CRD answered.
 	if state.ServerVersion == "" && state.Nodes == nil && state.Workloads == nil {
 		if firstFailure == "" {
 			firstFailure = "kubectl returned no usable output"
@@ -453,6 +490,80 @@ func parseWorkloads(out string) ([]Workload, error) {
 		return a.Name < b.Name
 	})
 	return workloads, nil
+}
+
+// planItem is the subset of a Plan object we consume.
+type planItem struct {
+	Metadata struct {
+		Name      string `json:"name"`
+		Namespace string `json:"namespace"`
+	} `json:"metadata"`
+	Spec struct {
+		Concurrency        int    `json:"concurrency"`
+		Version            string `json:"version"`
+		ServiceAccountName string `json:"serviceAccountName"`
+	} `json:"spec"`
+	Status struct {
+		LatestVersion string      `json:"latestVersion"`
+		LatestHash    string      `json:"latestHash"`
+		Conditions    []condition `json:"conditions"`
+	} `json:"status"`
+}
+
+// parsePlans parses `kubectl get plans -A -o json` and returns the plans sorted
+// by (namespace, name). Items are decoded one by one so a single malformed item
+// is skipped instead of discarding the whole list; a missing concurrency
+// defaults to 1.
+func parsePlans(out string) ([]UpgradePlan, error) {
+	var list struct {
+		Items []json.RawMessage `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(out), &list); err != nil {
+		return nil, fmt.Errorf("malformed plans JSON: %w", err)
+	}
+	plans := make([]UpgradePlan, 0, len(list.Items))
+	for _, raw := range list.Items {
+		var item planItem
+		if err := json.Unmarshal(raw, &item); err != nil {
+			continue
+		}
+		name := strings.TrimSpace(item.Metadata.Name)
+		if name == "" {
+			continue
+		}
+		concurrency := item.Spec.Concurrency
+		if concurrency < 1 {
+			concurrency = 1
+		}
+		plans = append(plans, UpgradePlan{
+			Name:               name,
+			Namespace:          strings.TrimSpace(item.Metadata.Namespace),
+			Concurrency:        concurrency,
+			Version:            strings.TrimSpace(item.Spec.Version),
+			LatestVersion:      strings.TrimSpace(item.Status.LatestVersion),
+			LatestHash:         strings.TrimSpace(item.Status.LatestHash),
+			Complete:           hasCondition(item.Status.Conditions, "Complete"),
+			Progressing:        hasCondition(item.Status.Conditions, "Progressing"),
+			ServiceAccountName: strings.TrimSpace(item.Spec.ServiceAccountName),
+		})
+	}
+	sort.Slice(plans, func(i, j int) bool {
+		if plans[i].Namespace != plans[j].Namespace {
+			return plans[i].Namespace < plans[j].Namespace
+		}
+		return plans[i].Name < plans[j].Name
+	})
+	return plans, nil
+}
+
+// hasCondition reports whether a condition of the given type is True.
+func hasCondition(conditions []condition, typ string) bool {
+	for _, c := range conditions {
+		if strings.TrimSpace(c.Type) == typ && strings.EqualFold(strings.TrimSpace(c.Status), "true") {
+			return true
+		}
+	}
+	return false
 }
 
 // intOr dereferences v, returning fallback when it is nil.

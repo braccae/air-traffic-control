@@ -51,6 +51,7 @@ func healthyResponses() map[string]commandResponse {
 		cmdVersion.String():        {out: versionFixture},
 		cmdNodes.String():          {out: nodesFixture},
 		cmdWorkloads.String():      {out: workloadsFixture},
+		cmdPlans.String():          {out: plansFixture},
 		cmdCurrentContext.String(): {out: "k3s-default\n"},
 	}
 }
@@ -155,6 +156,28 @@ const workloadsFixture = `{
   ]
 }`
 
+// plansFixture lists the server plan before the agent plan so the test proves
+// the (namespace, name) sort, and exercises the default concurrency and both
+// condition mappings.
+const plansFixture = `{
+  "items": [
+    {
+      "metadata": {"name": "k3s-server", "namespace": "system-upgrade"},
+      "spec": {"concurrency": 2, "version": "v1.30.1+k3s1", "serviceAccountName": "system-upgrade"},
+      "status": {
+        "latestVersion": "v1.29.4+k3s1",
+        "latestHash": "sha256:aaaa",
+        "conditions": [{"type": "Complete", "status": "True"}, {"type": "Progressing", "status": "False"}]
+      }
+    },
+    {
+      "metadata": {"name": "k3s-agent", "namespace": "system-upgrade"},
+      "spec": {"version": "v1.30.1+k3s1"},
+      "status": {"conditions": [{"type": "Progressing", "status": "True"}]}
+    }
+  ]
+}`
+
 func TestMeta(t *testing.T) {
 	meta := New().Meta()
 	if meta.ID != "system/kubernetes" || meta.Kind != plugin.KindSystem || meta.Name != "kubernetes" {
@@ -235,6 +258,7 @@ func TestCommandsAreFixedArgv(t *testing.T) {
 		{cmdVersion, "kubectl version -o json"},
 		{cmdNodes, "kubectl get nodes -o json"},
 		{cmdWorkloads, "kubectl get deployments,statefulsets,daemonsets --all-namespaces -o json"},
+		{cmdPlans, "kubectl get plans -A -o json"},
 		{cmdCurrentContext, "kubectl config current-context"},
 	}
 	for _, tc := range cases {
@@ -376,7 +400,7 @@ func TestReadHappyPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("json: %v", err)
 	}
-	for _, key := range []string{`"serverVersion"`, `"context"`, `"nodes"`, `"workloads"`} {
+	for _, key := range []string{`"serverVersion"`, `"context"`, `"nodes"`, `"workloads"`, `"upgradePlans"`} {
 		if !strings.Contains(string(raw), key) {
 			t.Errorf("json = %s missing %s", raw, key)
 		}
@@ -386,6 +410,7 @@ func TestReadHappyPath(t *testing.T) {
 		cmdVersion.String(),
 		cmdNodes.String(),
 		cmdWorkloads.String(),
+		cmdPlans.String(),
 		cmdCurrentContext.String(),
 	}
 	if fmt.Sprint(r.calls) != fmt.Sprint(wantCalls) {
@@ -499,6 +524,7 @@ func TestReadEveryCommandFails(t *testing.T) {
 		cmdVersion.String():        {err: errors.New("kubectl: command not found")},
 		cmdNodes.String():          {err: errors.New("connection refused")},
 		cmdWorkloads.String():      {err: errors.New("connection refused")},
+		cmdPlans.String():          {err: errors.New("connection refused")},
 		cmdCurrentContext.String(): {err: errors.New("connection refused")},
 	}
 	got, err := New().Read(context.Background(), scriptedRunner(responses), linuxFacts())
@@ -518,6 +544,7 @@ func TestReadEmptyOutputIsError(t *testing.T) {
 		cmdVersion.String():        {out: ""},
 		cmdNodes.String():          {out: "  \n"},
 		cmdWorkloads.String():      {out: ""},
+		cmdPlans.String():          {out: ""},
 		cmdCurrentContext.String(): {out: ""},
 	}
 	if _, err := New().Read(context.Background(), scriptedRunner(responses), linuxFacts()); err == nil {
@@ -607,6 +634,141 @@ func TestReadNodesTruncated(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("warnings = %v, want a nodes truncation warning", state.Warnings)
+	}
+}
+
+func TestReadUpgradePlans(t *testing.T) {
+	state := readState(t, scriptedRunner(healthyResponses()))
+
+	if len(state.UpgradePlans) != 2 {
+		t.Fatalf("upgradePlans = %+v, want 2", state.UpgradePlans)
+	}
+	// Sorted by (namespace, name): k3s-agent before k3s-server.
+	agent, server := state.UpgradePlans[0], state.UpgradePlans[1]
+	if agent.Name != "k3s-agent" || server.Name != "k3s-server" {
+		t.Fatalf("plans not sorted: %+v", state.UpgradePlans)
+	}
+	if agent.Concurrency != 1 {
+		t.Errorf("agent concurrency = %d, want the default 1", agent.Concurrency)
+	}
+	if server.Concurrency != 2 {
+		t.Errorf("server concurrency = %d, want 2", server.Concurrency)
+	}
+	if !agent.Progressing || agent.Complete {
+		t.Errorf("agent = complete:%v progressing:%v, want progressing only", agent.Complete, agent.Progressing)
+	}
+	if !server.Complete || server.Progressing {
+		t.Errorf("server = complete:%v progressing:%v, want complete only", server.Complete, server.Progressing)
+	}
+	if server.Namespace != "system-upgrade" || server.Version != "v1.30.1+k3s1" ||
+		server.LatestVersion != "v1.29.4+k3s1" || server.LatestHash != "sha256:aaaa" ||
+		server.ServiceAccountName != "system-upgrade" {
+		t.Errorf("server plan = %+v", server)
+	}
+}
+
+func TestParsePlansTolerant(t *testing.T) {
+	out := `{"items": [
+		{"metadata": {"name": "no-namespace"}, "spec": {"concurrency": 0}},
+		{"metadata": {"name": "  "}},
+		{"metadata": {"name": "wrong-types"}, "spec": {"concurrency": "two"}},
+		{"metadata": {"name": "kept", "namespace": "ns"}, "spec": {"concurrency": -3}, "status": {"conditions": [{"type": "Complete", "status": "true"}]}}
+	]}`
+	plans, err := parsePlans(out)
+	if err != nil {
+		t.Fatalf("parsePlans: %v", err)
+	}
+	if len(plans) != 2 {
+		t.Fatalf("plans = %+v, want the nameless and wrong-typed items skipped", plans)
+	}
+	if plans[0].Name != "no-namespace" || plans[0].Namespace != "" || plans[0].Concurrency != 1 {
+		t.Errorf("no-namespace plan = %+v, want empty namespace and concurrency 1", plans[0])
+	}
+	if plans[1].Name != "kept" || plans[1].Concurrency != 1 || !plans[1].Complete {
+		t.Errorf("kept plan = %+v, want clamped concurrency and complete", plans[1])
+	}
+}
+
+func TestReadMalformedPlansKeepsNodes(t *testing.T) {
+	responses := healthyResponses()
+	responses[cmdPlans.String()] = commandResponse{out: `{"items":`}
+	state := readState(t, scriptedRunner(responses))
+
+	if len(state.Nodes) != 3 || len(state.Workloads) != 3 || state.ServerVersion == "" {
+		t.Errorf("other sections must be kept: nodes=%d workloads=%d version=%q",
+			len(state.Nodes), len(state.Workloads), state.ServerVersion)
+	}
+	if state.UpgradePlans != nil {
+		t.Errorf("upgradePlans = %+v, want nil after malformed JSON", state.UpgradePlans)
+	}
+	if len(state.Warnings) != 1 || !strings.Contains(state.Warnings[0], "plans") ||
+		!strings.Contains(state.Warnings[0], "malformed plans JSON") {
+		t.Errorf("warnings = %v", state.Warnings)
+	}
+}
+
+func TestReadPlansCommandFailsWithoutCRD(t *testing.T) {
+	responses := healthyResponses()
+	responses[cmdPlans.String()] = commandResponse{err: errors.New(`the server doesn't have a resource type "plans"`)}
+	state := readState(t, scriptedRunner(responses))
+
+	if len(state.Nodes) != 3 || len(state.Workloads) != 3 {
+		t.Errorf("other sections must be kept: nodes=%d workloads=%d", len(state.Nodes), len(state.Workloads))
+	}
+	if len(state.Warnings) != 1 || !strings.Contains(state.Warnings[0], "plans") ||
+		!strings.Contains(state.Warnings[0], "resource type") {
+		t.Errorf("warnings = %v", state.Warnings)
+	}
+}
+
+// planListJSON renders n generic Plan items in reverse name order.
+func planListJSON(n int) string {
+	var b strings.Builder
+	b.WriteString(`{"items":[`)
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `{"metadata":{"name":"p-%03d","namespace":"ns"},"spec":{"concurrency":1}}`, n-1-i)
+	}
+	b.WriteString(`]}`)
+	return b.String()
+}
+
+func TestReadPlansTruncated(t *testing.T) {
+	responses := healthyResponses()
+	responses[cmdPlans.String()] = commandResponse{out: planListJSON(maxItems + 1)}
+	state := readState(t, scriptedRunner(responses))
+
+	if len(state.UpgradePlans) != maxItems {
+		t.Fatalf("upgradePlans = %d, want capped at %d", len(state.UpgradePlans), maxItems)
+	}
+	if state.UpgradePlans[0].Name != "p-000" {
+		t.Errorf("truncation must keep the sorted prefix: first = %q", state.UpgradePlans[0].Name)
+	}
+	found := false
+	for _, warning := range state.Warnings {
+		if strings.Contains(warning, "plans: truncated") && strings.Contains(warning, "501") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("warnings = %v, want a plans truncation warning", state.Warnings)
+	}
+}
+
+// TestReadPlansAloneIsNotHealthy documents the final check: plans are
+// supplementary, so a payload where only they succeeded is still an error.
+func TestReadPlansAloneIsNotHealthy(t *testing.T) {
+	responses := map[string]commandResponse{
+		cmdVersion.String():        {err: errors.New("connection refused")},
+		cmdNodes.String():          {err: errors.New("connection refused")},
+		cmdWorkloads.String():      {err: errors.New("connection refused")},
+		cmdPlans.String():          {out: plansFixture},
+		cmdCurrentContext.String(): {out: ""},
+	}
+	if got, err := New().Read(context.Background(), scriptedRunner(responses), linuxFacts()); err == nil {
+		t.Fatalf("Read = %+v, want an error when only plans yielded data", got)
 	}
 }
 
