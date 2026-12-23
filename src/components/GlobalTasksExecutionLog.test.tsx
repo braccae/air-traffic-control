@@ -135,6 +135,7 @@ test('renders the empty console drawer on the default active tab', () => {
   assert.ok(text.includes('Task Queue (0)'));
   assert.ok(text.includes('Ansible Stdout'));
   assert.ok(text.includes('Cluster Syslog'));
+  assert.ok(text.includes('Log Search'));
   assert.ok(text.includes('Vault Audit'));
   assert.ok(text.includes('Queue History'));
   assert.ok(text.includes('Autorefresh 3s'));
@@ -387,12 +388,23 @@ test('renders the queue history tab with its read-only loading panel', () => {
   assert.strictEqual(selectedTabCount(html), 1, 'Queue History tab is the selected one');
 });
 
+test('renders the cross-host log search tab with its form', () => {
+  const html = render({ activeDrawerTab: 'log_search' });
+  const text = textOf(html);
+
+  assert.ok(html.includes('data-testid="cross-host-log-form"'), 'CrossHostLogSearch form renders');
+  assert.ok(html.includes('placeholder="Host id or name (all hosts when empty)"'));
+  assert.ok(html.includes('<option value="200" selected="">200</option>'), 'default limit is 200');
+  assert.ok(text.includes('Search'));
+  assert.strictEqual(selectedTabCount(html), 1, 'Log Search tab is the selected one');
+});
+
 // ---------------------------------------------------------------------------
 // Every drawer tab selects exactly one header button
 // ---------------------------------------------------------------------------
 
 test('each drawer tab selection highlights only its own header button', () => {
-  const tabs = ['active', 'task_queue', 'ansible', 'syslog', 'vault', 'queue_history'] as const;
+  const tabs = ['active', 'task_queue', 'ansible', 'syslog', 'vault', 'queue_history', 'log_search'] as const;
 
   for (const tab of tabs) {
     const html = render({ activeDrawerTab: tab });
