@@ -2,6 +2,7 @@ package journald
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -259,7 +260,7 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 		return nil, fmt.Errorf("invalid journal line count %q", linesCount)
 	}
 
-	cmd := fmt.Sprintf("journalctl%s -n %s --no-pager", scope, linesCount)
+	cmd := fmt.Sprintf("journalctl%s -n %s --no-pager -o json", scope, linesCount)
 	if unit != "" {
 		cmd += " -u " + shellQuote(unit)
 	}
@@ -272,20 +273,109 @@ func (p *Plugin) Read(ctx context.Context, r plugin.Runner, h plugin.HostFacts) 
 		return nil, err
 	}
 
-	rawLines := strings.Split(out, "\n")
-	var lines []string
-	for _, l := range rawLines {
-		t := strings.TrimRight(l, "\r\n ")
-		if t != "" {
-			lines = append(lines, t)
-		}
-	}
-
+	records, skipped := parseJournalRecords(out)
 	return map[string]any{
-		"lines": lines,
-		"unit":  unit,
-		"count": len(lines),
+		"records": records,
+		"unit":    unit,
+		"count":   len(records),
+		"skipped": skipped,
 	}, nil
+}
+
+// defaultRecordPriority is the syslog "info" level used when journald omits or
+// malforms PRIORITY.
+const defaultRecordPriority = 6
+
+// journalRecord is one structured journal entry emitted by Read: the message
+// text plus the fields cross-host search filters on.
+type journalRecord struct {
+	Message   string `json:"message"`
+	Unit      string `json:"unit"`
+	Priority  int    `json:"priority"`
+	Timestamp int64  `json:"timestamp"` // Unix milliseconds; 0 when unknown.
+}
+
+// journalEntry is the subset of one `journalctl -o json` object Read keeps.
+// Raw messages keep a missing field distinguishable from a wrong type.
+type journalEntry struct {
+	Message           json.RawMessage `json:"MESSAGE"`
+	SystemdUnit       json.RawMessage `json:"_SYSTEMD_UNIT"`
+	Priority          json.RawMessage `json:"PRIORITY"`
+	RealtimeTimestamp json.RawMessage `json:"__REALTIME_TIMESTAMP"`
+}
+
+// parseJournalRecords converts `journalctl -o json` output into structured
+// records. Every output line is decoded on its own, so one bad entry never
+// loses the read; skipped counts lines that were not a JSON object or had no
+// usable message.
+func parseJournalRecords(output string) (records []journalRecord, skipped int) {
+	records = []journalRecord{}
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var entry journalEntry
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			skipped++
+			continue
+		}
+		message, ok := jsonString(entry.Message)
+		if !ok || message == "" {
+			skipped++
+			continue
+		}
+		unit, _ := jsonString(entry.SystemdUnit)
+		records = append(records, journalRecord{
+			Message:   message,
+			Unit:      unit,
+			Priority:  journalPriority(entry.Priority),
+			Timestamp: journalTimestamp(entry.RealtimeTimestamp),
+		})
+	}
+	return records, skipped
+}
+
+// jsonString returns raw's string value and whether it decoded as one; null
+// and non-string values are rejected.
+func jsonString(raw json.RawMessage) (string, bool) {
+	if len(raw) == 0 {
+		return "", false
+	}
+	var value any
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "", false
+	}
+	s, ok := value.(string)
+	return s, ok
+}
+
+// journalPriority parses journald's string PRIORITY (0..7); a missing or
+// invalid value defaults to info.
+func journalPriority(raw json.RawMessage) int {
+	s, ok := jsonString(raw)
+	if !ok {
+		return defaultRecordPriority
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(s))
+	if err != nil || n < 0 || n > 7 {
+		return defaultRecordPriority
+	}
+	return n
+}
+
+// journalTimestamp converts journald's microsecond __REALTIME_TIMESTAMP to
+// Unix milliseconds; a missing or invalid value is 0 (unknown).
+func journalTimestamp(raw json.RawMessage) int64 {
+	s, ok := jsonString(raw)
+	if !ok {
+		return 0
+	}
+	micros, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+	if err != nil || micros <= 0 {
+		return 0
+	}
+	return micros / 1000
 }
 
 // ManagementActions returns the v2 management action specifications for systemd-journald.

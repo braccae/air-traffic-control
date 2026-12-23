@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"air-traffic-control/backend/pkg/hostcache"
 )
@@ -411,5 +414,245 @@ func TestPackageNeverProbesHosts(t *testing.T) {
 				t.Fatalf("%s uses %s; only the server handler may use net/http", name, call)
 			}
 		}
+	}
+}
+
+func TestSearchDecodesRecordsAndKeepsLines(t *testing.T) {
+	api, store := newTestAPI(t)
+	seedHost(t, store, `{"id":"node-a","name":"alpha"}`)
+	seedLogs(t, store, "node-a", `{"records":[
+		{"message":"started","unit":"sshd.service","priority":6,"timestamp":1766500000123},
+		{"message":"","unit":"dropped"},
+		{"message":7},
+		{"message":"clamped high","priority":9},
+		{"message":"clamped low","priority":-2},
+		{"message":"bad priority","priority":"high"},
+		{"message":"defaults","unit":5,"timestamp":"soon"}
+	],"unit":"sshd.service"}`)
+
+	_, body := getSearch(t, api, "/api/logs/search")
+	if len(body.Hosts) != 1 {
+		t.Fatalf("hosts = %+v, want one", body.Hosts)
+	}
+	host := body.Hosts[0]
+	want := []Record{
+		{Message: "started", Unit: "sshd.service", Priority: 6, Timestamp: 1766500000123},
+		{Message: "clamped high", Priority: 7},
+		{Message: "clamped low", Priority: 0},
+		{Message: "bad priority", Priority: 6},
+		{Message: "defaults", Priority: 6},
+	}
+	if !reflect.DeepEqual(host.Records, want) {
+		t.Fatalf("records = %+v, want %+v", host.Records, want)
+	}
+	if host.Unit != "sshd.service" || host.Matched != len(want) {
+		t.Fatalf("host = %+v", host)
+	}
+	wantLines := []string{"started", "clamped high", "clamped low", "bad priority", "defaults"}
+	if !reflect.DeepEqual(host.Lines, wantLines) {
+		t.Fatalf("lines = %+v, want each kept record's message %+v", host.Lines, wantLines)
+	}
+	if body.Totals.Lines != len(want) || body.Totals.Matched != len(want) || body.Totals.Truncated {
+		t.Fatalf("totals = %+v", body.Totals)
+	}
+}
+
+func TestSearchLegacyShapesBecomeRecords(t *testing.T) {
+	api, store := newTestAPI(t)
+	seedHost(t, store, `{"id":"node-a","name":"alpha"}`)
+	seedLogs(t, store, "node-a", `{"lines":["one","two"],"unit":"nginx"}`)
+	seedHost(t, store, `{"id":"node-b","name":"beta"}`)
+	seedLogs(t, store, "node-b", `["three", 4, null]`)
+
+	_, body := getSearch(t, api, "/api/logs/search")
+	alpha := hostByName(t, body.Hosts, "alpha")
+	wantAlpha := []Record{
+		{Message: "one", Unit: "nginx", Priority: 6},
+		{Message: "two", Unit: "nginx", Priority: 6},
+	}
+	if !reflect.DeepEqual(alpha.Records, wantAlpha) {
+		t.Fatalf("alpha records = %+v, want %+v", alpha.Records, wantAlpha)
+	}
+	beta := hostByName(t, body.Hosts, "beta")
+	if want := []Record{{Message: "three", Priority: 6}}; !reflect.DeepEqual(beta.Records, want) {
+		t.Fatalf("beta records = %+v, want %+v", beta.Records, want)
+	}
+}
+
+func TestSearchFiltersPriority(t *testing.T) {
+	api, store := newTestAPI(t)
+	seedHost(t, store, `{"id":"node-a","name":"alpha"}`)
+	seedLogs(t, store, "node-a", `{"records":[
+		{"message":"emergency","priority":0},
+		{"message":"error","priority":3},
+		{"message":"info","priority":6},
+		{"message":"debug","priority":7}
+	]}`)
+
+	cases := []struct {
+		query string
+		want  int
+	}{
+		{"", 4},
+		{"?priority=0", 1},
+		{"?priority=3", 2},
+		{"?priority=6", 3},
+		{"?priority=7", 4},
+		{"?priority=3&q=ERR", 1}, // filters AND-combine
+	}
+	for _, tc := range cases {
+		_, body := getSearch(t, api, "/api/logs/search"+tc.query)
+		if got := body.Hosts[0].Matched; got != tc.want {
+			t.Fatalf("priority query %q matched %d, want %d", tc.query, got, tc.want)
+		}
+		if len(body.Hosts[0].Records) != tc.want {
+			t.Fatalf("priority query %q returned %d records, want %d", tc.query, len(body.Hosts[0].Records), tc.want)
+		}
+	}
+}
+
+func TestSearchFiltersUnit(t *testing.T) {
+	api, store := newTestAPI(t)
+	seedHost(t, store, `{"id":"node-a","name":"alpha"}`)
+	seedLogs(t, store, "node-a", `{"records":[
+		{"message":"a","unit":"SSHD.service"},
+		{"message":"b","unit":"sshd-session"},
+		{"message":"c","unit":""},
+		{"message":"d","unit":"nginx"}
+	]}`)
+
+	cases := []struct {
+		query string
+		want  int
+	}{
+		{"", 4},
+		{"?unit=sshd", 2}, // case-insensitive substring
+		{"?unit=SSHD", 2},
+		{"?unit=session", 1},
+		{"?unit=missing", 0},
+	}
+	for _, tc := range cases {
+		_, body := getSearch(t, api, "/api/logs/search"+tc.query)
+		if got := len(body.Hosts[0].Records); got != tc.want {
+			t.Fatalf("unit query %q returned %d records, want %d", tc.query, got, tc.want)
+		}
+		if tc.query == "" {
+			continue // no unit filter: empty units are allowed
+		}
+		for _, record := range body.Hosts[0].Records {
+			if record.Unit == "" {
+				t.Fatalf("unit query %q kept a record with an empty unit: %+v", tc.query, record)
+			}
+		}
+	}
+}
+
+func TestSearchFiltersTimeRange(t *testing.T) {
+	api, store := newTestAPI(t)
+	base := time.Date(2026, 12, 23, 20, 0, 0, 0, time.UTC)
+	baseMS := base.UnixMilli()
+	seedHost(t, store, `{"id":"node-a","name":"alpha"}`)
+	seedLogs(t, store, "node-a", fmt.Sprintf(`{"records":[
+		{"message":"at base","timestamp":%d},
+		{"message":"one hour","timestamp":%d},
+		{"message":"two hours","timestamp":%d},
+		{"message":"unknown","timestamp":0}
+	]}`, baseMS, base.Add(time.Hour).UnixMilli(), base.Add(2*time.Hour).UnixMilli()))
+
+	// Unix seconds for since, RFC 3339 for until: both are inclusive.
+	target := fmt.Sprintf("/api/logs/search?since=%d&until=%s",
+		base.Unix(), url.QueryEscape(base.Add(2*time.Hour).Format(time.RFC3339)))
+	_, body := getSearch(t, api, target)
+	if got := len(body.Hosts[0].Records); got != 3 {
+		t.Fatalf("since/until kept %d records, want 3 (unknown timestamp excluded): %+v", got, body.Hosts[0].Records)
+	}
+
+	// RFC 3339 since excludes the first record; unknown stays excluded.
+	target = fmt.Sprintf("/api/logs/search?since=%s", url.QueryEscape(base.Add(time.Hour).Format(time.RFC3339)))
+	_, body = getSearch(t, api, target)
+	if got := len(body.Hosts[0].Records); got != 2 {
+		t.Fatalf("since kept %d records, want 2: %+v", got, body.Hosts[0].Records)
+	}
+
+	// Until alone keeps only records at or before it; unknown stays excluded.
+	target = fmt.Sprintf("/api/logs/search?until=%s", url.QueryEscape(base.Format(time.RFC3339)))
+	_, body = getSearch(t, api, target)
+	if got := len(body.Hosts[0].Records); got != 1 || body.Hosts[0].Records[0].Message != "at base" {
+		t.Fatalf("until kept %+v, want only the base record", body.Hosts[0].Records)
+	}
+}
+
+func TestSearchRejectsBadFilters(t *testing.T) {
+	api, _ := newTestAPI(t)
+	for _, query := range []string{
+		"priority=8", "priority=-1", "priority=abc", "priority=3.5",
+		"since=yesterday", "until=2026-13-01T00:00:00Z",
+		"since=200&until=100",
+	} {
+		rec, _ := getSearch(t, api, "/api/logs/search?"+query)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("query %q = %d, want 400: %s", query, rec.Code, rec.Body.String())
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil || payload["error"] == "" {
+			t.Fatalf("query %q error payload = %q (err %v)", query, rec.Body.String(), err)
+		}
+	}
+}
+
+func TestSearchRecordsFieldNotList(t *testing.T) {
+	api, store := newTestAPI(t)
+	seedHost(t, store, `{"id":"node-a","name":"alpha"}`)
+	seedLogs(t, store, "node-a", `{"records":"oops","unit":"sshd"}`)
+
+	rec, body := getSearch(t, api, "/api/logs/search")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET = %d, want the host kept: %s", rec.Code, rec.Body.String())
+	}
+	host := body.Hosts[0]
+	if !strings.Contains(strings.Join(host.Warnings, " "), "records field is not a list") {
+		t.Fatalf("warnings = %+v, want the records-type warning", host.Warnings)
+	}
+	if host.Unit != "sshd" || len(host.Records) != 0 || len(host.Lines) != 0 {
+		t.Fatalf("host = %+v, want the unit and no records", host)
+	}
+}
+
+func TestSearchCapsRecordsAndLinesTogether(t *testing.T) {
+	api, store := newTestAPI(t)
+	entries := make([]map[string]any, 250)
+	for i := range entries {
+		entries[i] = map[string]any{
+			"message":   fmt.Sprintf("rec %03d", i),
+			"unit":      "u.service",
+			"priority":  6,
+			"timestamp": int64(1766500000000 + i),
+		}
+	}
+	raw, err := json.Marshal(map[string]any{"records": entries, "unit": "u.service"})
+	if err != nil {
+		t.Fatalf("marshal records: %v", err)
+	}
+	seedHost(t, store, `{"id":"node-a","name":"alpha"}`)
+	seedLogs(t, store, "node-a", string(raw))
+
+	_, body := getSearch(t, api, "/api/logs/search?limit=5")
+	host := body.Hosts[0]
+	if host.Matched != 250 || !host.Truncated {
+		t.Fatalf("host = %+v, want 250 matched and truncated", host)
+	}
+	if len(host.Records) != 5 || len(host.Lines) != 5 {
+		t.Fatalf("kept records=%d lines=%d, want 5 each", len(host.Records), len(host.Lines))
+	}
+	for i := range host.Records {
+		if host.Lines[i] != host.Records[i].Message {
+			t.Fatalf("lines[%d] = %q, want record message %q", i, host.Lines[i], host.Records[i].Message)
+		}
+	}
+
+	// The maximum accepted limit still hits the per-host cap.
+	_, body = getSearch(t, api, "/api/logs/search?limit=1000")
+	if got := len(body.Hosts[0].Records); got != perHostLimit {
+		t.Fatalf("limit=1000 kept %d records, want %d", got, perHostLimit)
 	}
 }

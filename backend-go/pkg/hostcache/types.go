@@ -88,7 +88,7 @@ type ContainersUpdate struct {
 // SectionEntry is a row of host_section_cache. DataJSON is opaque to this package.
 type SectionEntry struct {
 	DataJSON  json.RawMessage `json:"data"`
-	UpdatedAt int64           `json:"updatedAt"`
+	UpdatedAt int64           `json:"updatedAt"` // Unix milliseconds.
 }
 
 // Task mirrors a row of the `tasks` table using TS camelCase keys. Logs is the
