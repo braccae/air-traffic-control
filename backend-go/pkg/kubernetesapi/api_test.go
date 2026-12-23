@@ -327,6 +327,7 @@ func TestOverviewUpgradeState(t *testing.T) {
 
 	want := UpgradeState{
 		TargetVersion: "v1.30.0",
+		TargetSource:  "observed",
 		NodesTotal:    4,
 		NodesCurrent:  1,
 		NodesBehind:   2,
@@ -343,6 +344,52 @@ func TestOverviewUpgradeState(t *testing.T) {
 	}
 	if body.Totals.NodesOutdated != 3 {
 		t.Fatalf("totals.nodesOutdated = %d, want 3", body.Totals.NodesOutdated)
+	}
+}
+
+// TestOverviewUpgradeTargetFromPlan wires the cached Plans into the assessment:
+// the Plan's intended version wins over the newer observed nodes, which are
+// counted ahead and excluded from the outdated total and the advisory plan.
+func TestOverviewUpgradeTargetFromPlan(t *testing.T) {
+	api, store := newTestAPI(t)
+
+	seedHost(t, store, `{"id":"node-a","name":"alpha"}`)
+	seedSection(t, store, "node-a", `{
+		"serverVersion":"v1.30.2",
+		"nodes":[
+			{"name":"worker-a","ready":true,"roles":["worker"],"kubeletVersion":"v1.30.2+k3s1"},
+			{"name":"cp-1","ready":true,"roles":["control-plane"],"kubeletVersion":"v1.29.0"}
+		],
+		"upgradePlans":[
+			{"name":"k3s-server","namespace":"system-upgrade","concurrency":1,"version":"v1.29.4+k3s1"}
+		]
+	}`)
+
+	rec, body := getOverview(t, api)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/kubernetes = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	want := UpgradeState{
+		TargetVersion: "v1.29.4+k3s1",
+		TargetSource:  "plan",
+		NodesTotal:    2,
+		NodesAhead:    1,
+		NodesBehind:   1,
+		Outdated:      true,
+		Plan: []UpgradeStep{
+			testStep(1, "cp-1", "control-plane", "v1.29.0", "v1.29.4+k3s1", true),
+		},
+	}
+	if got := body.Hosts[0].Upgrade; !reflect.DeepEqual(got, want) {
+		t.Fatalf("upgrade = %+v, want %+v", got, want)
+	}
+	// Only the behind node is outdated; the ahead node is a skew note.
+	if body.Totals.NodesOutdated != 1 {
+		t.Fatalf("totals.nodesOutdated = %d, want 1", body.Totals.NodesOutdated)
+	}
+	if body.Totals.UpgradePlans != 1 {
+		t.Fatalf("totals.upgradePlans = %d, want 1", body.Totals.UpgradePlans)
 	}
 }
 
