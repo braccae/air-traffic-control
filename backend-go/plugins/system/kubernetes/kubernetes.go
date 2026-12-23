@@ -2,9 +2,12 @@
 // inventories Kubernetes/K3s cluster nodes, workloads and versions through the
 // portable kubectl client (K3s ships the same client as `k3s kubectl`).
 //
-// This increment is deliberately READ-ONLY: it only runs `kubectl version`,
-// `kubectl get` and `kubectl config current-context`. No action is declared, so
-// nothing in this package can mutate the cluster.
+// Reads are READ-ONLY: the plugin only runs `kubectl version`, `kubectl get`
+// and `kubectl config current-context`. The only declared actions are `cordon`
+// and `uncordon`: each compiles one declarative `ansible.builtin.command` step
+// with a fixed argv (`kubectl`, the literal action and a validated DNS-1123
+// node name) for the operator to stage in the mutation queue and confirm. The
+// plugin itself executes nothing.
 package kubernetes
 
 import (
@@ -52,6 +55,7 @@ var (
 	_ plugin.Plugin               = (*Plugin)(nil)
 	_ plugin.Reader               = (*Plugin)(nil)
 	_ newapi.DataCollectionPlugin = (*Plugin)(nil)
+	_ newapi.ManagementPlugin     = (*Plugin)(nil)
 )
 
 func init() {
@@ -572,4 +576,151 @@ func intOr(v *int, fallback int) int {
 		return fallback
 	}
 	return *v
+}
+
+// --- Gated node actions ---
+//
+// The two actions below only COMPILE a declarative task: this package never
+// runs kubectl itself. The TaskSpec is staged in the mutation queue and run by
+// the queue executor only after the operator confirms it.
+
+// maxNodeNameLen is the DNS-1123 subdomain limit for a Kubernetes node name.
+const maxNodeNameLen = 253
+
+// ManagementActions returns the only two mutations this plugin declares:
+// cordon and uncordon. Both are reversible maintenance actions that take one
+// required node name.
+func (p *Plugin) ManagementActions() []newapi.ManagementActionSpec {
+	return []newapi.ManagementActionSpec{
+		{
+			ActionSpec: plugin.ActionSpec{
+				Name:        "cordon",
+				Label:       "Cordon Node",
+				Description: "Mark a node unschedulable so new pods are not placed on it",
+				Options: []plugin.OptionSchema{
+					{Name: "node", Type: "string", Required: true, Description: "Kubernetes node name (DNS-1123 subdomain)"},
+				},
+			},
+			Category:         newapi.ActionCategoryMaintenance,
+			Idempotent:       true,
+			Dangerous:        true,
+			ConfirmPrompt:    "Cordon this node? New pods will no longer be scheduled on it.",
+			InvalidatesKinds: []plugin.Kind{plugin.KindSystem},
+		},
+		{
+			ActionSpec: plugin.ActionSpec{
+				Name:        "uncordon",
+				Label:       "Uncordon Node",
+				Description: "Mark a node schedulable again so new pods may be placed on it",
+				Options: []plugin.OptionSchema{
+					{Name: "node", Type: "string", Required: true, Description: "Kubernetes node name (DNS-1123 subdomain)"},
+				},
+			},
+			Category:         newapi.ActionCategoryMaintenance,
+			Idempotent:       true,
+			Dangerous:        true,
+			ConfirmPrompt:    "Uncordon this node? New pods may be scheduled on it again.",
+			InvalidatesKinds: []plugin.Kind{plugin.KindSystem},
+		},
+	}
+}
+
+// Actions projects the legacy ActionSpec slice from ManagementActions.
+func (p *Plugin) Actions() []plugin.ActionSpec {
+	mgmt := p.ManagementActions()
+	specs := make([]plugin.ActionSpec, len(mgmt))
+	for i, m := range mgmt {
+		specs[i] = m.ActionSpec
+	}
+	return specs
+}
+
+// managementAction returns the declared spec for the exact action name. The
+// match is case-sensitive so the compiled argv always carries the literal
+// lowercase kubectl subcommand.
+func (p *Plugin) managementAction(action string) (newapi.ManagementActionSpec, bool) {
+	for _, spec := range p.ManagementActions() {
+		if spec.Name == action {
+			return spec, true
+		}
+	}
+	return newapi.ManagementActionSpec{}, false
+}
+
+// ValidateAction validates one cordon/uncordon request: the action must be
+// declared, the required node option present, its value a Go string and a
+// valid Kubernetes node name. The last check is what keeps shell syntax such
+// as "--all", "; rm -rf /" or "$(id)" out of the compiled argv.
+func (p *Plugin) ValidateAction(h plugin.HostFacts, action string, opts map[string]any) error {
+	spec, ok := p.managementAction(action)
+	if !ok {
+		return fmt.Errorf("unsupported kubernetes action: %s", action)
+	}
+	if err := newapi.ValidateManagementOptions(spec, opts); err != nil {
+		return err
+	}
+	raw := opts["node"]
+	node, ok := raw.(string)
+	if !ok {
+		return fmt.Errorf("option %q for action %q must be a string, got %T", "node", spec.Name, raw)
+	}
+	if !validNodeName(node) {
+		return fmt.Errorf("invalid Kubernetes node name %q: must be a DNS-1123 subdomain (lowercase alphanumerics, '-' or '.', at most %d characters, each dot-separated label non-empty and starting/ending with an alphanumeric)", node, maxNodeNameLen)
+	}
+	return nil
+}
+
+// Compile turns a validated cordon/uncordon request into exactly one
+// declarative ansible.builtin.command step with a fixed argv: kubectl, the
+// literal action and the node name. No shell is involved and no other option
+// is interpolated.
+func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any) (plugin.TaskSpec, error) {
+	if err := p.ValidateAction(h, action, opts); err != nil {
+		return plugin.TaskSpec{}, err
+	}
+	node, _ := opts["node"].(string) // ValidateAction proved the type
+	verb := "Cordon"
+	if action == "uncordon" {
+		verb = "Uncordon"
+	}
+	return plugin.TaskSpec{
+		Name: fmt.Sprintf("%s Kubernetes node %s", verb, node),
+		Steps: []plugin.TaskStep{
+			{
+				Name:   fmt.Sprintf("kubectl %s %s", action, node),
+				Module: "ansible.builtin.command",
+				Params: map[string]any{"argv": []string{kubectlBinary, action, node}},
+			},
+		},
+	}, nil
+}
+
+// validNodeName reports whether name is a DNS-1123 subdomain, the only shape a
+// Kubernetes node name can have: lowercase alphanumerics, '-' and '.', at most
+// 253 characters, and every dot-separated label non-empty and starting and
+// ending with an alphanumeric.
+func validNodeName(name string) bool {
+	if len(name) > maxNodeNameLen {
+		return false
+	}
+	for _, label := range strings.Split(name, ".") {
+		if label == "" {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !isLowerAlnum(c) && c != '-' {
+				return false
+			}
+		}
+		if !isLowerAlnum(label[0]) || !isLowerAlnum(label[len(label)-1]) {
+			return false
+		}
+	}
+	return true
+}
+
+// isLowerAlnum reports whether c is a lowercase ASCII letter or a digit.
+func isLowerAlnum(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
 }

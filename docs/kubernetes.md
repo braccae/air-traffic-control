@@ -1,15 +1,18 @@
 # Kubernetes / K3s inventory (`system/kubernetes`)
 
-`system/kubernetes` is a read-only Go plugin that inventories a Kubernetes or
-K3s cluster through the portable `kubectl` client running on the managed host.
-This first increment reports cluster nodes, workload health and the versions
-the cluster runs; it never mutates the cluster.
+`system/kubernetes` is a Go plugin that inventories a Kubernetes or K3s
+cluster through the portable `kubectl` client running on the managed host, and
+declares exactly two gated maintenance actions (`cordon` and `uncordon`). The
+read path only reports cluster nodes, workload health and the versions the
+cluster runs; the actions only compile a declarative task that the operator
+stages and runs through the mutation queue after confirming it (section 4).
 
 | Piece | Location |
 | --- | --- |
 | Plugin | `backend-go/plugins/system/kubernetes/kubernetes.go` |
 | Registered as | `system/kubernetes` (`plugin.KindSystem`) |
-| Tests | `backend-go/plugins/system/kubernetes/kubernetes_test.go` |
+| Read tests | `backend-go/plugins/system/kubernetes/kubernetes_test.go` |
+| Action tests | `backend-go/plugins/system/kubernetes/kubernetes_actions_test.go` |
 
 The plugin is blank-imported in `backend-go/plugins/all/all.go`.
 
@@ -102,7 +105,9 @@ as the rest of the host commands, so it inherits that user's environment:
   `KUBECONFIG` at `/etc/rancher/k3s/k3s.yaml` (world-readable copy or a
   user-scoped copy, since the original is root-only).
 - **Permissions**: a ServiceAccount or user with `get`/`list` on nodes and the
-  three workload kinds is enough. Nothing needs write access.
+  three workload kinds is enough for the read path. The `cordon`/`uncordon`
+  actions additionally need `patch` on nodes (nothing needs `delete`, and no
+  pod is evicted).
 
 `Requirements()` declares no host package and no Ansible Galaxy collection:
 `kubectl` installation varies by distribution (and K3s provides it through the
@@ -126,13 +131,59 @@ as the rest of the host commands, so it inherits that user's environment:
 
 ---
 
-## 4. Read-only scope
+## 4. Actions (gated mutations)
 
-This increment implements only `plugin.Plugin`, `plugin.Reader` and
-`newapi.DataCollectionPlugin`. It declares **no actions and no Ansible task
-modules**, and it only runs `version`, `get` and `config current-context`.
-Nothing in this package can `apply`, `delete`, `scale`, `cordon`, `drain` or
-otherwise mutate the cluster.
+The read path is unchanged and still read-only: `Read`, `Probe` and the
+aggregation API only run `version`, `get` and `config current-context`. The
+plugin additionally implements `newapi.ManagementPlugin` with **exactly two**
+actions, both reversible maintenance actions that take one required option:
+
+| Action | Label | Confirmation prompt |
+| --- | --- | --- |
+| `cordon` | Cordon Node | Cordon this node? New pods will no longer be scheduled on it. |
+| `uncordon` | Uncordon Node | Uncordon this node? New pods may be scheduled on it again. |
+
+Both are `maintenance`, idempotent and marked dangerous (they mutate cluster
+state, so the UI confirmation is the gate), and both invalidate the `system`
+cache. No other mutation exists: the plugin declares no `drain`, `scale`,
+`delete`, `apply` or upgrade action, and it never evicts pods.
+
+### Node name validation
+
+The `node` option must be a Go string holding a valid Kubernetes node name, a
+DNS-1123 subdomain: lowercase alphanumerics, `-` and `.`, at most 253
+characters, every dot-separated label non-empty and starting and ending with an
+alphanumeric. `ValidateAction` checks the required field, the Go type and this
+rule before anything is compiled, which is what keeps `--all`,
+`; rm -rf /`, `$(id)`, backticks and spaces out of the argv. Anything else is
+rejected with an error naming the rule.
+
+### Compiled task
+
+`Compile` re-runs `ValidateAction` and returns exactly one step:
+
+| Field | Value |
+| --- | --- |
+| Module | `ansible.builtin.command` (never `ansible.builtin.shell`) |
+| Params | `argv: ["kubectl", "<cordon or uncordon>", "<node>"]` |
+| Become | unset (inherits the play setting) |
+| Task name | `Cordon Kubernetes node <node>` / `Uncordon Kubernetes node <node>` |
+
+No other option is interpolated into the argv, so extra options never reach the
+command.
+
+### Gating flow
+
+1. The action is compiled to a declarative `TaskSpec` (`ManagementActions` ->
+   `Compile`, which validates first).
+2. The operator stages it in the mutation queue (`POST /api/queue/task`).
+3. The operator confirms and runs it (`POST /api/queue/execute`), one task at a
+   time, halting on failure.
+4. The API audit log records the calls.
+
+The plugin executes nothing itself: it starts no kubectl process, no SSH
+session and no Ansible run. `cordon` and `uncordon` pair with the advisory
+upgrade plan in section 5, which remains read-only.
 
 ---
 
@@ -251,8 +302,9 @@ no SSH, no mutation:
   of the target gets no step, so the plan never renders a downgrade row. Steps
   are ordered control plane first (sorted by node name), then workers, then
   unknown roles, with a dense 1-based `order` - the documented K3s upgrade
-  order encoding "one node at a time". It is advisory only: no drain, cordon,
-  reboot or upgrade command, and nothing here touches a cluster.
+  order encoding "one node at a time". It is advisory only: no drain, reboot
+  or upgrade command, and nothing here touches a cluster (cordon/uncordon are
+  separate gated actions, section 4).
 - **Totals.** `totals.nodesOutdated` sums the behind and unknown nodes across
   all hosts; an ahead node is excluded.
 
@@ -313,8 +365,9 @@ or a malformed entry cannot break the view:
   row, so no downgrade step is shown. The view only displays that order; it
   never renumbers or reorders the entries beyond sorting by `order` for safety.
 
-The plan is advisory and read-only: it carries no drain, cordon, reboot or
-upgrade command, and the view offers no cluster action.
+The plan is advisory and read-only: it carries no drain, reboot or upgrade
+command, and the view offers no cluster action (the cordon/uncordon actions
+from section 4 have no UI yet).
 
 ### Upgrade plans
 
@@ -335,7 +388,9 @@ action.
 
 - Per-node kubeconfig overrides (the cluster selector groups by the active
   context, it does not switch contexts per host).
-- Mutations (cordon, drain, scale) only behind an approval gate with the
+- Kubernetes view buttons for the `cordon`/`uncordon` actions (this increment
+  adds no frontend change; the actions are already compiled by the plugin).
+- Remaining mutations (drain, scale) behind the same approval gate with the
   Ansible mutation queue.
 - Live cluster queries from the UI (the current view is cached-only).
 
@@ -356,6 +411,14 @@ section, one failing command, every command failing, empty output, context
 cancellation (before, during and after each section), upgrade plan parsing
 (sorting, default concurrency, condition mapping, malformed items), the
 optional Plan CRD failure and the 500-entry truncation caps.
+
+The action tests (`kubernetes_actions_test.go`) cover the two declared specs
+and their metadata, the accepted node names (`worker-1`, a FQDN-like
+`node1.k3s.local`, a 253-character name), the rejected ones (empty, missing,
+nil, int, uppercase, space, `; rm -rf /`, `$(id)`, backticks, `--all`, `-node`,
+`node-`, `a/b`, `..`, 254 characters, newline), the exact argv for both
+actions, the zero `TaskSpec` on invalid input, extra options never reaching the
+argv and no compiled step using a shell.
 
 The aggregation API is tested over a seeded SQLite store in a temp directory
 (empty store, sorted healthy hosts, malformed and partial sections, a host
