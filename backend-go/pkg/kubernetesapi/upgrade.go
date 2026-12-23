@@ -7,19 +7,25 @@ import (
 )
 
 // UpgradeState is the read-only upgrade assessment of one host's cluster,
-// computed purely from cached server and kubelet versions. The zero state (no
-// parseable version at all) says nothing and leaves Outdated false.
+// computed purely from cached server, kubelet and Plan versions. The zero state
+// (no parseable version at all) says nothing and leaves Outdated false.
 type UpgradeState struct {
-	// TargetVersion is the highest parseable version seen in this host's
-	// cluster (server + nodes), "" when nothing parsed.
-	TargetVersion string        `json:"targetVersion,omitempty"`
-	NodesTotal    int           `json:"nodesTotal"`
-	NodesCurrent  int           `json:"nodesCurrent"` // equal to TargetVersion
-	NodesBehind   int           `json:"nodesBehind"`  // lower than TargetVersion
-	NodesAhead    int           `json:"nodesAhead"`   // higher than TargetVersion
-	NodesUnknown  int           `json:"nodesUnknown"` // unparseable kubeletVersion
-	Outdated      bool          `json:"outdated"`     // any node behind, ahead or unknown
-	Plan          []UpgradeStep `json:"plan"`         // empty slice, never nil
+	// TargetVersion is the upgrade target of this host's cluster: the highest
+	// parseable system-upgrade-controller Plan version when one exists,
+	// otherwise the highest parseable version seen (server + nodes); "" when
+	// nothing parsed.
+	TargetVersion string `json:"targetVersion,omitempty"`
+	// TargetSource says where TargetVersion came from: "plan" for a cached
+	// system-upgrade-controller Plan, "observed" for the cluster itself and ""
+	// when nothing parsed.
+	TargetSource string        `json:"targetSource,omitempty"`
+	NodesTotal   int           `json:"nodesTotal"`
+	NodesCurrent int           `json:"nodesCurrent"` // equal to TargetVersion
+	NodesBehind  int           `json:"nodesBehind"`  // lower than TargetVersion
+	NodesAhead   int           `json:"nodesAhead"`   // higher than TargetVersion (skew note)
+	NodesUnknown int           `json:"nodesUnknown"` // unparseable kubeletVersion
+	Outdated     bool          `json:"outdated"`     // any node behind or unknown
+	Plan         []UpgradeStep `json:"plan"`         // empty slice, never nil
 }
 
 // UpgradeStep is one advisory step of the ordered upgrade plan. The plan is
@@ -136,35 +142,41 @@ func compareInts(a, b int) int {
 	return 0
 }
 
-// buildUpgradeState compares every node kubelet version with the highest
-// version observed in the cluster and builds an advisory, ordered plan. It is
-// a pure function: no store, no context, no host access.
-func buildUpgradeState(serverVersion string, nodes []Node) UpgradeState {
+// buildUpgradeState compares every node kubelet version with the upgrade target
+// and builds an advisory, ordered plan. The target is the highest parseable
+// Plan version (the intended upgrade) when one exists, else the highest version
+// observed in the cluster; a node above the target is a skew note, not work.
+// It is a pure function: no store, no context, no host access.
+func buildUpgradeState(serverVersion string, nodes []Node, plans []UpgradePlan) UpgradeState {
 	state := UpgradeState{Plan: []UpgradeStep{}}
 
 	parsed := make([]parsedVersion, len(nodes))
 	valid := make([]bool, len(nodes))
 	target := parsedVersion{}
 	haveTarget := false
-	consider := func(raw string) (parsedVersion, bool) {
-		v, ok := parseKubeVersion(raw)
-		if !ok {
-			return parsedVersion{}, false
-		}
-		if !haveTarget || compareKubeVersions(v, target) > 0 {
-			target, haveTarget = v, true
-		}
-		return v, true
+	if v, ok := parseKubeVersion(serverVersion); ok {
+		target, haveTarget = v, true
 	}
-
-	consider(serverVersion)
 	for i, n := range nodes {
-		parsed[i], valid[i] = consider(n.KubeletVersion)
+		parsed[i], valid[i] = parseKubeVersion(n.KubeletVersion)
+		if valid[i] && (!haveTarget || compareKubeVersions(parsed[i], target) > 0) {
+			target, haveTarget = parsed[i], true
+		}
+	}
+	targetSource := ""
+	if haveTarget {
+		targetSource = "observed"
+	}
+	// The Plan's spec.version is the intended target, so it wins over anything
+	// observed even when it is lower (a node already ahead is not downgraded).
+	if planTarget, ok := highestPlanVersion(plans); ok {
+		target, haveTarget, targetSource = planTarget, true, "plan"
 	}
 	if !haveTarget {
 		return state
 	}
 	state.TargetVersion = target.String()
+	state.TargetSource = targetSource
 
 	steps := make([]UpgradeStep, 0, len(nodes))
 	for i, n := range nodes {
@@ -188,11 +200,13 @@ func buildUpgradeState(serverVersion string, nodes []Node) UpgradeState {
 			state.NodesCurrent++
 			continue
 		}
-		if cmp < 0 {
-			state.NodesBehind++
-		} else {
+		if cmp > 0 {
+			// Already newer than the plan intends: no step, so the plan never
+			// renders a downgrade row.
 			state.NodesAhead++
+			continue
 		}
+		state.NodesBehind++
 		steps = append(steps, UpgradeStep{
 			Node:  n.Name,
 			Role:  role,
@@ -201,7 +215,7 @@ func buildUpgradeState(serverVersion string, nodes []Node) UpgradeState {
 			Ready: n.Ready,
 		})
 	}
-	state.Outdated = state.NodesBehind > 0 || state.NodesAhead > 0 || state.NodesUnknown > 0
+	state.Outdated = state.NodesBehind > 0 || state.NodesUnknown > 0
 
 	// Control plane first (the documented K3s order), then workers, then
 	// unknown roles; within a role by node name so the plan is deterministic.
@@ -217,6 +231,25 @@ func buildUpgradeState(serverVersion string, nodes []Node) UpgradeState {
 	}
 	state.Plan = steps
 	return state
+}
+
+// highestPlanVersion returns the highest parseable spec.version across the
+// cached upgrade plans: the version the upgrade controller intends to roll out.
+// A Plan with an empty or garbage version is skipped, and latestVersion is
+// never considered because it is display-only.
+func highestPlanVersion(plans []UpgradePlan) (parsedVersion, bool) {
+	var target parsedVersion
+	found := false
+	for _, plan := range plans {
+		v, ok := parseKubeVersion(plan.Version)
+		if !ok {
+			continue
+		}
+		if !found || compareKubeVersions(v, target) > 0 {
+			target, found = v, true
+		}
+	}
+	return target, found
 }
 
 // roleFor classifies a node from its role labels.

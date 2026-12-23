@@ -2,12 +2,12 @@ package kubernetesapi
 
 // Residual coverage for the arms ordinary input cannot reach.
 //
-// upgrade.go:194 (`state.NodesAhead++`) is a proven ceiling, not a gap.
-// consider() sets `target` to the maximum parsed version over the server
-// version and every node kubelet version, so for every node
-// compareKubeVersions(parsed[i], target) <= 0 and the `cmp > 0` arm cannot
-// run unless the comparator were non-transitive. It is deliberately left
-// uncovered and buildUpgradeState stays at 97.7%.
+// upgrade.go's `state.NodesAhead++` arm used to be a proven ceiling: the target
+// was the maximum observed version, so no node could compare above it. The
+// target can now come from a cached system-upgrade-controller Plan whose
+// intended version is lower than a node's kubelet version, so the arm is
+// reachable and covered by TestBuildUpgradeState ("plan target lower than a
+// node makes it ahead"). The cases below remain genuinely residual.
 
 import (
 	"encoding/json"

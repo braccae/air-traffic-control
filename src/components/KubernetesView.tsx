@@ -64,6 +64,8 @@ export interface KubernetesUpgradePlan {
  */
 export interface KubernetesUpgradeState {
   targetVersion?: string;
+  /** Where the target came from: a cached upgrade Plan or the observed cluster. */
+  targetSource?: 'plan' | 'observed';
   nodesTotal: number;
   nodesCurrent: number;
   nodesBehind: number;
@@ -248,8 +250,14 @@ export function parseKubernetesUpgrade(raw: unknown): KubernetesUpgradeState {
   }
   plan.sort((a, b) => a.order - b.order || a.node.localeCompare(b.node));
 
+  // Unknown target sources are dropped rather than trusted, so an older or
+  // newer daemon cannot make the view render a hint it does not understand.
+  const targetSource = toText(obj.targetSource);
+  const source = targetSource === 'plan' || targetSource === 'observed' ? targetSource : undefined;
+
   return {
     targetVersion: toText(obj.targetVersion) || undefined,
+    targetSource: source,
     nodesTotal: toNumber(obj.nodesTotal),
     nodesCurrent: toNumber(obj.nodesCurrent),
     nodesBehind: toNumber(obj.nodesBehind),
@@ -322,7 +330,7 @@ export function computeKubernetesTotals(hosts: KubernetesHost[]): KubernetesTota
     for (const node of host.nodes) {
       if (node.ready) totals.nodesReady += 1;
     }
-    totals.nodesOutdated += host.upgrade.nodesBehind + host.upgrade.nodesAhead + host.upgrade.nodesUnknown;
+    totals.nodesOutdated += host.upgrade.nodesBehind + host.upgrade.nodesUnknown;
     totals.upgradePlans += host.upgradePlans.length;
     totals.workloads += host.workloads.length;
     for (const workload of host.workloads) {
@@ -591,7 +599,7 @@ export const KubernetesOverview: React.FC<{
       id: 'outdated',
       label: 'Nodes outdated',
       value: summary.nodesOutdated,
-      hint: 'behind, ahead or unknown',
+      hint: 'behind or unknown',
       color: summary.nodesOutdated > 0 ? 'text-[#ffd580]' : 'text-[#8cd6cb]',
     },
     {
@@ -889,6 +897,14 @@ export const KubernetesOverview: React.FC<{
                     {host.upgrade.targetVersion && (
                       <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-[#121528] text-[#c3c6d2] border border-[#26293c]">
                         target <span className="text-[#8cd6cb]">{host.upgrade.targetVersion}</span>
+                        {host.upgrade.targetSource === 'plan' && (
+                          <span
+                            data-testid="kubernetes-upgrade-target-source"
+                            className="ml-1 text-[#8d909b]"
+                          >
+                            from upgrade plan
+                          </span>
+                        )}
                       </span>
                     )}
                   </div>

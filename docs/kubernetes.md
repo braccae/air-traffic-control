@@ -175,7 +175,7 @@ Response shape:
       "upgradePlans": [
         { "name": "k3s-server", "namespace": "system-upgrade", "concurrency": 1, "version": "v1.30.1+k3s1", "latestVersion": "v1.29.4+k3s1", "complete": false, "progressing": true }
       ],
-      "upgrade": { "targetVersion": "v1.29.4+k3s1", "nodesTotal": 1, "nodesCurrent": 1, "nodesBehind": 0, "nodesAhead": 0, "nodesUnknown": 0, "outdated": false, "plan": [] },
+      "upgrade": { "targetVersion": "v1.30.1+k3s1", "targetSource": "plan", "nodesTotal": 1, "nodesCurrent": 0, "nodesBehind": 1, "nodesAhead": 0, "nodesUnknown": 0, "outdated": true, "plan": [{ "order": 1, "node": "worker-a", "role": "worker", "from": "v1.29.4+k3s1", "to": "v1.30.1+k3s1", "ready": true }] },
       "warnings": ["workloads: invalid character 'o' in literal null"]
     }
   ],
@@ -184,7 +184,7 @@ Response shape:
     "hostsWithCluster": 1,
     "nodes": 1,
     "nodesReady": 1,
-    "nodesOutdated": 0,
+    "nodesOutdated": 1,
     "workloads": 1,
     "workloadsReady": 0,
     "workloadsUnavailable": 1,
@@ -233,21 +233,28 @@ no SSH, no mutation:
   suffixes are split off before the numeric comparison. The flavor never
   affects ordering and a release sorts after its prereleases; an empty or
   non-numeric version is reported as unknown, never guessed and never a panic.
-- **Target and per-node counters.** The target is the highest version observed
-  in the cluster (server and nodes), rendered normalized as
-  `vX.Y.Z[-pre][+flavor]`; with nothing parseable it is empty and the whole
-  state stays zero with `outdated: false`. `nodesCurrent` equals the target,
-  `nodesBehind` is lower, `nodesAhead` is higher, `nodesUnknown` could not be
-  parsed and `outdated` is true when any of the last three is non-zero.
-- **Plan.** One step per node that differs from the target or has an
+- **Target and source.** The target is the highest parseable
+  `system-upgrade-controller` Plan `spec.version` (the intended upgrade) when
+  any Plan carries one, and `targetSource` is `"plan"`; otherwise it is the
+  highest version observed in the cluster (server and nodes) and
+  `targetSource` is `"observed"`. `latestVersion` is display-only and never
+  used. The target is rendered normalized as `vX.Y.Z[-pre][+flavor]`; with
+  nothing parseable it is empty, `targetSource` is omitted and the whole state
+  stays zero with `outdated: false`.
+- **Per-node counters.** `nodesCurrent` equals the target, `nodesBehind` is
+  lower, `nodesAhead` is higher (a skew note: the node is already newer than
+  the Plan intends), `nodesUnknown` could not be parsed and `outdated` is true
+  only when a node is behind or unknown.
+- **Plan.** One step per node that needs action: behind the target or with an
   unparseable version (`from` is the normalized version, or the raw text when
-  unknown; `to` is the target), with `ready` copied from the node. Steps are
-  ordered control plane first (sorted by node name), then workers, then
+  unknown; `to` is the target), with `ready` copied from the node. A node ahead
+  of the target gets no step, so the plan never renders a downgrade row. Steps
+  are ordered control plane first (sorted by node name), then workers, then
   unknown roles, with a dense 1-based `order` - the documented K3s upgrade
   order encoding "one node at a time". It is advisory only: no drain, cordon,
   reboot or upgrade command, and nothing here touches a cluster.
-- **Totals.** `totals.nodesOutdated` sums the behind, ahead and unknown nodes
-  across all hosts.
+- **Totals.** `totals.nodesOutdated` sums the behind and unknown nodes across
+  all hosts; an ahead node is excluded.
 
 ---
 
@@ -290,16 +297,21 @@ Each host card renders the `upgrade` object from section 5; every field is
 normalized by the tolerant `parseKubernetesUpgrade` parser, so an older daemon
 or a malformed entry cannot break the view:
 
-- **Target.** `targetVersion` is the highest observed version in the cluster
-  (server and nodes). It is unset when nothing parsed, and then the card shows
+- **Target.** `targetVersion` is the highest cached Plan version when one
+  parsed (the intended upgrade), else the highest observed version in the
+  cluster (server and nodes). `targetSource` says which: when it is `plan` the
+  target chip carries a small "from upgrade plan" hint; `observed` adds
+  nothing. The target is unset when nothing parsed, and then the card shows
   "No upgrade assessment (no parseable version)." instead of numbers.
 - **Counters.** `nodesTotal`, `nodesCurrent` (equal to the target),
   `nodesBehind`, `nodesAhead` and `nodesUnknown` are shown as small chips;
-  `outdated` (any behind, ahead or unknown node) drives the `Outdated` badge.
-- **Plan.** `Upgrade plan (advisory)` lists one row per step (`order`, node,
-  role, from, to, ready), ordered by the daemon: control plane first, then
-  workers, then unknown roles. The view only displays that order; it never
-  renumbers or reorders the entries beyond sorting by `order` for safety.
+  `outdated` (a node behind or unknown - an ahead node is a skew note, not
+  outdated) drives the `Outdated` badge.
+- **Plan.** `Upgrade plan (advisory)` lists one row per step that needs action
+  (`order`, node, role, from, to, ready), ordered by the daemon: control plane
+  first, then workers, then unknown roles. A node ahead of the target has no
+  row, so no downgrade step is shown. The view only displays that order; it
+  never renumbers or reorders the entries beyond sorting by `order` for safety.
 
 The plan is advisory and read-only: it carries no drain, cordon, reboot or
 upgrade command, and the view offers no cluster action.

@@ -295,6 +295,7 @@ test('parseKubernetesUpgrade collapses missing, null and garbage input to the em
   for (const raw of [undefined, null, 42, 'nope', [], ['plan'], { plan: 'nope' }]) {
     const parsed = parseKubernetesUpgrade(raw);
     assert.equal(parsed.targetVersion, undefined);
+    assert.equal(parsed.targetSource, undefined);
     assert.equal(parsed.nodesTotal, 0);
     assert.equal(parsed.nodesCurrent, 0);
     assert.equal(parsed.nodesBehind, 0);
@@ -302,6 +303,17 @@ test('parseKubernetesUpgrade collapses missing, null and garbage input to the em
     assert.equal(parsed.nodesUnknown, 0);
     assert.equal(parsed.outdated, false);
     assert.deepEqual(parsed.plan, []);
+  }
+});
+
+test('parseKubernetesUpgrade keeps the known target sources', () => {
+  assert.equal(parseKubernetesUpgrade({ targetSource: 'plan' }).targetSource, 'plan');
+  assert.equal(parseKubernetesUpgrade({ targetSource: ' observed ' }).targetSource, 'observed');
+});
+
+test('parseKubernetesUpgrade drops an unknown target source', () => {
+  for (const raw of ['cluster', 'PLAN', 42, null, undefined, {}, []]) {
+    assert.equal(parseKubernetesUpgrade({ targetSource: raw }).targetSource, undefined, String(raw));
   }
 });
 
@@ -390,15 +402,15 @@ test('parseKubernetesResponse prefers the raw nodesOutdated total and falls back
   assert.equal(withRaw.totals.nodesOutdated, 9);
 
   const computed = parseKubernetesResponse({ hosts });
-  assert.equal(computed.totals.nodesOutdated, 6);
+  assert.equal(computed.totals.nodesOutdated, 4);
 });
 
-test('computeKubernetesTotals sums behind, ahead and unknown nodes per host', () => {
+test('computeKubernetesTotals excludes nodes ahead of the target', () => {
   const totals = computeKubernetesTotals([
     host({ hostId: 'a', hostname: 'a', upgrade: upgrade({ nodesBehind: 1, nodesAhead: 1 }) }),
     host({ hostId: 'b', hostname: 'b', upgrade: upgrade({ nodesAhead: 2, nodesUnknown: 3 }) }),
   ]);
-  assert.equal(totals.nodesOutdated, 7);
+  assert.equal(totals.nodesOutdated, 4);
 });
 
 const upgradeData: KubernetesData = {
@@ -484,8 +496,174 @@ test('summary shows the nodes outdated total with its hint', () => {
   const html = text(renderToString(<KubernetesOverview data={data} />));
 
   assert.ok(html.includes('Nodes outdated'));
-  assert.ok(html.includes('behind, ahead or unknown'));
+  assert.ok(html.includes('behind or unknown'));
+  assert.ok(!html.includes('behind, ahead or unknown'));
   assert.ok(html.includes('>7<'));
+});
+
+// --- upgrade target source --------------------------------------------------
+
+const upgradeSourceData = (targetSource?: 'plan' | 'observed'): KubernetesData => ({
+  hosts: [
+    host({
+      hostId: 'node-s',
+      hostname: 'source',
+      serverVersion: 'v1.30.2',
+      upgrade: upgrade({
+        targetVersion: 'v1.29.4+k3s1',
+        targetSource,
+        nodesTotal: 1,
+        nodesAhead: 1,
+      }),
+    }),
+  ],
+  totals: EMPTY_KUBERNETES_TOTALS,
+  warnings: [],
+});
+
+test('renders the "from upgrade plan" hint when the target came from a Plan', () => {
+  const html = text(renderToString(<KubernetesOverview data={upgradeSourceData('plan')} />));
+
+  assert.ok(html.includes('data-testid="kubernetes-upgrade-target-source"'));
+  assert.ok(html.includes('from upgrade plan'));
+  assert.ok(html.includes('target'));
+  assert.ok(html.includes('v1.29.4+k3s1'));
+});
+
+test('renders no source hint for an observed target', () => {
+  const html = text(renderToString(<KubernetesOverview data={upgradeSourceData('observed')} />));
+
+  assert.ok(!html.includes('data-testid="kubernetes-upgrade-target-source"'));
+  assert.ok(!html.includes('from upgrade plan'));
+  assert.ok(html.includes('v1.29.4+k3s1'));
+});
+
+test('renders no source hint when an older daemon omits targetSource', () => {
+  const html = text(renderToString(<KubernetesOverview data={upgradeSourceData(undefined)} />));
+
+  assert.ok(!html.includes('data-testid="kubernetes-upgrade-target-source"'));
+  assert.ok(!html.includes('from upgrade plan'));
+  assert.ok(html.includes('v1.29.4+k3s1'));
+});
+
+test('renders an ahead-only host without the outdated badge or a plan row', () => {
+  const html = text(renderToString(<KubernetesOverview data={upgradeSourceData('plan')} />));
+
+  assert.ok(!html.includes('data-testid="kubernetes-upgrade-outdated"'));
+  assert.equal(occurrences(html, 'data-testid="kubernetes-upgrade-plan-row"'), 0);
+  assert.match(html, /ahead <span[^>]*>1</);
+});
+
+test('renders a plan row for an unknown node under a plan target', () => {
+  const data: KubernetesData = {
+    hosts: [
+      host({
+        hostId: 'node-k',
+        hostname: 'unknown-node',
+        upgrade: upgrade({
+          targetVersion: 'v1.30.0',
+          targetSource: 'plan',
+          nodesTotal: 1,
+          nodesUnknown: 1,
+          outdated: true,
+          plan: [
+            { order: 1, node: 'worker-a', role: 'worker', from: 'garbage', to: 'v1.30.0', ready: true },
+          ],
+        }),
+      }),
+    ],
+    totals: EMPTY_KUBERNETES_TOTALS,
+    warnings: [],
+  };
+  const html = text(renderToString(<KubernetesOverview data={data} />));
+
+  assert.equal(occurrences(html, 'data-testid="kubernetes-upgrade-plan-row"'), 1);
+  assert.ok(html.includes('data-node-name="worker-a"'));
+  assert.ok(html.includes('garbage'));
+  assert.ok(html.includes('data-testid="kubernetes-upgrade-outdated"'));
+});
+
+test('EMPTY_KUBERNETES_UPGRADE has no target source', () => {
+  assert.equal(EMPTY_KUBERNETES_UPGRADE.targetSource, undefined);
+});
+
+test('renders a plan-target host with behind, ahead and unknown counters', () => {
+  const data: KubernetesData = {
+    hosts: [
+      host({
+        hostId: 'node-m',
+        hostname: 'mixed',
+        upgrade: upgrade({
+          targetVersion: 'v1.30.0',
+          targetSource: 'plan',
+          nodesTotal: 3,
+          nodesBehind: 1,
+          nodesAhead: 1,
+          nodesUnknown: 1,
+          outdated: true,
+          plan: [
+            { order: 1, node: 'cp-1', role: 'control-plane', from: 'v1.29.0', to: 'v1.30.0', ready: true },
+            { order: 2, node: 'worker-u', role: 'worker', from: 'garbage', to: 'v1.30.0', ready: false },
+          ],
+        }),
+      }),
+    ],
+    totals: EMPTY_KUBERNETES_TOTALS,
+    warnings: [],
+  };
+  const html = text(renderToString(<KubernetesOverview data={data} />));
+
+  assert.ok(html.includes('data-testid="kubernetes-upgrade-target-source"'));
+  assert.match(html, /behind <span[^>]*>1</);
+  assert.match(html, /ahead <span[^>]*>1</);
+  assert.match(html, /unknown <span[^>]*>1</);
+  assert.equal(occurrences(html, 'data-testid="kubernetes-upgrade-plan-row"'), 2);
+});
+
+test('renders the plan target chip next to the cached upgrade plans block', () => {
+  const data: KubernetesData = {
+    hosts: [
+      host({
+        hostId: 'node-p',
+        hostname: 'plans',
+        upgradePlans: [plan({ version: 'v1.29.4+k3s1', latestVersion: 'v1.30.2+k3s1' })],
+        upgrade: upgrade({ targetVersion: 'v1.29.4+k3s1', targetSource: 'plan', nodesTotal: 1, nodesAhead: 1 }),
+      }),
+    ],
+    totals: { ...EMPTY_KUBERNETES_TOTALS, upgradePlans: 1 },
+    warnings: [],
+  };
+  const html = text(renderToString(<KubernetesOverview data={data} />));
+
+  assert.ok(html.includes('from upgrade plan'));
+  assert.equal(occurrences(html, 'data-testid="kubernetes-upgrade-plans"'), 1);
+  assert.equal(occurrences(html, 'data-testid="kubernetes-upgrade-plan-row"'), 1);
+  assert.ok(html.includes('v1.29.4+k3s1 → v1.30.2+k3s1'));
+});
+
+test('summary recomputed for a selected cluster excludes ahead nodes', () => {
+  const aheadHost = host({
+    hostId: 'ahead-1',
+    hostname: 'ahead-one',
+    context: 'k3s-ahead',
+    upgrade: upgrade({ targetVersion: 'v1.29.0', targetSource: 'plan', nodesTotal: 2, nodesAhead: 2 }),
+  });
+  const otherHost = host({
+    hostId: 'other-1',
+    hostname: 'other-one',
+    context: 'k3s-other',
+    upgrade: upgrade({ targetVersion: 'v1.30.0', nodesTotal: 1, nodesBehind: 1, outdated: true }),
+  });
+  const data: KubernetesData = {
+    hosts: [aheadHost, otherHost],
+    totals: computeKubernetesTotals([aheadHost, otherHost]),
+    warnings: [],
+  };
+  const html = text(
+    renderToString(<KubernetesOverview data={data} initialSelectedClusters={['k3s-ahead']} />),
+  );
+
+  assert.match(html, /data-testid="kubernetes-summary-outdated"[^>]*>0</);
 });
 
 // --- multi-cluster selection ------------------------------------------------

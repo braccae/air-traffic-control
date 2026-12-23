@@ -112,8 +112,8 @@ type Host struct {
 //     section, even when it is malformed) and HostsWithCluster the subset that
 //     yielded usable cluster data.
 //   - Nodes/NodesReady count node entries, NodesOutdated the nodes whose
-//     kubelet version is behind, ahead of or unparseable against their host's
-//     target version.
+//     kubelet version is behind or unparseable against their host's target
+//     version (a node ahead is a skew note, not outdated).
 //   - Workloads counts workload entries, WorkloadsReady those whose ready
 //     replicas cover the desired ones and WorkloadsUnavailable the summed
 //     missing available replicas.
@@ -187,7 +187,7 @@ func (a *API) Snapshot(ctx context.Context) (Result, error) {
 		host.Nodes = state.Nodes
 		host.Workloads = state.Workloads
 		host.UpgradePlans = state.UpgradePlans
-		host.Upgrade = buildUpgradeState(host.ServerVersion, host.Nodes)
+		host.Upgrade = buildUpgradeState(host.ServerVersion, host.Nodes, host.UpgradePlans)
 		host.Warnings = warnings
 		result.Hosts = append(result.Hosts, host)
 	}
@@ -275,7 +275,7 @@ func totalsFor(hosts []Host) Totals {
 				t.NodesReady++
 			}
 		}
-		t.NodesOutdated += h.Upgrade.NodesBehind + h.Upgrade.NodesAhead + h.Upgrade.NodesUnknown
+		t.NodesOutdated += h.Upgrade.NodesBehind + h.Upgrade.NodesUnknown
 		t.Workloads += len(h.Workloads)
 		for _, w := range h.Workloads {
 			if w.Ready >= w.Desired {
