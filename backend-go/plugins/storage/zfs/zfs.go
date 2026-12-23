@@ -392,6 +392,26 @@ func (p *Plugin) ManagementActions() []newapi.ManagementActionSpec {
 		},
 		{
 			ActionSpec: plugin.ActionSpec{
+				Name:        "snapshot_send_remote",
+				Label:       "Replicate Snapshot to Remote Host",
+				Description: "Send a snapshot to a dataset on another host over ssh (zfs send | ssh ... zfs receive)",
+				Options: []plugin.OptionSchema{
+					{Name: "dataset", Type: "string", Required: true, Description: "Source dataset (e.g. tank/data)"},
+					{Name: "snapshot", Type: "string", Required: true, Description: "Source snapshot name without @ (e.g. auto-20261222-180000)"},
+					{Name: "target", Type: "string", Required: true, Description: "Destination dataset on the remote host (e.g. backup/tank/data)"},
+					{Name: "remote_host", Type: "string", Required: true, Description: "Remote host: ssh alias, hostname or IPv4 address"},
+					{Name: "remote_user", Type: "string", Required: false, Description: "ssh user on the remote host (default: the ssh config user)"},
+					{Name: "remote_port", Type: "string", Required: false, Description: "ssh port 1-65535 (default: 22)"},
+					{Name: "from", Type: "string", Required: false, Description: "Base snapshot for an incremental send (it must exist on both sides)"},
+					{Name: "force", Type: "bool", Required: false, Default: false, Description: "Roll the remote target back to the last common snapshot before receiving (-F)"},
+				},
+			},
+			Category:         newapi.ActionCategoryLifecycle,
+			Idempotent:       false,
+			InvalidatesKinds: []plugin.Kind{plugin.KindStorage},
+		},
+		{
+			ActionSpec: plugin.ActionSpec{
 				Name:        "create_dataset",
 				Label:       "Create Dataset",
 				Description: "Create a new ZFS filesystem dataset",
@@ -584,6 +604,35 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 		return plugin.TaskSpec{
 			Name:  fmt.Sprintf("Destroy %d ZFS snapshots on %s", len(targets), dataset),
 			Steps: steps,
+		}, nil
+
+	case "snapshot_send_remote":
+		dataset, _ := opts["dataset"].(string)
+		snapshot, _ := opts["snapshot"].(string)
+		target, _ := opts["target"].(string)
+		from, _ := opts["from"].(string)
+		remoteHost, _ := opts["remote_host"].(string)
+		remoteUser, _ := opts["remote_user"].(string)
+		remotePort, _ := opts["remote_port"].(string)
+		force := false
+		switch v := opts["force"].(type) {
+		case bool:
+			force = v
+		case string:
+			force = v == "true"
+		}
+		cmd, err := SnapshotSendRemoteCommand(dataset, snapshot, target, from, remoteHost, remoteUser, remotePort, force)
+		if err != nil {
+			return plugin.TaskSpec{}, err
+		}
+		return plugin.TaskSpec{
+			Name: fmt.Sprintf("Replicate ZFS snapshot %s@%s to %s:%s", dataset, snapshot, remoteHost, target),
+			Steps: []plugin.TaskStep{{
+				Name:   fmt.Sprintf("Send snapshot to %s:%s", remoteHost, target),
+				Module: "ansible.builtin.shell",
+				Become: plugin.BoolPtr(true),
+				Params: map[string]any{"cmd": cmd, "executable": "/bin/bash"},
+			}},
 		}, nil
 
 	case "create_dataset":

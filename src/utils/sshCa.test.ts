@@ -13,6 +13,7 @@ import {
   parseSshCaIssueResult,
   parseSshCaStatus,
   summarizeCertificates,
+  trustKnownHostsLine,
   validateIssueRequest,
   type SshCaCertificate,
 } from './sshCa.ts';
@@ -300,6 +301,73 @@ test('loadKnownHostsLine never throws on HTTP errors, junk or network failure', 
     async () => {
       const result = await loadKnownHostsLine('*');
       assert.deepEqual(result, { ok: false, error: 'connection refused' });
+    }
+  );
+});
+
+test('trustKnownHostsLine posts the trimmed pattern and parses the write result', async () => {
+  await withFetch(
+    () =>
+      new Response(
+        JSON.stringify({
+          file: '/home/atc/.ssh/known_hosts',
+          line: '@cert-authority *.home ssh-ed25519 AAAA ca@atc',
+          added: true,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      ),
+    async calls => {
+      const result = await trustKnownHostsLine('  *.home  ');
+      assert.equal(calls[0].url, '/api/sshca/known-hosts');
+      assert.equal(calls[0].init?.method, 'POST');
+      assert.equal(calls[0].init?.body, JSON.stringify({ host: '*.home' }));
+      assert.deepEqual(result, {
+        ok: true,
+        file: '/home/atc/.ssh/known_hosts',
+        line: '@cert-authority *.home ssh-ed25519 AAAA ca@atc',
+        added: true,
+      });
+    }
+  );
+});
+
+test('trustKnownHostsLine treats only added === true as an append and tolerates junk fields', async () => {
+  await withFetch(
+    () => new Response(JSON.stringify({ file: 42, line: null, added: 'yes' }), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    async () => {
+      const result = await trustKnownHostsLine('');
+      assert.deepEqual(result, { ok: true, file: '', line: '', added: false });
+    }
+  );
+});
+
+test('trustKnownHostsLine maps HTTP errors and never throws', async () => {
+  await withFetch(
+    () =>
+      new Response(JSON.stringify({ error: 'known_hosts already trusts a different CA for this pattern; edit the file by hand' }), {
+        status: 409,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    async () => {
+      const result = await trustKnownHostsLine('*.home');
+      assert.deepEqual(result, {
+        ok: false,
+        error: 'known_hosts already trusts a different CA for this pattern; edit the file by hand',
+      });
+    }
+  );
+  await withFetch(
+    () => new Response('', { status: 500 }),
+    async () => {
+      assert.deepEqual(await trustKnownHostsLine('*'), { ok: false, error: 'HTTP 500' });
+    }
+  );
+  await withFetch(
+    () => {
+      throw new Error('connection refused');
+    },
+    async () => {
+      assert.deepEqual(await trustKnownHostsLine('*'), { ok: false, error: 'connection refused' });
     }
   );
 });

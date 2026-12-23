@@ -185,7 +185,9 @@ fields `snapshotKeepLast`, `snapshotKeepDaily`, `snapshotKeepWeekly` and
 ### What remains for the epic
 
 This increment is read-only. Still to come for snapshot and replication policy:
-schedule execution and replication to remote hosts.
+schedule execution, the prune UI that stages the action from the retention
+plan, and the remote replication fields in the send panel (the backend actions
+exist).
 
 ## Timestamped snapshot action
 
@@ -235,8 +237,44 @@ interpolated literal is single-quoted and was validated first.
   step instead of being masked by a successful receive.
 - **Privilege:** the step runs as root (`become: true`).
 
-Replication to a remote host over ssh is a follow-up; this action never leaves
-the host.
+### Remote replication over ssh
+
+The `snapshot_send_remote` management action replicates one snapshot to a
+dataset on another host:
+
+```sh
+set -o pipefail; zfs send 'tank/data@auto-1' | ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 'backup.example' zfs receive 'tank/backup'
+```
+
+`dataset`, `snapshot`, `target` and `remote_host` are required; `remote_user`,
+`remote_port`, `from` and `force` are optional. The source dataset, the target
+and the base snapshot are validated exactly like the local action, and the
+target must not equal the source dataset or nest under it **even though it
+lives on another host**: with `force` a receive into the source name would roll
+the source back, and reusing the source path on a mirror is always a mistake.
+Use a distinct path on the mirror, such as `backup/tank/data` or
+`tank/backup`.
+
+- **Remote host:** `remote_host` is a hostname, IPv4 address or ssh alias
+  (letters, digits, dot and dash; no leading dash, no `@`, no `:`). IPv6
+  addresses are out of scope because the colon is not accepted. `remote_user`
+  is an ssh user name and `remote_port` a TCP port between 1 and 65535;
+  leaving them empty uses the ssh config user and port 22.
+- **Key-based auth only:** `BatchMode=yes` means the daemon never answers a
+  password or passphrase prompt - a missing key fails the task instead of
+  hanging it.
+- **known_hosts prerequisite:** `StrictHostKeyChecking=yes` never auto-trusts
+  an unknown host key and overrides a permissive user ssh config. The
+  `known_hosts` of the account the step runs as (root, because the step becomes
+  root) must already trust the remote; the SSH CA `@cert-authority` line (see
+  [SSH CA](ssh-ca.md)) is how that trust is installed.
+- **No arbitrary ssh options:** there is no `ssh_options` field; the command
+  carries only the three fixed options above plus the optional `-p` port.
+- **Remote privileges:** the remote user must be allowed to run `zfs receive`
+  on the target (root or a delegated dataset).
+- **`force`:** the default receive refuses to clobber a diverged target.
+  `force: true` adds `-F`, which rolls the remote target back to the last
+  common snapshot first - **discarding newer remote target state**.
 
 ## Snapshot prune
 

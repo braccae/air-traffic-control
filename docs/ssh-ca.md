@@ -77,6 +77,7 @@ running. All responses are `Cache-Control: no-store`.
 | `POST /api/sshca/user-certificates` | Issues a user certificate from the same body (principals are SSH usernames) and answers the same shape. Any other method is `405` with `Allow: POST`. |
 | `DELETE /api/sshca/certificates/<serial>` | Revokes a decimal serial; an optional `reason` query is stored. An unknown serial is `404` and revoking twice is `200`. |
 | `GET /api/sshca/known-hosts` | The `@cert-authority` line as `text/plain`; an optional `host` pattern defaults to `*`. |
+| `POST /api/sshca/known-hosts` | Appends that line for `{"host"}` to the daemon user's `~/.ssh/known_hosts` (the path is fixed server-side) and answers `{"file", "line", "added"}`; `added` is false when the exact line was already trusted. A pattern already trusted through a different CA key is `409`. |
 | `GET /api/sshca/krl` | The unsigned OpenSSH KRL as binary `application/octet-stream`. |
 
 Request bodies are strict JSON (unknown fields and trailing data are rejected)
@@ -138,7 +139,11 @@ host keys.
 
 The `@cert-authority` line must be in the same file the connection layer reads
 (`~/.ssh/known_hosts` unless overridden), otherwise a host certificate is not
-trusted. New `.ssh` directories are created `0700` and `known_hosts` `0600`.
+trusted. The daemon can append the line to the daemon user's
+`~/.ssh/known_hosts` - the file it reads by default - from the SSH CA page
+(`POST /api/sshca/known-hosts`, behind an inline confirm). A per-host
+`knownHostsFile` override still needs the line copied into that file. New
+`.ssh` directories are created `0700` and `known_hosts` `0600`.
 
 ### Node SSH paths
 
@@ -189,7 +194,3 @@ The KRL is unsigned: OpenSSH 9.4 and later refuse signed KRLs, so it carries no
 signature section and must be transported over an authenticated channel (the
 daemon's API or an SSH session). A KRL fetched over an unauthenticated channel
 can be replaced with one that revokes nothing.
-
-## Planned
-
-- Wire host certificates into the SSH connection layer.

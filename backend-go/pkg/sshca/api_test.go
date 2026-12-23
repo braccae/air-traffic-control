@@ -3,10 +3,12 @@ package sshca
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -88,6 +90,7 @@ func TestAPINilCAAnswers503(t *testing.T) {
 		{http.MethodGet, "/api/sshca/user-certificates", ""},
 		{http.MethodDelete, "/api/sshca/certificates/1", ""},
 		{http.MethodGet, "/api/sshca/known-hosts", ""},
+		{http.MethodPost, "/api/sshca/known-hosts", `{"host":"*"}`},
 		{http.MethodGet, "/api/sshca/krl", ""},
 	}
 	for _, tc := range cases {
@@ -312,7 +315,7 @@ func TestAPIMethodNotAllowed(t *testing.T) {
 		{http.MethodPut, "/api/sshca/certificates", http.MethodGet + ", " + http.MethodPost},
 		{http.MethodGet, "/api/sshca/certificates/1", http.MethodDelete},
 		{http.MethodGet, "/api/sshca/user-certificates", http.MethodPost},
-		{http.MethodPost, "/api/sshca/known-hosts", http.MethodGet},
+		{http.MethodPut, "/api/sshca/known-hosts", http.MethodGet + ", " + http.MethodPost},
 		{http.MethodPost, "/api/sshca/krl", http.MethodGet},
 	}
 	for _, tc := range cases {
@@ -395,5 +398,168 @@ func TestAPIUserIssueBadRequests(t *testing.T) {
 				t.Fatalf("code = %d, want 400, body %s", rec.Code, rec.Body)
 			}
 		})
+	}
+}
+
+// authorityLineOf parses the `line` field of a trust response.
+func authorityLineOf(t *testing.T, body map[string]any) string {
+	t.Helper()
+	line, _ := body["line"].(string)
+	if line == "" {
+		t.Fatalf("trust response has no line: %v", body)
+	}
+	return line
+}
+
+func TestAPITrustKnownHosts(t *testing.T) {
+	_, mux := newAPITestMux(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	wantFile := filepath.Join(home, ".ssh", "known_hosts")
+
+	rec := apiRequest(t, mux, http.MethodPost, "/api/sshca/known-hosts", `{"host":" *.home "}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("trust code = %d, body %s", rec.Code, rec.Body)
+	}
+	body := decodeAPI[map[string]any](t, rec)
+	if body["file"] != wantFile {
+		t.Fatalf("file = %v, want %q", body["file"], wantFile)
+	}
+	line := authorityLineOf(t, body)
+	assertAuthorityLine(t, line, "*.home")
+	if body["added"] != true {
+		t.Fatalf("first trust added = %v, want true", body["added"])
+	}
+	if got, err := os.ReadFile(wantFile); err != nil || string(got) != line+"\n" {
+		t.Fatalf("known_hosts = %q, err %v; want %q", got, err, line+"\n")
+	}
+
+	rec = apiRequest(t, mux, http.MethodPost, "/api/sshca/known-hosts", `{"host":"*.home"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("second trust code = %d, body %s", rec.Code, rec.Body)
+	}
+	if body := decodeAPI[map[string]any](t, rec); body["added"] != false {
+		t.Fatalf("second trust added = %v, want false", body["added"])
+	}
+	if got, err := os.ReadFile(wantFile); err != nil || strings.Count(string(got), "\n") != 1 {
+		t.Fatalf("known_hosts after two trusts = %q, err %v; want one line", got, err)
+	}
+
+	rec = apiRequest(t, mux, http.MethodGet, "/api/sshca/known-hosts?host="+url.QueryEscape("*.home"), "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET after trust code = %d, body %s", rec.Code, rec.Body)
+	}
+	assertAuthorityLine(t, strings.TrimSpace(rec.Body.String()), "*.home")
+}
+
+func TestAPITrustKnownHostsBlankPattern(t *testing.T) {
+	_, mux := newAPITestMux(t)
+	t.Setenv("HOME", t.TempDir())
+	rec := apiRequest(t, mux, http.MethodPost, "/api/sshca/known-hosts", `{"host":"   "}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("trust code = %d, body %s", rec.Code, rec.Body)
+	}
+	assertAuthorityLine(t, authorityLineOf(t, decodeAPI[map[string]any](t, rec)), "*")
+}
+
+func TestAPITrustKnownHostsConflict(t *testing.T) {
+	_, mux := newAPITestMux(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	file := filepath.Join(home, ".ssh", "known_hosts")
+	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	other := authorityLineFor(t, "*.home")
+	if err := os.WriteFile(file, []byte(other+"\n"), 0o600); err != nil {
+		t.Fatalf("seed known_hosts: %v", err)
+	}
+
+	rec := apiRequest(t, mux, http.MethodPost, "/api/sshca/known-hosts", `{"host":"*.home"}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("conflict code = %d, want 409, body %s", rec.Code, rec.Body)
+	}
+	body := decodeAPI[map[string]string](t, rec)
+	if !strings.Contains(body["error"], "different CA") || !strings.Contains(body["error"], "by hand") {
+		t.Fatalf("conflict error = %q", body["error"])
+	}
+	if got, err := os.ReadFile(file); err != nil || string(got) != other+"\n" {
+		t.Fatalf("conflicting file changed to %q, err %v", got, err)
+	}
+}
+
+func TestAPITrustKnownHostsBadRequests(t *testing.T) {
+	_, mux := newAPITestMux(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	tooLong := strings.Repeat("a", maxHostChars+1)
+	cases := []struct{ name, body, raw string }{
+		{"malformed JSON", `{"host":`, ""},
+		{"unknown field", `{"host":"*","nope":true}`, ""},
+		{"trailing garbage", `{"host":"*"} {}`, ""},
+		{"too large", `{"host":"` + strings.Repeat("a", maxBodyBytes) + `"}`, ""},
+		{"too long", fmt.Sprintf(`{"host":%q}`, tooLong), tooLong},
+		{"space", `{"host":"host with space"}`, "host with space"},
+		{"hash", `{"host":"host#comment"}`, "host#comment"},
+		{"newline", `{"host":"host\nother"}`, "host\nother"},
+		{"quote", `{"host":"host\"x"}`, `host"x`},
+		{"backslash", `{"host":"host\\x"}`, `host\x`},
+		{"dollar", `{"host":"$(id)"}`, "$(id)"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := apiRequest(t, mux, http.MethodPost, "/api/sshca/known-hosts", tc.body)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("code = %d, want 400, body %s", rec.Code, rec.Body)
+			}
+			body := decodeAPI[map[string]string](t, rec)
+			if body["error"] == "" {
+				t.Fatalf("empty error body %s", rec.Body)
+			}
+			if tc.raw != "" && strings.Contains(body["error"], tc.raw) {
+				t.Fatalf("error %q echoes the rejected value", body["error"])
+			}
+		})
+	}
+	if _, err := os.Stat(filepath.Join(home, ".ssh", "known_hosts")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a rejected request wrote known_hosts: %v", err)
+	}
+}
+
+func TestAPITrustKnownHostsHomeError(t *testing.T) {
+	_, mux := newAPITestMux(t)
+	t.Setenv("HOME", "")
+	rec := apiRequest(t, mux, http.MethodPost, "/api/sshca/known-hosts", `{"host":"*"}`)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("code = %d, want 500, body %s", rec.Code, rec.Body)
+	}
+	if body := decodeAPI[map[string]string](t, rec); body["error"] != "could not resolve the known_hosts file" {
+		t.Fatalf("error = %q", body["error"])
+	}
+}
+
+func TestAPITrustKnownHostsWriteError(t *testing.T) {
+	_, mux := newAPITestMux(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	sshDir := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	file := filepath.Join(sshDir, "known_hosts")
+	if err := os.WriteFile(file, []byte("existing\n"), 0o400); err != nil {
+		t.Fatalf("seed known_hosts: %v", err)
+	}
+
+	rec := apiRequest(t, mux, http.MethodPost, "/api/sshca/known-hosts", `{"host":"*"}`)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("code = %d, want 500, body %s", rec.Code, rec.Body)
+	}
+	body := decodeAPI[map[string]string](t, rec)
+	if body["error"] != "could not write the known_hosts file" {
+		t.Fatalf("error = %q", body["error"])
+	}
+	if strings.Contains(body["error"], home) || strings.Contains(strings.ToLower(body["error"]), "permission") {
+		t.Fatalf("error %q leaks the path or the OS error", body["error"])
 	}
 }

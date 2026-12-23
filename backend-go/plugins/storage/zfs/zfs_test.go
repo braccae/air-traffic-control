@@ -72,8 +72,8 @@ func TestZFSPlugin_NewAPIInterfaces(t *testing.T) {
 		t.Fatal("expected storage/zfs to implement newapi.ManagementPlugin")
 	}
 	mgmtActions := mgmt.ManagementActions()
-	if len(mgmtActions) != 7 {
-		t.Fatalf("expected 7 management actions, got %d", len(mgmtActions))
+	if len(mgmtActions) != 8 {
+		t.Fatalf("expected 8 management actions, got %d", len(mgmtActions))
 	}
 	if len(p.(plugin.Actor).Actions()) != len(mgmtActions) {
 		t.Errorf("expected Actions() length %d to match ManagementActions() length %d", len(p.(plugin.Actor).Actions()), len(mgmtActions))
