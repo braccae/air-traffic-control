@@ -174,9 +174,9 @@ while the counts and byte total always cover every candidate.
 `PlanHash` is the first 16 hex characters of a SHA-256 over the normalized
 policy and every candidate (full name and used bytes, sorted by full name). The
 same inventory and policy produce the same hash, and any changed candidate or
-window produces a different one. It is an advisory token for a future
-confirmation flow - a way to prove an operator approved exactly this plan - and
-not a security control.
+window produces a different one. It is an advisory token that the prune UI
+shows in its confirmation - a way to show an operator approved exactly this
+plan - and not a security control: the action does not verify it.
 
 The four windows live in the ZFS settings page (`storage/zfs`), as the integer
 fields `snapshotKeepLast`, `snapshotKeepDaily`, `snapshotKeepWeekly` and
@@ -184,10 +184,10 @@ fields `snapshotKeepLast`, `snapshotKeepDaily`, `snapshotKeepWeekly` and
 
 ### What remains for the epic
 
-This increment is read-only. Still to come for snapshot and replication policy:
-schedule execution and the prune UI that stages the action from the retention
-plan. The send UI panel stages both the local and the remote over-ssh
-replication action.
+Snapshot and replication policy is not complete yet: schedule execution is
+still to come. The send UI panel stages both the local and the remote over-ssh
+replication action, and the prune panel stages the prune action from the
+retention plan - the queue still needs an explicit operator run.
 
 ## Timestamped snapshot action
 
@@ -304,6 +304,14 @@ The advisory retention plan's `PlanHash` is **not** verified by this action. It
 is a confirmation aid for the operator, not a security control: the compile
 step has no snapshot inventory, so it cannot check that the submitted list
 still matches the plan that was reviewed.
+
+The retention plan panel stages this action from the plan, one dataset at a
+time. Its confirmation shows the dataset, the exact number of snapshots that
+will be staged, the `PlanHash` (or `none`) and that bytes are an upper bound;
+it stages only the candidates the plan lists, so when the 200-candidate cap hides
+some of a dataset's prune count the row shows the omitted remainder and says it
+cannot be staged from there. Staging only queues the task - nothing is
+destroyed until the operator runs it.
 
 ## Hosts without root
 
