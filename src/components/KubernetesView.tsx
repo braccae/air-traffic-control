@@ -40,6 +40,24 @@ export interface KubernetesUpgradeStep {
 }
 
 /**
+ * One cached `system-upgrade-controller` Plan (`plans.upgrade.cattle.io`):
+ * the versions and concurrency the upgrade controller is configured with and
+ * whether its rollout is complete or progressing. Read-only: it carries no
+ * command to apply, pause or resume an upgrade.
+ */
+export interface KubernetesUpgradePlan {
+  name: string;
+  namespace: string;
+  concurrency: number;
+  version?: string;
+  latestVersion?: string;
+  latestHash?: string;
+  complete: boolean;
+  progressing: boolean;
+  serviceAccountName?: string;
+}
+
+/**
  * Read-only upgrade assessment of one host's cluster, computed by the daemon
  * from the cached server and kubelet versions. It is advisory: the plan only
  * orders the work.
@@ -63,6 +81,7 @@ export interface KubernetesHost {
   context?: string;
   nodes: KubernetesNode[];
   workloads: KubernetesWorkload[];
+  upgradePlans: KubernetesUpgradePlan[];
   upgrade: KubernetesUpgradeState;
   warnings: string[];
 }
@@ -76,6 +95,7 @@ export interface KubernetesTotals {
   workloads: number;
   workloadsReady: number;
   workloadsUnavailable: number;
+  upgradePlans: number;
 }
 
 export interface KubernetesData {
@@ -103,6 +123,7 @@ export const EMPTY_KUBERNETES_TOTALS: KubernetesTotals = {
   workloads: 0,
   workloadsReady: 0,
   workloadsUnavailable: 0,
+  upgradePlans: 0,
 };
 
 export const EMPTY_KUBERNETES_DATA: KubernetesData = {
@@ -179,6 +200,28 @@ export function parseKubernetesWorkload(raw: unknown): KubernetesWorkload | null
 }
 
 /**
+ * Tolerant parser for one `system-upgrade-controller` Plan. Never throws:
+ * entries without a name are dropped, and `concurrency` falls back to 1
+ * because the daemon guarantees at least one node at a time.
+ */
+export function parseKubernetesUpgradePlan(raw: unknown): KubernetesUpgradePlan | null {
+  const obj = asRecord(raw);
+  const name = toText(obj.name);
+  if (!name) return null;
+  return {
+    name,
+    namespace: toText(obj.namespace),
+    concurrency: toNumber(obj.concurrency) || 1,
+    version: toText(obj.version) || undefined,
+    latestVersion: toText(obj.latestVersion) || undefined,
+    latestHash: toText(obj.latestHash) || undefined,
+    complete: toBoolean(obj.complete),
+    progressing: toBoolean(obj.progressing),
+    serviceAccountName: toText(obj.serviceAccountName) || undefined,
+  };
+}
+
+/**
  * Tolerant parser for one host's upgrade assessment. Never throws: absent or
  * malformed input collapses to {@link EMPTY_KUBERNETES_UPGRADE}. Plan entries
  * without a node name are dropped and the rest are sorted by `order` then node;
@@ -239,6 +282,15 @@ export function parseKubernetesHost(raw: unknown): KubernetesHost | null {
     (a, b) => a.kind.localeCompare(b.kind) || a.namespace.localeCompare(b.namespace) || a.name.localeCompare(b.name),
   );
 
+  const upgradePlans = Array.isArray(obj.upgradePlans)
+    ? obj.upgradePlans
+        .map(parseKubernetesUpgradePlan)
+        .filter((p): p is KubernetesUpgradePlan => p !== null)
+    : [];
+  upgradePlans.sort(
+    (a, b) => a.namespace.localeCompare(b.namespace) || a.name.localeCompare(b.name),
+  );
+
   return {
     hostId: hostId || hostname,
     hostname,
@@ -247,6 +299,7 @@ export function parseKubernetesHost(raw: unknown): KubernetesHost | null {
     context: toText(obj.context) || undefined,
     nodes,
     workloads,
+    upgradePlans,
     upgrade: parseKubernetesUpgrade(obj.upgrade),
     warnings: toStringList(obj.warnings),
   };
@@ -256,7 +309,13 @@ export function parseKubernetesHost(raw: unknown): KubernetesHost | null {
 export function computeKubernetesTotals(hosts: KubernetesHost[]): KubernetesTotals {
   const totals: KubernetesTotals = { ...EMPTY_KUBERNETES_TOTALS, hosts: hosts.length };
   for (const host of hosts) {
-    if (host.serverVersion || host.context || host.nodes.length > 0 || host.workloads.length > 0) {
+    if (
+      host.serverVersion ||
+      host.context ||
+      host.nodes.length > 0 ||
+      host.workloads.length > 0 ||
+      host.upgradePlans.length > 0
+    ) {
       totals.hostsWithCluster += 1;
     }
     totals.nodes += host.nodes.length;
@@ -264,6 +323,7 @@ export function computeKubernetesTotals(hosts: KubernetesHost[]): KubernetesTota
       if (node.ready) totals.nodesReady += 1;
     }
     totals.nodesOutdated += host.upgrade.nodesBehind + host.upgrade.nodesAhead + host.upgrade.nodesUnknown;
+    totals.upgradePlans += host.upgradePlans.length;
     totals.workloads += host.workloads.length;
     for (const workload of host.workloads) {
       if (workload.ready >= workload.desired) totals.workloadsReady += 1;
@@ -304,6 +364,7 @@ export function parseKubernetesResponse(raw: unknown): KubernetesData {
     workloads: toNumber(totalsRaw.workloads) || computed.workloads,
     workloadsReady: toNumber(totalsRaw.workloadsReady) || computed.workloadsReady,
     workloadsUnavailable: toNumber(totalsRaw.workloadsUnavailable) || computed.workloadsUnavailable,
+    upgradePlans: toNumber(totalsRaw.upgradePlans) || computed.upgradePlans,
   };
 
   return {
@@ -378,6 +439,15 @@ function hostSearchText(host: KubernetesHost): string {
   }
   for (const workload of host.workloads) {
     parts.push(workload.kind, workload.namespace, workload.name);
+  }
+  for (const plan of host.upgradePlans) {
+    parts.push(
+      plan.namespace,
+      plan.name,
+      plan.version || '',
+      plan.latestVersion || '',
+      plan.serviceAccountName || '',
+    );
   }
   return parts.join(' ').toLowerCase();
 }
@@ -478,7 +548,15 @@ export const KubernetesOverview: React.FC<{
   const summary = multiCluster
     ? computeKubernetesTotals(data.hosts.filter(host => activeClusterKeys.includes(clusterKey(host))))
     : data.totals;
-  const stats = [
+  const stats: Array<{
+    id: string;
+    /** Overrides the default `kubernetes-summary-<id>` test id. */
+    testId?: string;
+    label: string;
+    value: number;
+    hint: string;
+    color: string;
+  }> = [
     {
       id: 'hosts',
       label: 'Hosts reporting',
@@ -516,6 +594,14 @@ export const KubernetesOverview: React.FC<{
       hint: 'behind, ahead or unknown',
       color: summary.nodesOutdated > 0 ? 'text-[#ffd580]' : 'text-[#8cd6cb]',
     },
+    {
+      id: 'upgrade-plans',
+      testId: 'kubernetes-totals-upgrade-plans',
+      label: 'Upgrade plans',
+      value: summary.upgradePlans,
+      hint: '',
+      color: 'text-[#dfe1fa]',
+    },
   ];
 
   return (
@@ -549,7 +635,7 @@ export const KubernetesOverview: React.FC<{
               <span className="text-[10px] font-mono text-[#8d909b] uppercase tracking-wide">{stat.label}</span>
               <div className="flex items-baseline gap-1.5">
                 <span
-                  data-testid={`kubernetes-summary-${stat.id}`}
+                  data-testid={stat.testId ?? `kubernetes-summary-${stat.id}`}
                   className={`text-sm font-mono font-bold ${stat.color}`}
                 >
                   {stat.value}
@@ -878,6 +964,56 @@ export const KubernetesOverview: React.FC<{
                     </div>
                   )}
                 </div>
+
+                {/* system-upgrade-controller plans (read-only, cached) */}
+                {host.upgradePlans.length > 0 && (
+                  <div className="flex flex-col gap-1.5" data-testid="kubernetes-upgrade-plans">
+                    <div className="text-[10px] font-mono text-[#8d909b] uppercase tracking-wider">
+                      Upgrade plans ({host.upgradePlans.length})
+                    </div>
+                    <div className="flex flex-col gap-1">
+                      {host.upgradePlans.map(plan => {
+                        const version =
+                          plan.version && plan.latestVersion
+                            ? `${plan.version} → ${plan.latestVersion}`
+                            : plan.version || plan.latestVersion || '';
+                        return (
+                          <div
+                            key={`${plan.namespace}/${plan.name}`}
+                            data-testid="kubernetes-upgrade-plan-row"
+                            data-plan-name={plan.name}
+                            className="flex flex-wrap items-center gap-1.5 rounded border border-[#26293c] bg-[#121528] px-2 py-1 text-[10px] font-mono"
+                          >
+                            <span className="text-[#dfe1fa] font-bold">
+                              {plan.namespace ? `${plan.namespace}/` : ''}
+                              {plan.name}
+                            </span>
+                            {version && <span className="text-[#8cd6cb]">{version}</span>}
+                            <span className="text-[#c3c6d2]">×{plan.concurrency}</span>
+                            {plan.complete ? (
+                              <span
+                                data-testid="kubernetes-upgrade-plan-complete"
+                                className={`px-1.5 py-0.5 rounded text-[9px] font-bold border uppercase ${readyBadge}`}
+                              >
+                                Complete
+                              </span>
+                            ) : plan.progressing ? (
+                              <span
+                                data-testid="kubernetes-upgrade-plan-progressing"
+                                className={`px-1.5 py-0.5 rounded text-[9px] font-bold border uppercase ${warnBadge}`}
+                              >
+                                Progressing
+                              </span>
+                            ) : null}
+                            {plan.serviceAccountName && (
+                              <span className="text-[#8d909b]">sa {plan.serviceAccountName}</span>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
 
                 {/* Workloads */}
                 <div className="flex flex-col gap-1.5">
