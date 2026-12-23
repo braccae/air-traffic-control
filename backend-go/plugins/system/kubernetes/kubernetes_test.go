@@ -239,13 +239,10 @@ func TestCollectionContract(t *testing.T) {
 	}
 }
 
-func TestReadOnlyNoMutationSurface(t *testing.T) {
+func TestManagementSurface(t *testing.T) {
 	var p any = New()
-	if _, ok := p.(plugin.Actor); ok {
-		t.Error("plugin must not implement plugin.Actor in this increment")
-	}
-	if _, ok := p.(newapi.ManagementPlugin); ok {
-		t.Error("plugin must not implement newapi.ManagementPlugin in this increment")
+	if _, ok := p.(newapi.ManagementPlugin); !ok {
+		t.Error("plugin must implement newapi.ManagementPlugin: cordon/uncordon compile a gated task")
 	}
 }
 
