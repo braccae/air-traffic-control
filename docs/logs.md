@@ -115,17 +115,21 @@ Example: `GET /api/logs/search?q=error&host=web-1&priority=4&unit=nginx&since=17
 
 The console drawer has a **Log Search** tab (`CrossHostLogSearch`,
 `src/components/CrossHostLogSearch.tsx`). It searches every host's cached tail
-from one place: a text filter, a host id/name filter and a 100/200/500/1000 line
-limit (default 200) are sent as one `GET /api/logs/search`. Results are grouped
-per host with unit, cache timestamp, truncation badges, warnings and per-line
-severity badges (`parseLogLine`). It is read-only - nothing runs on a host and
-nothing is written - and a stale response can never overwrite a newer search.
+from one place: a text filter, a host id/name filter, a priority ceiling
+(`Any` or `0..7` with the syslog names), a unit substring, inclusive since/until
+bounds (Unix seconds or RFC 3339) and a 100/200/500/1000 record limit (default
+200) are sent as one `GET /api/logs/search`. The form refuses an unparseable
+time bound or a since after until before fetching anything. Results are grouped
+per host with unit, cache timestamp, truncation badges and warnings; each
+record row shows its UTC timestamp, priority chip, unit and message. Legacy
+line-only payloads are synthesized as info records, so older daemons still
+render. It is read-only - nothing runs on a host and nothing is written - and a
+stale response can never overwrite a newer search.
 
 ## Follow-ups
 
 - An on-demand fan-out query that reads a host live when its section is stale.
-- Render the structured records in the UI and expose priority/unit/time-range
-  controls for them.
+
 
 ## Related
 
