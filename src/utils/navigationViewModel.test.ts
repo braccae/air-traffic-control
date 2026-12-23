@@ -633,6 +633,12 @@ test('ConsoleDrawerTab accepts the queue history tab after vault', () => {
   assert.deepEqual(tabs.slice(-2), ['vault', 'queue_history']);
 });
 
+test('ConsoleDrawerTab accepts the cross-host log search tab', () => {
+  const tab: ConsoleDrawerTab = 'log_search';
+
+  assert.equal(tab, 'log_search');
+});
+
 test('buildInventoryTree partitions nodes into Tailscale tag groups and Non-Tailscale standalone & folders matching operator sketch', async () => {
   const { buildInventoryTree } = await import('./navigationViewModel.ts');
 

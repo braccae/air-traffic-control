@@ -79,9 +79,18 @@ Example: `GET /api/logs/search?q=error&host=web-1&limit=50`
 - The handler has a 5 second request timeout, checked between store reads
   (`hostcache` does not take a context).
 
+## Log Search in the UI
+
+The console drawer has a **Log Search** tab (`CrossHostLogSearch`,
+`src/components/CrossHostLogSearch.tsx`). It searches every host's cached tail
+from one place: a text filter, a host id/name filter and a 100/200/500/1000 line
+limit (default 200) are sent as one `GET /api/logs/search`. Results are grouped
+per host with unit, cache timestamp, truncation badges, warnings and per-line
+severity badges (`parseLogLine`). It is read-only - nothing runs on a host and
+nothing is written - and a stale response can never overwrite a newer search.
+
 ## Follow-ups
 
-- A cross-host logs view in the UI (this increment is backend only).
 - An on-demand fan-out query that reads a host live when its section is stale.
 - Structured records instead of plain lines, so searches can filter by unit,
   priority or time range.

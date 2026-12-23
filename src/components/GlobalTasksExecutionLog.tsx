@@ -4,6 +4,7 @@ import type { ManagedWindow } from '../utils/windowManager.ts';
 import { getConsoleWindowPillClasses, formatTaskQueueTabLabel, type ConsoleDrawerTab } from '../utils/navigationViewModel.ts';
 import { TaskQueueTab } from './TaskQueueTab.tsx';
 import { ClusterSyslogTab } from './ClusterSyslogTab.tsx';
+import { CrossHostLogSearch } from './CrossHostLogSearch.tsx';
 import { VaultAuditPanel } from './VaultAuditPanel.tsx';
 import { QueueHistoryTab } from './QueueHistoryPanel.tsx';
 import { ApiAuditTab } from './ApiAuditPanel.tsx';
@@ -342,6 +343,17 @@ export const GlobalTasksExecutionLog: React.FC<GlobalTasksExecutionLogProps> = (
             </button>
             <button
               type="button"
+              onClick={() => handleSelectTab('log_search')}
+              className={`px-2 h-full font-mono text-xs transition-colors cursor-pointer shrink-0 ${
+                activeTab === 'log_search'
+                  ? 'text-[#b0c9ff] bg-[#313447]'
+                  : 'text-[#c3c6d2] hover:text-[#dfe1fa]'
+              }`}
+            >
+              Log Search
+            </button>
+            <button
+              type="button"
               onClick={() => handleSelectTab('vault')}
               className={`px-2 h-full font-mono text-xs transition-colors cursor-pointer shrink-0 ${
                 activeTab === 'vault'
@@ -625,6 +637,8 @@ export const GlobalTasksExecutionLog: React.FC<GlobalTasksExecutionLogProps> = (
           )}
 
           {activeTab === 'syslog' && <ClusterSyslogTab nodes={nodes} />}
+
+          {activeTab === 'log_search' && <CrossHostLogSearch />}
 
           {activeTab === 'vault' && <VaultAuditPanel />}
 
