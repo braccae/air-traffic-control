@@ -1,5 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import type { NodeItem } from '../types/index.ts';
 import { safeFetchJson } from '../utils/apiDefensive.ts';
+import {
+  KUBERNETES_NODE_ACTIONS,
+  findNodeForHost,
+  kubernetesNodeActionTitle,
+  stageKubernetesNodeAction,
+  type KubernetesNodeAction,
+} from '../utils/kubernetesNodeActions.ts';
 
 /**
  * Cross-host Kubernetes / K3s overview as returned by `GET /api/kubernetes`.
@@ -486,30 +494,74 @@ const readyBadge = 'bg-[#1b2a38] text-[#8cd6cb] border-[#8cd6cb]/30';
 const notReadyBadge = 'bg-[#311c1c] text-[#ffb4ab] border-[#ffb4ab]/30';
 const warnBadge = 'bg-[#2d281b] text-[#ffd580] border-[#ffd580]/30';
 
+export interface KubernetesNodeActionNoticeState {
+  kind: 'ok' | 'err';
+  text: string;
+}
+
+/**
+ * Per-host result of a staged cordon/uncordon. Small and presentational so an
+ * SSR test can assert both kinds with `renderToString` and no DOM.
+ */
+export const KubernetesNodeActionNotice: React.FC<{
+  notice?: KubernetesNodeActionNoticeState;
+}> = ({ notice }) => {
+  if (!notice) return null;
+  return (
+    <div
+      data-testid="kubernetes-node-action-notice"
+      data-kind={notice.kind}
+      className={`text-[10px] font-mono rounded border px-2 py-1 flex items-center gap-1.5 ${
+        notice.kind === 'ok'
+          ? 'text-[#8cd6cb] bg-[#1b2a38] border-[#8cd6cb]/30'
+          : 'text-[#ffb4ab] bg-[#311c1c] border-[#ffb4ab]/30'
+      }`}
+    >
+      <span className="material-symbols-outlined text-[12px]">
+        {notice.kind === 'ok' ? 'check_circle' : 'error'}
+      </span>
+      <span>{notice.text}</span>
+    </div>
+  );
+};
+
 /**
  * Presentational cross-host overview. Takes already-parsed data plus the
  * loading/error flags so it renders (and is asserted) without a DOM, fetch or
  * effects. `initialQuery`/`initialNotReadyOnly` seed the filter state for deep
- * links and SSR tests.
+ * links and SSR tests; `initialActionNotices` does the same for the staging
+ * notices so both kinds can be asserted without a click.
  */
 export const KubernetesOverview: React.FC<{
   data: KubernetesData;
   loading?: boolean;
   error?: string;
+  nodes?: NodeItem[];
   initialQuery?: string;
   initialNotReadyOnly?: boolean;
   initialSelectedClusters?: string[];
+  initialActionNotices?: Record<string, KubernetesNodeActionNoticeState>;
 }> = ({
   data,
   loading = false,
   error = '',
+  nodes = [],
   initialQuery = '',
   initialNotReadyOnly = false,
   initialSelectedClusters,
+  initialActionNotices,
 }) => {
   const [query, setQuery] = useState(initialQuery);
   const [notReadyOnly, setNotReadyOnly] = useState(initialNotReadyOnly);
   const [selectedClusters, setSelectedClusters] = useState<string[]>(() => initialSelectedClusters ?? []);
+  const [actionNotices, setActionNotices] = useState<Record<string, KubernetesNodeActionNoticeState>>(
+    () => initialActionNotices ?? {},
+  );
+  const [pendingAction, setPendingAction] = useState<{
+    hostId: string;
+    nodeName: string;
+    action: KubernetesNodeAction;
+  } | null>(null);
 
   const clusterCounts = new Map<string, number>();
   for (const host of data.hosts) {
@@ -541,6 +593,31 @@ export const KubernetesOverview: React.FC<{
   const clearFilters = () => {
     setQuery('');
     setSelectedClusters(clusterKeys);
+  };
+
+  // Stages only: nothing runs until the operator executes the task in the
+  // Global Tasks drawer. A host missing from the node list cannot stage.
+  const stageNodeAction = async (
+    host: KubernetesHost,
+    clusterNode: string,
+    action: KubernetesNodeAction,
+  ) => {
+    const target = findNodeForHost(nodes, host.hostId);
+    if (!target || pendingAction) return;
+    setPendingAction({ hostId: host.hostId, nodeName: clusterNode, action });
+    const result = await stageKubernetesNodeAction(target, action, clusterNode);
+    setPendingAction(null);
+    setActionNotices(prev => ({
+      ...prev,
+      [host.hostId]: result.success
+        ? {
+            kind: 'ok',
+            text: `${
+              result.title || kubernetesNodeActionTitle(action, clusterNode, target.shortName || target.name)
+            } staged in the mutation queue. Run it from the Global Tasks drawer.`,
+          }
+        : { kind: 'err', text: result.error || 'Failed to stage the Kubernetes node action' },
+    }));
   };
 
   const queryActive = query.trim() !== '';
@@ -813,6 +890,8 @@ export const KubernetesOverview: React.FC<{
                   </div>
                 </div>
 
+                <KubernetesNodeActionNotice notice={actionNotices[host.hostId]} />
+
                 {host.warnings.length > 0 && (
                   <div className="flex flex-col gap-1">
                     {host.warnings.map((warning, index) => (
@@ -846,36 +925,80 @@ export const KubernetesOverview: React.FC<{
                             <th className="py-1.5 px-2">Kubelet</th>
                             <th className="py-1.5 px-2">Internal IP</th>
                             <th className="py-1.5 px-2">Conditions</th>
+                            <th className="py-1.5 px-2">Actions</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-[#26293c]/60">
-                          {host.nodes.map(node => (
-                            <tr key={node.name} data-testid="kubernetes-node-row" data-node-name={node.name}>
-                              <td className="py-1.5 px-2 text-[#dfe1fa] font-bold">{node.name}</td>
-                              <td className="py-1.5 px-2">
-                                <span
-                                  data-testid={
-                                    node.ready ? 'kubernetes-node-ready' : 'kubernetes-node-not-ready'
-                                  }
-                                  className={`px-1.5 py-0.5 rounded text-[9px] font-bold border uppercase ${node.ready ? readyBadge : notReadyBadge}`}
-                                >
-                                  {node.ready ? 'Ready' : 'Not ready'}
-                                </span>
-                              </td>
-                              <td className="py-1.5 px-2 text-[#c3c6d2]">
-                                {node.roles.length > 0 ? node.roles.join(', ') : cellDash}
-                              </td>
-                              <td className="py-1.5 px-2 text-[#c3c6d2]">{node.kubeletVersion || cellDash}</td>
-                              <td className="py-1.5 px-2 text-[#b0c9ff]">{node.internalIP || cellDash}</td>
-                              <td className="py-1.5 px-2">
-                                {node.conditions.length > 0 ? (
-                                  <span className="text-[#ffd580]">{node.conditions.join(', ')}</span>
-                                ) : (
-                                  <span className="text-[#575a68]">none</span>
-                                )}
-                              </td>
-                            </tr>
-                          ))}
+                          {host.nodes.map(node => {
+                            const hostNode = findNodeForHost(nodes, host.hostId);
+                            const rowPending =
+                              pendingAction?.hostId === host.hostId && pendingAction.nodeName === node.name;
+                            return (
+                              <tr key={node.name} data-testid="kubernetes-node-row" data-node-name={node.name}>
+                                <td className="py-1.5 px-2 text-[#dfe1fa] font-bold">{node.name}</td>
+                                <td className="py-1.5 px-2">
+                                  <span
+                                    data-testid={
+                                      node.ready ? 'kubernetes-node-ready' : 'kubernetes-node-not-ready'
+                                    }
+                                    className={`px-1.5 py-0.5 rounded text-[9px] font-bold border uppercase ${node.ready ? readyBadge : notReadyBadge}`}
+                                  >
+                                    {node.ready ? 'Ready' : 'Not ready'}
+                                  </span>
+                                </td>
+                                <td className="py-1.5 px-2 text-[#c3c6d2]">
+                                  {node.roles.length > 0 ? node.roles.join(', ') : cellDash}
+                                </td>
+                                <td className="py-1.5 px-2 text-[#c3c6d2]">{node.kubeletVersion || cellDash}</td>
+                                <td className="py-1.5 px-2 text-[#b0c9ff]">{node.internalIP || cellDash}</td>
+                                <td className="py-1.5 px-2">
+                                  {node.conditions.length > 0 ? (
+                                    <span className="text-[#ffd580]">{node.conditions.join(', ')}</span>
+                                  ) : (
+                                    <span className="text-[#575a68]">none</span>
+                                  )}
+                                </td>
+                                <td className="py-1.5 px-2">
+                                  <div className="flex items-center gap-1">
+                                    {KUBERNETES_NODE_ACTIONS.map(action => {
+                                      const pending = rowPending && pendingAction?.action === action;
+                                      const label = action === 'cordon' ? 'Cordon' : 'Uncordon';
+                                      return (
+                                        <button
+                                          key={action}
+                                          type="button"
+                                          data-testid={`kubernetes-node-action-${action}`}
+                                          data-node-name={node.name}
+                                          disabled={!hostNode || rowPending}
+                                          title={
+                                            !hostNode
+                                              ? 'Host is not in the node list; cannot stage an action'
+                                              : kubernetesNodeActionTitle(
+                                                  action,
+                                                  node.name,
+                                                  hostNode.shortName || hostNode.name,
+                                                )
+                                          }
+                                          onClick={() => {
+                                            if (hostNode && !rowPending) {
+                                              void stageNodeAction(host, node.name, action);
+                                            }
+                                          }}
+                                          className={`px-1.5 py-0.5 rounded text-[9px] font-mono border transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
+                                            action === 'cordon'
+                                              ? 'bg-[#2d281b] text-[#ffd580] border-[#ffd580]/30 hover:bg-[#3a3422]'
+                                              : 'bg-[#1b2a38] text-[#8cd6cb] border-[#8cd6cb]/30 hover:bg-[#223444]'
+                                          } ${hostNode ? 'cursor-pointer' : 'cursor-not-allowed'}`}
+                                        >
+                                          {pending ? 'Staging...' : label}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
@@ -1111,12 +1234,33 @@ export const KubernetesOverview: React.FC<{
 };
 
 /**
+ * Tolerant `/api/nodes` normalizer: accepts the bare array and the
+ * `{nodes: [...]}` envelope and keeps only entries that are objects with a
+ * non-empty string id (the host-cache key the Kubernetes API reports as
+ * `hostId`). Everything else is dropped instead of trusted.
+ */
+export function parseNodeList(raw: unknown): NodeItem[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === 'object' && !Array.isArray(raw) && Array.isArray((raw as Record<string, unknown>).nodes)
+      ? ((raw as Record<string, unknown>).nodes as unknown[])
+      : [];
+  return list.filter((entry): entry is NodeItem => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+    const id = (entry as Record<string, unknown>).id;
+    return typeof id === 'string' && id.trim() !== '';
+  });
+}
+
+/**
  * Datacenter-level Kubernetes page. Fetches once from the read-only daemon
- * route and renders {@link KubernetesOverview}; all DOM access stays inside the
- * effect so the view is SSR-safe.
+ * route plus the node list used to enable the staging buttons, and renders
+ * {@link KubernetesOverview}; all DOM access stays inside the effects so the
+ * view is SSR-safe.
  */
 export const KubernetesView: React.FC = () => {
   const [data, setData] = useState<KubernetesData>(EMPTY_KUBERNETES_DATA);
+  const [nodes, setNodes] = useState<NodeItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
@@ -1135,12 +1279,19 @@ export const KubernetesView: React.FC = () => {
       setLoading(false);
     });
 
+    // A failed node fetch keeps the empty list: the overview still renders the
+    // Kubernetes data, only the action buttons stay disabled with their hint.
+    safeFetchJson<unknown>('/api/nodes', { timeoutMs: 15000 }).then(res => {
+      if (cancelled) return;
+      setNodes(res.success ? parseNodeList(res.data) : []);
+    });
+
     return () => {
       cancelled = true;
     };
   }, []);
 
-  return <KubernetesOverview data={data} loading={loading} error={error} />;
+  return <KubernetesOverview data={data} loading={loading} error={error} nodes={nodes} />;
 };
 
 export default KubernetesView;
