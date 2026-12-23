@@ -145,9 +145,9 @@ snapshots are destroyed together.
 
 The read payload also carries `snapshotRetention`: a deterministic, **advisory**
 prune plan computed from every parsed snapshot, never only from the capped 200.
-The plan deletes nothing - there is no destroy action, no API and no UI for it
-yet. Snapshot destruction is a destructive host action reserved for a later,
-owner-gated increment.
+The plan itself deletes nothing: it only proposes candidates. Destroying
+snapshots is a separate, explicit operator action (`snapshot_prune` below)
+staged through the mutation queue.
 
 The policy is generational and applied per dataset. A snapshot is kept when
 **any** enabled window keeps it:
@@ -185,9 +185,9 @@ fields `snapshotKeepLast`, `snapshotKeepDaily`, `snapshotKeepWeekly` and
 ### What remains for the epic
 
 This increment is read-only. Still to come for snapshot and replication policy:
-schedule execution and a prune action that destroys snapshots through the
-mutation queue. The remote replication action exists on the backend; its
-fields in the send UI panel are a follow-up.
+schedule execution, the prune UI that stages the action from the retention
+plan, and the remote replication fields in the send panel (the backend actions
+exist).
 
 ## Timestamped snapshot action
 
@@ -275,6 +275,35 @@ Use a distinct path on the mirror, such as `backup/tank/data` or
 - **`force`:** the default receive refuses to clobber a diverged target.
   `force: true` adds `-F`, which rolls the remote target back to the last
   common snapshot first - **discarding newer remote target state**.
+
+## Snapshot prune
+
+The `snapshot_prune` management action permanently destroys an explicit list of
+snapshots of one dataset through the mutation queue:
+
+- `dataset` is required and is validated component by component like every
+  other ZFS dataset path.
+- `snapshots` is required: a comma or newline separated list of snapshot names
+  without `@`, at most 200 after duplicates are removed. Each name must start
+  with a letter or digit followed by letters, digits, dot, underscore, colon or
+  dash - the same charset as the send action - so `@`, `/`, whitespace, quotes,
+  `$`, backticks and a leading dash are rejected. Duplicates keep their first
+  occurrence and the targets keep the input order.
+
+Nothing runs when the task is staged: the operator still has to execute it from
+the queue. The compiled task has exactly one step per snapshot, in input order,
+and each step is a plain non-recursive `zfs destroy <dataset>@<snapshot>` run
+through `ansible.builtin.command` with an `argv` list - no shell, no quoting.
+`community.general.zfs` is deliberately not used: its destroy path always adds
+`-R`, which would also remove same-named snapshots in child datasets and
+dependents. The action is not idempotent: destroying a snapshot that no longer
+exists exits non-zero, so the step fails visibly instead of being silently
+skipped.
+
+The advisory retention plan's `PlanHash` is **not** verified by this action. It
+is a confirmation aid for the operator, not a security control: the compile
+step has no snapshot inventory, so it cannot check that the submitted list
+still matches the plan that was reviewed.
 
 ## Hosts without root
 

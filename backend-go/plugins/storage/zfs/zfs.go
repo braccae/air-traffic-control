@@ -376,6 +376,22 @@ func (p *Plugin) ManagementActions() []newapi.ManagementActionSpec {
 		},
 		{
 			ActionSpec: plugin.ActionSpec{
+				Name:        "snapshot_prune",
+				Label:       "Destroy Snapshots",
+				Description: "Permanently destroy the named snapshots of one dataset (staged through the mutation queue)",
+				Options: []plugin.OptionSchema{
+					{Name: "dataset", Type: "string", Required: true, Description: "Dataset the snapshots belong to (e.g. tank/data)"},
+					{Name: "snapshots", Type: "string", Required: true, Description: "Snapshot names without @, separated by commas or newlines (max 200)"},
+				},
+			},
+			Category:         newapi.ActionCategoryLifecycle,
+			Dangerous:        true,
+			ConfirmPrompt:    "Permanently destroy these ZFS snapshots?",
+			Idempotent:       false,
+			InvalidatesKinds: []plugin.Kind{plugin.KindStorage},
+		},
+		{
+			ActionSpec: plugin.ActionSpec{
 				Name:        "snapshot_send_remote",
 				Label:       "Replicate Snapshot to Remote Host",
 				Description: "Send a snapshot to a dataset on another host over ssh (zfs send | ssh ... zfs receive)",
@@ -567,6 +583,27 @@ func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any)
 				Become: plugin.BoolPtr(true),
 				Params: map[string]any{"cmd": cmd, "executable": "/bin/bash"},
 			}},
+		}, nil
+
+	case "snapshot_prune":
+		dataset, _ := opts["dataset"].(string)
+		snapshots, _ := opts["snapshots"].(string)
+		targets, err := SnapshotPruneTargets(dataset, snapshots)
+		if err != nil {
+			return plugin.TaskSpec{}, err
+		}
+		steps := make([]plugin.TaskStep, 0, len(targets))
+		for _, target := range targets {
+			steps = append(steps, plugin.TaskStep{
+				Name:   fmt.Sprintf("Destroy snapshot %s", target),
+				Module: "ansible.builtin.command",
+				Become: plugin.BoolPtr(true),
+				Params: map[string]any{"argv": []string{"zfs", "destroy", target}},
+			})
+		}
+		return plugin.TaskSpec{
+			Name:  fmt.Sprintf("Destroy %d ZFS snapshots on %s", len(targets), dataset),
+			Steps: steps,
 		}, nil
 
 	case "snapshot_send_remote":
