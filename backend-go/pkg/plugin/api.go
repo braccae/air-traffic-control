@@ -1107,13 +1107,15 @@ func (a *API) handleNodeModules(w http.ResponseWriter, r *http.Request, nodeID s
 // pluginSectionWriters maps a plugin ID whose Read payload is cached into
 // host_section_cache to the section name. Only plugins whose payload shape
 // matches that section's documented readers are listed: the aggregation APIs
-// (upsapi, alertsapi, hardwareapi, ingressapi) tolerate the direct plugin
-// payload, and no other writer owns "ups", "service", "hardware", "ingress",
-// "zfs" or "sensors" (network/ingress stores exactly the ingressapi Snapshot).
-// Do not add a plugin whose RootKey collides with a section a specialized
-// handler already writes with a different shape (e.g. the readonlyapi
-// "interfaces" handler).
+// (upsapi, alertsapi, hardwareapi, ingressapi, logapi) tolerate the direct
+// plugin payload, and no other writer owns "ups", "service", "hardware",
+// "ingress", "zfs", "sensors" or "logs" (network/ingress stores exactly the
+// ingressapi Snapshot; logs/journald stores its {lines, unit, count} payload as
+// the cached "logs" section). Do not add a plugin whose RootKey collides with a
+// section a specialized handler already writes with a different shape (e.g.
+// the readonlyapi "interfaces" handler).
 var pluginSectionWriters = map[string]string{
+	"logs/journald":     "logs",
 	"network/dhcpdns":   "dhcpdns",
 	"network/ingress":   "ingress",
 	"network/listeners": "listeners",

@@ -44,6 +44,7 @@ import (
 	"air-traffic-control/backend/pkg/ipamapi"
 	"air-traffic-control/backend/pkg/kubernetesapi"
 	"air-traffic-control/backend/pkg/listenersapi"
+	"air-traffic-control/backend/pkg/logapi"
 	"air-traffic-control/backend/pkg/maintenance"
 	"air-traffic-control/backend/pkg/mdraidapi"
 	"air-traffic-control/backend/pkg/metrics"
@@ -645,6 +646,15 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 			log.Printf("mdraid API disabled: %v", err)
 		} else {
 			mAPI.Register(mux)
+		}
+
+		// Mount the read-only cross-host log search. It reads only the cached
+		// "logs" sections written by the logs/journald plugin: no host is
+		// probed, no command runs and nothing is mutated.
+		if lAPI, err := logapi.NewAPI(logapi.Options{Store: store}); err != nil {
+			log.Printf("logs API disabled: %v", err)
+		} else {
+			lAPI.Register(mux)
 		}
 
 		// Mount the read-only BMC / out-of-band overview. It aggregates only

@@ -72,6 +72,16 @@ func TestSectionWritersIncludeSecurityAndClock(t *testing.T) {
 	}
 }
 
+// TestSectionWritersIncludeJournaldLogs pins logs/journald as the writer of the
+// "logs" section consumed by logapi. The drift test above derives its list from
+// the map, so removing the entry would silently stop caching journal tails
+// without failing it.
+func TestSectionWritersIncludeJournaldLogs(t *testing.T) {
+	if got := pluginSectionWriters["logs/journald"]; got != "logs" {
+		t.Fatalf("pluginSectionWriters[logs/journald] = %q, want %q", got, "logs")
+	}
+}
+
 // listenersReaderPlugin is a minimal Reader registered as network/listeners so
 // the section-cache path can be exercised without importing the real plugin
 // (which would be an import cycle from the internal test package).
