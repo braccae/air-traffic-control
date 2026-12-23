@@ -27,6 +27,7 @@ import {
 import { safeFetchJson } from '../utils/apiDefensive.ts';
 import { ZfsSnapshotSchedulePanel } from './ZfsSnapshotSchedulePanel.tsx';
 import { ZfsSnapshotSendPanel } from './ZfsSnapshotSendPanel.tsx';
+import { ZfsRetentionPrunePanel } from './ZfsRetentionPrunePanel.tsx';
 import {
   buildSnapshotSchedulePayload,
   snapshotAutoOptions,
@@ -42,6 +43,13 @@ import {
   validateSnapshotSendForm,
   type SnapshotSendForm,
 } from '../utils/zfsSnapshotSend.ts';
+import {
+  SNAPSHOT_PRUNE_ACTION,
+  buildPruneQueueTask,
+  retentionPruneRows,
+  snapshotPruneOptions,
+  validateSnapshotPruneForm,
+} from '../utils/zfsSnapshotPrune.ts';
 
 export interface LvmPhysicalVolume {
   name: string;
@@ -79,6 +87,8 @@ export interface ZfsSnapshotSectionProps {
   loading: boolean;
   error: string | null;
   hostName?: string;
+  /** Optional prune panel rendered inside the advisory retention card. */
+  prunePanel?: React.ReactNode;
 }
 
 /** Collapses a plain-text HTTP error body into one short line. */
@@ -108,6 +118,7 @@ export const ZfsSnapshotSection: React.FC<ZfsSnapshotSectionProps> = ({
   loading,
   error,
   hostName,
+  prunePanel,
 }) => {
   if (loading) {
     return (
@@ -250,6 +261,8 @@ export const ZfsSnapshotSection: React.FC<ZfsSnapshotSectionProps> = ({
             Used and prune bytes are upper bounds: shared blocks are counted once per snapshot, so
             they are not reclaimable space. This plan is advisory only - nothing is deleted.
           </div>
+
+          {prunePanel}
         </div>
       ) : null}
     </div>
@@ -489,6 +502,11 @@ const ZfsManagementViewContent: React.FC<ZfsManagementViewProps & { node: NodeIt
   const [sendBusy, setSendBusy] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [sendNotice, setSendNotice] = useState<string | null>(null);
+  // Pruning from the retention plan is staged into the same mutation queue and
+  // never executed here; its notice and error stay separate from the send ones.
+  const [pruneBusy, setPruneBusy] = useState(false);
+  const [pruneError, setPruneError] = useState<string | null>(null);
+  const [pruneNotice, setPruneNotice] = useState<string | null>(null);
   // The plugin API and the cron scope both key off the node id in this view.
   const hostTarget = node.id;
 
@@ -570,6 +588,9 @@ const ZfsManagementViewContent: React.FC<ZfsManagementViewProps & { node: NodeIt
     setSendBusy(false);
     setSendError(null);
     setSendNotice(null);
+    setPruneBusy(false);
+    setPruneError(null);
+    setPruneNotice(null);
     return () => {
       snapshotAbortRef.current?.abort();
       snapshotSchedulesAbortRef.current?.abort();
@@ -771,6 +792,77 @@ const ZfsManagementViewContent: React.FC<ZfsManagementViewProps & { node: NodeIt
       );
     } finally {
       setSendBusy(false);
+    }
+  };
+
+  // Stage, never run: the plan lists at most 200 candidates, so only those are
+  // staged; the remainder stays visible as omitted in the panel.
+  const handlePruneSnapshots = async (dataset: string) => {
+    const plan = snapshotInventory?.retention;
+    const row = plan ? retentionPruneRows(plan).find(entry => entry.dataset === dataset) : undefined;
+    if (!row || row.listed.length === 0) {
+      setPruneError('No listed snapshots to stage for this dataset.');
+      return;
+    }
+    const validation = validateSnapshotPruneForm(dataset, row.listed);
+    if (validation) {
+      setPruneError(validation);
+      return;
+    }
+    setPruneBusy(true);
+    setPruneError(null);
+    setPruneNotice(null);
+    try {
+      // 1. Compile the server-owned action into a declarative TaskSpec.
+      const actionRes = await fetch(
+        `/api/nodes/${encodeURIComponent(node.id)}/plugins/storage/zfs/actions/${SNAPSHOT_PRUNE_ACTION}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(snapshotPruneOptions(dataset, row.listed)),
+        }
+      );
+      const spec = (await actionRes.json().catch(() => ({}))) as { error?: string };
+      if (!actionRes.ok) {
+        throw new Error(spec?.error || `snapshot prune action failed (HTTP ${actionRes.status})`);
+      }
+
+      const queuedTask = buildPruneQueueTask(hostTarget, spec);
+      if (!queuedTask) throw new Error('snapshot prune compiled no usable steps');
+
+      // 2. Stage it into the mutation queue; the operator runs it from there.
+      const res = await fetch('/api/queue/task', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: queuedTask.task.name,
+          targetNodeId: node.id,
+          targetNodeName: node.name,
+          targetHostRoute: node.tailscaleHost || node.tailscaleIp || node.ip || 'localhost',
+          targetSshUser: node.sshUser || 'core',
+          targetSshPort: node.port || 22,
+          category: 'storage',
+          primaryModule: queuedTask.task.steps[0]?.module || 'ansible.builtin.command',
+          steps: queuedTask.task.steps,
+          become: true,
+          status: 'staged',
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        success?: boolean;
+        error?: string;
+        task?: { id?: string };
+      };
+      if (!res.ok || data?.success === false) {
+        throw new Error(data?.error || `failed to stage snapshot prune (HTTP ${res.status})`);
+      }
+      setPruneNotice(
+        `Prune staged into the mutation queue (Task ${data?.task?.id ?? 'staged'}). Review and run it from the Tasks log.`
+      );
+    } catch (err: any) {
+      setPruneError(shortErrorLine(err?.message || 'Snapshot prune request failed'));
+    } finally {
+      setPruneBusy(false);
     }
   };
 
@@ -1165,6 +1257,17 @@ const ZfsManagementViewContent: React.FC<ZfsManagementViewProps & { node: NodeIt
               loading={snapshotLoading && !snapshotInventory}
               error={snapshotError}
               hostName={node.shortName}
+              prunePanel={
+                snapshotInventory?.retention ? (
+                  <ZfsRetentionPrunePanel
+                    plan={snapshotInventory.retention}
+                    busy={pruneBusy}
+                    error={pruneError}
+                    notice={pruneNotice}
+                    onStage={handlePruneSnapshots}
+                  />
+                ) : null
+              }
             />
           )}
           {snapshotsLoaded && poolStatus && <ZfsPoolStatusSection view={poolStatus} />}

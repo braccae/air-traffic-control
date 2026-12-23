@@ -287,6 +287,18 @@ test('ZfsSnapshotSection says nothing would be pruned when retention is disabled
   assert.ok(text.includes('Plan hash: deadbeefdeadbeef'));
 });
 
+test('ZfsSnapshotSection renders the prune panel inside the retention card only with a plan', () => {
+  const marker = <span data-testid="prune-panel-marker">prune panel</span>;
+
+  assert.ok(textOf(renderSection({ prunePanel: marker })).includes('prune panel'));
+  assert.strictEqual(
+    textOf(renderSection({ inventory: EMPTY_SNAPSHOT_INVENTORY, prunePanel: marker })).includes('prune panel'),
+    false,
+    'no retention plan means no prune UI'
+  );
+  assert.strictEqual(textOf(renderSection()).includes('prune panel'), false);
+});
+
 test('ZfsSnapshotSection markup is deterministic for identical props', () => {
   assert.strictEqual(renderSection(), renderSection());
   assert.strictEqual(
