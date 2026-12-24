@@ -671,6 +671,66 @@ func TestAuditReadRouteRegisteredWhenStoreFails(t *testing.T) {
 	})
 }
 
+// TestIncidentAndNotificationRoutesRegistered proves /api/incidents and
+// /api/notifications are mounted on the main server mux, answer 200 on GET
+// (including when optional stores like audit fail to open without typed-nil
+// panics) and reject non-GET methods with 405.
+func TestIncidentAndNotificationRoutesRegistered(t *testing.T) {
+	original := openAuditStore
+	t.Cleanup(func() { openAuditStore = original })
+
+	for _, tc := range []struct {
+		name      string
+		failAudit bool
+	}{
+		{name: "HealthyStores", failAudit: false},
+		{name: "AuditStoreUnavailable", failAudit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "hosts-cache.sqlite")
+			store, err := hostcache.Open(dbPath)
+			if err != nil {
+				t.Fatalf("open host cache: %v", err)
+			}
+			if tc.failAudit {
+				openAuditStore = func(string) (*auditapi.Store, error) {
+					return nil, errors.New("audit unavailable")
+				}
+			} else {
+				openAuditStore = original
+			}
+			mux := newTestServerMux(t, nil, nil, dbPath, store)
+
+			for _, path := range []string{"/api/incidents", "/api/notifications"} {
+				rec := httptest.NewRecorder()
+				mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+				if rec.Code != http.StatusOK {
+					t.Fatalf("GET %s status=%d body=%s, want 200", path, rec.Code, rec.Body.String())
+				}
+				var body map[string]any
+				if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+					t.Fatalf("decode GET %s: %v", path, err)
+				}
+				if body["success"] != true {
+					t.Fatalf("GET %s body=%s, want success=true", path, rec.Body.String())
+				}
+
+				recPost := httptest.NewRecorder()
+				mux.ServeHTTP(recPost, httptest.NewRequest(http.MethodPost, path, nil))
+				if recPost.Code != http.StatusMethodNotAllowed {
+					t.Fatalf("POST %s status=%d body=%s, want 405", path, recPost.Code, recPost.Body.String())
+				}
+			}
+
+			recByID := httptest.NewRecorder()
+			mux.ServeHTTP(recByID, httptest.NewRequest(http.MethodGet, "/api/incidents/nonexistent", nil))
+			if recByID.Code != http.StatusNotFound {
+				t.Fatalf("GET /api/incidents/nonexistent status=%d body=%s, want 404", recByID.Code, recByID.Body.String())
+			}
+		})
+	}
+}
+
 // shutdownTestListener is a net.Listener whose Accept blocks until Close, so a
 // test can drive serveAndShutdownListener without binding a real port.
 type shutdownTestListener struct {

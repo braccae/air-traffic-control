@@ -40,6 +40,7 @@ import (
 	"air-traffic-control/backend/pkg/hardwareapi"
 	"air-traffic-control/backend/pkg/hostcache"
 	"air-traffic-control/backend/pkg/httplimit"
+	"air-traffic-control/backend/pkg/incidentapi"
 	"air-traffic-control/backend/pkg/ingressapi"
 	"air-traffic-control/backend/pkg/ipamapi"
 	"air-traffic-control/backend/pkg/kubernetesapi"
@@ -762,6 +763,27 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 		} else {
 			digestAPI.Register(mux)
 		}
+
+		// Mount the read-only incident timeline and notification feed API. It
+		// correlates only already-persisted local stores (hosts, alert history,
+		// queue executions, API audit log, maintenance windows): no host is
+		// probed, no command runs and nothing is mutated.
+		incOpts := incidentapi.APIOptions{Hosts: store}
+		if historyQuery != nil {
+			incOpts.Alerts = historyQuery
+		}
+		if qStore != nil {
+			incOpts.Executions = qStore
+		}
+		if services.auditStore != nil {
+			incOpts.Audits = services.auditStore
+		}
+		if pluginAPI != nil {
+			if settings := pluginAPI.SettingsStore(); settings != nil {
+				incOpts.Maintenance = settings
+			}
+		}
+		incidentapi.NewAPI(incOpts).Register(mux)
 
 		// Optional scheduled email delivery of the weekly digest. It is
 		// opt-in: ATC_DIGEST_CRON unset means nothing is scheduled or sent.
