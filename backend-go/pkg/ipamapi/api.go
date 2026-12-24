@@ -7,9 +7,13 @@
 package ipamapi
 
 import (
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"log"
+	"net"
 	"net/http"
+	"strconv"
 	"time"
 
 	"air-traffic-control/backend/pkg/hostcache"
@@ -36,9 +40,10 @@ func NewAPI(opts Options) (*API, error) {
 	return &API{store: opts.Store}, nil
 }
 
-// Register mounts the IPAM route on mux.
+// Register mounts the IPAM routes on mux.
 func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/api/ipam", a.handleMap)
+	mux.HandleFunc("/api/ipam/export", a.handleExport)
 }
 
 // Snapshot builds the address map from the current cache contents. It is the
@@ -127,6 +132,89 @@ func (a *API) handleMap(w http.ResponseWriter, r *http.Request) {
 		"summary":   result.Summary,
 		"discovery": result.Discovery,
 	})
+}
+
+// ipamExportColumns is the CSV header of GET /api/ipam/export, in the fixed
+// column order.
+var ipamExportColumns = []string{
+	"ip", "mac", "hostname", "owner", "source",
+	"node_id", "node", "datacenter", "subnet", "conflict",
+}
+
+// handleExport serves the same snapshot as GET /api/ipam as a CSV attachment.
+// Address rows keep the snapshot order; subnet and conflict are derived only
+// from the same snapshot, never from a new probe or a guessed mask.
+func (a *API) handleExport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "error": "Method not allowed"})
+		return
+	}
+
+	result, err := a.Snapshot()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+
+	stamp := time.Now().UTC().Format("20060102T150405Z")
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", "ipam-export-"+stamp+".csv"))
+	w.WriteHeader(http.StatusOK)
+
+	conflictIPs := make(map[string]bool, len(result.Conflicts))
+	for _, conflict := range result.Conflicts {
+		if conflict.Kind == "ip" {
+			conflictIPs[conflict.Value] = true
+		}
+	}
+
+	writer := csv.NewWriter(w)
+	_ = writer.Write(ipamExportColumns)
+	for _, address := range result.Addresses {
+		_ = writer.Write([]string{
+			address.IP,
+			address.MAC,
+			// Address has no separate hostname field; a lease's hostname
+			// is carried in Owner.
+			"",
+			address.Owner,
+			string(address.Source),
+			address.NodeID,
+			address.NodeName,
+			address.Datacenter,
+			matchSubnet(address.IP, result.Subnets),
+			strconv.FormatBool(conflictIPs[address.IP]),
+		})
+	}
+	writer.Flush()
+	if err := writer.Error(); err != nil {
+		log.Printf("ipam: export CSV: %v", err)
+	}
+}
+
+// matchSubnet returns the canonical CIDR of the most specific subnet in
+// subnets that contains rawIP, or "" when the address is unparseable or no
+// snapshot subnet contains it. Prefixes are never guessed beyond the subnets
+// already present in the snapshot.
+func matchSubnet(rawIP string, subnets []ipam.Subnet) string {
+	ip := net.ParseIP(rawIP)
+	if ip == nil {
+		return ""
+	}
+	best := ""
+	bestOnes := -1
+	for _, subnet := range subnets {
+		_, network, err := net.ParseCIDR(subnet.CIDR)
+		if err != nil || network == nil || !network.Contains(ip) {
+			continue
+		}
+		ones, _ := network.Mask.Size()
+		if ones > bestOnes {
+			best = network.String()
+			bestOnes = ones
+		}
+	}
+	return best
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

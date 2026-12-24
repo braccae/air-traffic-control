@@ -1,10 +1,18 @@
 package ipamapi
 
 import (
+	"bytes"
+	"encoding/csv"
 	"encoding/json"
+	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
 	"testing"
 
 	"air-traffic-control/backend/pkg/hostcache"
@@ -423,5 +431,220 @@ func TestSnapshotSectionReadErrorsForLeasesAndNeighbors(t *testing.T) {
 			rec, _ := getIPAM(t, api)
 			requireErrorBody(t, rec, "read "+section+" section for node-a")
 		})
+	}
+}
+
+var ipamExportColumnsWant = []string{
+	"ip", "mac", "hostname", "owner", "source",
+	"node_id", "node", "datacenter", "subnet", "conflict",
+}
+
+func readExportCSV(t *testing.T, body string) [][]string {
+	t.Helper()
+	rows, err := csv.NewReader(strings.NewReader(body)).ReadAll()
+	if err != nil {
+		t.Fatalf("parse export CSV %q: %v", body, err)
+	}
+	return rows
+}
+
+func getIPAMExport(t *testing.T, api *API) *httptest.ResponseRecorder {
+	t.Helper()
+	mux := http.NewServeMux()
+	api.Register(mux)
+	req := httptest.NewRequest(http.MethodGet, "/api/ipam/export", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestIPAMExportServesSameSnapshotAsCSV(t *testing.T) {
+	api, store := newTestAPI(t)
+
+	seedHost(t, store, `{"id":"node-a","name":"alpha","shortName":"alpha","datacenter":"dc-1","ip":"10.0.0.5"}`)
+	seedHost(t, store, `{"id":"node-b","name":"beta","shortName":"beta","datacenter":"dc-2","ip":"10.0.0.5","tailscaleIp":"100.64.0.2"}`)
+	if err := store.UpsertHostSection("node-a", "interfaces", json.RawMessage(
+		`{"interfaces":[{"name":"eth0","ip":"10.0.0.5/24","mac":"aa:bb:cc:dd:ee:01"},{"name":"eth1","ip":"10.0.1.5/24","mac":"aa:bb:cc:dd:ee:02"}]}`,
+	)); err != nil {
+		t.Fatalf("seed interfaces: %v", err)
+	}
+
+	_, mapBody := getIPAM(t, api)
+	if len(mapBody.Addresses) != 5 {
+		t.Fatalf("addresses = %d, want 5: %+v", len(mapBody.Addresses), mapBody.Addresses)
+	}
+
+	rec := getIPAMExport(t, api)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/ipam/export = %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Content-Type"); got != "text/csv; charset=utf-8" {
+		t.Fatalf("Content-Type = %q, want text/csv; charset=utf-8", got)
+	}
+	disposition := rec.Header().Get("Content-Disposition")
+	if !regexp.MustCompile(`^attachment; filename="ipam-export-\d{8}T\d{6}Z\.csv"$`).MatchString(disposition) {
+		t.Fatalf("Content-Disposition = %q, want ipam-export-<UTC stamp>.csv attachment", disposition)
+	}
+
+	rows := readExportCSV(t, rec.Body.String())
+	if len(rows) != len(mapBody.Addresses)+1 {
+		t.Fatalf("export has %d rows, want header + %d: %v", len(rows), len(mapBody.Addresses), rows)
+	}
+	if !slices.Equal(rows[0], ipamExportColumnsWant) {
+		t.Fatalf("header = %v, want %v", rows[0], ipamExportColumnsWant)
+	}
+
+	subnetByIP := map[string]string{
+		"10.0.0.5":   "10.0.0.0/24",
+		"10.0.1.5":   "10.0.1.0/24",
+		"100.64.0.2": "",
+	}
+	conflictTrue, conflictFalse, subnetFilled, subnetEmpty := 0, 0, 0, 0
+	for i, address := range mapBody.Addresses {
+		row := rows[i+1]
+		wantConflict := address.IP == "10.0.0.5"
+		want := []string{
+			address.IP,
+			address.MAC,
+			"",
+			address.Owner,
+			string(address.Source),
+			address.NodeID,
+			address.NodeName,
+			address.Datacenter,
+			subnetByIP[address.IP],
+			strconv.FormatBool(wantConflict),
+		}
+		if !slices.Equal(row, want) {
+			t.Fatalf("row %d = %v, want %v (address %+v)", i, row, want, address)
+		}
+		if row[9] == "true" {
+			conflictTrue++
+		} else {
+			conflictFalse++
+		}
+		if row[8] != "" {
+			subnetFilled++
+		} else {
+			subnetEmpty++
+		}
+	}
+	if conflictTrue != 3 || conflictFalse != 2 {
+		t.Fatalf("conflict true/false = %d/%d, want 3/2", conflictTrue, conflictFalse)
+	}
+	if subnetFilled != 4 || subnetEmpty != 1 {
+		t.Fatalf("subnet filled/empty = %d/%d, want 4/1", subnetFilled, subnetEmpty)
+	}
+}
+
+func TestIPAMExportEmptyStoreIsHeaderOnly(t *testing.T) {
+	api, _ := newTestAPI(t)
+
+	rec := getIPAMExport(t, api)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/ipam/export = %d: %s", rec.Code, rec.Body.String())
+	}
+	want := strings.Join(ipamExportColumnsWant, ",") + "\n"
+	if rec.Body.String() != want {
+		t.Fatalf("body = %q, want exactly %q", rec.Body.String(), want)
+	}
+}
+
+func TestIPAMExportMethodNotAllowed(t *testing.T) {
+	api, _ := newTestAPI(t)
+	mux := http.NewServeMux()
+	api.Register(mux)
+	req := httptest.NewRequest(http.MethodPost, "/api/ipam/export", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /api/ipam/export = %d, want 405", rec.Code)
+	}
+}
+
+func TestIPAMExportStoreErrorIsReported(t *testing.T) {
+	api, store := newTestAPI(t)
+	if err := store.SQLDB().Close(); err != nil {
+		t.Fatalf("close store db: %v", err)
+	}
+
+	rec := getIPAMExport(t, api)
+	requireErrorBody(t, rec, "read hosts")
+}
+
+func TestMatchSubnet(t *testing.T) {
+	subnets := []ipam.Subnet{
+		{CIDR: "10.0.0.0/24", PrefixLen: 24},
+		{CIDR: "10.0.0.0/16", PrefixLen: 16},
+		{CIDR: "10.0.1.0/24", PrefixLen: 24},
+		{CIDR: "2001:db8::/64", PrefixLen: 64},
+		{CIDR: "not-a-cidr"},
+	}
+	cases := []struct {
+		name string
+		ip   string
+		want string
+	}{
+		{"most specific", "10.0.0.5", "10.0.0.0/24"},
+		{"second subnet", "10.0.1.5", "10.0.1.0/24"},
+		{"broader match", "10.0.2.5", "10.0.0.0/16"},
+		{"ipv6 match", "2001:db8::5", "2001:db8::/64"},
+		{"no match", "192.168.1.5", ""},
+		{"invalid ip", "not-an-ip", ""},
+		{"empty subnets", "10.0.0.5", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate := subnets
+			if tc.name == "empty subnets" {
+				candidate = nil
+			}
+			if got := matchSubnet(tc.ip, candidate); got != tc.want {
+				t.Fatalf("matchSubnet(%q, %v) = %q, want %q", tc.ip, candidate, got, tc.want)
+			}
+		})
+	}
+}
+
+type failingResponseWriter struct {
+	header http.Header
+	status int
+}
+
+func (w *failingResponseWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *failingResponseWriter) WriteHeader(status int) {
+	w.status = status
+}
+
+func (w *failingResponseWriter) Write([]byte) (int, error) {
+	return 0, errors.New("disk full")
+}
+
+func TestIPAMExportLogsCSVWriteError(t *testing.T) {
+	api, store := newTestAPI(t)
+	seedHost(t, store, `{"id":"node-a","name":"alpha","ip":"10.0.0.5"}`)
+
+	var logs bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(previous)
+
+	mux := http.NewServeMux()
+	api.Register(mux)
+	req := httptest.NewRequest(http.MethodGet, "/api/ipam/export", nil)
+	writer := &failingResponseWriter{}
+	mux.ServeHTTP(writer, req)
+
+	if writer.status != http.StatusOK {
+		t.Fatalf("status = %d, want 200 before the CSV write fails", writer.status)
+	}
+	if !strings.Contains(logs.String(), "ipam: export CSV: disk full") {
+		t.Fatalf("log = %q, want the CSV write error", logs.String())
 	}
 }
