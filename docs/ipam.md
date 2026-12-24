@@ -49,6 +49,35 @@ Entries without a usable address are skipped and counted, never invented:
 An unset host or Tailscale address on a node is normal absence and is not
 counted as a skip.
 
+## CSV export
+
+`GET /api/ipam/export` returns the same snapshot as `GET /api/ipam` as a CSV
+attachment (`Content-Type: text/csv; charset=utf-8`, filename
+`ipam-export-<UTC stamp>.csv` with the `20060102T150405Z` stamp). No new data
+is collected: the handler calls the same `Snapshot()` path and never probes a
+host.
+
+The header row is fixed, in this order:
+
+`ip,mac,hostname,owner,source,node_id,node,datacenter,subnet,conflict`
+
+One row is written per entry of `addresses`, in the same order as the JSON
+map:
+
+- `ip`, `mac`, `owner`, `source`, `node_id`, `node` and `datacenter` are the
+  corresponding address fields. `hostname` is empty because `Address` has no
+  separate hostname field; a DHCP lease's hostname is already in `owner`.
+- `subnet` is the canonical CIDR of the most specific entry in the snapshot's
+  `subnets` list that contains the address. Since subnets only come from cached
+  interface prefixes, an address outside every known prefix keeps this cell
+  empty; the mask is never guessed.
+- `conflict` is `true` when the address IP appears in an `ip` conflict in the
+  same snapshot's `conflicts` list, and `false` otherwise.
+
+A snapshot error returns the same `500` JSON error envelope as `GET /api/ipam`;
+any other method returns `405`. A CSV write failure after the headers are sent
+is logged as `ipam: export CSV: <error>`.
+
 ## DHCP leases
 
 Leases come from the cached `dhcpdns` section, written by the `network/dhcpdns`
