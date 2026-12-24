@@ -182,12 +182,26 @@ The four windows live in the ZFS settings page (`storage/zfs`), as the integer
 fields `snapshotKeepLast`, `snapshotKeepDaily`, `snapshotKeepWeekly` and
 `snapshotKeepMonthly`, each bounded to 0-1000. Their defaults are 10, 7, 4 and 6.
 
-### What remains for the epic
+## Snapshot scheduling
 
-Snapshot and replication policy is not complete yet: schedule execution is
-still to come. The send UI panel stages both the local and the remote over-ssh
-replication action, and the prune panel stages the prune action from the
-retention plan - the queue still needs an explicit operator run.
+The ZFS snapshot schedule panel (`ZfsSnapshotSchedulePanel`, rendered by
+`ZfsManagementView.tsx`) lists and manages this host's recurring snapshot
+schedules. Creating one compiles the server-owned `snapshot_auto` action and
+stores the resulting `ansible_steps` schedule through `/api/cron/schedules`; the
+panel also supports Run now (`POST /api/cron/schedules/:id/run`) and Delete.
+
+Due schedules are executed by `pkg/cronapi`: `Scheduler.Tick`
+(`backend-go/pkg/cronapi/scheduler.go:130`) advances each due schedule's next
+run and calls `executeSchedule` (`scheduler.go:201`); `RunNow`
+(`scheduler.go:176`) fires one on demand. For an `ansible_steps` schedule
+`executeSchedule` enqueues the compiled steps into the mutation queue as a
+staged task (`scheduler.go:236-274`), while a `playbook` schedule calls
+`RunPlaybook` directly (`scheduler.go:230`).
+
+Send replication and prune remain manual: the send panel stages
+`snapshot_send`/`snapshot_send_remote` and the prune panel stages
+`snapshot_prune` into the mutation queue, and the operator must run the task
+from the queue.
 
 ## Timestamped snapshot action
 
@@ -208,8 +222,9 @@ The timestamp is UTC at second resolution (`YYYYMMDD-HHMMSS`). Two runs inside
 the same second produce the same snapshot name: the second `zfs snapshot` fails
 with `dataset already exists` and the task fails visibly instead of silently
 reusing the first snapshot. The action is not idempotent - every run is meant to
-create a new snapshot - and the schedule panel that drives it is a follow-up
-increment.
+create a new snapshot - and the schedule panel that drives it already exists:
+`ZfsSnapshotSchedulePanel` in `ZfsManagementView.tsx` schedules repeated
+`snapshot_auto` calls through `/api/cron/schedules`.
 
 ## Snapshot send replication
 
