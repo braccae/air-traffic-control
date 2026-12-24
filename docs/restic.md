@@ -64,8 +64,24 @@ echo 'RESTIC_DRILL_OK snapshot=<snapshot> files='"$files"' kib='"$kib"
 - No privilege escalation is requested: the drill reads the repository and
   writes only its temporary directory.
 
-## Out of scope (for now)
+## Drill evidence and scheduling
 
-The drill's evidence line is visible in task output but is not yet parsed into
-an API or UI field, and drills are not yet scheduled automatically. Those are
-follow-ups on the backup restore drill epic.
+The `RESTIC_DRILL_OK snapshot=<snapshot> files=<n> kib=<n>` line is parsed in
+the frontend by `parseDrillEvidence` in `src/utils/resticDrill.ts`. It scans a
+string as-is, or the JSON serialization of any other input, so a line nested
+inside Ansible JSON is found too. `drillStateFromQueueResult` maps the
+`/api/queue/execute` response to `{status: 'ok', evidence}` or
+`{status: 'failed', error}` from `inner.jsonOutput`, and `App.tsx` stores that
+state for the selected host. It is not a persisted API field:
+`ResticBackupPolicy` renders it as `Last drill OK · snapshot ... · files ...
+KiB` (or the failure message) and the state resets on host change.
+
+The restic card (`ResticBackupPolicy`) provides **Test restore** to run the
+drill through the queue and **Schedule monthly drill** (shown while the host has
+no drill schedule). `App.tsx` creates a host-scoped `ansible_steps` cron
+schedule with the default `0 4 1 * *` expression via `POST /api/cron/schedules`,
+lists the host's drill schedules from `GET /api/cron/schedules`, and provides
+**Run now** (`POST /api/cron/schedules/:id/run`) and **Delete**
+(`DELETE /api/cron/schedules/:id`). Schedule rows are filtered to
+`ansible_steps` schedules whose payload title starts with
+`Restic restore drill`.
