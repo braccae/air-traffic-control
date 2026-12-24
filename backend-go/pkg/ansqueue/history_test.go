@@ -2,11 +2,14 @@ package ansqueue
 
 import (
 	"context"
+	"encoding/csv"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -441,6 +444,137 @@ func TestAPIQueueHistoryStoreError(t *testing.T) {
 	if resp.StatusCode != http.StatusInternalServerError || body["success"] != false || body["error"] == nil {
 		t.Fatalf("status = %d body = %v", resp.StatusCode, body)
 	}
+}
+
+// doRawRequest performs a request and returns the raw response body, headers
+// and status, without assuming a JSON body.
+func doRawRequest(t *testing.T, srv *httptest.Server, method, path string) (*http.Response, string) {
+	t.Helper()
+	req, err := http.NewRequest(method, srv.URL+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp, string(body)
+}
+
+const queueHistoryExportHeader = "id,task_id,title,target_node,target_host,category,actor,actor_role,success,changed,failed,error,duration_ms,started_at,finished_at"
+
+var queueHistoryExportFilename = regexp.MustCompile(`^attachment; filename="queue-history-export-\d{8}T\d{6}Z\.csv"$`)
+
+func TestAPIQueueHistoryExport(t *testing.T) {
+	t.Run("method not allowed", func(t *testing.T) {
+		_, _, srv := newTestAPI(t, successExec())
+		resp, body := doRequest(t, srv, http.MethodPost, "/api/queue/history/export", "")
+		if resp.StatusCode != http.StatusMethodNotAllowed || body["success"] != false || body["error"] != "Method not allowed" {
+			t.Fatalf("status = %d body = %v", resp.StatusCode, body)
+		}
+	})
+
+	t.Run("invalid limits", func(t *testing.T) {
+		_, _, srv := newTestAPI(t, successExec())
+		for _, query := range []string{"?limit=abc", "?limit=0", "?limit=-2", "?limit=1.5"} {
+			resp, body := doRequest(t, srv, http.MethodGet, "/api/queue/history/export"+query, "")
+			if resp.StatusCode != http.StatusBadRequest || body["success"] != false || body["error"] == nil {
+				t.Fatalf("%s: status = %d body = %v", query, resp.StatusCode, body)
+			}
+		}
+	})
+
+	t.Run("empty export is header only", func(t *testing.T) {
+		_, _, srv := newTestAPI(t, successExec())
+		resp, raw := doRawRequest(t, srv, http.MethodGet, "/api/queue/history/export")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d", resp.StatusCode)
+		}
+		if got := resp.Header.Get("Content-Type"); got != "text/csv; charset=utf-8" {
+			t.Fatalf("Content-Type = %q", got)
+		}
+		if got := resp.Header.Get("Content-Disposition"); !queueHistoryExportFilename.MatchString(got) {
+			t.Fatalf("Content-Disposition = %q", got)
+		}
+		if raw != queueHistoryExportHeader+"\n" {
+			t.Fatalf("body = %q, want header row only", raw)
+		}
+	})
+
+	t.Run("rows are newest first with fixed columns", func(t *testing.T) {
+		_, store, srv := newTestAPI(t, successExec())
+		if _, err := store.RecordExecution(ExecutionRecord{
+			TaskID: "task-old", Title: "Restart nginx", TargetNode: "node-a",
+			TargetHost: "10.0.0.5", Category: "system", Actor: "alice",
+			ActorRole: "operator", Success: true, Changed: true, Failed: false,
+			Error: "", DurationMs: 1234, StartedAt: 1000, FinishedAt: 2234,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.RecordExecution(ExecutionRecord{
+			TaskID: "task-new", Title: "Stop postgres", TargetNode: "node-b",
+			TargetHost: "10.0.0.6", Category: "database", Actor: "bob",
+			ActorRole: "admin", Success: false, Changed: false, Failed: true,
+			Error: "permission denied", DurationMs: 42, StartedAt: 3000, FinishedAt: 3042,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		entries, err := store.ListExecutions(10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 2 {
+			t.Fatalf("entries = %d, want 2", len(entries))
+		}
+
+		resp, raw := doRawRequest(t, srv, http.MethodGet, "/api/queue/history/export")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d", resp.StatusCode)
+		}
+		if got := resp.Header.Get("Content-Type"); got != "text/csv; charset=utf-8" {
+			t.Fatalf("Content-Type = %q", got)
+		}
+		if got := resp.Header.Get("Content-Disposition"); !queueHistoryExportFilename.MatchString(got) {
+			t.Fatalf("Content-Disposition = %q", got)
+		}
+
+		records, err := csv.NewReader(strings.NewReader(raw)).ReadAll()
+		if err != nil {
+			t.Fatalf("parse CSV: %v", err)
+		}
+		want := [][]string{
+			strings.Split(queueHistoryExportHeader, ","),
+			{
+				fmt.Sprintf("%d", entries[0].ID), "task-new", "Stop postgres", "node-b",
+				"10.0.0.6", "database", "bob", "admin", "false", "false", "true",
+				"permission denied", "42", "3000", "3042",
+			},
+			{
+				fmt.Sprintf("%d", entries[1].ID), "task-old", "Restart nginx", "node-a",
+				"10.0.0.5", "system", "alice", "operator", "true", "true", "false",
+				"", "1234", "1000", "2234",
+			},
+		}
+		if !reflect.DeepEqual(records, want) {
+			t.Fatalf("records = %#v, want %#v", records, want)
+		}
+	})
+
+	t.Run("store error returns 500 JSON", func(t *testing.T) {
+		_, store, srv := newTestAPI(t, successExec())
+		if _, err := store.DB().Exec(`DROP TABLE ansible_queue_history`); err != nil {
+			t.Fatal(err)
+		}
+		resp, body := doRequest(t, srv, http.MethodGet, "/api/queue/history/export", "")
+		if resp.StatusCode != http.StatusInternalServerError || body["success"] != false || body["error"] == nil {
+			t.Fatalf("status = %d body = %v", resp.StatusCode, body)
+		}
+	})
 }
 
 func TestAPIExecuteAttributesActor(t *testing.T) {

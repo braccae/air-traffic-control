@@ -2,16 +2,19 @@ package ansqueue
 
 import (
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"air-traffic-control/backend/pkg/auth"
 )
@@ -31,7 +34,7 @@ type APIOptions struct {
 // payloads are declarative steps and stay well below 1 MiB in practice.
 const maxJSONBodyBytes = 1 << 20
 
-// API mounts the five /api/queue* routes with the Express wire contract.
+// API mounts the /api/queue* routes with the Express wire contract.
 type API struct {
 	store     *Store
 	runOpts   Options
@@ -59,6 +62,7 @@ func (a *API) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/api/queue/task/", a.handleTaskByID)
 	mux.HandleFunc("/api/queue/execute", a.handleExecute)
 	mux.HandleFunc("/api/queue/history", a.handleHistory)
+	mux.HandleFunc("/api/queue/history/export", a.handleHistoryExport)
 }
 
 // ---------------------------------------------------------------------------
@@ -345,6 +349,64 @@ func (a *API) handleHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "entries": entries})
+}
+
+// queueHistoryExportColumns is the CSV header of GET /api/queue/history/export,
+// in the fixed column order matching the ExecutionRecord JSON field names.
+var queueHistoryExportColumns = []string{
+	"id", "task_id", "title", "target_node", "target_host", "category",
+	"actor", "actor_role", "success", "changed", "failed", "error",
+	"duration_ms", "started_at", "finished_at",
+}
+
+// handleHistoryExport serves the same execution history as GET
+// /api/queue/history as a CSV attachment, rows in ListExecutions order.
+func (a *API) handleHistoryExport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "error": "Method not allowed"})
+		return
+	}
+	limit, err := requestHistoryLimit(r.URL.Query())
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+	entries, err := a.store.ListExecutions(limit)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
+
+	stamp := time.Now().UTC().Format("20060102T150405Z")
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", "queue-history-export-"+stamp+".csv"))
+	w.WriteHeader(http.StatusOK)
+
+	writer := csv.NewWriter(w)
+	_ = writer.Write(queueHistoryExportColumns)
+	for _, entry := range entries {
+		_ = writer.Write([]string{
+			strconv.FormatInt(entry.ID, 10),
+			entry.TaskID,
+			entry.Title,
+			entry.TargetNode,
+			entry.TargetHost,
+			entry.Category,
+			entry.Actor,
+			entry.ActorRole,
+			strconv.FormatBool(entry.Success),
+			strconv.FormatBool(entry.Changed),
+			strconv.FormatBool(entry.Failed),
+			entry.Error,
+			strconv.FormatInt(entry.DurationMs, 10),
+			strconv.FormatInt(entry.StartedAt, 10),
+			strconv.FormatInt(entry.FinishedAt, 10),
+		})
+	}
+	writer.Flush()
+	if err := writer.Error(); err != nil {
+		log.Printf("queue: export CSV: %v", err)
+	}
 }
 
 // requestHistoryLimit parses the optional limit query parameter: absent means
