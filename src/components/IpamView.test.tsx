@@ -123,6 +123,19 @@ test('renders the full address table with real fields and aggregate stats', () =
   assert.ok(html.includes('ies skipped without an address'));
 });
 
+test('renders an Export CSV control pointing at the CSV export endpoint', () => {
+  const html = text(renderToString(<IpamAddressMap data={fullData} />));
+
+  assert.ok(html.includes('data-testid="ipam-export-csv"'));
+  assert.ok(html.includes('href="/api/ipam/export"'));
+  assert.ok(html.includes('Export CSV'));
+
+  // The default empty render still carries the control: it is not tied to load/error state.
+  const empty = text(renderToString(<IpamAddressMap data={EMPTY_IPAM_DATA} />));
+  assert.ok(empty.includes('data-testid="ipam-export-csv"'));
+  assert.ok(empty.includes('href="/api/ipam/export"'));
+});
+
 test('renders partial rows with em dashes instead of inventing values', () => {
   const partial: IpamMapData = {
     addresses: [address({ ip: '10.0.0.42', source: 'host' })],

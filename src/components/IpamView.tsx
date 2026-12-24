@@ -526,6 +526,14 @@ export const IpamAddressMap: React.FC<{
               <span>CONFLICTS:</span>
               <span className="font-bold">{data.summary.conflictCount}</span>
             </div>
+            <a
+              href="/api/ipam/export"
+              download
+              data-testid="ipam-export-csv"
+              className="px-2.5 py-1.5 rounded-md bg-[#171a2d] border border-[#313447] text-[11px] font-mono text-[#b0c9ff] hover:bg-[#26293c] hover:text-[#dfe1fa] transition-colors"
+            >
+              Export CSV
+            </a>
           </div>
         </div>
 
