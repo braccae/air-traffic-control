@@ -424,9 +424,9 @@ or a malformed entry cannot break the view:
   never renumbers or reorders the entries beyond sorting by `order` for safety.
 
 The plan is advisory and read-only: it carries no drain, reboot or upgrade
-command. Cordon/uncordon are the only actions the view offers today (the plugin
-also declares drain and scale, section 4), and they only stage a task (see
-"Node actions from the view" below).
+command. The view stages cordon, uncordon, drain and scale tasks (see "Node
+actions from the view" and "Workload scale from the view" below) and nothing
+else.
 
 ### Upgrade plans
 
@@ -439,11 +439,11 @@ are normalized by `parseKubernetesUpgradePlan` and sorted by
 the block is read-only and offers no apply, pause or resume action.
 
 The view never executes a cluster action: it displays cached state and, at
-most, stages a cordon/uncordon task for the operator to run.
+most, stages a cordon, uncordon, drain or scale task for the operator to run.
 
 ### Node actions from the view
 
-Each node row has a `Cordon` and an `Uncordon` button. They compile the action through
+Each node row has a `Cordon`, an `Uncordon` and a `Drain` button. They compile the action through
 `POST /api/nodes/<nodeId>/plugins/system/kubernetes/actions/<action>` with
 `{"options":{"node":"<cluster node>"}}` and stage the returned task in the mutation queue
 (`POST /api/queue/task`) on the host that runs `kubectl`.
@@ -455,6 +455,27 @@ Each node row has a `Cordon` and an `Uncordon` button. They compile the action t
   list cannot stage, and its buttons render disabled with a hint.
 - The cluster node name is sent as-is: the daemon validates it as a DNS-1123 subdomain, so the
   client does not duplicate that rule.
+- `Drain` sends only the node name: the daemon applies its documented defaults
+  (`--ignore-daemonsets`, a 300 second timeout). The view never passes `--force` or
+  `--delete-emptydir-data`; an operator who needs either stages the task through the API.
+
+### Workload scale from the view
+
+Each workload row has an `Actions` cell. For a Deployment or StatefulSet it holds a replica
+input seeded from the workload's desired count and a `Scale` button; a DaemonSet (or any other
+kind) gets a disabled button with a hint instead, because the scale action only accepts
+`deployment` and `statefulset`.
+
+- `Scale` parses the input first: only whole numbers from 0 to 1000 are accepted, and an
+  invalid value keeps the button disabled with a hint, so no request is made. The daemon
+  validates the value again.
+- The button stages `{"options":{"kind","namespace","name","replicas"}}` through the same
+  compile endpoint and mutation queue as the node actions. Nothing runs until the operator
+  executes the task in the Global Tasks drawer, and both staging and execution are recorded by
+  the queue and the API audit log.
+- The host must be present in `GET /api/nodes`; otherwise the input and the button are
+  disabled with a hint.
+- The row's result notice is rendered under the workload table.
 
 ---
 
@@ -462,8 +483,6 @@ Each node row has a `Cordon` and an `Uncordon` button. They compile the action t
 
 - Per-node kubeconfig overrides (the cluster selector groups by the active
   context, it does not switch contexts per host).
-- View buttons for `drain` and `scale` behind the same approval gate (the
-  plugin declares both; the view offers cordon/uncordon only).
 - Live cluster queries from the UI (the current view is cached-only).
 
 ---
@@ -508,10 +527,10 @@ cd backend-go && go test -race -count=1 -cover ./pkg/kubernetesapi/
 ```
 
 The datacenter view is tested with `renderToString` fixtures (loading shell,
-full overview, empty, error, no-match, partial host, node action buttons and
-notices, and the parser/filter helpers), and the node-action helper with
-injected compile/stage fakes:
+full overview, empty, error, no-match, partial host, node and workload action
+controls and notices, and the parser/filter helpers), and the action helpers
+with injected compile/stage fakes:
 
 ```bash
-node --import tsx --test src/utils/kubernetesNodeActions.test.ts src/components/KubernetesView.test.tsx
+node --import tsx --test src/utils/kubernetesNodeActions.test.ts src/utils/kubernetesWorkloadActions.test.ts src/components/KubernetesView.test.tsx
 ```
