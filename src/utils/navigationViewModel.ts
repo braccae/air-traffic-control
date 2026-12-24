@@ -381,6 +381,7 @@ export type DatacenterSettingPageId =
   | 'bmc'
   | 'os-updates'
   | 'alerts'
+  | 'incidents'
   | 'system/clock'
   | 'system/ups'
   | 'system/metrics'
@@ -675,6 +676,14 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'notification_important',
         description: 'Read-only active alerts evaluated from cached storage and UPS state',
         slug: 'alerts',
+      },
+      {
+        id: 'incidents',
+        category: 'system',
+        title: 'Incidents & Notifications',
+        icon: 'timeline',
+        description: 'Read-only correlated incident timelines and unified notification feed across alerts, queue runs, audit log and maintenance',
+        slug: 'incidents',
       },
       {
         id: 'system/ups',

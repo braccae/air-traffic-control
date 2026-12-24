@@ -41,6 +41,7 @@ import { HardwareView } from './HardwareView.tsx';
 import { BmcView } from './BmcView.tsx';
 import { OsUpdatesView } from './OsUpdatesView.tsx';
 import { AlertsView } from './AlertsView.tsx';
+import { IncidentsView } from './IncidentsView.tsx';
 import { UpsView } from './UpsView.tsx';
 import { MdraidView } from './MdraidView.tsx';
 import { MetricsView } from './MetricsView.tsx';
@@ -2307,6 +2308,13 @@ export const DatacenterSettingsView: React.FC<DatacenterSettingsViewProps> = ({
     return (
       <SettingsPageFrame page={meta.id}>
         <AlertsView />
+      </SettingsPageFrame>
+    );
+  }
+  if (meta.id === 'incidents') {
+    return (
+      <SettingsPageFrame page={meta.id}>
+        <IncidentsView />
       </SettingsPageFrame>
     );
   }
