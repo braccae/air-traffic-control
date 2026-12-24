@@ -55,7 +55,8 @@ counted as a skip.
 attachment (`Content-Type: text/csv; charset=utf-8`, filename
 `ipam-export-<UTC stamp>.csv` with the `20060102T150405Z` stamp). No new data
 is collected: the handler calls the same `Snapshot()` path and never probes a
-host.
+host. The **Export CSV** control in the Address Inventory header links directly
+to this endpoint, so the browser downloads the attachment.
 
 The header row is fixed, in this order:
 
