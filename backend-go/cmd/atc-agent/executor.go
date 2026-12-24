@@ -214,6 +214,13 @@ func (e *Executor) ReadFile(path string, maxBytes int64) *agentv1.FileReadRespon
 	return resp
 }
 
+// writeTempFile writes data to a freshly created temporary file. Tests swap
+// it to inject write errors without mutating process-wide RLIMIT_FSIZE
+// (which breaks Go's -test.testlogfile caching writer).
+var writeTempFile = func(f *os.File, data []byte) (int, error) {
+	return f.Write(data)
+}
+
 // WriteFile atomically writes content to path. The write is only available
 // when AllowFileWrite is enabled.
 func (e *Executor) WriteFile(path string, content []byte, mode uint32, createDirs bool) *agentv1.FileWriteResponse {
@@ -251,7 +258,7 @@ func (e *Executor) WriteFile(path string, content []byte, mode uint32, createDir
 		resp.Error = err.Error()
 		return resp
 	}
-	if _, err := tmp.Write(content); err != nil {
+	if _, err := writeTempFile(tmp, content); err != nil {
 		tmp.Close()
 		resp.Error = err.Error()
 		return resp

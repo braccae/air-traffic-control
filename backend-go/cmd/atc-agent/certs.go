@@ -119,7 +119,7 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 		tmp.Close()
 		return err
 	}
-	if _, err := tmp.Write(data); err != nil {
+	if _, err := writeTempFile(tmp, data); err != nil {
 		tmp.Close()
 		return err
 	}
