@@ -128,3 +128,20 @@ test('system clock setting renders its frame, title and loading shell', () => {
   assert.ok(html.includes('Clock &amp; Time Sync'));
   assert.ok(html.includes('Loading clock'));
 });
+
+test('incidents setting is registered under System and renders IncidentsView', () => {
+  const pages = getDatacenterSettingPages();
+  const page = pages.find(p => p.id === 'incidents');
+  assert.ok(page, 'incidents page must be registered in the datacenter settings catalog');
+  assert.equal(page?.category, 'system');
+  assert.equal(page?.slug, 'incidents');
+  assert.equal(page?.title, 'Incidents & Notifications');
+
+  const html = renderToString(
+    React.createElement(DatacenterSettingsView, { page: 'incidents' })
+  );
+  assert.ok(html.includes('data-setting-id="incidents"'));
+  assert.ok(html.includes('#/datacenter/settings/system/incidents'));
+  assert.ok(html.includes('data-testid="incidents-view"'));
+  assert.ok(html.includes('data-testid="incidents-loading"'));
+});
