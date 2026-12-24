@@ -1,14 +1,14 @@
 # BMC / out-of-band inventory (`system/bmc`)
 
-`system/bmc` is a read-only Go plugin that inventories the baseboard
-management controller (BMC) of a physical server through `ipmitool` running on
-the managed Linux host.
+`system/bmc` is a Go plugin that inventories the baseboard management
+controller (BMC) of a physical server through `ipmitool` running on the managed
+Linux host (or Redfish), and compiles one gated power-control action.
 
 | Piece | Location |
 | --- | --- |
 | Plugin | `backend-go/plugins/system/bmc/bmc.go` |
 | Registered as | `system/bmc` (`plugin.KindSystem`) |
-| Tests | `backend-go/plugins/system/bmc/bmc_test.go` |
+| Tests | `backend-go/plugins/system/bmc/bmc_test.go`, `backend-go/plugins/system/bmc/redfish_test.go`, `backend-go/plugins/system/bmc/bmc_actions_test.go` |
 
 The plugin is blank-imported in `backend-go/plugins/all/all.go`.
 
@@ -63,7 +63,8 @@ an empty "healthy" payload.
 - Permission to read the IPMI device (usually root or the `ipmi` group).
 
 `Requirements()` declares `ipmitool` for `apt` and `dnf` and no Ansible Galaxy
-collection, because this increment compiles no Ansible task.
+collection, because the power action uses the builtin
+`ansible.builtin.command` module.
 
 ---
 
@@ -86,20 +87,62 @@ firmware strings.
 
 ---
 
-## 4. Read-only scope
+## 4. Actions (power control)
 
-This increment declares **no actions and no Ansible task modules**. Chassis
-power control (`ipmitool power on/off/cycle`), boot-device selection, SEL
-clearing and user management are deliberately out of scope. The plugin only
-implements `plugin.Plugin` and `plugin.Reader`.
+Reads stay read-only. The plugin declares exactly one management action through
+`newapi.ManagementPlugin`: `power` (**Power Control**), in the `lifecycle`
+category, non-idempotent and marked dangerous, invalidating `KindSystem`.
+
+| Option | Type | Required | Enum |
+| --- | --- | --- | --- |
+| `state` | `select` | yes | `on`, `off`, `soft`, `reset`, `cycle` |
+
+Validation (`ValidateAction`) is strict:
+
+- The action name must be exactly `power`; anything else fails with
+  `unsupported bmc action: <name>`.
+- Only the `state` key is accepted; any other key fails with
+  `unknown option "<key>" for action "power"`.
+- `state` must be a Go `string`. A missing, `nil` or non-string value is
+  rejected before any enum check, naming the option and Go type.
+- `state` must be exactly one of `on`, `off`, `soft`, `reset`, `cycle`
+  (case-sensitive, no trimming). The error names the option and the allowed
+  values and never echoes the rejected value, so shell syntax such as
+  `off; rm -rf /`, `$(id)`, backticks, `--all` or newlines never reach a task.
+
+`Compile` validates first and, for an accepted state, produces exactly one
+declarative step:
+
+```yaml
+- name: ipmitool power <state>
+  ansible.builtin.command:
+    argv: [ipmitool, power, <state>]
+```
+
+The argv is fixed to `ipmitool power <state>`; no shell is used, no `become`
+is set, and no other option is interpolated. The `TaskSpec` is named
+`BMC power <state>`. The plugin compiles the task only and executes nothing
+itself.
+
+Gating flow: the plugin compiles the `TaskSpec` -> the operator stages it via
+`POST /api/queue/task` -> the operator confirms it in the Global Tasks drawer
+-> `POST /api/queue/execute` runs it through the mutation queue. Both staging
+and execution are recorded in the queue and the API audit log. A failed step
+halts the queue per the checkpoint rule. The confirmation prompt reads:
+"Change this server's power state? off, reset and cycle interrupt everything
+running on it immediately."
+
+The Redfish transport is still read-only (GET only); the `power` action runs
+`ipmitool` on the managed host. The BMC page (`BmcView`) has no action buttons
+yet; wiring the action into the UI is a follow-up.
 
 ## 5. Reaching the BMC in later increments
 
 The local read path uses the host's IPMI device; the Redfish transport is
-covered in §6. Later increments can add the `ipmitool -I lanplus` network
-transport (with vault-resolved credentials) behind the same plugin ID, plus the
-corresponding mutation actions once a write design with audit and confirmation
-is agreed. Those actions are not part of this PR.
+covered in §6 and stays read-only. Later increments can add the
+`ipmitool -I lanplus` network transport (with vault-resolved credentials)
+behind the same plugin ID. Boot-device selection, SEL clearing and user
+management remain out of scope.
 
 ---
 
@@ -154,8 +197,8 @@ The payload shape is unchanged; only `tool` differs:
 }
 ```
 
-Power-control actions (`On`, `Off`, `Reset`) are still out of scope: every
-Redfish request is a GET.
+Redfish reads remain GET-only. Power control does not use Redfish: it uses the
+local `ipmitool` path described in §4 "Actions (power control)".
 
 ---
 
@@ -173,6 +216,14 @@ parsing including `na`/`disabled` and malformed rows, FRU parsing, partial
 section warnings and the fully unreadable case. The Redfish tests are offline
 too, using `httptest` servers plus the fake runner and an injected `getenv`:
 no Redfish request, no real credential and no BMC is needed.
+
+`bmc_actions_test.go` covers the `power` action offline as well: the single
+`ManagementActions()` entry, the `Actions()` projection, every accepted state,
+the rejected action / option / state values (including shell metacharacters and
+wrong Go types), the compiled `ansible.builtin.command` step and fixed
+`ipmitool power <state>` argv, the zero `TaskSpec` on errors, the absence of
+`ansible.builtin.shell`, and the `newapi.ManagementPlugin` implementation. The
+existing read tests in `bmc_test.go` remain unchanged.
 
 ---
 

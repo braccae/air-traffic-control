@@ -1,20 +1,25 @@
 // Package bmc is the compile-time `system/bmc` plugin: it reads out-of-band
-// controller state (BMC / IPMI) from a physical server over ipmitool.
+// controller state (BMC / IPMI) from a physical server over ipmitool or
+// Redfish. Reads stay read-only: they expose chassis power state, controller
+// firmware identity, the sensor list and a FRU summary.
 //
-// This increment is deliberately READ-ONLY: it exposes chassis power state,
-// controller firmware identity, the sensor list and a FRU summary. No power
-// control action is declared, so nothing in this package can mutate the host or
-// the BMC.
+// The only declared action is `power`, which COMPILES a declarative
+// `ansible.builtin.command` task (`ipmitool power <state>`) for the operator to
+// stage in the mutation queue and confirm. Nothing in this package executes the
+// action itself, and the Redfish transport remains GET-only.
 package bmc
 
 import (
 	"context"
 	"fmt"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"air-traffic-control/backend/pkg/plugin"
+	"air-traffic-control/backend/pkg/plugin/newapi"
 )
 
 // PluginID is the canonical identifier of the BMC / out-of-band plugin.
@@ -57,15 +62,16 @@ var (
 )
 
 var (
-	_ plugin.Plugin = (*Plugin)(nil)
-	_ plugin.Reader = (*Plugin)(nil)
+	_ plugin.Plugin           = (*Plugin)(nil)
+	_ plugin.Reader           = (*Plugin)(nil)
+	_ newapi.ManagementPlugin = (*Plugin)(nil)
 )
 
 func init() {
 	_ = plugin.Register(New())
 }
 
-// Plugin implements read-only BMC/IPMI inventory.
+// Plugin implements BMC/IPMI inventory and gated power control.
 type Plugin struct {
 	// getenv reads process environment variables for Redfish credentials.
 	// Tests replace it so no process environment is touched.
@@ -158,7 +164,7 @@ func (p *Plugin) Meta() plugin.Meta {
 		Name:        "bmc",
 		Label:       "BMC / Out-of-band",
 		Icon:        "server",
-		Description: "Read-only BMC inventory over Redfish or IPMI: chassis power, controller firmware, sensors and FRU",
+		Description: "BMC inventory and power control over Redfish or IPMI: chassis power, controller firmware, sensors and FRU",
 		Order:       30,
 	}
 }
@@ -169,7 +175,8 @@ func (p *Plugin) Compatible(h plugin.HostFacts) bool {
 }
 
 // Requirements lists the host package that provides ipmitool. No Galaxy
-// collection is needed because this increment declares no mutation action.
+// collection is needed because the power action uses the builtin
+// ansible.builtin.command module.
 func (p *Plugin) Requirements() plugin.Requirements {
 	return plugin.Requirements{
 		HostPackages: map[string][]string{
@@ -519,4 +526,113 @@ func parseFRUPrint(out string) *FRUSummary {
 		return nil
 	}
 	return &summary
+}
+
+// --- Gated power control ---
+//
+// The action below only COMPILES a declarative task: this package never runs
+// ipmitool power itself. The TaskSpec is staged in the mutation queue and run
+// by the queue executor only after the operator confirms it.
+
+// powerStates are the exact, case-sensitive values accepted by the power
+// action. They are the only host-controlled fragment ever placed in the argv.
+var powerStates = []string{"on", "off", "soft", "reset", "cycle"}
+
+// ManagementActions returns the only mutation this plugin declares: power.
+// It changes the server's chassis power state through the BMC.
+func (p *Plugin) ManagementActions() []newapi.ManagementActionSpec {
+	return []newapi.ManagementActionSpec{
+		{
+			ActionSpec: plugin.ActionSpec{
+				Name:        "power",
+				Label:       "Power Control",
+				Description: "Change the server's power state through the BMC",
+				Options: []plugin.OptionSchema{
+					{
+						Name:        "state",
+						Type:        "select",
+						Required:    true,
+						Enum:        append([]string(nil), powerStates...),
+						Description: "Power state passed to the ipmitool power subcommand (on, off, soft, reset, cycle)",
+					},
+				},
+			},
+			Category:         newapi.ActionCategoryLifecycle,
+			Idempotent:       false,
+			Dangerous:        true,
+			ConfirmPrompt:    "Change this server's power state? off, reset and cycle interrupt everything running on it immediately.",
+			InvalidatesKinds: []plugin.Kind{plugin.KindSystem},
+		},
+	}
+}
+
+// Actions projects the legacy ActionSpec slice from ManagementActions.
+func (p *Plugin) Actions() []plugin.ActionSpec {
+	mgmt := p.ManagementActions()
+	specs := make([]plugin.ActionSpec, len(mgmt))
+	for i, m := range mgmt {
+		specs[i] = m.ActionSpec
+	}
+	return specs
+}
+
+// managementAction returns the declared spec for the exact action name.
+func (p *Plugin) managementAction(action string) (newapi.ManagementActionSpec, bool) {
+	for _, spec := range p.ManagementActions() {
+		if spec.Name == action {
+			return spec, true
+		}
+	}
+	return newapi.ManagementActionSpec{}, false
+}
+
+// ValidateAction validates one power request: the action must be `power`, the
+// only option may be `state`, its value must be a Go string and exactly one of
+// the declared enum values. The error never echoes the rejected value.
+func (p *Plugin) ValidateAction(h plugin.HostFacts, action string, opts map[string]any) error {
+	spec, ok := p.managementAction(action)
+	if !ok {
+		return fmt.Errorf("unsupported bmc action: %s", action)
+	}
+
+	unknown := make([]string, 0)
+	for key := range opts {
+		if key != "state" {
+			unknown = append(unknown, key)
+		}
+	}
+	if len(unknown) > 0 {
+		sort.Strings(unknown)
+		return fmt.Errorf("unknown option %q for action %q", unknown[0], spec.Name)
+	}
+
+	raw := opts["state"]
+	state, ok := raw.(string)
+	if !ok {
+		return fmt.Errorf("option %q for action %q must be a string, got %T", "state", spec.Name, raw)
+	}
+	if !slices.Contains(powerStates, state) {
+		return fmt.Errorf("option %q for action %q must be one of %q", "state", spec.Name, powerStates)
+	}
+	return newapi.ValidateManagementOptions(spec, opts)
+}
+
+// Compile turns a validated power request into exactly one declarative
+// ansible.builtin.command step with the fixed argv `ipmitool power <state>`.
+// No shell is used, no become is requested and no other option is interpolated.
+func (p *Plugin) Compile(h plugin.HostFacts, action string, opts map[string]any) (plugin.TaskSpec, error) {
+	if err := p.ValidateAction(h, action, opts); err != nil {
+		return plugin.TaskSpec{}, err
+	}
+	state, _ := opts["state"].(string) // ValidateAction proved the type and enum
+	return plugin.TaskSpec{
+		Name: fmt.Sprintf("BMC power %s", state),
+		Steps: []plugin.TaskStep{
+			{
+				Name:   fmt.Sprintf("ipmitool power %s", state),
+				Module: "ansible.builtin.command",
+				Params: map[string]any{"argv": []string{ipmitoolBinary, "power", state}},
+			},
+		},
+	}, nil
 }
