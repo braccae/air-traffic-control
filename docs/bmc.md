@@ -133,8 +133,10 @@ halts the queue per the checkpoint rule. The confirmation prompt reads:
 running on it immediately."
 
 The Redfish transport is still read-only (GET only); the `power` action runs
-`ipmitool` on the managed host. The BMC page (`BmcView`) has no action buttons
-yet; wiring the action into the UI is a follow-up.
+`ipmitool` on the managed host. The BMC page (`BmcView`) exposes staging-only
+power buttons (`on`, `soft`, `reset`, `cycle`, `off`) that compile this action
+through the daemon and stage the resulting task in Global Tasks (`POST /api/queue/task`);
+they never call `/api/queue/execute` directly.
 
 ## 5. Reaching the BMC in later increments
 
@@ -298,9 +300,21 @@ host with the chassis power badge, controller firmware/manufacturer/product,
 a sensors table (name, reading + unit, status; unavailable rows dimmed), FRU
 identity when present and the host's own warnings.
 
-The page is strictly **read-only over the cached API**: it fetches once, has no
-mutating controls and never runs `ipmitool` or opens a host connection itself.
-Its `parseBmcResponse` tolerates missing or malformed fields (it never throws),
-and the totals are made host-consistent even when the daemon omits them.
+Inventory reads remain strictly **read-only over the cached API**: the page
+fetches `GET /api/bmc` once, never runs `ipmitool` or opens a host connection
+itself, and its `parseBmcResponse` tolerates missing or malformed fields while
+keeping totals host-consistent.
+
+Each host card also renders five **staging-only power control buttons**
+(`Power on`, `Soft shutdown`, `Hard reset`, `Power cycle`, `Power off`),
+visually distinguishing interruptive actions (`off`, `reset`, `cycle`). The
+view fetches `/api/nodes` alongside `/api/bmc` so each host card can resolve
+its node record by exact trimmed `hostId`; when a host's node record is absent
+(or `/api/nodes` fails), the inventory still renders and the five buttons stay
+disabled with a tooltip hint. Clicking an enabled button compiles `system/bmc`
+`power` with `{ state }` via the daemon (`compileDaemonPluginMutation`) and
+stages the task in the Ansible mutation queue (`POST /api/queue/task`). The
+view **never** calls `/api/queue/execute` or any direct execution endpoint —
+execution always requires operator confirmation in the Global Tasks drawer.
 
 

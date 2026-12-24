@@ -1,5 +1,16 @@
 import React, { useEffect, useState } from 'react';
+import type { NodeItem } from '../types/index.ts';
 import { safeFetchJson } from '../utils/apiDefensive.ts';
+import {
+  BMC_POWER_ACTIONS,
+  BMC_POWER_ACTION_LABELS,
+  DANGEROUS_BMC_POWER_ACTIONS,
+  bmcPowerActionTitle,
+  findNodeForBmcHost,
+  parseBmcNodeList,
+  stageBmcPowerAction,
+  type BmcPowerAction,
+} from '../utils/bmcPowerActions.ts';
 
 /**
  * BMC & out-of-band overview as returned by `GET /api/bmc`.
@@ -302,15 +313,115 @@ const POWER_TONE: Record<BmcPowerState, string> = {
 
 const cellDash = <span className="text-[#575a68]">—</span>;
 
+const HOST_MISSING_HINT = 'Host is not in the node list; cannot stage a BMC power action';
+
+const POWER_ACTION_TONE: Record<BmcPowerAction, string> = {
+  on: 'bg-[#16351f] text-[#7ee787] border-[#7ee787]/35 hover:bg-[#1d4529]',
+  soft: 'bg-[#1b2a38] text-[#8cd6cb] border-[#8cd6cb]/35 hover:bg-[#223444]',
+  reset: 'bg-[#311c1c] text-[#ffb4ab] border-[#ffb4ab]/35 hover:bg-[#3f2323]',
+  cycle: 'bg-[#311c1c] text-[#ffb4ab] border-[#ffb4ab]/35 hover:bg-[#3f2323]',
+  off: 'bg-[#311c1c] text-[#ffb4ab] border-[#ffb4ab]/35 hover:bg-[#3f2323]',
+};
+
+export type BmcPowerActionNoticeState = {
+  tone: 'ok' | 'error';
+  text: string;
+};
+
+/**
+ * Per-host result of staging a BMC power action. Pure and presentational so
+ * SSR tests can render ok, error and empty states directly without a DOM.
+ */
+export const BmcPowerActionNotice: React.FC<{
+  notice?: BmcPowerActionNoticeState | null;
+}> = ({ notice }) => {
+  if (!notice) return null;
+  const isOk = notice.tone === 'ok';
+  return (
+    <div
+      data-testid="bmc-power-action-notice"
+      data-notice-tone={notice.tone}
+      role={isOk ? 'status' : 'alert'}
+      className={`text-[10px] font-mono rounded border px-2 py-1 flex items-center gap-1.5 ${
+        isOk
+          ? 'text-[#8cd6cb] bg-[#1b2a38] border-[#8cd6cb]/30'
+          : 'text-[#ffb4ab] bg-[#311c1c] border-[#ffb4ab]/30'
+      }`}
+    >
+      <span className="material-symbols-outlined text-[12px]">
+        {isOk ? 'check_circle' : 'error'}
+      </span>
+      <span>{notice.text}</span>
+    </div>
+  );
+};
+
 /**
  * Presentational BMC overview. Takes already-parsed data plus loading/error
  * flags so it renders (and is asserted) without a DOM, fetch or effects.
+ * Power controls only compile and stage tasks in Global Tasks; they never
+ * execute directly.
  */
-export const BmcOverview: React.FC<{ data: BmcData; loading?: boolean; error?: string }> = ({
+export const BmcOverview: React.FC<{
+  data: BmcData;
+  loading?: boolean;
+  error?: string;
+  nodes?: NodeItem[];
+  initialNotices?: Record<string, BmcPowerActionNoticeState>;
+  stageAction?: typeof stageBmcPowerAction;
+}> = ({
   data,
   loading = false,
   error = '',
+  nodes = [],
+  initialNotices,
+  stageAction = stageBmcPowerAction,
 }) => {
+  const [notices, setNotices] = useState<Record<string, BmcPowerActionNoticeState>>(
+    () => initialNotices ?? {},
+  );
+  const [pendingByHost, setPendingByHost] = useState<Record<string, BmcPowerAction>>({});
+
+  // Stages only: compiles `system/bmc` `power` and submits to `/api/queue/task`.
+  // Execution always waits for operator confirmation in Global Tasks.
+  const handleStagePower = async (host: BmcHost, state: BmcPowerAction) => {
+    const target = findNodeForBmcHost(nodes, host.hostId);
+    if (!target || pendingByHost[host.hostId]) return;
+    setPendingByHost(prev => ({ ...prev, [host.hostId]: state }));
+    try {
+      const result = await stageAction(target, state);
+      setNotices(prev => ({
+        ...prev,
+        [host.hostId]: result.success
+          ? {
+              tone: 'ok',
+              text: `${
+                result.title || bmcPowerActionTitle(state, target.shortName || target.name || target.id)
+              } staged in Global Tasks. Confirm and run it from the Global Tasks drawer.`,
+            }
+          : {
+              tone: 'error',
+              text: result.error || 'Failed to stage BMC power action',
+            },
+      }));
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+      setNotices(prev => ({
+        ...prev,
+        [host.hostId]: {
+          tone: 'error',
+          text: message || 'Failed to stage BMC power action',
+        },
+      }));
+    } finally {
+      setPendingByHost(prev => {
+        const next = { ...prev };
+        delete next[host.hostId];
+        return next;
+      });
+    }
+  };
+
   const stats = [
     { id: 'hosts', label: 'Hosts', value: String(data.totals.hosts), tone: 'text-[#b0c9ff]' },
     { id: 'power-on', label: 'Power on', value: String(data.totals.powerOn), tone: 'text-[#7ee787]' },
@@ -327,7 +438,7 @@ export const BmcOverview: React.FC<{ data: BmcData; loading?: boolean; error?: s
             <span className="material-symbols-outlined text-[18px] text-[#8cd6cb]">dns</span>
             <h2 className="text-xs font-mono font-bold text-[#dfe1fa] uppercase tracking-wider">BMC &amp; Out-of-Band</h2>
             <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase tracking-wider bg-[#1b2a38] text-[#8cd6cb] border border-[#8cd6cb]/30">
-              Read-only
+              Cached reads • Staged power
             </span>
           </div>
           <span className="text-[10px] font-mono text-[#8d909b]">
@@ -384,6 +495,10 @@ export const BmcOverview: React.FC<{ data: BmcData; loading?: boolean; error?: s
           <div className="flex flex-col gap-3">
             {data.hosts.map(host => {
               const fru = host.fru;
+              const hostNode = findNodeForBmcHost(nodes, host.hostId);
+              const pendingState = pendingByHost[host.hostId];
+              const hostPending = Boolean(pendingState);
+              const hostLabel = hostNode ? hostNode.shortName || hostNode.name || hostNode.id : host.hostname;
               return (
                 <div
                   key={host.hostId}
@@ -406,6 +521,44 @@ export const BmcOverview: React.FC<{ data: BmcData; loading?: boolean; error?: s
                       power {host.power.state}
                     </span>
                   </div>
+
+                  <div
+                    data-testid="bmc-power-actions"
+                    className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[#26293c]/60"
+                  >
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {BMC_POWER_ACTIONS.map(state => {
+                        const dangerous = DANGEROUS_BMC_POWER_ACTIONS.has(state);
+                        const isPending = pendingState === state;
+                        const hint = !hostNode
+                          ? HOST_MISSING_HINT
+                          : `Stage ${bmcPowerActionTitle(state, hostLabel)} in Global Tasks`;
+                        return (
+                          <button
+                            key={state}
+                            type="button"
+                            data-testid={`bmc-power-action-${state}`}
+                            data-host-id={host.hostId}
+                            data-power-action={state}
+                            data-dangerous={dangerous ? 'true' : 'false'}
+                            disabled={!hostNode || hostPending}
+                            title={hint}
+                            onClick={() => {
+                              if (hostNode && !hostPending) {
+                                void handleStagePower(host, state);
+                              }
+                            }}
+                            className={`px-2 py-0.5 rounded text-[10px] font-mono border transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${POWER_ACTION_TONE[state]} ${hostNode && !hostPending ? 'cursor-pointer' : 'cursor-not-allowed'}`}
+                          >
+                            {isPending ? 'Staging…' : BMC_POWER_ACTION_LABELS[state]}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <span className="text-[10px] font-mono text-[#8d909b]">Stages in Global Tasks</span>
+                  </div>
+
+                  <BmcPowerActionNotice notice={notices[host.hostId]} />
 
                   {(host.controller.manufacturer || host.controller.product || host.controller.firmwareRevision || host.controller.ipmiVersion) && (
                     <div data-testid="bmc-controller" className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] font-mono text-[#8d909b]">
@@ -476,7 +629,7 @@ export const BmcOverview: React.FC<{ data: BmcData; loading?: boolean; error?: s
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-[#8d909b]">
           <span>Showing {data.hosts.length} host{data.hosts.length === 1 ? '' : 's'}</span>
-          <span>Read-only • gathered from cached host BMC sections • no host is probed</span>
+          <span>Cached reads only (no host probed) • Power actions stage in Global Tasks and never execute directly</span>
         </div>
       </div>
     </div>
@@ -485,11 +638,13 @@ export const BmcOverview: React.FC<{ data: BmcData; loading?: boolean; error?: s
 
 /**
  * Datacenter-level BMC & out-of-band page. Fetches once from the read-only
- * daemon route and renders {@link BmcOverview}; the fetch stays inside the
- * effect so the view is SSR-safe.
+ * daemon route plus `/api/nodes` so power buttons can resolve host targets,
+ * and renders {@link BmcOverview}; all effects stay inside `useEffect` so the
+ * view is SSR-safe.
  */
 export const BmcView: React.FC = () => {
   const [data, setData] = useState<BmcData>(EMPTY_BMC_DATA);
+  const [nodes, setNodes] = useState<NodeItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
@@ -508,12 +663,19 @@ export const BmcView: React.FC = () => {
       setLoading(false);
     });
 
+    // A failed node fetch keeps the empty list: inventory still renders and
+    // power buttons remain disabled with their hint.
+    safeFetchJson<unknown>('/api/nodes', { timeoutMs: 15000 }).then(res => {
+      if (cancelled) return;
+      setNodes(res.success ? parseBmcNodeList(res.data) : []);
+    });
+
     return () => {
       cancelled = true;
     };
   }, []);
 
-  return <BmcOverview data={data} loading={loading} error={error} />;
+  return <BmcOverview data={data} loading={loading} error={error} nodes={nodes} />;
 };
 
 export default BmcView;
