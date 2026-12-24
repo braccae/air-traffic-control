@@ -2,8 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToString } from 'react-dom/server';
+import type { NodeItem } from '../types/index.ts';
+import { BMC_POWER_ACTIONS } from '../utils/bmcPowerActions.ts';
 import {
   BmcOverview,
+  BmcPowerActionNotice,
   BmcView,
   EMPTY_BMC_DATA,
   EMPTY_BMC_TOTALS,
@@ -20,6 +23,49 @@ import {
 /** React inserts `<!-- -->` between adjacent text nodes; strip it before matching prose. */
 const text = (html: string): string => html.replace(/<!--.*?-->/g, '');
 const count = (html: string, marker: string): number => (html.match(new RegExp(marker, 'g')) || []).length;
+
+const buttonTags = (html: string, testId: string): string[] =>
+  (html.match(/<button[^>]*>/g) || []).filter(tag => tag.includes(`data-testid="${testId}"`));
+
+const powerButtonTag = (html: string, hostId: string, state: string): string | undefined =>
+  buttonTags(html, `bmc-power-action-${state}`).find(tag => tag.includes(`data-host-id="${hostId}"`));
+
+/** Matches the disabled attribute, not Tailwind `disabled:` variants. */
+const isDisabled = (tag: string): boolean => /\sdisabled(=|\s|>)/.test(tag);
+
+function makeNode(overrides: Partial<NodeItem> = {}): NodeItem {
+  return {
+    id: 'node-a',
+    name: 'alpha',
+    shortName: 'alpha',
+    group: 'infra',
+    datacenter: 'dc-1',
+    nodeType: 'linux',
+    ip: '10.0.0.5',
+    port: 22,
+    tailscaleIp: '100.64.0.5',
+    tailscaleHost: 'alpha.tailnet.ts.net',
+    osDescription: 'Fedora CoreOS',
+    status: 'online',
+    uptime: '1d 2h',
+    hasGlances: true,
+    hasCockpit: true,
+    hasPodman: true,
+    hasRestic: false,
+    specs: {
+      cpu: 'CPU',
+      vcpus: 4,
+      ramGiB: 8,
+      motherboard: '',
+      bios: '',
+      ipmi: '',
+      ecc: '',
+      secureBoot: '',
+      iommu: '',
+    },
+    ...overrides,
+  };
+}
 
 const sensor = (o: Partial<BmcSensor> & Pick<BmcSensor, 'name'>): BmcSensor => ({
   reading: '', unit: '', status: '', available: true, ...o,
@@ -217,8 +263,13 @@ test('renders the populated BMC overview with power, controller, sensors, FRU an
   assert.ok(html.includes('data-testid="bmc-warnings"'));
   assert.ok(html.includes('partial output'));
 
-  // Read-only: the page renders no mutating control.
-  assert.ok(!html.includes('<button'));
+  // Staging-only power buttons render disabled on each host card when nodes is omitted.
+  assert.equal(count(html, 'data-testid="bmc-power-actions"'), 2);
+  for (const state of BMC_POWER_ACTIONS) {
+    const tags = buttonTags(html, `bmc-power-action-${state}`);
+    assert.equal(tags.length, 2, `expected 2 ${state} buttons`);
+    assert.ok(tags.every(isDisabled), `expected ${state} buttons disabled without nodes`);
+  }
   assert.ok(!html.includes('undefined'));
   assert.ok(!html.includes('NaN'));
 });
@@ -243,4 +294,120 @@ test('BmcView is SSR-safe: it renders the loading shell without touching window 
   const html = text(renderToString(<BmcView />));
   assert.ok(html.includes('data-testid="bmc-view"'));
   assert.ok(html.includes('data-testid="bmc-loading"'));
+});
+
+test('power action buttons are enabled only for hosts resolved in nodes', () => {
+  const html = text(
+    renderToString(
+      <BmcOverview
+        data={fullData}
+        nodes={[makeNode({ id: 'node-a', name: 'alpha', shortName: 'alpha' })]}
+      />,
+    ),
+  );
+
+  for (const state of BMC_POWER_ACTIONS) {
+    const enabledTag = powerButtonTag(html, 'node-a', state);
+    assert.ok(enabledTag, `missing enabled ${state} button for node-a`);
+    assert.ok(!isDisabled(enabledTag), `expected ${state} button enabled for node-a`);
+    assert.ok(enabledTag.includes(`data-power-action="${state}"`));
+    assert.ok(enabledTag.includes(`BMC power ${state} on alpha`));
+
+    const disabledTag = powerButtonTag(html, 'node-b', state);
+    assert.ok(disabledTag, `missing disabled ${state} button for node-b`);
+    assert.ok(isDisabled(disabledTag), `expected ${state} button disabled for node-b`);
+  }
+});
+
+test('power action buttons show a clear title hint when hostId is missing from nodes', () => {
+  const html = text(renderToString(<BmcOverview data={fullData} nodes={[]} />));
+
+  for (const state of BMC_POWER_ACTIONS) {
+    const tag = powerButtonTag(html, 'node-a', state);
+    assert.ok(tag, `missing ${state} button`);
+    assert.ok(isDisabled(tag));
+    assert.ok(tag.includes('not in the node list'));
+  }
+  assert.ok(html.includes('Stages in Global Tasks'));
+});
+
+test('power action buttons mark off, reset and cycle as dangerous and on, soft as non-dangerous', () => {
+  const html = text(
+    renderToString(
+      <BmcOverview
+        data={fullData}
+        nodes={[makeNode({ id: 'node-a' })]}
+      />,
+    ),
+  );
+
+  for (const state of ['off', 'reset', 'cycle'] as const) {
+    const tag = powerButtonTag(html, 'node-a', state);
+    assert.ok(tag);
+    assert.ok(tag.includes('data-dangerous="true"'), `expected ${state} to have data-dangerous="true"`);
+  }
+  for (const state of ['on', 'soft'] as const) {
+    const tag = powerButtonTag(html, 'node-a', state);
+    assert.ok(tag);
+    assert.ok(tag.includes('data-dangerous="false"'), `expected ${state} to have data-dangerous="false"`);
+  }
+});
+
+test('initialNotices renders ok and error staging notices per host card', () => {
+  const html = text(
+    renderToString(
+      <BmcOverview
+        data={fullData}
+        initialNotices={{
+          'node-a': { tone: 'ok', text: 'BMC power soft on alpha staged in Global Tasks.' },
+          'node-b': { tone: 'error', text: 'daemon unreachable' },
+        }}
+      />,
+    ),
+  );
+
+  assert.equal(count(html, 'data-testid="bmc-power-action-notice"'), 2);
+  assert.ok(html.includes('data-notice-tone="ok"'));
+  assert.ok(html.includes('BMC power soft on alpha staged in Global Tasks.'));
+  assert.ok(html.includes('data-notice-tone="error"'));
+  assert.ok(html.includes('daemon unreachable'));
+});
+
+test('BmcPowerActionNotice renders ok, error and absent states cleanly', () => {
+  const ok = text(
+    renderToString(
+      <BmcPowerActionNotice notice={{ tone: 'ok', text: 'BMC power on on alpha staged' }} />,
+    ),
+  );
+  assert.ok(ok.includes('data-testid="bmc-power-action-notice"'));
+  assert.ok(ok.includes('data-notice-tone="ok"'));
+  assert.ok(ok.includes('BMC power on on alpha staged'));
+
+  const err = text(
+    renderToString(
+      <BmcPowerActionNotice notice={{ tone: 'error', text: 'queue offline' }} />,
+    ),
+  );
+  assert.ok(err.includes('data-testid="bmc-power-action-notice"'));
+  assert.ok(err.includes('data-notice-tone="error"'));
+  assert.ok(err.includes('queue offline'));
+
+  assert.equal(renderToString(<BmcPowerActionNotice />), '');
+  assert.equal(renderToString(<BmcPowerActionNotice notice={null} />), '');
+});
+
+test('header and footer describe cached reads and staging-only power controls honestly', () => {
+  const html = text(renderToString(<BmcOverview data={fullData} />));
+  assert.ok(html.includes('Cached reads'));
+  assert.ok(html.includes('Stages in Global Tasks'));
+  assert.ok(html.includes('never execute directly'));
+});
+
+test('BmcView SSR-safety holds when window and document are absent', () => {
+  assert.equal(typeof globalThis.window, 'undefined');
+  assert.equal(typeof globalThis.document, 'undefined');
+  const html = text(renderToString(<BmcView />));
+  assert.ok(html.includes('data-testid="bmc-view"'));
+  assert.ok(html.includes('data-testid="bmc-loading"'));
+  assert.ok(!html.includes('data-testid="bmc-power-actions"'));
 });
