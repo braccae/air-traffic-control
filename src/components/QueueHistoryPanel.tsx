@@ -39,6 +39,14 @@ export const QueueHistoryPanel: React.FC<QueueHistoryPanelProps> = ({
         {onRefresh && (
           <button type="button" onClick={onRefresh} className="px-2 py-0.5 rounded border border-[#313447] text-[#b0c9ff] hover:bg-[#26293c] cursor-pointer text-[10px]">Refresh</button>
         )}
+        <a
+          href={`/api/queue/history/export?limit=${limit}`}
+          download
+          data-testid="queue-history-export-csv"
+          className="px-2 py-0.5 rounded border border-[#313447] text-[#b0c9ff] hover:bg-[#26293c] cursor-pointer text-[10px]"
+        >
+          Export CSV
+        </a>
       </div>
 
       <div className="flex flex-wrap items-center gap-1.5 px-3 py-1.5 border-b border-[#26293c] shrink-0">
