@@ -3,8 +3,6 @@ package vaultapi
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -258,6 +256,26 @@ func ExtractVaultVariableName(vaultBlock string) string {
 	return ""
 }
 
+// writeTempVaultFile atomically creates a 0600 temp file in os.TempDir()
+// matching pattern, writes content, and closes it. The caller owns cleanup.
+func writeTempVaultFile(pattern string, content []byte) (string, error) {
+	f, err := os.CreateTemp(os.TempDir(), pattern)
+	if err != nil {
+		return "", err
+	}
+	name := f.Name()
+	if _, err := f.Write(content); err != nil {
+		_ = f.Close()
+		_ = os.Remove(name)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(name)
+		return "", err
+	}
+	return name, nil
+}
+
 // EncryptOptions configures encryption.
 type EncryptOptions struct {
 	Password       string
@@ -291,11 +309,8 @@ func EncryptVaultString(ctx context.Context, repoRoot, plaintext, varName string
 		return "", err
 	}
 
-	rnd := make([]byte, 8)
-	_, _ = rand.Read(rnd)
-	id := hex.EncodeToString(rnd)
-	tempPassFile := filepath.Join(os.TempDir(), fmt.Sprintf(".vault-pass-%s", id))
-	if err := os.WriteFile(tempPassFile, []byte(password), 0o600); err != nil {
+	tempPassFile, err := writeTempVaultFile("vault-pass-*", []byte(password))
+	if err != nil {
 		return "", err
 	}
 	defer os.Remove(tempPassFile)
@@ -364,17 +379,14 @@ func DecryptVaultString(ctx context.Context, repoRoot, vaultPayload string, opts
 		return "", errors.New("PASSWORD_REQUIRED: Vault password source required for decryption")
 	}
 
-	rnd := make([]byte, 8)
-	_, _ = rand.Read(rnd)
-	id := hex.EncodeToString(rnd)
-	tempPassFile := filepath.Join(os.TempDir(), fmt.Sprintf(".vault-pass-%s", id))
-	if err := os.WriteFile(tempPassFile, []byte(password), 0o600); err != nil {
+	tempPassFile, err := writeTempVaultFile("vault-pass-*", []byte(password))
+	if err != nil {
 		return "", err
 	}
 	defer os.Remove(tempPassFile)
 
-	tempPayloadFile := filepath.Join(os.TempDir(), fmt.Sprintf(".vault-payload-%s", id))
-	if err := os.WriteFile(tempPayloadFile, []byte(rawPayload), 0o600); err != nil {
+	tempPayloadFile, err := writeTempVaultFile("vault-payload-*", []byte(rawPayload))
+	if err != nil {
 		return "", err
 	}
 	defer os.Remove(tempPayloadFile)
