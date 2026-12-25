@@ -141,6 +141,20 @@ var ipamExportColumns = []string{
 	"node_id", "node", "datacenter", "subnet", "conflict",
 }
 
+// csvSafeCell neutralizes spreadsheet formula triggers at the start of a CSV
+// cell by prefixing a single apostrophe, so spreadsheet apps treat the value
+// as text. Non-triggering values are returned unchanged.
+func csvSafeCell(s string) string {
+	if s == "" {
+		return s
+	}
+	switch s[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + s
+	}
+	return s
+}
+
 // handleExport serves the same snapshot as GET /api/ipam as a CSV attachment.
 // Address rows keep the snapshot order; subnet and conflict are derived only
 // from the same snapshot, never from a new probe or a guessed mask.
@@ -172,17 +186,17 @@ func (a *API) handleExport(w http.ResponseWriter, r *http.Request) {
 	_ = writer.Write(ipamExportColumns)
 	for _, address := range result.Addresses {
 		_ = writer.Write([]string{
-			address.IP,
-			address.MAC,
+			csvSafeCell(address.IP),
+			csvSafeCell(address.MAC),
 			// Address has no separate hostname field; a lease's hostname
 			// is carried in Owner.
-			"",
-			address.Owner,
-			string(address.Source),
-			address.NodeID,
-			address.NodeName,
-			address.Datacenter,
-			matchSubnet(address.IP, result.Subnets),
+			csvSafeCell(""),
+			csvSafeCell(address.Owner),
+			csvSafeCell(string(address.Source)),
+			csvSafeCell(address.NodeID),
+			csvSafeCell(address.NodeName),
+			csvSafeCell(address.Datacenter),
+			csvSafeCell(matchSubnet(address.IP, result.Subnets)),
 			strconv.FormatBool(conflictIPs[address.IP]),
 		})
 	}

@@ -161,6 +161,20 @@ func (a *API) handleAudit(w http.ResponseWriter, r *http.Request) {
 // the exported entry fields.
 var auditExportColumns = []string{"id", "ts", "actor", "role", "method", "path", "status"}
 
+// csvSafeCell neutralizes spreadsheet formula triggers at the start of a CSV
+// cell by prefixing a single apostrophe, so spreadsheet apps treat the value
+// as text. Non-triggering values are returned unchanged.
+func csvSafeCell(s string) string {
+	if s == "" {
+		return s
+	}
+	switch s[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + s
+	}
+	return s
+}
+
 // handleAuditExport serves the same filtered trail as GET /api/audit as a CSV
 // attachment. It reuses the read route's query parsing, so both routes accept
 // exactly the same limit, actor and method parameters.
@@ -195,11 +209,11 @@ func (a *API) handleAuditExport(w http.ResponseWriter, r *http.Request) {
 	for _, entry := range entries {
 		_ = writer.Write([]string{
 			strconv.FormatInt(entry.ID, 10),
-			entry.Timestamp,
-			entry.Actor,
-			entry.Role,
-			entry.Method,
-			entry.Path,
+			csvSafeCell(entry.Timestamp),
+			csvSafeCell(entry.Actor),
+			csvSafeCell(entry.Role),
+			csvSafeCell(entry.Method),
+			csvSafeCell(entry.Path),
 			strconv.Itoa(entry.Status),
 		})
 	}

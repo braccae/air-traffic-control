@@ -511,6 +511,60 @@ func TestAuditExportQuotesSpecialCharacters(t *testing.T) {
 	}
 }
 
+func TestAuditExportNeutralizesFormulaCells(t *testing.T) {
+	store := openTestAudit(t)
+	recordEntries(t, store,
+		Entry{Timestamp: "2026-01-02T03:04:05Z", Actor: "alice", Role: "admin", Method: "POST", Path: "/api/nodes", Status: 200},
+		Entry{
+			Timestamp: `=HYPERLINK("http://x")`,
+			Actor:     "+cmd",
+			Role:      "-1+1",
+			Method:    "@SUM(A1)",
+			Path:      "\t=cmd",
+			Status:    201,
+		},
+	)
+
+	rec := serveAudit(t, store, http.MethodGet, "/api/audit/export")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	rows := readExportCSV(t, rec.Body.String())
+	if len(rows) != 3 {
+		t.Fatalf("export has %d rows, want 3: %v", len(rows), rows)
+	}
+	wantTrigger := []string{
+		`'=HYPERLINK("http://x")`, "'+cmd", "'-1+1", "'@SUM(A1)", "'\t=cmd", "201",
+	}
+	if !slices.Equal(rows[1][1:], wantTrigger) {
+		t.Fatalf("triggering row = %v, want %v", rows[1], wantTrigger)
+	}
+	wantNormal := []string{"2026-01-02T03:04:05Z", "alice", "admin", "POST", "/api/nodes", "200"}
+	if !slices.Equal(rows[2][1:], wantNormal) {
+		t.Fatalf("normal row = %v, want %v", rows[2], wantNormal)
+	}
+}
+
+func TestCsvSafeCell(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"", ""},
+		{"node-a", "node-a"},
+		{"10.0.0.1", "10.0.0.1"},
+		{"'=already", "'=already"},
+		{`=HYPERLINK("http://x")`, `'=HYPERLINK("http://x")`},
+		{"+cmd", "'+cmd"},
+		{"-1+1", "'-1+1"},
+		{"@SUM(A1)", "'@SUM(A1)"},
+		{"\tcmd", "'\tcmd"},
+		{"\rcmd", "'\rcmd"},
+	}
+	for _, tc := range cases {
+		if got := csvSafeCell(tc.in); got != tc.want {
+			t.Fatalf("csvSafeCell(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestAuditExportRejectsInvalidRequests(t *testing.T) {
 	store := openTestAudit(t)
 	cases := []struct {

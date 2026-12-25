@@ -359,6 +359,20 @@ var queueHistoryExportColumns = []string{
 	"duration_ms", "started_at", "finished_at",
 }
 
+// csvSafeCell neutralizes spreadsheet formula triggers at the start of a CSV
+// cell by prefixing a single apostrophe, so spreadsheet apps treat the value
+// as text. Non-triggering values are returned unchanged.
+func csvSafeCell(s string) string {
+	if s == "" {
+		return s
+	}
+	switch s[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + s
+	}
+	return s
+}
+
 // handleHistoryExport serves the same execution history as GET
 // /api/queue/history as a CSV attachment, rows in ListExecutions order.
 func (a *API) handleHistoryExport(w http.ResponseWriter, r *http.Request) {
@@ -387,17 +401,17 @@ func (a *API) handleHistoryExport(w http.ResponseWriter, r *http.Request) {
 	for _, entry := range entries {
 		_ = writer.Write([]string{
 			strconv.FormatInt(entry.ID, 10),
-			entry.TaskID,
-			entry.Title,
-			entry.TargetNode,
-			entry.TargetHost,
-			entry.Category,
-			entry.Actor,
-			entry.ActorRole,
+			csvSafeCell(entry.TaskID),
+			csvSafeCell(entry.Title),
+			csvSafeCell(entry.TargetNode),
+			csvSafeCell(entry.TargetHost),
+			csvSafeCell(entry.Category),
+			csvSafeCell(entry.Actor),
+			csvSafeCell(entry.ActorRole),
 			strconv.FormatBool(entry.Success),
 			strconv.FormatBool(entry.Changed),
 			strconv.FormatBool(entry.Failed),
-			entry.Error,
+			csvSafeCell(entry.Error),
 			strconv.FormatInt(entry.DurationMs, 10),
 			strconv.FormatInt(entry.StartedAt, 10),
 			strconv.FormatInt(entry.FinishedAt, 10),

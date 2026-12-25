@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -887,6 +888,68 @@ func TestAlertHistoryExportQuotesSpecialCharacters(t *testing.T) {
 	}
 	if rows[1][9] != message {
 		t.Fatalf("message = %q, want %q", rows[1][9], message)
+	}
+}
+
+func TestAlertHistoryExportNeutralizesFormulaCells(t *testing.T) {
+	entries := []HistoryEntry{
+		{
+			ID: 2, RecordedAt: "=cmd", Transition: "+cmd", HostID: "-1+1",
+			Hostname: "@SUM(A1)", Datacenter: "\t=cmd",
+			Severity: `=HYPERLINK("http://x")`, Kind: "+cmd", Source: "-1+1",
+			Message: `=HYPERLINK("http://x")`,
+		},
+		{
+			ID: 1, RecordedAt: "2026-01-02T04:04:05Z", Transition: "resolved", HostID: "h1",
+			Hostname: "node-a", Datacenter: "dc-1", Severity: "warning",
+			Kind: "pool_usage", Source: "tank", Message: "normal message",
+		},
+	}
+	history := &fakeHistory{entries: entries}
+	rec := serveHistory(t, history, http.MethodGet, "/api/alerts/history/export")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	rows, err := csv.NewReader(strings.NewReader(rec.Body.String())).ReadAll()
+	if err != nil {
+		t.Fatalf("parse export CSV: %v", err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("export has %d rows, want header + 2: %v", len(rows), rows)
+	}
+	wantTrigger := []string{
+		"2", "'=cmd", "'+cmd", "'-1+1", "'@SUM(A1)", "'\t=cmd",
+		`'=HYPERLINK("http://x")`, "'+cmd", "'-1+1", `'=HYPERLINK("http://x")`,
+	}
+	if !reflect.DeepEqual(rows[1], wantTrigger) {
+		t.Fatalf("triggering row = %v, want %v", rows[1], wantTrigger)
+	}
+	wantNormal := []string{
+		"1", "2026-01-02T04:04:05Z", "resolved", "h1", "node-a", "dc-1",
+		"warning", "pool_usage", "tank", "normal message",
+	}
+	if !reflect.DeepEqual(rows[2], wantNormal) {
+		t.Fatalf("normal row = %v, want %v", rows[2], wantNormal)
+	}
+}
+
+func TestCsvSafeCell(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"", ""},
+		{"node-a", "node-a"},
+		{"10.0.0.1", "10.0.0.1"},
+		{"'=already", "'=already"},
+		{`=HYPERLINK("http://x")`, `'=HYPERLINK("http://x")`},
+		{"+cmd", "'+cmd"},
+		{"-1+1", "'-1+1"},
+		{"@SUM(A1)", "'@SUM(A1)"},
+		{"\tcmd", "'\tcmd"},
+		{"\rcmd", "'\rcmd"},
+	}
+	for _, tc := range cases {
+		if got := csvSafeCell(tc.in); got != tc.want {
+			t.Fatalf("csvSafeCell(%q) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }
 
