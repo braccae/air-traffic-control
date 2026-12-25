@@ -21,11 +21,35 @@ const (
 	VaultValueMask = "••••••••"
 )
 
-var vaultVarNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+const MaxVaultVarNameLength = 128
+
+var (
+	vaultVarNamePattern    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	vaultVarNameArgPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]*$`)
+)
 
 // IsValidVaultVariableName validates that name conforms to Ansible identifier syntax.
 func IsValidVaultVariableName(name string) bool {
 	return vaultVarNamePattern.MatchString(name)
+}
+
+// ValidateVaultVarName trims and validates a vault variable name before it is
+// passed to ansible-vault --stdin-name or recorded in audit logs.
+func ValidateVaultVarName(name string) (string, error) {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return "", errors.New("Invalid vault variable name: must not be empty")
+	}
+	if len(trimmed) > MaxVaultVarNameLength {
+		return "", fmt.Errorf("Invalid vault variable name: must be at most %d characters", MaxVaultVarNameLength)
+	}
+	if strings.HasPrefix(trimmed, "-") {
+		return "", errors.New("Invalid vault variable name: must not start with '-'")
+	}
+	if !vaultVarNameArgPattern.MatchString(trimmed) {
+		return "", errors.New("Invalid vault variable name: must match [A-Za-z_][A-Za-z0-9_.-]*")
+	}
+	return trimmed, nil
 }
 
 // MaskVaultValue renders the masked form "•••••••• (vault: <name>)".
@@ -261,6 +285,10 @@ func EncryptVaultString(ctx context.Context, repoRoot, plaintext, varName string
 
 	if varName == "" {
 		varName = "secret"
+	}
+	varName, err := ValidateVaultVarName(varName)
+	if err != nil {
+		return "", err
 	}
 
 	rnd := make([]byte, 8)

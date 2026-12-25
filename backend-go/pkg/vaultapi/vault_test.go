@@ -215,6 +215,42 @@ func TestExtractRawVaultPayloadAndFormatting(t *testing.T) {
 	}
 }
 
+func TestValidateVaultVarName(t *testing.T) {
+	valid := map[string]string{
+		"secret":          "secret",
+		"secret_var":      "secret_var",
+		"my.secret-1":     "my.secret-1",
+		"  spaced_name  ": "spaced_name",
+		"_private":        "_private",
+	}
+	for in, want := range valid {
+		got, err := ValidateVaultVarName(in)
+		if err != nil || got != want {
+			t.Errorf("ValidateVaultVarName(%q) = %q, %v; want %q, nil", in, got, err, want)
+		}
+	}
+	invalid := []string{
+		"", "   ", "@x", "-name", "foo bar", "a\nb", "a\rb", "a\x00b",
+		"1leading", "bad$name", "bad/name", strings.Repeat("a", MaxVaultVarNameLength+1),
+	}
+	for _, in := range invalid {
+		if got, err := ValidateVaultVarName(in); err == nil {
+			t.Errorf("ValidateVaultVarName(%q) = %q, nil; want an error", in, got)
+		}
+	}
+}
+
+func TestEncryptVaultStringRejectsInvalidVarName(t *testing.T) {
+	clearVaultEnv(t)
+	repo := t.TempDir()
+	for _, name := range []string{"@x", "-name", "foo bar", "a\nb", strings.Repeat("a", MaxVaultVarNameLength+1)} {
+		if _, err := EncryptVaultString(context.Background(), repo, "secret", name, EncryptOptions{Password: "pass"}); err == nil ||
+			!strings.Contains(err.Error(), "Invalid vault variable name") {
+			t.Errorf("EncryptVaultString varName %q: error = %v, want invalid-name error", name, err)
+		}
+	}
+}
+
 // repoRootForTest walks up to the checkout root so the test does not depend on
 // where the repository was cloned.
 func repoRootForTest(t *testing.T) string {

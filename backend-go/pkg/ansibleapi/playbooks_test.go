@@ -266,6 +266,110 @@ func TestPlaybookRunnerRunSpawnFailure(t *testing.T) {
 	}
 }
 
+func TestValidateAnsibleArgValue(t *testing.T) {
+	valid := map[string]string{
+		"web-01,db_*":     "web-01,db_*",
+		"  web-01,db_*  ": "web-01,db_*",
+		"all":             "all",
+		`{"replicas":2}`:  `{"replicas":2}`,
+	}
+	for in, want := range valid {
+		got, err := ValidateAnsibleArgValue(in)
+		if err != nil || got != want {
+			t.Errorf("ValidateAnsibleArgValue(%q) = %q, %v; want %q, nil", in, got, err, want)
+		}
+	}
+	for _, bad := range []string{"", "   ", "@file", " @/etc/passwd", "foo\nbar", "foo\rbar", "foo\x00bar", "foo\tbar", "foo\x7fbar"} {
+		if got, err := ValidateAnsibleArgValue(bad); err == nil {
+			t.Errorf("ValidateAnsibleArgValue(%q) = %q, nil; want an error", bad, got)
+		}
+	}
+}
+
+func TestPlaybookRunnerRejectsUnsafeArgs(t *testing.T) {
+	env := setupAnsibleTestEnv(t)
+	runner := NewPlaybookRunner(env.tempDir, env.store, env.events.broadcast)
+	runner.playbooksDir = env.playbooksDir
+	if _, err := CreatePlaybook(env.playbooksDir, "safe.yml", "---\n- hosts: all\n  tasks: []\n"); err != nil {
+		t.Fatalf("CreatePlaybook: %v", err)
+	}
+
+	badRequests := []struct {
+		name string
+		req  RunRequest
+		want string
+	}{
+		{"target @file", RunRequest{Playbook: "safe.yml", Target: "@/etc/passwd"}, "Invalid target"},
+		{"target @ after trim", RunRequest{Playbook: "safe.yml", Target: "  @file"}, "Invalid target"},
+		{"target newline", RunRequest{Playbook: "safe.yml", Target: "web-01\n--check"}, "Invalid target"},
+		{"string extra vars @file", RunRequest{Playbook: "safe.yml", ExtraVars: "@/etc/passwd"}, "Invalid extraVars"},
+		{"string extra vars newline", RunRequest{Playbook: "safe.yml", ExtraVars: "a=1\nb=2"}, "Invalid extraVars"},
+		{"empty string extra vars", RunRequest{Playbook: "safe.yml", ExtraVars: "   "}, "Invalid extraVars"},
+	}
+	for _, tc := range badRequests {
+		if _, _, err := runner.Run(context.Background(), tc.req); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: Run() error = %v, want it to contain %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+func TestPlaybookRunnerAcceptsSafeArgs(t *testing.T) {
+	env := setupAnsibleTestEnv(t)
+	runner := NewPlaybookRunner(env.tempDir, env.store, env.events.broadcast)
+	runner.playbooksDir = env.playbooksDir
+	if _, err := CreatePlaybook(env.playbooksDir, "safe.yml", "---\n- hosts: all\n  tasks: []\n"); err != nil {
+		t.Fatalf("CreatePlaybook: %v", err)
+	}
+
+	binDir := filepath.Join(env.tempDir, "data", "ansible-venv", "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	playbookBin := filepath.Join(binDir, "ansible-playbook")
+	if err := os.WriteFile(playbookBin, []byte("#!/bin/sh\necho \"args: $@\"\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	// Object extra vars are JSON-encoded and passed through.
+	id, _, err := runner.Run(context.Background(), RunRequest{
+		Playbook:  "safe.yml",
+		Target:    "web-01,db_*",
+		ExtraVars: map[string]any{"replicas": 2},
+	})
+	if err != nil {
+		t.Fatalf("Run() with safe object extra vars: %v", err)
+	}
+	task := waitForTaskStatus(t, env.store, id, "OK")
+	var logs []string
+	if err := json.Unmarshal(task.Logs, &logs); err != nil {
+		t.Fatalf("Unmarshal logs: %v", err)
+	}
+	joined := strings.Join(logs, "\n")
+	if !strings.Contains(joined, "--limit web-01,db_*") {
+		t.Errorf("logs missing --limit target: %s", joined)
+	}
+	if !strings.Contains(joined, `--extra-vars {"replicas":2}`) {
+		t.Errorf("logs missing JSON extra vars: %s", joined)
+	}
+
+	// String extra vars are still accepted.
+	id, _, err = runner.Run(context.Background(), RunRequest{
+		Playbook:  "safe.yml",
+		ExtraVars: "region=eu",
+	})
+	if err != nil {
+		t.Fatalf("Run() with safe string extra vars: %v", err)
+	}
+	task = waitForTaskStatus(t, env.store, id, "OK")
+	logs = nil
+	if err := json.Unmarshal(task.Logs, &logs); err != nil {
+		t.Fatalf("Unmarshal logs: %v", err)
+	}
+	if joined := strings.Join(logs, "\n"); !strings.Contains(joined, "--extra-vars region=eu") {
+		t.Errorf("logs missing string extra vars: %s", joined)
+	}
+}
+
 func TestPlaybookRunnerRunOutcomes(t *testing.T) {
 	env := setupAnsibleTestEnv(t)
 	runner := NewPlaybookRunner(env.tempDir, env.store, env.events.broadcast)

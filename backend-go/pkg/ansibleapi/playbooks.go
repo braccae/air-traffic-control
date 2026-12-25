@@ -53,6 +53,26 @@ type PlaybookItemResult struct {
 
 var safePlaybookRegex = regexp.MustCompile(`^[a-zA-Z0-9_\-\.]+$`)
 
+// ValidateAnsibleArgValue validates a user-supplied value passed to an Ansible
+// CLI argument such as --limit or --extra-vars. It returns the trimmed value.
+// Leading '@' is rejected because Ansible interprets it as "read from file",
+// and empty values or control characters are rejected as well.
+func ValidateAnsibleArgValue(value string) (string, error) {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return "", errors.New("Invalid value: must not be empty")
+	}
+	if strings.HasPrefix(trimmed, "@") {
+		return "", errors.New("Invalid value: must not start with '@'")
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return "", errors.New("Invalid value: control characters are not allowed")
+		}
+	}
+	return trimmed, nil
+}
+
 // ValidatePlaybookName guards against path traversal and ensures .yml/.yaml.
 func ValidatePlaybookName(name string) PlaybookValidation {
 	trimmed := strings.TrimSpace(name)
@@ -378,6 +398,27 @@ func (r *PlaybookRunnerState) Run(ctx context.Context, req RunRequest) (string, 
 	if req.Target == "" {
 		req.Target = "all"
 	}
+	target, err := ValidateAnsibleArgValue(req.Target)
+	if err != nil {
+		return "", hostcache.Task{}, fmt.Errorf("Invalid target: %w", err)
+	}
+	req.Target = target
+
+	var extraVarsArg string
+	if req.ExtraVars != nil {
+		switch v := req.ExtraVars.(type) {
+		case string:
+			extraVarsArg = v
+		default:
+			b, _ := json.Marshal(v)
+			extraVarsArg = string(b)
+		}
+		validated, err := ValidateAnsibleArgValue(extraVarsArg)
+		if err != nil {
+			return "", hostcache.Task{}, fmt.Errorf("Invalid extraVars: %w", err)
+		}
+		extraVarsArg = validated
+	}
 
 	val := ValidatePlaybookName(req.Playbook)
 	if !val.Valid {
@@ -454,15 +495,7 @@ func (r *PlaybookRunnerState) Run(ctx context.Context, req RunRequest) (string, 
 		args = append(args, "--tags", req.Tags)
 	}
 	if req.ExtraVars != nil {
-		var evStr string
-		switch v := req.ExtraVars.(type) {
-		case string:
-			evStr = v
-		default:
-			b, _ := json.Marshal(v)
-			evStr = string(b)
-		}
-		args = append(args, "--extra-vars", evStr)
+		args = append(args, "--extra-vars", extraVarsArg)
 	}
 
 	cmd := exec.CommandContext(ctx, playbookBin, args...)
