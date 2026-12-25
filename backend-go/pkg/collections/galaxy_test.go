@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -90,6 +91,32 @@ func TestFetchLatestReportsPerCollectionFailures(t *testing.T) {
 		if errs[name] == nil {
 			t.Errorf("expected an error for %q, got none (errs: %v)", name, errs)
 		}
+	}
+}
+
+func TestFetchLatestDoesNotFollowRedirects(t *testing.T) {
+	var hits int32
+	redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		_, _ = w.Write([]byte(`{"data":[{"version":"9.9.9"}]}`))
+	}))
+	defer redirectTarget.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, redirectTarget.URL+r.URL.Path, http.StatusFound)
+	}))
+	defer redirector.Close()
+	setGalaxyAPIBase(t, redirector.URL)
+
+	results, errs := New(t.TempDir()).fetchLatest([]string{CommunityGeneral})
+	if len(results) != 0 {
+		t.Fatalf("no version may be invented from a redirect target: %+v", results)
+	}
+	if errs[CommunityGeneral] == nil || !strings.Contains(errs[CommunityGeneral].Error(), "HTTP 302") {
+		t.Fatalf("expected a non-200 status error, got %v", errs[CommunityGeneral])
+	}
+	if got := atomic.LoadInt32(&hits); got != 0 {
+		t.Fatalf("redirect target was hit %d times, want 0", got)
 	}
 }
 
