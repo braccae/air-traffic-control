@@ -44,7 +44,14 @@ func newPiHoleClient(baseURL, token string, httpClient *http.Client) (*piHoleCli
 		return nil, fmt.Errorf("Pi-hole base URL must be an absolute http(s) URL, e.g. http://pi.hole")
 	}
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: piHoleAPITimeout}
+		httpClient = &http.Client{
+			Timeout: piHoleAPITimeout,
+			// Refuse redirects so a Pi-hole 3xx cannot forward the request (and
+			// its session/CSRF headers) to an unintended target.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 	return &piHoleClient{
 		baseURL: baseURL,

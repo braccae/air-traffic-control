@@ -157,7 +157,14 @@ func resolveSettings(adapter *settingsframework.StoreAdapter) settings {
 
 // newHTTPClient returns the bounded client used for Pi-hole API calls.
 func newHTTPClient() *http.Client {
-	return &http.Client{Timeout: piHoleAPITimeout}
+	return &http.Client{
+		Timeout: piHoleAPITimeout,
+		// Refuse redirects so a Pi-hole 3xx cannot forward the request (and its
+		// session/CSRF headers) to an unintended target.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 func (p *Plugin) Probe(ctx context.Context, r plugin.Runner, h plugin.HostFacts) (plugin.Detection, error) {
