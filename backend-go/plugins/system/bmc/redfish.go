@@ -121,11 +121,24 @@ func redfishBool(v string) bool {
 // redfishClient returns the HTTP client for cfg. The default client verifies
 // the BMC certificate; redfish_insecure is the documented opt-in for the
 // self-signed certificates BMCs usually ship.
+//
+// Redirects are never followed: following one would re-send the Basic Auth
+// header and the request to whatever target the BMC points at, leaking
+// credentials and allowing redirect-based SSRF. The client timeout is defense
+// in depth; getJSON's request context already bounds each call.
 func redfishClient(cfg redfishConfig) *http.Client {
+	checkRedirect := func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 	if !cfg.insecure {
-		return &http.Client{}
+		return &http.Client{
+			Timeout:       redfishRequestTimeout,
+			CheckRedirect: checkRedirect,
+		}
 	}
 	return &http.Client{
+		Timeout:       redfishRequestTimeout,
+		CheckRedirect: checkRedirect,
 		Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // deliberate redfish_insecure opt-in
 		},
