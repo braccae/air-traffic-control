@@ -1752,3 +1752,123 @@ func TestRenderBatchTextCap(t *testing.T) {
 		t.Fatalf("body does not end with the truncation marker")
 	}
 }
+
+func TestPostDoesNotFollowRedirect(t *testing.T) {
+	var mu sync.Mutex
+	redirectTargetHits := 0
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		redirectTargetHits++
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	firstHits := 0
+	var gotContentType string
+	var gotBody []byte
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		firstHits++
+		gotContentType = r.Header.Get("Content-Type")
+		gotBody = body
+		mu.Unlock()
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer first.Close()
+
+	src := &fakeSource{result: resultOf(alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "disk full"))}
+	var logs bytes.Buffer
+	n := newNotifier(src, first.URL, &logs)
+
+	out := n.RunOnce(context.Background())
+	if out.Err == nil || !strings.Contains(out.Err.Error(), "302") {
+		t.Fatalf("delivery error = %v, want the 302 status surfaced as an error", out.Err)
+	}
+	if out.Delivered || out.Pending != 1 {
+		t.Fatalf("outcome = %+v, want not delivered and one pending (302 is not success)", out)
+	}
+
+	mu.Lock()
+	firstCount, targetCount := firstHits, redirectTargetHits
+	contentType, body := gotContentType, gotBody
+	mu.Unlock()
+
+	if firstCount != 1 {
+		t.Fatalf("first server received %d requests, want 1", firstCount)
+	}
+	if targetCount != 0 {
+		t.Fatalf("redirect target received %d requests, want 0", targetCount)
+	}
+	if contentType != "application/json" {
+		t.Fatalf("first server Content-Type = %q, want application/json", contentType)
+	}
+	var payload Payload
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("first server body is not a JSON payload: %v (%q)", err, body)
+	}
+	if len(payload.Active) != 1 || payload.Active[0].Hostname != "pve-1" || payload.Active[0].Message != "disk full" {
+		t.Fatalf("first server payload = %+v, want the alert transition", payload)
+	}
+	if !strings.Contains(logs.String(), "302") {
+		t.Fatalf("log = %q, want the 302 status reported as the delivery result", logs.String())
+	}
+}
+
+func TestPostCustomClientKeepsRedirectBehavior(t *testing.T) {
+	var mu sync.Mutex
+	redirectTargetHits := 0
+	var gotBody []byte
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		mu.Lock()
+		redirectTargetHits++
+		gotBody = body
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		// 307 preserves the method and body when the client follows it.
+		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+	}))
+	defer first.Close()
+
+	src := &fakeSource{result: resultOf(alert("h1", "pve-1", alertsapi.SeverityWarning, "disk_usage", "/", "disk full"))}
+	var logs bytes.Buffer
+	n := newNotifier(src, first.URL, &logs)
+	custom := &http.Client{}
+	n.Client = custom
+
+	out := n.RunOnce(context.Background())
+	if out.Err != nil {
+		t.Fatalf("RunOnce with a custom client: %v", out.Err)
+	}
+	if !out.Delivered || out.Active != 1 {
+		t.Fatalf("outcome = %+v, want the custom client to follow the redirect and deliver", out)
+	}
+	mu.Lock()
+	targetCount, body := redirectTargetHits, gotBody
+	mu.Unlock()
+	if targetCount != 1 {
+		t.Fatalf("redirect target received %d requests, want 1 (custom client follows redirects)", targetCount)
+	}
+	var payload Payload
+	if err := json.Unmarshal(body, &payload); err != nil || len(payload.Active) != 1 {
+		t.Fatalf("redirect target body = %q, want the forwarded alert payload", body)
+	}
+	if custom.CheckRedirect != nil || custom.Timeout != 0 {
+		t.Fatalf("custom client was modified: timeout=%v checkRedirect=%v", custom.Timeout, custom.CheckRedirect != nil)
+	}
+}

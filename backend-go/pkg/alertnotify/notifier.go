@@ -49,6 +49,16 @@ const (
 	errorLogEvery = 5 * time.Minute
 )
 
+// defaultHTTPClient is used when a Notifier has no Client of its own. It
+// refuses to follow redirects: following one would forward the alert payload
+// (hostnames, messages, totals) to the redirect target, leaking it and
+// allowing redirect-based SSRF bypass.
+var defaultHTTPClient = &http.Client{
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
 // Source produces evaluated alert snapshots. *alertsapi.API implements it.
 type Source interface {
 	Snapshot(ctx context.Context) (alertsapi.Result, error)
@@ -112,7 +122,7 @@ type Notifier struct {
 	// Timeout bounds one webhook POST (default 10s).
 	Timeout time.Duration
 	// Client is the HTTP client used for delivery; its Timeout is set from
-	// Timeout.
+	// Timeout. Nil uses a shared client that does not follow redirects.
 	Client *http.Client
 	// Logger receives log lines. Nil uses the standard logger.
 	Logger *log.Logger
@@ -671,7 +681,7 @@ func (n *Notifier) post(ctx context.Context, payload Payload) error {
 
 	client := n.Client
 	if client == nil {
-		client = &http.Client{}
+		client = defaultHTTPClient
 	}
 	if timeout := n.timeout(); client.Timeout != timeout {
 		copied := *client
