@@ -59,8 +59,8 @@ func buildCatalog() []Job {
 		return Job{ID: id, Name: name, Category: category, Description: description, RiskLevel: risk, SupportsCheckMode: true, Params: params}
 	}
 	return []Job{
-		newJob("security-patching", "Security Patching", "security", "Apply package updates, optionally restricted to security updates.", "high",
-			enumParam("manager", "apt", []string{"apt", "dnf", "apk"}, "Package manager to use."), boolParam("securityOnly", "Apply only security updates.", true)),
+		newJob("security-patching", "Security Patching", "security", "Apply package updates, optionally restricted to security updates on dnf.", "high",
+			enumParam("manager", "apt", []string{"apt", "dnf", "apk"}, "Package manager to use."), boolParam("securityOnly", "Apply only security updates (dnf only).", false)),
 		newJob("container-prune", "Container Prune", "maintenance", "Prune unused container resources older than a number of hours.", "medium",
 			enumParam("runtime", "podman", []string{"podman", "docker"}, "Container runtime to prune."), intParam("olderThanHours", 24, 1, 8760, "Only prune resources older than this many hours.")),
 		newJob("journal-vacuum", "Journal Vacuum", "maintenance", "Vacuum systemd journal entries by retention time and maximum size.", "medium",
@@ -70,7 +70,7 @@ func buildCatalog() []Job {
 		newJob("firewall-audit", "Firewall Audit", "security", "Read-only audit of the active firewall configuration.", "low",
 			enumParam("backend", "firewalld", []string{"firewalld", "nftables", "ufw", "iptables"}, "Firewall backend to inspect.")),
 		newJob("disk-health-check", "Disk Health Check", "storage", "Inspect SMART health and run a short or long disk self-test.", "low",
-			ParamSpec{Name: "device", Type: TypeString, Required: true, Default: "/dev/sda", Pattern: `^/dev/[A-Za-z0-9][A-Za-z0-9._*?\[\]/-]*$`, Description: "Device path or glob under /dev."},
+			ParamSpec{Name: "device", Type: TypeString, Required: false, Default: "/dev/sda", Pattern: `^/dev/[A-Za-z0-9][A-Za-z0-9._*?\[\]/-]*$`, Description: "Device path or glob under /dev."},
 			enumParam("test", "short", []string{"short", "long"}, "SMART self-test type.")),
 	}
 }
@@ -117,6 +117,9 @@ func ValidateParams(job Job, params map[string]any) (map[string]any, error) {
 			return nil, fmt.Errorf("invalid parameter: %w", err)
 		}
 		out[spec.Name] = val
+	}
+	if job.ID == "security-patching" && out["securityOnly"] == true && out["manager"] != "dnf" {
+		return nil, errors.New("invalid parameter: securityOnly is only supported with manager dnf")
 	}
 	return out, nil
 }

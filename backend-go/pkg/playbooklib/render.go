@@ -61,7 +61,6 @@ func moduleStep(name, module string, args map[string]any) playbookTask {
 func readOnlyStep(name string, argv ...string) playbookTask {
 	step := commandStep(name, argv...)
 	step.ChangedWhen = false
-	step.FailedWhen = false
 	return step
 }
 
@@ -69,7 +68,6 @@ type playbookTask struct {
 	Name        string         `yaml:"name"`
 	CheckMode   *bool          `yaml:"check_mode,omitempty"`
 	ChangedWhen any            `yaml:"changed_when,omitempty"`
-	FailedWhen  any            `yaml:"failed_when,omitempty"`
 	Module      map[string]any `yaml:",inline"`
 }
 type playbookPlay struct {
@@ -86,12 +84,8 @@ func buildSteps(jobID string, p map[string]any) ([]playbookTask, error) {
 		manager, securityOnly := p["manager"].(string), p["securityOnly"].(bool)
 		switch manager {
 		case "apt":
-			upgrade := "dist"
-			if securityOnly {
-				upgrade = "safe"
-			}
 			return []playbookTask{moduleStep("Apply apt updates", "ansible.builtin.apt", map[string]any{
-				"upgrade": upgrade, "update_cache": true})}, nil
+				"upgrade": "dist", "update_cache": true})}, nil
 		case "dnf":
 			args := map[string]any{"name": "*", "state": "latest"}
 			if securityOnly {

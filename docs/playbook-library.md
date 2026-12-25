@@ -33,7 +33,7 @@ Each parameter has `name`, `type` (`string`, `int`, `bool` or `enum`),
 | Job | Parameter | Type | Default | Constraints |
 |---|---|---|---|---|
 | `security-patching` | `manager` | enum | `apt` | `apt`, `dnf`, `apk` |
-| `security-patching` | `securityOnly` | bool | `true` | — |
+| `security-patching` | `securityOnly` | bool | `false` | `true` only with `manager: dnf` |
 | `container-prune` | `runtime` | enum | `podman` | `podman`, `docker` |
 | `container-prune` | `olderThanHours` | int | `24` | `1..8760` |
 | `journal-vacuum` | `retentionDays` | int | `14` | `1..3650` |
@@ -41,7 +41,7 @@ Each parameter has `name`, `type` (`string`, `int`, `bool` or `enum`),
 | `ntp-sync` | `service` | enum | `chronyd` | `chronyd`, `systemd-timesyncd` |
 | `ntp-sync` | `checkOnly` | bool | `false` | — |
 | `firewall-audit` | `backend` | enum | `firewalld` | `firewalld`, `nftables`, `ufw`, `iptables` |
-| `disk-health-check` | `device` | string | `/dev/sda` | required, `/dev/...` allowlist pattern |
+| `disk-health-check` | `device` | string | `/dev/sda` | optional, `/dev/...` allowlist pattern |
 | `disk-health-check` | `test` | enum | `short` | `short`, `long` |
 
 ### Validation rules
@@ -53,6 +53,9 @@ Each parameter has `name`, `type` (`string`, `int`, `bool` or `enum`),
   numbers (fractional floats, `NaN`, `±Inf`, oversized floats and numeric
   strings are rejected), enums/strings require strings.
 - **Bounds and enums:** `min`/`max` and declared enum options are enforced.
+- **Cross-parameter rules:** `security-patching` accepts `securityOnly: true`
+  only when `manager` is `dnf`; `apt` and `apk` reject it with a non-echoing
+  validation error because they cannot restrict themselves to security updates.
 - **String safety:** empty strings, leading `@`, leading `-`, `..`, newlines,
   and control characters are rejected. The `device` parameter must match the
   `/dev/...` allowlist pattern.
@@ -83,12 +86,17 @@ Each parameter has `name`, `type` (`string`, `int`, `bool` or `enum`),
 
 | Job | Tasks |
 |---|---|
-| `security-patching` | `apt` module (`upgrade: safe` when security-only, else `dist`), `dnf` module (`security: true` when security-only), or fixed argv `apk upgrade --no-cache` |
+| `security-patching` | `apt` module (`upgrade: dist`), `dnf` module (`security: true` only when `securityOnly` is true), or fixed argv `apk upgrade --no-cache`; `securityOnly: true` is rejected for `apt`/`apk` |
 | `container-prune` | fixed argv `<podman\|docker> system prune -f --filter until=<hours>h` |
 | `journal-vacuum` | fixed argv `journalctl --vacuum-time=<days>d` and `journalctl --vacuum-size=<MB>M` |
 | `ntp-sync` | `ansible.builtin.systemd` restart when not check-only; read-only `timedatectl show --property=NTPSynchronized` when `checkOnly` |
 | `firewall-audit` | read-only fixed argv per backend: `firewall-cmd --list-all`, `nft list ruleset`, `ufw status verbose`, or `iptables -S` |
 | `disk-health-check` | read-only fixed argv `smartctl -H <device>` and `smartctl -t <short\|long> <device>` |
+
+Read-only steps set `changed_when: false` so Ansible does not report drift as a
+change, but they intentionally do **not** set `failed_when: false`: a failing
+disk, a missing `smartctl`/firewall binary, or an audit command error must
+surface as a task failure.
 
 ## Staging-only launch contract
 

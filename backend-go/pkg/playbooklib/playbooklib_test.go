@@ -76,6 +76,9 @@ func TestGetJobCopiesAndLookup(t *testing.T) {
 	if fresh.Params[0].Pattern == "mutated" || fresh.Params[1].Enum[0] == "mutated" {
 		t.Fatal("GetJob returned shared catalog storage")
 	}
+	if fresh.Params[0].Required {
+		t.Fatal("disk device must be optional with a default")
+	}
 	all := Jobs()
 	all[0].Params[0].Enum[0] = "mutated"
 	if Jobs()[0].Params[0].Enum[0] == "mutated" {
@@ -88,7 +91,7 @@ func TestGetJobCopiesAndLookup(t *testing.T) {
 
 func TestValidationDefaults(t *testing.T) {
 	cases := map[string]map[string]any{
-		"security-patching": {"manager": "apt", "securityOnly": true},
+		"security-patching": {"manager": "apt", "securityOnly": false},
 		"container-prune":   {"runtime": "podman", "olderThanHours": 24},
 		"journal-vacuum":    {"retentionDays": 14, "maxSizeMB": 500},
 		"ntp-sync":          {"service": "chronyd", "checkOnly": false},
@@ -153,6 +156,9 @@ func TestValidationRejectsBadParams(t *testing.T) {
 		{"string invalid json number", container, map[string]any{"olderThanHours": json.Number("secret")}, []string{"secret"}},
 		{"unsupported type", Job{Params: []ParamSpec{{Name: "x", Type: ParamType("weird")}}}, map[string]any{"x": "v"}, nil},
 		{"missing required no default", Job{Params: []ParamSpec{{Name: "x", Type: TypeString, Required: true}}}, nil, nil},
+		{"apt securityOnly true", apt, map[string]any{"manager": "apt", "securityOnly": true}, nil},
+		{"default manager securityOnly true", apt, map[string]any{"securityOnly": true}, nil},
+		{"apk securityOnly true", apt, map[string]any{"manager": "apk", "securityOnly": true}, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -256,6 +262,9 @@ func TestRenderAllJobsDeterministicAndCheckMode(t *testing.T) {
 			if strings.Contains(res.YAML, "ansible.builtin.shell") {
 				t.Fatalf("job %s used shell: %s", id, res.YAML)
 			}
+			if strings.Contains(res.YAML, "failed_when") {
+				t.Fatalf("job %s masked failures: %s", id, res.YAML)
+			}
 			tasks := decodeTasks(t, res.YAML)
 			for _, task := range tasks {
 				if task["name"] == "" || task["name"] == nil {
@@ -280,10 +289,10 @@ func TestRenderAllJobsDeterministicAndCheckMode(t *testing.T) {
 func TestRenderJobVariants(t *testing.T) {
 	t.Run("security-patching", func(t *testing.T) {
 		for _, tc := range []struct {
-			manager, upgrade string
-			securityOnly     bool
+			manager      string
+			securityOnly bool
 		}{
-			{"apt", "safe", true}, {"apt", "dist", false}, {"dnf", "", true}, {"dnf", "", false}, {"apk", "", true},
+			{"apt", false}, {"dnf", true}, {"dnf", false}, {"apk", false},
 		} {
 			res, err := Render("security-patching", RenderRequest{TargetHost: "h1", Params: map[string]any{
 				"manager": tc.manager, "securityOnly": tc.securityOnly}})
@@ -296,7 +305,7 @@ func TestRenderJobVariants(t *testing.T) {
 			}
 			if tc.manager == "apt" {
 				args := moduleArgs(t, tasks[0], "ansible.builtin.apt")
-				if args["upgrade"] != tc.upgrade || args["update_cache"] != true {
+				if args["upgrade"] != "dist" || args["update_cache"] != true {
 					t.Fatalf("apt args = %#v", args)
 				}
 			}
@@ -312,6 +321,16 @@ func TestRenderJobVariants(t *testing.T) {
 				if strings.Join(argv, " ") != "apk upgrade --no-cache" {
 					t.Fatalf("apk argv = %#v", argv)
 				}
+			}
+		}
+		for _, manager := range []string{"apt", "apk"} {
+			_, err := Render("security-patching", RenderRequest{TargetHost: "h1", Params: map[string]any{
+				"manager": manager, "securityOnly": true}})
+			if err == nil {
+				t.Fatalf("%s accepted securityOnly=true", manager)
+			}
+			if strings.Contains(err.Error(), manager) {
+				t.Fatalf("%s error echoed manager: %v", manager, err)
 			}
 		}
 	})
@@ -358,8 +377,11 @@ func TestRenderJobVariants(t *testing.T) {
 			t.Fatal(err)
 		}
 		task := decodeTasks(t, res.YAML)[0]
-		if task["changed_when"] != false || task["failed_when"] != false {
+		if task["changed_when"] != false {
 			t.Fatalf("read-only task = %#v", task)
+		}
+		if _, has := task["failed_when"]; has {
+			t.Fatalf("read-only task masks failures: %#v", task)
 		}
 		if got := strings.Join(argvOf(t, task), " "); got != "timedatectl show --property=NTPSynchronized" {
 			t.Fatalf("ntp argv = %q", got)
@@ -381,8 +403,11 @@ func TestRenderJobVariants(t *testing.T) {
 			if got := strings.Join(argvOf(t, task), " "); got != expected {
 				t.Fatalf("%s argv = %q", backend, got)
 			}
-			if task["changed_when"] != false || task["failed_when"] != false {
+			if task["changed_when"] != false {
 				t.Fatalf("%s task not read-only", backend)
+			}
+			if _, has := task["failed_when"]; has {
+				t.Fatalf("%s task masks failures", backend)
 			}
 		}
 	})
@@ -398,6 +423,14 @@ func TestRenderJobVariants(t *testing.T) {
 		}
 		if got := strings.Join(argvOf(t, tasks[1]), " "); got != "smartctl -t long /dev/nvme0n1" {
 			t.Fatalf("selftest argv = %q", got)
+		}
+		for _, task := range tasks {
+			if task["changed_when"] != false {
+				t.Fatalf("disk task not read-only: %#v", task)
+			}
+			if _, has := task["failed_when"]; has {
+				t.Fatalf("disk task masks failures: %#v", task)
+			}
 		}
 	})
 }
