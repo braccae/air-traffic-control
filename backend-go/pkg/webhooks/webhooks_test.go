@@ -224,6 +224,73 @@ func TestDeliverRetryPolicy(t *testing.T) {
 	}
 }
 
+func TestDeliverDoesNotFollowRedirect(t *testing.T) {
+	const secret = "whsec_test"
+	now := time.Unix(1700000000, 0)
+
+	var mu sync.Mutex
+	redirectTargetHits := 0
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		redirectTargetHits++
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	firstHits := 0
+	var gotSignature string
+	var gotBody []byte
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		firstHits++
+		gotSignature = r.Header.Get("X-ATC-Signature")
+		gotBody = body
+		mu.Unlock()
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer first.Close()
+
+	logger, buf := logBuffer()
+	waits := 0
+	d := &Dispatcher{
+		Log:  logger,
+		Now:  func() time.Time { return now },
+		Wait: func(context.Context, time.Duration) error { waits++; return nil },
+	}
+	d.deliver(context.Background(), delivery{
+		event: EventAlertFired, id: "d1", timestamp: now.Unix(),
+		subs: []Subscription{{ID: "sub-1", URL: first.URL, Enabled: true, Secret: secret}},
+	})
+
+	mu.Lock()
+	firstCount := firstHits
+	targetCount := redirectTargetHits
+	sig := gotSignature
+	body := gotBody
+	mu.Unlock()
+
+	if firstCount != 1 {
+		t.Fatalf("first server received %d requests, want 1", firstCount)
+	}
+	if sig == "" {
+		t.Fatal("first server received no X-ATC-Signature header")
+	}
+	if want := Sign(secret, now.Unix(), body); sig != want {
+		t.Fatalf("signature = %q, want %q", sig, want)
+	}
+	if targetCount != 0 {
+		t.Fatalf("redirect target received %d requests, want 0", targetCount)
+	}
+	if waits != 0 {
+		t.Fatalf("302 triggered %d retry waits, want 0 (not a retryable status)", waits)
+	}
+	if !strings.Contains(buf.String(), "302") {
+		t.Fatalf("log = %q, want the 302 status reported as the delivery result", buf.String())
+	}
+}
+
 func TestDeliverTimeoutRetries(t *testing.T) {
 	release := make(chan struct{})
 	attempted := make(chan struct{}, maxAttempts+1)
