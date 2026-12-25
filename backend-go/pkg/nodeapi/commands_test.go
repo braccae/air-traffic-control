@@ -455,6 +455,34 @@ func TestShareCommandBuilders(t *testing.T) {
 	}
 }
 
+func TestBuildSmbSaveCommandUsesMktemp(t *testing.T) {
+	cmd, err := BuildSmbSaveCommand(SmbShareConfig{Name: "media", Path: "/srv/media"})
+	if err != nil {
+		t.Fatalf("BuildSmbSaveCommand failed: %v", err)
+	}
+	mustContain := []string{
+		"mktemp /tmp/smb.conf.XXXXXX",
+		`sudo cp /etc/samba/smb.conf /etc/samba/smb.conf.bak 2>/dev/null || true`,
+		`sudo mv "$TMP_FILE" /etc/samba/smb.conf`,
+		"sudo smbcontrol all reload-config",
+		"sudo systemctl reload smbd smb",
+		"sudo systemctl restart smbd smb",
+		"sys.argv[1]",
+		"missing temp file path argument",
+	}
+	for _, want := range mustContain {
+		if !strings.Contains(cmd, want) {
+			t.Errorf("SMB save command missing %q: %s", want, cmd)
+		}
+	}
+	if strings.Contains(cmd, "/tmp/smb.conf.$$.tmp") {
+		t.Errorf("SMB save command still uses predictable temp path: %s", cmd)
+	}
+	if _, err := BuildSmbSaveCommand(SmbShareConfig{Name: "", Path: "/srv/media"}); err == nil {
+		t.Error("invalid SMB config must still fail")
+	}
+}
+
 func TestUserCommands(t *testing.T) {
 	cmdCreate, err := BuildUserCreateCommand("testuser")
 	if err != nil {
