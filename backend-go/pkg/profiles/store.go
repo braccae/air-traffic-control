@@ -8,6 +8,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	_ "modernc.org/sqlite"
 	"os"
 	"path"
@@ -21,22 +23,18 @@ const StatusCompliant, StatusDrifted, StatusUnknown = "compliant", "drifted", "u
 const profileCols = `id, name, description, packages, services, mounts, sysctls, createdAt, updatedAt`
 
 var (
-	ErrValidation = errors.New("validation error")
-	ErrNotFound   = errors.New("host profile not found")
-	ErrConflict   = errors.New("host profile conflict")
-	namePattern   = regexp.MustCompile(`^[A-Za-z0-9._+:@/-]{1,128}$`)
-	ctrlPattern   = regexp.MustCompile(`[\x00-\x1f\x7f]`)
+	ErrValidation                               = errors.New("validation error")
+	ErrNotFound                                 = errors.New("host profile not found")
+	ErrConflict                                 = errors.New("host profile conflict")
+	namePattern, packagePattern, servicePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+:@-]{0,127}$`), regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+:@-]{0,127}$`), regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+:@-]{0,127}$`)
+	hostIDPattern, fstypePattern, sysctlPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$`), regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$`), regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$`)
+	ctrlPattern                                 = regexp.MustCompile(`[\x00-\x1f\x7f]`)
 )
 
 const schemaSQL = `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS host_profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, description TEXT NOT NULL DEFAULT '', packages TEXT NOT NULL DEFAULT '{}', services TEXT NOT NULL DEFAULT '{}', mounts TEXT NOT NULL DEFAULT '[]', sysctls TEXT NOT NULL DEFAULT '{}', createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS host_profile_assignments (profileID TEXT NOT NULL, hostID TEXT NOT NULL, assignedAt INTEGER NOT NULL, PRIMARY KEY (profileID, hostID), FOREIGN KEY (profileID) REFERENCES host_profiles(id) ON DELETE CASCADE); CREATE INDEX IF NOT EXISTS idx_host_profile_assignments_host ON host_profile_assignments(hostID);`
 
-type validationError struct{ msg string }
-
-func (e validationError) Error() string { return e.msg }
-func (e validationError) Unwrap() error { return ErrValidation }
-func dupErr(err error) bool {
-	return err != nil && (strings.Contains(err.Error(), "UNIQUE constraint failed") || strings.Contains(err.Error(), "PRIMARY KEY"))
-}
+func bad(msg string) error  { return fmt.Errorf("%w: %s", ErrValidation, msg) }
+func dupErr(err error) bool { return err != nil && strings.Contains(err.Error(), "UNIQUE") }
 
 type Profile struct {
 	ID          string                       `json:"id"`
@@ -54,16 +52,15 @@ type Assignment struct {
 	HostID     string    `json:"hostId"`
 	AssignedAt time.Time `json:"assignedAt"`
 }
-type StoreOptions struct{ Now func() time.Time }
 type Store struct {
 	db  *sql.DB
 	now func() time.Time
 }
 
-func OpenStore(dbPath string, opts StoreOptions) (*Store, error) {
+func OpenStore(dbPath string, now func() time.Time) (*Store, error) {
 	dbPath = strings.TrimSpace(dbPath)
 	if dbPath == "" {
-		return nil, validationError{"database path is required"}
+		return nil, bad("database path is required")
 	}
 	if dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:") {
 		f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_RDWR, 0o600)
@@ -82,39 +79,40 @@ func OpenStore(dbPath string, opts StoreOptions) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	if opts.Now == nil {
-		opts.Now = time.Now
+	if now == nil {
+		now = time.Now
 	}
-	return &Store{db: db, now: opts.Now}, nil
+	return &Store{db: db, now: now}, nil
 }
 func (s *Store) Close() error { return s.db.Close() }
 func normalize(in Profile) (Profile, error) {
+	in.Mounts, in.Sysctls = append([]drift.MountRule(nil), in.Mounts...), maps.Clone(in.Sysctls)
 	in.Name, in.Description = strings.TrimSpace(in.Name), strings.TrimSpace(in.Description)
 	if !namePattern.MatchString(in.Name) || utf8.RuneCountInString(in.Description) > 1024 || ctrlPattern.MatchString(in.Description) {
-		return Profile{}, validationError{"invalid profile name or description"}
+		return Profile{}, bad("invalid profile name or description")
 	}
 	for k, v := range in.Packages {
-		if !namePattern.MatchString(k) || (v != "present" && v != "absent") {
-			return Profile{}, validationError{"invalid package rule"}
+		if !packagePattern.MatchString(k) || (v != "present" && v != "absent") {
+			return Profile{}, bad("invalid package rule")
 		}
 	}
 	for k, r := range in.Services {
-		if !namePattern.MatchString(k) || (r.State != "active" && r.State != "inactive") {
-			return Profile{}, validationError{"invalid service rule"}
+		if !servicePattern.MatchString(k) || (r.State != "active" && r.State != "inactive") {
+			return Profile{}, bad("invalid service rule")
 		}
 	}
 	for i := range in.Mounts {
 		m := &in.Mounts[i]
 		m.Target, m.FSType = strings.TrimSpace(m.Target), strings.ToLower(strings.TrimSpace(m.FSType))
-		if !strings.HasPrefix(m.Target, "/") || utf8.RuneCountInString(m.Target) > 4096 || ctrlPattern.MatchString(m.Target) || strings.Contains("/"+m.Target+"/", "/../") || (m.FSType != "" && !namePattern.MatchString(m.FSType)) {
-			return Profile{}, validationError{"invalid mount rule"}
+		if !strings.HasPrefix(m.Target, "/") || utf8.RuneCountInString(m.Target) > 4096 || ctrlPattern.MatchString(m.Target) || strings.Contains("/"+m.Target+"/", "/../") || (m.FSType != "" && !fstypePattern.MatchString(m.FSType)) {
+			return Profile{}, bad("invalid mount rule")
 		}
 		m.Target = path.Clean(m.Target)
 	}
 	for k, v := range in.Sysctls {
 		v = strings.TrimSpace(v)
-		if !namePattern.MatchString(k) || v == "" || utf8.RuneCountInString(v) > 128 || ctrlPattern.MatchString(v) {
-			return Profile{}, validationError{"invalid sysctl rule"}
+		if !sysctlPattern.MatchString(k) || v == "" || utf8.RuneCountInString(v) > 128 || ctrlPattern.MatchString(v) {
+			return Profile{}, bad("invalid sysctl rule")
 		}
 		in.Sysctls[k] = v
 	}
@@ -210,8 +208,8 @@ func (s *Store) Delete(ctx context.Context, id string) error {
 }
 func (s *Store) AssignHost(ctx context.Context, profileID, hostID string) (Assignment, error) {
 	profileID, hostID = strings.TrimSpace(profileID), strings.TrimSpace(hostID)
-	if !namePattern.MatchString(hostID) {
-		return Assignment{}, validationError{"invalid host ID"}
+	if !hostIDPattern.MatchString(hostID) {
+		return Assignment{}, bad("invalid host ID")
 	}
 	now := s.now().UTC()
 	res, err := s.db.ExecContext(ctx, `INSERT INTO host_profile_assignments (profileID, hostID, assignedAt) SELECT ?,?,? WHERE EXISTS (SELECT 1 FROM host_profiles WHERE id=?)`,

@@ -35,7 +35,7 @@ func fixedNow() time.Time  { return time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC) 
 func boolPtr(b bool) *bool { return &b }
 func newStore(t *testing.T, now func() time.Time) *Store {
 	t.Helper()
-	s, err := OpenStore(filepath.Join(t.TempDir(), "profiles.sqlite"), StoreOptions{Now: now})
+	s, err := OpenStore(filepath.Join(t.TempDir(), "profiles.sqlite"), now)
 	must(t, err == nil, "OpenStore: %v", err)
 	t.Cleanup(func() { _ = s.Close() })
 	return s
@@ -86,19 +86,19 @@ func compliantCache(hostID string) *fakeCache {
 
 func TestStoreLifecycle(t *testing.T) {
 	ctx := context.Background()
-	if _, err := OpenStore("   ", StoreOptions{}); !errors.Is(err, ErrValidation) {
+	if _, err := OpenStore("   ", nil); !errors.Is(err, ErrValidation) {
 		t.Fatalf("empty path error = %v", err)
 	}
-	if _, err := OpenStore(t.TempDir(), StoreOptions{}); err == nil {
+	if _, err := OpenStore(t.TempDir(), nil); err == nil {
 		t.Fatal("expected error opening a directory as database")
 	}
 	badURI := "file:" + filepath.Join(t.TempDir(), "missing", "db.sqlite") + "?mode=rw"
-	if _, err := OpenStore(badURI, StoreOptions{}); err == nil {
+	if _, err := OpenStore(badURI, nil); err == nil {
 		t.Fatal("expected schema error for missing file URI")
 	}
 	now := fixedNow()
 	path := filepath.Join(t.TempDir(), "profiles.sqlite")
-	s, err := OpenStore(path, StoreOptions{Now: func() time.Time { return now }})
+	s, err := OpenStore(path, func() time.Time { return now })
 	must(t, err == nil, "OpenStore: %v", err)
 	info, err := os.Stat(path)
 	must(t, err == nil, "stat: %v", err)
@@ -136,7 +136,7 @@ func TestStoreLifecycle(t *testing.T) {
 	}
 	must(t, s.Delete(ctx, empty.ID) == nil, "delete failed")
 	must(t, s.Close() == nil, "close failed")
-	mem, err := OpenStore(":memory:", StoreOptions{})
+	mem, err := OpenStore(":memory:", nil)
 	must(t, err == nil, "memory store: %v", err)
 	defer mem.Close()
 	list, err = mem.List(ctx)
@@ -310,6 +310,136 @@ func TestComplianceErrorsAndDefaults(t *testing.T) {
 	_, err = EvaluateCompliance(ctx, s2, &fakeCache{hosts: []hostcache.NodeRecord{{ID: "h1"}}}, fixedNow)
 	must(t, err != nil, "missing assigned profile should fail")
 	_ = p2
+}
+
+func TestComplianceUsesCachedHostIdentity(t *testing.T) {
+	ctx := context.Background()
+	s := newStore(t, fixedNow)
+	p, err := s.Create(ctx, Profile{Name: "pkg-only", Packages: map[string]string{"git": "present"}})
+	must(t, err == nil, "create: %v", err)
+	empty, err := s.Create(ctx, Profile{Name: "empty"})
+	must(t, err == nil, "create empty: %v", err)
+	for _, hid := range []string{"h-name", "h-short", "h-id", "h-empty", "ghost"} {
+		_, err = s.AssignHost(ctx, p.ID, hid)
+		must(t, err == nil, "assign %s: %v", hid, err)
+	}
+	_, err = s.AssignHost(ctx, empty.ID, "h-name")
+	must(t, err == nil, "assign empty: %v", err)
+	cache := &fakeCache{hosts: []hostcache.NodeRecord{
+		{ID: "h-name", Name: "web-01", ShortName: "web", Group: "web"},
+		{ID: "h-short", ShortName: "db-01", Group: "db"},
+		{ID: "h-id", Group: "edge"},
+		{ID: "h-empty", Name: "cached-empty", Group: "empty"},
+	}, sections: map[string]json.RawMessage{}}
+	for _, hid := range []string{"h-name", "h-short", "h-id", "h-empty"} {
+		cache.sections[hid+"/packages"] = json.RawMessage(`["git"]`)
+	}
+	rep, err := EvaluateCompliance(ctx, s, cache, fixedNow)
+	must(t, err == nil, "evaluate: %v", err)
+	must(t, len(rep.Hosts) == 6, "hosts = %+v", rep.Hosts)
+	byKey := map[string]HostCompliance{}
+	for _, h := range rep.Hosts {
+		byKey[h.HostID+"/"+h.ProfileID] = h
+	}
+	for _, tc := range []struct{ id, pid, name, group string }{
+		{"h-name", p.ID, "web-01", "web"},
+		{"h-short", p.ID, "db-01", "db"},
+		{"h-id", p.ID, "h-id", "edge"},
+		{"h-empty", p.ID, "cached-empty", "empty"},
+		{"ghost", p.ID, "ghost", ""},
+		{"h-name", empty.ID, "web-01", "web"},
+	} {
+		h, ok := byKey[tc.id+"/"+tc.pid]
+		must(t, ok && h.Hostname == tc.name && h.Group == tc.group, "%s host = %+v", tc.id, h)
+	}
+	must(t, rep.Hosts[0].Hostname == "cached-empty" && rep.Hosts[1].Hostname == "db-01" && rep.Hosts[2].Hostname == "ghost" && rep.Hosts[3].Hostname == "h-id", "order = %+v", rep.Hosts)
+	must(t, byKey["ghost/"+p.ID].Status == StatusUnknown && len(byKey["ghost/"+p.ID].Warnings) > 0, "ghost = %+v", byKey["ghost/"+p.ID])
+	must(t, byKey["h-name/"+empty.ID].Status == StatusCompliant, "empty-profile host = %+v", byKey["h-name/"+empty.ID])
+}
+
+func TestIdentifierAllowlists(t *testing.T) {
+	ctx := context.Background()
+	s := newStore(t, fixedNow)
+	bad := []Profile{
+		{Name: "-web"}, {Name: "@web"}, {Name: ".web"}, {Name: "web/1"},
+		{Name: "ok", Packages: map[string]string{"-pkg": "present"}},
+		{Name: "ok", Packages: map[string]string{"@pkg": "present"}},
+		{Name: "ok", Packages: map[string]string{"pkg/name": "present"}},
+		{Name: "ok", Packages: map[string]string{".pkg": "present"}},
+		{Name: "ok", Services: map[string]drift.ServiceRule{"-svc": {State: "active"}}},
+		{Name: "ok", Services: map[string]drift.ServiceRule{"@svc": {State: "active"}}},
+		{Name: "ok", Services: map[string]drift.ServiceRule{"svc/name": {State: "active"}}},
+		{Name: "ok", Mounts: []drift.MountRule{{Target: "/data", FSType: "-ext4"}}},
+		{Name: "ok", Mounts: []drift.MountRule{{Target: "/data", FSType: "@ext4"}}},
+		{Name: "ok", Mounts: []drift.MountRule{{Target: "/data", FSType: "ext/4"}}},
+		{Name: "ok", Mounts: []drift.MountRule{{Target: "/data", FSType: ".ext4"}}},
+		{Name: "ok", Sysctls: map[string]string{"-net.ipv4": "1"}},
+		{Name: "ok", Sysctls: map[string]string{"@net": "1"}},
+		{Name: "ok", Sysctls: map[string]string{".net": "1"}},
+		{Name: "ok", Sysctls: map[string]string{"/net": "1"}},
+	}
+	for i, in := range bad {
+		_, err := s.Create(ctx, in)
+		must(t, errors.Is(err, ErrValidation), "bad case %d err = %v", i, err)
+		must(t, !strings.Contains(err.Error(), "-web") && !strings.Contains(err.Error(), "pkg/name"), "echoed input: %v", err)
+	}
+	p, err := s.Create(ctx, Profile{
+		Name:     "web-01",
+		Packages: map[string]string{"libstdc++6": "present", "python3.11": "absent", "pkg@2": "present"},
+		Services: map[string]drift.ServiceRule{"foo@bar.service": {State: "active"}, "systemd-networkd.service": {State: "inactive"}},
+		Mounts:   []drift.MountRule{{Target: "/data", FSType: "ntfs-3g"}},
+		Sysctls:  map[string]string{"net/ipv4/ip_forward": "1", "net.ipv4.conf.all.rp_filter": "1"},
+	})
+	must(t, err == nil, "valid profile rejected: %v", err)
+	for _, hid := range []string{"host-1", "100.64.0.1", "fd00::1", "node_1"} {
+		_, err = s.AssignHost(ctx, p.ID, hid)
+		must(t, err == nil, "valid host %s rejected: %v", hid, err)
+	}
+	for _, hid := range []string{"-host", "@host", ".host", "host/1"} {
+		_, err = s.AssignHost(ctx, p.ID, hid)
+		must(t, errors.Is(err, ErrValidation), "bad host %s err = %v", hid, err)
+		_, err = Compile(p, hid)
+		must(t, errors.Is(err, ErrValidation), "compile bad host %s err = %v", hid, err)
+	}
+	spec, err := Compile(p, "host-1")
+	must(t, err == nil && len(spec.Steps) == 8, "compile: %+v, %v", spec, err)
+	foundSlashSysctl := false
+	for _, st := range spec.Steps {
+		if st.Module == "ansible.posix.sysctl" && st.Params["name"] == "net/ipv4/ip_forward" {
+			foundSlashSysctl = true
+		}
+	}
+	must(t, foundSlashSysctl, "slash sysctl not compiled: %+v", spec.Steps)
+}
+
+func TestCompileDoesNotMutateSharedProfile(t *testing.T) {
+	p := fullProfile("shared")
+	origMounts := append([]drift.MountRule(nil), p.Mounts...)
+	origSysctls := map[string]string{"vm.swappiness": " 10 ", "net.ipv4.ip_forward": "1"}
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			spec, err := Compile(p, fmt.Sprintf("host-%d", i))
+			if err != nil {
+				errs <- err
+				return
+			}
+			if len(spec.Steps) != 8 {
+				errs <- fmt.Errorf("steps = %d", len(spec.Steps))
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent compile error: %v", err)
+	}
+	must(t, reflect.DeepEqual(p.Mounts, origMounts), "caller mounts mutated: %+v", p.Mounts)
+	must(t, reflect.DeepEqual(p.Sysctls, origSysctls), "caller sysctls mutated: %+v", p.Sysctls)
+	must(t, p.Mounts[0].Target == "/var/log/" && p.Mounts[0].FSType == "XFS" && p.Sysctls["vm.swappiness"] == " 10 ", "caller profile changed: %+v", p)
 }
 
 func TestCompiler(t *testing.T) {

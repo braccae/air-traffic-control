@@ -3,6 +3,7 @@ package profiles
 import (
 	"air-traffic-control/backend/pkg/drift"
 	"air-traffic-control/backend/pkg/hostcache"
+	"cmp"
 	"context"
 	"sort"
 	"time"
@@ -43,8 +44,13 @@ func EvaluateCompliance(ctx context.Context, store *Store, cache CacheReader, no
 	if err := ctx.Err(); err != nil {
 		return rep, err
 	}
-	if _, err := cache.GetAllHosts(); err != nil {
+	hosts, err := cache.GetAllHosts()
+	if err != nil {
 		return ComplianceReport{}, err
+	}
+	byHost := make(map[string]hostcache.NodeRecord, len(hosts))
+	for _, h := range hosts {
+		byHost[h.ID] = h
 	}
 	assignments, err := store.ListAssignments(ctx)
 	if err != nil {
@@ -55,7 +61,10 @@ func EvaluateCompliance(ctx context.Context, store *Store, cache CacheReader, no
 		if err != nil {
 			return ComplianceReport{}, err
 		}
-		h := hostcache.NodeRecord{ID: a.HostID, Name: a.HostID}
+		h, ok := byHost[a.HostID]
+		if !ok {
+			h = hostcache.NodeRecord{ID: a.HostID, Name: a.HostID}
+		}
 		rs := drift.RuleSet{Packages: drift.PackageRules(p.Packages), Services: p.Services, Mounts: p.Mounts, Sysctls: p.Sysctls}
 		dr, err := drift.Evaluate(ctx, singleHostCache{CacheReader: cache, host: h}, drift.Baseline{Defaults: rs}, now)
 		if err != nil {
@@ -87,21 +96,17 @@ func EvaluateCompliance(ctx context.Context, store *Store, cache CacheReader, no
 	return rep, nil
 }
 func toHostCompliance(h hostcache.NodeRecord, p Profile, dr drift.Report) HostCompliance {
-	hd := drift.HostDrift{HostID: h.ID, Hostname: h.ID, Items: []drift.DriftItem{}, Warnings: []string{}}
+	hd := drift.HostDrift{HostID: h.ID, Hostname: cmp.Or(h.Name, h.ShortName, h.ID), Group: h.Group, Items: []drift.DriftItem{}, Warnings: []string{}}
 	if len(dr.Hosts) > 0 {
 		hd = dr.Hosts[0]
 	}
-	drifted, unknown := false, false
 	for i := range hd.Items {
 		if hd.Items[i].Status == drift.StatusMatched {
 			hd.Items[i].Status = StatusCompliant
 		}
-		drifted, unknown = drifted || hd.Items[i].Status == StatusDrifted, unknown || hd.Items[i].Status == StatusUnknown
 	}
-	hd.Status = StatusCompliant
-	if drifted {
-		hd.Status = StatusDrifted
-	} else if unknown || len(hd.Warnings) > 0 {
+	hd.Status = map[string]string{"": StatusCompliant, drift.StatusDrifted: StatusDrifted, drift.StatusUnknown: StatusUnknown, drift.StatusInSync: StatusCompliant}[hd.Status]
+	if hd.Status == StatusCompliant && len(hd.Warnings) > 0 {
 		hd.Status = StatusUnknown
 	}
 	return HostCompliance{HostDrift: hd, ProfileID: p.ID}

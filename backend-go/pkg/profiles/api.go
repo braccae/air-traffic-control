@@ -7,8 +7,6 @@ import (
 	"net/http"
 )
 
-const maxBodyBytes int64 = 16 << 10
-
 type API struct {
 	store *Store
 	cache CacheReader
@@ -96,7 +94,7 @@ func (a *API) guard(needCache bool, next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 func readJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
 	dec.DisallowUnknownFields()
 	err := dec.Decode(dst)
 	if err == nil {

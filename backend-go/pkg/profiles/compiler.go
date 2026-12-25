@@ -9,8 +9,8 @@ import (
 
 func Compile(profile Profile, hostID string) (plugin.TaskSpec, error) {
 	hostID = strings.TrimSpace(hostID)
-	if !namePattern.MatchString(hostID) {
-		return plugin.TaskSpec{}, validationError{"invalid host ID"}
+	if !hostIDPattern.MatchString(hostID) {
+		return plugin.TaskSpec{}, bad("invalid host ID")
 	}
 	norm, err := normalize(profile)
 	if err != nil {

@@ -19,13 +19,13 @@ Wiring into `backend-go/main.go` and the React UI is intentionally a follow-up
 
 ## SQLite schema
 
-`OpenStore(dbPath string, opts StoreOptions)` opens the database with
+`OpenStore(dbPath string, now func() time.Time)` opens the database with
 `database/sql` and the already-present `modernc.org/sqlite` driver. On disk it:
 
-- creates the parent directory path as needed and sets the database file mode to `0600`;
+- sets the database file mode to `0600` when given a filesystem path;
 - runs `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`,
   `PRAGMA busy_timeout=5000`, and `PRAGMA foreign_keys=ON`;
-- injects the clock through `StoreOptions.Now` (defaults to `time.Now`);
+- injects the clock through the `now` callback (defaults to `time.Now`);
 - uses a single pooled connection and exposes `Close() error`.
 
 ### `host_profiles`
@@ -58,17 +58,30 @@ its assignments.
 
 Validation errors wrap `ErrValidation` and never echo rejected input.
 
-- Profile name: required, trimmed, 1–128 characters from `[A-Za-z0-9._+:@/-]`.
+Identifier allowlists all require an alphanumeric start (`[A-Za-z0-9]`), so
+leading `-`, `@`, `.`, or `/` are rejected and option-like arguments can never
+be passed to Ansible modules or sysctl.
+
+- Profile name: required, trimmed, `^[A-Za-z0-9][A-Za-z0-9._+:@-]{0,127}$`.
 - Description: optional, trimmed, at most 1024 characters, no control characters.
-- Packages: names must match the same safe token pattern; desired state must be
-  exactly `present` or `absent`.
-- Services: unit names must match the safe token pattern; desired state must be
-  exactly `active` or `inactive`; optional `enabled` boolean is preserved.
+- Packages: names match `^[A-Za-z0-9][A-Za-z0-9._+:@-]{0,127}$` (no slash);
+  desired state must be exactly `present` or `absent`.
+- Services: unit names match `^[A-Za-z0-9][A-Za-z0-9._+:@-]{0,127}$` (no
+  slash); desired state must be exactly `active` or `inactive`; optional
+  `enabled` boolean is preserved.
 - Mounts: target must be an absolute path, at most 4096 characters, without
   control characters or `..` traversal; target is cleaned with `path.Clean`;
-  optional `fstype` is lowercased and must be a safe token.
-- Sysctls: key must be a safe token; value must be non-empty, trimmed, at most
-  128 characters, without control characters.
+  optional `fstype` is lowercased and matches
+  `^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$`.
+- Sysctls: keys match `^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$` (internal `.` and
+  `/` are allowed after the alphanumeric start); value must be non-empty,
+  trimmed, at most 128 characters, without control characters.
+- Host IDs (assignment and compile) match
+  `^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$` (no slash).
+
+`normalize` copies the `Mounts` slice and `Sysctls` map before normalizing them,
+so `Create`, `Update`, and `Compile` never mutate caller-owned data and
+concurrent `Compile` calls on one `Profile` are race-free.
 
 Exported errors: `ErrValidation`, `ErrNotFound`, `ErrConflict`.
 
@@ -127,8 +140,11 @@ accepted as well.
   report.
 - Host status is `drifted` if any item drifted, otherwise `unknown` if any item
   is unknown or the host has warnings, otherwise `compliant`.
-- Each host entry includes `hostId`, `hostname` (the host ID when no cached host
-  record is available), `profileId`, `status`, items, and warnings.
+- Each host entry includes `hostId`, `hostname` (from the cached host record's
+  `Name`, then `ShortName`, then `ID`), `group` (from the cached record),
+  `profileId`, `status`, items, and warnings. Only when no cached host record
+  exists does evaluation fall back to `hostcache.NodeRecord{ID: hostID, Name:
+  hostID}`.
 - Results are sorted deterministically by hostname, host ID, then profile ID.
 - `summary` contains `hosts`, `compliant`, `drifted`, and `unknown` totals.
 
@@ -141,10 +157,11 @@ accepted as well.
 
 ## Declarative Ansible step compiler
 
-`Compile(profile Profile, hostID string) (plugin.TaskSpec, error)` normalizes
-the profile, validates the host ID, and emits only native Ansible modules. Steps
-are emitted in deterministic order (sorted package names, sorted service names,
-mount order, sorted sysctl keys).
+`Compile(profile Profile, hostID string) (plugin.TaskSpec, error)` normalizes a
+private copy of the profile (copying `Mounts` and `Sysctls` before mutation),
+validates the host ID, and emits only native Ansible modules. Steps are emitted
+in deterministic order (sorted package names, sorted service names, mount order,
+sorted sysctl keys).
 
 | Profile rule | Ansible module | Parameters |
 | --- | --- | --- |
@@ -198,11 +215,13 @@ go test -race -count=1 -cover ./pkg/profiles/...
 go test -race ./...
 ```
 
-The offline suite covers store lifecycle and validation, assignments, corrupted
-and closed store paths, compliance `compliant`/`drifted`/`unknown` outcomes,
-envelope/bare/malformed sections, compiler module and parameter assertions,
-the AST import guard, the HTTP status matrix, and concurrent access under the
-race detector.
+The offline suite covers store lifecycle and validation, identifier allowlists
+(leading `-`/`@`/`.`/path-like rejection), assignments, corrupted and closed
+store paths, compliance `compliant`/`drifted`/`unknown` outcomes, cached
+hostname/group resolution plus missing-cache fallback, envelope/bare/malformed
+sections, compiler module and parameter assertions, caller-profile immutability
+and concurrent `Compile` under the race detector, the AST import guard, the HTTP
+status matrix, and concurrent store/API access.
 
 ## Follow-ups
 
