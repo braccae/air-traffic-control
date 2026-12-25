@@ -31,6 +31,10 @@ const (
 	requestTimeout = 5 * time.Second
 )
 
+// shutdownActions lists the staging-only graceful shutdown actions surfaced
+// when a host reports at least one UPS device.
+var shutdownActions = []string{"configure_shutdown", "graceful_shutdown"}
+
 // Device is one UPS as reported by a host, with the fields ATC understands.
 // Numeric fields are always present (zero when the host did not report them);
 // the optional voltages/temperature are omitted when unknown.
@@ -62,11 +66,13 @@ type Command struct {
 
 // Host is one host that has a cached UPS section.
 type Host struct {
-	HostID     string   `json:"hostId"`
-	Hostname   string   `json:"hostname"`
-	Datacenter string   `json:"datacenter"`
-	Devices    []Device `json:"devices"`
-	Warnings   []string `json:"warnings"`
+	HostID          string   `json:"hostId"`
+	Hostname        string   `json:"hostname"`
+	Datacenter      string   `json:"datacenter"`
+	Devices         []Device `json:"devices"`
+	Warnings        []string `json:"warnings"`
+	ShutdownCapable bool     `json:"shutdownCapable"`
+	ShutdownActions []string `json:"shutdownActions,omitempty"`
 }
 
 // Totals aggregates the hosts and devices in one snapshot. OnBattery,
@@ -162,6 +168,8 @@ func (a *API) Snapshot(ctx context.Context) (Result, error) {
 		result.Totals.Devices += len(host.Devices)
 		if len(host.Devices) > 0 {
 			result.Totals.HostsWithDevices++
+			host.ShutdownCapable = true
+			host.ShutdownActions = append([]string(nil), shutdownActions...)
 		}
 		for _, device := range host.Devices {
 			if device.OnBattery {

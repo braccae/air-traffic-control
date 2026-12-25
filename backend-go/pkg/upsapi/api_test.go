@@ -382,3 +382,67 @@ func TestOverviewCommandsNotAListWarns(t *testing.T) {
 		t.Fatalf("warnings = %+v, want the commands type warning", host.Warnings)
 	}
 }
+
+func TestOverviewShutdownCapabilities(t *testing.T) {
+	api, store := newTestAPI(t)
+
+	seedHost(t, store, `{"id":"node-with","name":"alpha"}`)
+	seedUPSSection(t, store, "node-with", `{"devices":[{"name":"ups-1","status":["OL"]}]}`)
+
+	seedHost(t, store, `{"id":"node-empty","name":"beta"}`)
+	seedUPSSection(t, store, "node-empty", `{"devices":[],"warnings":["no UPS devices reported by upsc"]}`)
+
+	seedHost(t, store, `{"id":"node-bad","name":"gamma"}`)
+	seedUPSSection(t, store, "node-bad", `{not json`)
+
+	rec, body := getUPS(t, api)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/ups = %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(body.Hosts) != 3 {
+		t.Fatalf("hosts = %+v, want 3", body.Hosts)
+	}
+
+	alpha := body.Hosts[0]
+	if !alpha.ShutdownCapable {
+		t.Errorf("alpha.ShutdownCapable = false, want true")
+	}
+	wantActions := []string{"configure_shutdown", "graceful_shutdown"}
+	if len(alpha.ShutdownActions) != len(wantActions) ||
+		alpha.ShutdownActions[0] != wantActions[0] ||
+		alpha.ShutdownActions[1] != wantActions[1] {
+		t.Errorf("alpha.ShutdownActions = %v, want %v", alpha.ShutdownActions, wantActions)
+	}
+
+	for _, host := range body.Hosts[1:] {
+		if host.ShutdownCapable {
+			t.Errorf("%s.ShutdownCapable = true, want false", host.Hostname)
+		}
+		if len(host.ShutdownActions) != 0 {
+			t.Errorf("%s.ShutdownActions = %v, want empty", host.Hostname, host.ShutdownActions)
+		}
+	}
+
+	// Verify wire JSON includes shutdownCapable for all hosts and omits
+	// shutdownActions when shutdownCapable is false.
+	var wire struct {
+		Hosts []map[string]any `json:"hosts"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &wire); err != nil {
+		t.Fatalf("unmarshal wire hosts: %v", err)
+	}
+	if wire.Hosts[0]["shutdownCapable"] != true {
+		t.Errorf("wire alpha shutdownCapable = %v, want true", wire.Hosts[0]["shutdownCapable"])
+	}
+	if _, ok := wire.Hosts[0]["shutdownActions"]; !ok {
+		t.Error("wire alpha missing shutdownActions")
+	}
+	for i := 1; i < len(wire.Hosts); i++ {
+		if wire.Hosts[i]["shutdownCapable"] != false {
+			t.Errorf("wire host[%d] shutdownCapable = %v, want false", i, wire.Hosts[i]["shutdownCapable"])
+		}
+		if _, exists := wire.Hosts[i]["shutdownActions"]; exists {
+			t.Errorf("wire host[%d] must omit shutdownActions when shutdownCapable is false", i)
+		}
+	}
+}

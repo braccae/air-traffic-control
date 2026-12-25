@@ -26,7 +26,9 @@ const (
 var (
 	_ plugin.Plugin               = (*Plugin)(nil)
 	_ plugin.Reader               = (*Plugin)(nil)
+	_ plugin.Actor                = (*Plugin)(nil)
 	_ newapi.DataCollectionPlugin = (*Plugin)(nil)
+	_ newapi.ManagementPlugin     = (*Plugin)(nil)
 
 	// deviceNamePattern is the allowlist guarding device names interpolated
 	// into upsc command strings.
@@ -80,7 +82,8 @@ type State struct {
 	Warnings []string `json:"warnings,omitempty"`
 }
 
-// Plugin implements the read-only NUT UPS status capability.
+// Plugin implements NUT UPS status collection and staging-only graceful
+// shutdown actions.
 type Plugin struct{}
 
 // New returns a new UPS plugin.

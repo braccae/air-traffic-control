@@ -1,8 +1,10 @@
 # UPS & Power Monitoring (`system/ups`)
 
 The `system/ups` plugin reports the state of UPS devices that a host monitors through
-[NUT (Network UPS Tools)](https://networkupstools.org/). It is a read-only host plugin:
-it inspects power state and never changes it.
+[NUT (Network UPS Tools)](https://networkupstools.org/) and provides staging-only
+graceful shutdown actions compiled for the Ansible mutation queue. All collection
+probes and reads remain strictly read-only, and nothing in the plugin executes
+shutdown or configuration commands directly.
 
 ## Where the data comes from
 
@@ -71,12 +73,62 @@ bracket syntax, so the port is dropped with a warning. These are not credentials
 read-only `upsc` needs none, and a protected `upsd` is handled through
 `nutauth.conf` (`-A`) instead, which is not wired up yet.
 
-## Read-only by design
+## Graceful shutdown actions (staging-only)
 
-There is no `Actor`, no actions, no context menu, no settings page in the plugin
-itself and no mutation path. It honors the per-host `nut_host` / `nut_port`
-overrides above, but never stops a service, switches a UPS outlet, or shuts a host
-down. There is no Ansible playbook in this plugin.
+`system/ups` implements `plugin.Actor` and `newapi.ManagementPlugin` to expose two
+staging-only mutations compiled into declarative Ansible `TaskSpec`s for the
+mutation queue. The plugin never executes commands directly and never compiles
+`ansible.builtin.shell` steps. Validation rejects unknown actions, unknown option
+keys, missing required keys, wrong types (including non-integral floats, booleans,
+strings-as-integers, `NaN`, and `Inf`), out-of-range numbers, and invalid strings
+with non-echoing errors that never embed raw untrusted input.
+
+### `configure_shutdown`
+
+Writes deterministic `key=value\n` policy settings to `/etc/nut/atc-shutdown.conf`
+and reloads `nut-monitor`. Allowed option keys only:
+
+| Option | Type | Bounds / Enum | Required |
+| --- | --- | --- | --- |
+| `upsName` | string | `^[A-Za-z0-9._-]+$`, length `1..64` | yes |
+| `minChargePct` | integer (`int`, `int64`, or integral JSON `float64`) | `5..95` | yes |
+| `minRuntimeSec` | integer (`int`, `int64`, or integral JSON `float64`) | `60..7200` | yes |
+| `shutdownDelaySec` | integer (`int`, `int64`, or integral JSON `float64`) | `0..300` | yes |
+| `mode` | select string | `poweroff` or `halt` | yes |
+
+Compiled Ansible steps:
+
+1. `ansible.builtin.copy` to `/etc/nut/atc-shutdown.conf` (`mode: "0640"`,
+   `owner: "root"`, `group: "nut"`) with deterministic sorted `key=value\n`
+   content:
+   ```text
+   MIN_CHARGE_PCT=<minChargePct>
+   MIN_RUNTIME_SEC=<minRuntimeSec>
+   SHUTDOWN_DELAY_SEC=<shutdownDelaySec>
+   SHUTDOWN_MODE=<mode>
+   UPS_NAME=<upsName>
+   ```
+2. `ansible.builtin.systemd` with `name: "nut-monitor"`, `state: "reloaded"`, and
+   `ignore_errors: false` so a reload failure halts the mutation queue.
+
+### `graceful_shutdown`
+
+Stages a single fixed-argv `ansible.builtin.command` step (no shell and no
+interpolated user input). Marked `Dangerous: true` with an explicit confirmation
+prompt. Allowed option keys only:
+
+| Option | Type | Bounds / Enum | Required |
+| --- | --- | --- | --- |
+| `delay` | select string | `now`, `1m`, or `5m` | yes |
+| `upsName` | string | `^[A-Za-z0-9._-]+$`, length `1..64` (rejected if empty/invalid when present) | no |
+
+Fixed argv table:
+
+| `delay` | Compiled `ansible.builtin.command` `argv` |
+| --- | --- |
+| `now` | `["systemctl", "poweroff"]` |
+| `1m` | `["shutdown", "-h", "+1", "ATC UPS graceful shutdown"]` |
+| `5m` | `["shutdown", "-h", "+5", "ATC UPS graceful shutdown"]` |
 
 ## Cross-host aggregation API (`GET /api/ups`)
 
@@ -107,7 +159,9 @@ Response:
       "hostname": "pve-1",
       "datacenter": "dc-1",
       "devices": [ { "name": "ups", "status": ["OL"], "batteryCharge": 100, "batteryRuntime": 3600, "load": 12, "onBattery": false, "lowBattery": false, "overloaded": false } ],
-      "warnings": []
+      "warnings": [],
+      "shutdownCapable": true,
+      "shutdownActions": ["configure_shutdown", "graceful_shutdown"]
     }
   ],
   "totals": { "hosts": 1, "hostsWithDevices": 1, "devices": 1, "onBattery": 0, "lowBattery": 0, "overloaded": 0 },
@@ -115,6 +169,11 @@ Response:
 }
 ```
 
+- `shutdownCapable` is `true` when the host reports at least one UPS device
+  (`len(devices) > 0`), and `false` otherwise.
+- `shutdownActions` lists `["configure_shutdown", "graceful_shutdown"]` in
+  deterministic order when `shutdownCapable` is `true`, and is omitted when
+  `shutdownCapable` is `false`.
 - `totals.onBattery`, `lowBattery` and `overloaded` count **devices**, not hosts.
 - A host without a cached section is skipped silently. Malformed or partial section
   JSON becomes a per-host warning (flattened into the top-level `warnings` list) and
@@ -141,6 +200,6 @@ reported; a host that has never cached UPS state simply does not appear.
 
 - NUT server authentication for a protected remote `upsd` via `nutauth.conf`
   (`upsc -A`).
-- Graceful shutdown wiring on low battery. That is destructive, so it needs an
-  explicit approval gate and a separate increment.
-- Any UPS action or context-menu command (outlet switching, self-test, …).
+- UI staging buttons in `UpsView.tsx` wired to `configure_shutdown` and
+  `graceful_shutdown` via the Ansible mutation queue.
+- Any UPS instant command action (outlet switching, self-test, …).
