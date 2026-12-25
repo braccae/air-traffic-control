@@ -166,20 +166,33 @@ func TestParseManifestErrors(t *testing.T) {
 		{"long name", "apiVersion: atc.homelab/v1\nkind: HomelabState\nmetadata: {name: " + strings.Repeat("a", 129) + "}\n", "metadata.name is required"},
 		{"unknown top", manifestHeader + "TOPSECRET: nope\n", "unknown field"},
 		{"unknown nested", manifestHeader + "defaults:\n  TOPSECRET: nope\n", "unknown field"},
+		{"unknown cron field", manifestHeader + "defaults:\n  cronSchedules:\n    - {name: a, schedule: b, command: c, TOPSECRET: d}\n", "unknown field"},
 		{"malformed", manifestHeader + "defaults: [TOPSECRET\n", "malformed YAML"},
 		{"multiple docs", manifestHeader + "defaults: {}\n---\ndefaults: {}\n", "multiple YAML documents"},
+		{"bad packages type", manifestHeader + "defaults: {packages: true}\n", "packages must be a map or list"},
+		{"bad package entry", manifestHeader + "defaults: {packages: [{name: git, state: [present]}]}\n", "invalid package entry"},
+		{"bad package list", manifestHeader + "defaults: {packages: [[git]]}\n", "invalid package list entry"},
+		{"bad package state", manifestHeader + "defaults: {packages: {git: maybe}}\n", "invalid package rule"},
 		{"unknown package field", manifestHeader + "defaults: {packages: [{name: git, bogus: x}]}\n", "unknown field in package entry"},
 		{"duplicate package list", manifestHeader + "defaults: {packages: [git, git]}\n", "duplicate package rule"},
 		{"bad package name", manifestHeader + "defaults: {packages: {'bad name': present}}\n", "invalid package rule"},
 		{"service empty", manifestHeader + "defaults: {services: {sshd: {}}}\n", "invalid service rule"},
+		{"service bad state", manifestHeader + "defaults: {services: {sshd: {state: failed}}}\n", "invalid service rule"},
 		{"service bad name", manifestHeader + "defaults: {services: {'bad name': {state: active}}}\n", "invalid service rule"},
 		{"mount traversal", manifestHeader + "defaults: {mounts: [{target: /a/../b}]}\n", "invalid mount rule"},
+		{"mount relative", manifestHeader + "defaults: {mounts: [{target: var/log}]}\n", "invalid mount rule"},
 		{"mount bad fstype", manifestHeader + "defaults: {mounts: [{target: /a, fstype: 'bad type'}]}\n", "invalid mount rule"},
+		{"duplicate mount", manifestHeader + "defaults: {mounts: [{target: /a}, {target: /a/}]}\n", "duplicate mount target"},
 		{"sysctl empty value", manifestHeader + "defaults: {sysctls: {vm.swappiness: ' '}}\n", "invalid sysctl entry"},
+		{"sysctl bad key", manifestHeader + "defaults: {sysctls: {'bad key': 1}}\n", "invalid sysctl entry"},
+		{"sysctl ctrl", manifestHeader + "defaults: {sysctls: {vm.swappiness: \"a\\nb\"}}\n", "invalid sysctl entry"},
 		{"cron missing name", manifestHeader + "defaults: {cronSchedules: [{schedule: '* * * * *', command: /x}]}\n", "invalid cron schedule"},
 		{"cron missing schedule", manifestHeader + "defaults: {cronSchedules: [{name: a, command: /x}]}\n", "invalid cron schedule"},
 		{"cron missing command", manifestHeader + "defaults: {cronSchedules: [{name: a, schedule: '* * * * *'}]}\n", "invalid cron schedule"},
 		{"cron ctrl", manifestHeader + "defaults: {cronSchedules: [{name: a, schedule: \"* *\\n* * *\", command: /x}]}\n", "invalid cron schedule"},
+		{"cron long name", manifestHeader + "defaults: {cronSchedules: [{name: " + strings.Repeat("a", 129) + ", schedule: '* * * * *', command: /x}]}\n", "invalid cron schedule"},
+		{"cron long schedule", manifestHeader + "defaults: {cronSchedules: [{name: a, schedule: " + strings.Repeat("a", 129) + ", command: /x}]}\n", "invalid cron schedule"},
+		{"cron long command", manifestHeader + "defaults: {cronSchedules: [{name: a, schedule: '* * * * *', command: " + strings.Repeat("a", 2049) + "}]}\n", "invalid cron schedule"},
 		{"cron duplicate", manifestHeader + "defaults: {cronSchedules: [{name: a, schedule: '* * * * *', command: /x}, {name: a, schedule: '* * * * *', command: /y}]}\n", "duplicate cron schedule"},
 		{"host empty key", manifestHeader + "hosts: { '': {} }\n", "invalid host or group key"},
 		{"host long key", manifestHeader + "hosts: { " + strings.Repeat("a", 129) + ": {} }\n", "invalid host or group key"},
@@ -307,7 +320,6 @@ func TestBuildPlanEdgeCases(t *testing.T) {
 	if _, err := BuildPlan(context.Background(), &fakeCache{onHosts: func() {}}, m, fixedNow); err != nil {
 		t.Fatalf("plain plan failed: %v", err)
 	}
-	// Direct action-builder branches: missing mount rule and missing sysctl value fallback.
 	hp := HostPlan{Items: []drift.DriftItem{{Kind: "mount", Name: "/missing", Status: StatusDrifted}, {Kind: "sysctl", Name: "x.y", Desired: "42", Status: StatusDrifted}, {Kind: "unknown", Name: "z", Status: StatusDrifted}}}
 	buildActions(&hp, RuleSet{})
 	must(t, len(hp.Actions) == 2 && hp.Actions[1].Params["value"] == "42", "fallback actions = %+v", hp.Actions)
@@ -450,7 +462,6 @@ func TestStoreRevisionsAndRuns(t *testing.T) {
 	must(t, err == nil && run2.ID == "run_fixed" && run2.CreatedAt.Equal(run2Time.UTC()) && run2.CreatedAt.Location() == time.UTC, "run2 = %+v, %v", run2, err)
 	latestRun, err := st.LatestRun(context.Background())
 	must(t, err == nil && latestRun.ID == "run_fixed" && latestRun.StagedTasks == 1 && latestRun.SummaryJSON == `{"x":1}`, "latest run = %+v, %v", latestRun, err)
-	// Force database errors to cover scan/query/insert error branches.
 	_, err = st.db.Exec("DROP TABLE gitops_revisions")
 	must(t, err == nil, "drop revisions: %v", err)
 	if _, err := st.LatestRevision(context.Background()); err == nil || errors.Is(err, ErrNotFound) {
@@ -623,7 +634,6 @@ func TestHTTPManifestAndReconcileLifecycle(t *testing.T) {
 	must(t, len(f.stager.reqs) == 1 && f.stager.reqs[0].HostID == "h1" && len(f.stager.reqs[0].Steps) == 1 && f.stager.reqs[0].Steps[0].Module == "ansible.builtin.package", "stager reqs = %+v", f.stager.reqs)
 	rec = doReq(f.mux, http.MethodGet, "/api/gitops/status", "", "")
 	must(t, rec.Code == http.StatusOK && strings.Contains(rec.Body.String(), `"configured":true`) && strings.Contains(rec.Body.String(), `"latestRun":{`), "status = %d %s", rec.Code, rec.Body.String())
-	// Wrong methods.
 	for _, tc := range []struct{ method, path string }{
 		{http.MethodPost, "/api/gitops/manifest"},
 		{http.MethodPut, "/api/gitops/revisions"},
@@ -661,7 +671,6 @@ func TestHTTPRejectsInvalidBodies(t *testing.T) {
 		rec = doReq(f.mux, http.MethodPut, "/api/gitops/manifest?actor="+actor, "", apiManifest)
 		must(t, rec.Code == http.StatusBadRequest, "bad actor %q = %d %s", actor, rec.Code, rec.Body.String())
 	}
-	// Install a manifest so reconcile body validation is reached.
 	rec = doReq(f.mux, http.MethodPut, "/api/gitops/manifest", "text/plain", apiManifest)
 	must(t, rec.Code == http.StatusOK, "PUT valid = %d %s", rec.Code, rec.Body.String())
 	badApply := []string{`{"apply":`, `{"apply":true,"TOPSECRET":1}`, `{"apply":true} trailing`, `{"apply":"yes"}`}
@@ -693,7 +702,6 @@ func TestHTTPFailClosedAndErrors(t *testing.T) {
 	}
 	rec := doReq(mux, http.MethodGet, "/api/gitops/plan", "", "")
 	must(t, rec.Code == http.StatusMethodNotAllowed, "nil store wrong method = %d", rec.Code)
-	// Nil cache: manifest/revisions/status work, plan/reconcile fail closed.
 	f := newAPIFixture(t, true)
 	noCache := NewAPI(APIOptions{Store: f.store, Cache: nil, Stager: f.stager, Now: fixedNow})
 	mux = http.NewServeMux()
@@ -708,7 +716,6 @@ func TestHTTPFailClosedAndErrors(t *testing.T) {
 		rec = doReq(mux, http.MethodPost, path, "", "")
 		must(t, rec.Code == http.StatusServiceUnavailable, "nil cache %s = %d", path, rec.Code)
 	}
-	// Nil stager: dry run works, apply fails closed.
 	noStager := NewAPI(APIOptions{Store: f.store, Cache: f.cache, Stager: nil, Now: fixedNow})
 	mux = http.NewServeMux()
 	noStager.Register(mux)
@@ -716,14 +723,12 @@ func TestHTTPFailClosedAndErrors(t *testing.T) {
 	must(t, rec.Code == http.StatusOK, "nil stager dry run = %d %s", rec.Code, rec.Body.String())
 	rec = doReq(mux, http.MethodPost, "/api/gitops/reconcile", "application/json", `{"apply":true}`)
 	must(t, rec.Code == http.StatusServiceUnavailable, "nil stager apply = %d %s", rec.Code, rec.Body.String())
-	// Stager failure -> 500.
 	fBadStage := newAPIFixture(t, true)
 	fBadStage.stager.err = errors.New("queue down")
 	rec = doReq(fBadStage.mux, http.MethodPut, "/api/gitops/manifest", "text/plain", apiManifest)
 	must(t, rec.Code == http.StatusOK, "PUT bad stager = %d", rec.Code)
 	rec = doReq(fBadStage.mux, http.MethodPost, "/api/gitops/reconcile", "application/json", `{"apply":true}`)
 	must(t, rec.Code == http.StatusInternalServerError, "stager failure = %d %s", rec.Code, rec.Body.String())
-	// Cache failure -> 500 on plan and reconcile.
 	fBadCache := newAPIFixture(t, true)
 	fBadCache.cache.hostsErr = errors.New("cache down")
 	rec = doReq(fBadCache.mux, http.MethodPut, "/api/gitops/manifest", "text/plain", apiManifest)
@@ -732,7 +737,6 @@ func TestHTTPFailClosedAndErrors(t *testing.T) {
 		rec = doReq(fBadCache.mux, http.MethodPost, path, "", "")
 		must(t, rec.Code == http.StatusInternalServerError, "cache error %s = %d %s", path, rec.Code, rec.Body.String())
 	}
-	// Merge cap during plan/reconcile -> 400.
 	fMerge := newAPIFixture(t, true)
 	fMerge.cache.hosts = []hostcache.NodeRecord{host("h1", "alpha", "g")}
 	mergeYAML := manifestHeader + "defaults:\n  packages:\n" + packageMap(300) + "groups:\n  g:\n    packages:\n" + packageMapWith(201, 6, "q") + "hosts:\n  alpha: {}\n"
@@ -742,7 +746,6 @@ func TestHTTPFailClosedAndErrors(t *testing.T) {
 		rec = doReq(fMerge.mux, http.MethodPost, path, "", "")
 		must(t, rec.Code == http.StatusBadRequest && strings.Contains(rec.Body.String(), "invalid gitops manifest"), "merge error %s = %d %s", path, rec.Code, rec.Body.String())
 	}
-	// Corrupted stored manifest: status tolerates it, GET/plan fail.
 	fCorrupt := newAPIFixture(t, true)
 	rec = doReq(fCorrupt.mux, http.MethodPut, "/api/gitops/manifest", "text/plain", apiManifest)
 	must(t, rec.Code == http.StatusOK, "PUT corrupt base = %d", rec.Code)
@@ -754,7 +757,6 @@ func TestHTTPFailClosedAndErrors(t *testing.T) {
 		rec = doReq(fCorrupt.mux, tc.method, tc.path, "", "")
 		must(t, rec.Code == http.StatusInternalServerError, "corrupt %s %s = %d %s", tc.method, tc.path, rec.Code, rec.Body.String())
 	}
-	// Status LatestRun failure -> 500.
 	fRunErr := newAPIFixture(t, true)
 	rec = doReq(fRunErr.mux, http.MethodPut, "/api/gitops/manifest", "text/plain", apiManifest)
 	must(t, rec.Code == http.StatusOK, "PUT run err base = %d", rec.Code)
@@ -762,7 +764,6 @@ func TestHTTPFailClosedAndErrors(t *testing.T) {
 	must(t, err == nil, "drop runs: %v", err)
 	rec = doReq(fRunErr.mux, http.MethodGet, "/api/gitops/status", "", "")
 	must(t, rec.Code == http.StatusInternalServerError, "status run error = %d %s", rec.Code, rec.Body.String())
-	// Store errors on every store-backed route -> 500 (or 400 where validated).
 	fStoreErr := newAPIFixture(t, true)
 	_, err = fStoreErr.store.db.Exec(`DROP TABLE gitops_revisions`)
 	must(t, err == nil, "drop revisions: %v", err)
@@ -777,7 +778,6 @@ func TestHTTPFailClosedAndErrors(t *testing.T) {
 		rec = doReq(fStoreErr.mux, tc.method, tc.path, tc.ct, tc.body)
 		must(t, rec.Code == http.StatusInternalServerError, "store error %s %s = %d %s", tc.method, tc.path, rec.Code, rec.Body.String())
 	}
-	// Reconcile handler ErrStagerUnavailable mapping (stager disappears after precheck).
 	fRace := newAPIFixture(t, true)
 	rec = doReq(fRace.mux, http.MethodPut, "/api/gitops/manifest", "text/plain", apiManifest)
 	must(t, rec.Code == http.StatusOK, "PUT race base = %d", rec.Code)
@@ -785,7 +785,6 @@ func TestHTTPFailClosedAndErrors(t *testing.T) {
 	fRace.api.rec.Stager = nil
 	rec = doReq(fRace.mux, http.MethodPost, "/api/gitops/reconcile", "application/json", `{"apply":true}`)
 	must(t, rec.Code == http.StatusServiceUnavailable, "late nil stager = %d %s", rec.Code, rec.Body.String())
-	// Register nil guards and default clock.
 	(*API)(nil).Register(http.NewServeMux())
 	NewAPI(APIOptions{}).Register(nil)
 }
