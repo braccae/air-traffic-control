@@ -236,3 +236,128 @@ func TestMiddlewareErrorEnvelopeIsJSON(t *testing.T) {
 		t.Fatalf("unexpected error envelope: %v", body)
 	}
 }
+
+func TestMiddlewareHardenedRBACAndPathNormalization(t *testing.T) {
+	api, store := newLocalTestAPI(t)
+	seedUser(t, store, "admin", RoleAdmin)
+
+	now := api.now()
+	seedSession(t, api, "viewer-token", Principal{Username: "v", Role: RoleViewer, Method: MethodLocal}, now.Add(time.Hour))
+	seedSession(t, api, "operator-token", Principal{Username: "o", Role: RoleOperator, Method: MethodLocal}, now.Add(time.Hour))
+	seedSession(t, api, "admin-token", Principal{Username: "a", Role: RoleAdmin, Method: MethodLocal}, now.Add(time.Hour))
+
+	var lastPath string
+	var nextCalled bool
+	handler := api.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		nextCalled = true
+		lastPath = r.URL.Path
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	newReq := func(method, rawPath, token string) *http.Request {
+		r := httptest.NewRequest(method, "http://example.com"+rawPath, nil)
+		if r.URL.Path != rawPath {
+			t.Fatalf("test setup: r.URL.Path = %q, want %q", r.URL.Path, rawPath)
+		}
+		if token != "" {
+			r.AddCookie(&http.Cookie{Name: SessionCookieName, Value: token})
+		}
+		return r
+	}
+
+	operatorForbiddenRoutes := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/api/nodes/"},
+		{http.MethodDelete, "/api/nodes/node-1/"},
+		{http.MethodPost, "/api/sshca/user-certificates"},
+		{http.MethodPost, "/api/tlsca/rotate"},
+		{http.MethodPost, "/api/agent/enrollment-tokens"},
+		{http.MethodPost, "/api/agent/revoke"},
+		{http.MethodPut, "/api/assistant/config"},
+		{http.MethodPut, "/api/alerts/settings"},
+		{http.MethodPost, "/api/./vault/decrypt"},
+		{http.MethodGet, "/api/nodes/../vault/variables"},
+	}
+
+	for _, tc := range operatorForbiddenRoutes {
+		t.Run("operator_forbidden_"+tc.method+"_"+tc.path, func(t *testing.T) {
+			nextCalled = false
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, newReq(tc.method, tc.path, "operator-token"))
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("operator %s %s = %d, want 403 (%s)", tc.method, tc.path, rec.Code, rec.Body.String())
+			}
+			if nextCalled {
+				t.Fatalf("operator %s %s invoked next handler", tc.method, tc.path)
+			}
+		})
+
+		t.Run("admin_allowed_"+tc.method+"_"+tc.path, func(t *testing.T) {
+			nextCalled = false
+			lastPath = ""
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, newReq(tc.method, tc.path, "admin-token"))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("admin %s %s = %d, want 200 (%s)", tc.method, tc.path, rec.Code, rec.Body.String())
+			}
+			if !nextCalled {
+				t.Fatalf("admin %s %s did not invoke next handler", tc.method, tc.path)
+			}
+			if lastPath != tc.path {
+				t.Fatalf("forwarded r.URL.Path = %q, want unmutated %q", lastPath, tc.path)
+			}
+		})
+	}
+
+	unauthBypassPaths := []string{
+		"//api/vault/variables",
+		"//ws",
+		"/api/./vault/decrypt",
+		"/foo/../api/nodes",
+	}
+	for _, rawPath := range unauthBypassPaths {
+		t.Run("unauthenticated_rejected_"+rawPath, func(t *testing.T) {
+			nextCalled = false
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, newReq(http.MethodGet, rawPath, ""))
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("anonymous GET %s = %d, want 401 (%s)", rawPath, rec.Code, rec.Body.String())
+			}
+			if nextCalled {
+				t.Fatalf("anonymous GET %s bypassed auth to next handler", rawPath)
+			}
+		})
+
+		t.Run("admin_allowed_bypass_path_"+rawPath, func(t *testing.T) {
+			nextCalled = false
+			lastPath = ""
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, newReq(http.MethodGet, rawPath, "admin-token"))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("admin GET %s = %d, want 200 (%s)", rawPath, rec.Code, rec.Body.String())
+			}
+			if !nextCalled || lastPath != rawPath {
+				t.Fatalf("admin GET %s nextCalled=%v lastPath=%q", rawPath, nextCalled, lastPath)
+			}
+		})
+	}
+
+	viewerReadRoutes := []string{
+		"/api/assistant/config",
+		"/api/alerts/settings",
+		"/api/agent/status",
+		"/api/agent/ca",
+	}
+	for _, rawPath := range viewerReadRoutes {
+		t.Run("viewer_read_allowed_"+rawPath, func(t *testing.T) {
+			nextCalled = false
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, newReq(http.MethodGet, rawPath, "viewer-token"))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("viewer GET %s = %d, want 200 (%s)", rawPath, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
