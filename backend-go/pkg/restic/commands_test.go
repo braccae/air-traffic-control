@@ -28,7 +28,22 @@ func TestCreateSnapshot_BuildsQuotedCommand(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	want := `env RESTIC_PASSWORD='sec'\''ret' restic -r '/tank0/restic' backup --tag gold --tag daily '/etc' '/tank0/app data' --json`
+	want := `env RESTIC_PASSWORD='sec'\''ret' restic -r '/tank0/restic' backup --tag 'gold' --tag 'daily' '/etc' '/tank0/app data' --json`
+	if runner.lastCmd != want {
+		t.Errorf("command = %q, want %q", runner.lastCmd, want)
+	}
+}
+
+func TestCreateSnapshot_QuotesTagMetacharactersAndSingleQuotes(t *testing.T) {
+	runner := &mockSSHRunner{output: `{"snapshot_id":"def"}`}
+	mgr := NewManager(runner, ssh.Config{Host: "host", Port: 22, User: "root"}, "/srv/restic")
+
+	tags := []string{"gold; id", "$(whoami)", "`id`", "| cat /etc/passwd", "o'clock"}
+	if _, err := mgr.CreateSnapshot("secret", []string{"/etc"}, tags); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	want := `env RESTIC_PASSWORD='secret' restic -r '/srv/restic' backup --tag 'gold; id' --tag '$(whoami)' --tag '` + "`id`" + `' --tag '| cat /etc/passwd' --tag 'o'\''clock' '/etc' --json`
 	if runner.lastCmd != want {
 		t.Errorf("command = %q, want %q", runner.lastCmd, want)
 	}

@@ -2,9 +2,17 @@ package readonlyapi
 
 import (
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 )
+
+var (
+	rePodmanLogTarget = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
+	rePodmanLogUser   = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$`)
+)
+
+const maxPodmanLogUID int64 = 4294967294
 
 // handlePodmanLogs ports GET /api/podman/logs (server.ts).
 //
@@ -23,15 +31,27 @@ func (a *API) handlePodmanLogs(w http.ResponseWriter, r *http.Request) {
 	if target == "" {
 		target = "system"
 	}
-	user := q.Get("user")
+	if !rePodmanLogTarget.MatchString(target) || strings.Contains(target, "..") {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "lines": []string{}, "error": "invalid log target", "host": ""})
+		return
+	}
 
-	uid := 0
+	user := q.Get("user")
+	if user != "" && !rePodmanLogUser.MatchString(user) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "lines": []string{}, "error": "invalid user", "host": ""})
+		return
+	}
+
+	var uid int64
 	hasUID := false
 	if raw := q.Get("uid"); raw != "" {
-		if parsed, err := strconv.Atoi(raw); err == nil {
-			uid = parsed
-			hasUID = true
+		parsed, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || parsed < 0 || parsed > maxPodmanLogUID {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "lines": []string{}, "error": "invalid uid", "host": ""})
+			return
 		}
+		uid = parsed
+		hasUID = true
 	}
 
 	node, err := a.findNode(host)
@@ -63,13 +83,14 @@ func (a *API) handlePodmanLogs(w http.ResponseWriter, r *http.Request) {
 	case strings.Contains(target, "audit") || strings.Contains(target, "pam"):
 		cmd = "run0 --background=no journalctl -u sshd -n 100 --no-pager 2>&1 || sudo -n journalctl -u sshd -n 100 --no-pager 2>&1 || doas -n journalctl -u sshd -n 100 --no-pager 2>&1 || last -n 30 2>&1"
 	case user != "" && user != "root":
-		effectiveUID := 1000
+		effectiveUID := int64(1000)
 		if hasUID {
 			effectiveUID = uid
 		}
+		uidStr := strconv.FormatInt(effectiveUID, 10)
 		cmd = "run0 --background=no --user " + user + " podman logs --tail 100 " + target + " 2>&1 || " +
-			"sudo -n -u " + user + " XDG_RUNTIME_DIR=/run/user/" + strconv.Itoa(effectiveUID) + " podman logs --tail 100 " + target + " 2>&1 || " +
-			"doas -n -u " + user + " XDG_RUNTIME_DIR=/run/user/" + strconv.Itoa(effectiveUID) + " podman logs --tail 100 " + target + " 2>&1 || " +
+			"sudo -n -u " + user + " XDG_RUNTIME_DIR=/run/user/" + uidStr + " podman logs --tail 100 " + target + " 2>&1 || " +
+			"doas -n -u " + user + " XDG_RUNTIME_DIR=/run/user/" + uidStr + " podman logs --tail 100 " + target + " 2>&1 || " +
 			"podman logs --tail 100 " + target + " 2>&1"
 	default:
 		cmd = "run0 --background=no podman logs --tail 100 " + target + " 2>&1 || " +

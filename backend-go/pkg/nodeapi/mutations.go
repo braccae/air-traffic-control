@@ -19,6 +19,18 @@ import (
 	"air-traffic-control/backend/pkg/ssh"
 )
 
+var (
+	reContainerRef = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
+	rePosixUser    = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$`)
+	reDiskName     = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$`)
+	reZfsPool      = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_.:-]{0,254}$`)
+	reVmName       = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
+
+	allowedPodmanActions = map[string]bool{"start": true, "stop": true, "restart": true, "pause": true, "unpause": true}
+)
+
+const maxPosixUID int64 = 4294967294
+
 // findNode resolves a target node matching query from persistence.
 // Parity: matches server.ts findNode(query) fallback behavior.
 func (a *API) findNode(query string) (*Object, error) {
@@ -437,16 +449,32 @@ func (a *API) handleInterfaceToggle(w http.ResponseWriter, r *http.Request, node
 		a.notFound(w, r)
 		return
 	}
+	cleanIface := strings.TrimSpace(iface)
+	if cleanIface == "" || strings.EqualFold(cleanIface, "any") || !reIfaceName.MatchString(cleanIface) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid interface name"})
+		return
+	}
+	iface = cleanIface
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+	var body struct {
+		State string `json:"state"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"success": false, "error": "request body too large"})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid request body"})
+		return
+	}
+
 	targetNode, err := a.findNode(nodeID)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 		return
 	}
-
-	var body struct {
-		State string `json:"state"`
-	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
 
 	state := "up"
 	if strings.ToLower(strings.TrimSpace(body.State)) == "down" {
@@ -858,13 +886,17 @@ func (a *API) handleDiskSmartTest(w http.ResponseWriter, r *http.Request, nodeID
 		a.notFound(w, r)
 		return
 	}
+	cleanDisk := strings.TrimPrefix(strings.TrimSpace(disk), "/dev/")
+	if !reDiskName.MatchString(cleanDisk) || strings.Contains(cleanDisk, "..") {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid disk name"})
+		return
+	}
+
 	targetNode, err := a.findNode(nodeID)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
 		return
 	}
-
-	cleanDisk := strings.TrimPrefix(disk, "/dev/")
 
 	a.stagePluginTask(
 		targetNode,
@@ -904,6 +936,13 @@ func (a *API) handleZfsScrub(w http.ResponseWriter, r *http.Request, nodeID, poo
 		a.notFound(w, r)
 		return
 	}
+	cleanPool := strings.TrimSpace(pool)
+	if !reZfsPool.MatchString(cleanPool) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid zfs pool name"})
+		return
+	}
+	pool = cleanPool
+
 	targetNode, err := a.findNode(nodeID)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"success": false, "error": err.Error()})
@@ -983,7 +1022,7 @@ func (a *API) handleVmAction(w http.ResponseWriter, r *http.Request, nodeID, vmN
 		return
 	}
 
-	if !regexp.MustCompile(`^[a-zA-Z0-9_\-\.]+$`).MatchString(cleanVmName) {
+	if !reVmName.MatchString(cleanVmName) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "Invalid VM name format"})
 		return
 	}
@@ -1802,20 +1841,45 @@ func (a *API) HandlePodmanAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
 	var body struct {
 		Host      string `json:"host"`
 		Container string `json:"container"`
 		Action    string `json:"action"`
 		User      string `json:"user"`
-		UID       *int   `json:"uid"`
+		UID       *int64 `json:"uid"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"success": false,
-			"error":   "Container action failed",
-		})
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"success": false, "error": "request body too large"})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid request body"})
 		return
 	}
+
+	action := strings.ToLower(strings.TrimSpace(body.Action))
+	container := strings.TrimSpace(body.Container)
+	user := strings.TrimSpace(body.User)
+
+	if !allowedPodmanActions[action] {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid container action"})
+		return
+	}
+	if !reContainerRef.MatchString(container) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid container name"})
+		return
+	}
+	if user != "" && !rePosixUser.MatchString(user) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid user"})
+		return
+	}
+	if body.UID != nil && (*body.UID < 0 || *body.UID > maxPosixUID) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": "invalid uid"})
+		return
+	}
+	body.Action, body.Container, body.User = action, container, user
 
 	targetNode, err := a.findNode(body.Host)
 	if err != nil {
@@ -1848,7 +1912,7 @@ func (a *API) HandlePodmanAction(w http.ResponseWriter, r *http.Request) {
 	var cmd string
 	sockAction := fmt.Sprintf("http://d/v4.0.0/libpod/containers/%s/%s", body.Container, body.Action)
 	if body.User != "" && body.User != "root" {
-		effectiveUID := 1000
+		effectiveUID := int64(1000)
 		if body.UID != nil {
 			effectiveUID = *body.UID
 		}

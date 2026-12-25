@@ -83,7 +83,7 @@ func (m *Manager) ListSnapshots(password string) ([]types.ResticSnapshot, error)
 func (m *Manager) CreateSnapshot(password string, paths []string, tags []string) (string, error) {
 	tagArgs := ""
 	for _, t := range tags {
-		tagArgs += fmt.Sprintf(" --tag %s", EscapeSingleQuotes(t))
+		tagArgs += fmt.Sprintf(" --tag '%s'", EscapeSingleQuotes(t))
 	}
 	pathArgs := ""
 	for _, p := range paths {
