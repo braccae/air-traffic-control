@@ -53,6 +53,11 @@ func NewClient(host string, port int) *Client {
 		port: port,
 		httpClient: &http.Client{
 			Timeout: 3 * time.Second,
+			// Refuse redirects so a Glances 3xx cannot forward the request to an
+			// unintended target (redirect-based SSRF / request leakage).
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
 	}
 }

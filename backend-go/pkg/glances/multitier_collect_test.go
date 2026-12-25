@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -50,6 +51,58 @@ func TestCollect_Tier1HTTPSuccess(t *testing.T) {
 	if len(runner.calls) != 0 {
 		t.Errorf("runner calls = %v, want none", runner.calls)
 	}
+}
+
+func TestCollect_RedirectBehavior(t *testing.T) {
+	newServers := func(t *testing.T) (*httptest.Server, *httptest.Server, *atomic.Int32) {
+		t.Helper()
+		var targetHits atomic.Int32
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHits.Add(1)
+			fmt.Fprint(w, `{"cpu":{"total":42},"mem":{"percent":75,"used":3072,"total":4096},"load":{"min1":4.2,"min5":5.2,"min15":6.2}}`)
+		}))
+		t.Cleanup(target.Close)
+		first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL, http.StatusFound)
+		}))
+		t.Cleanup(first.Close)
+		return first, target, &targetHits
+	}
+
+	t.Run("default client refuses redirect", func(t *testing.T) {
+		first, _, targetHits := newServers(t)
+		host, port := testServerHostPort(t, first)
+		got, err := Collect(context.Background(), nil, CollectOptions{Route: host, Port: port, Name: "peer-redirect"})
+		if got != nil {
+			t.Fatalf("payload = %+v, want nil (redirect must not be followed)", got)
+		}
+		if err == nil || !strings.Contains(err.Error(), "Tier 1 HTTP status 302") {
+			t.Fatalf("error = %v, want Tier 1 HTTP status 302", err)
+		}
+		if hits := targetHits.Load(); hits != 0 {
+			t.Fatalf("redirect target received %d requests, want 0", hits)
+		}
+	})
+
+	t.Run("custom client keeps redirect behavior", func(t *testing.T) {
+		first, _, targetHits := newServers(t)
+		host, port := testServerHostPort(t, first)
+		got, err := Collect(context.Background(), nil, CollectOptions{
+			Route:      host,
+			Port:       port,
+			Name:       "peer-redirect-custom",
+			HTTPClient: &http.Client{},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got == nil || got.Source != SourceHTTPRest || got.CPU.Total != 42 {
+			t.Fatalf("unexpected payload: %+v", got)
+		}
+		if hits := targetHits.Load(); hits != 1 {
+			t.Fatalf("redirect target received %d requests, want 1", hits)
+		}
+	})
 }
 
 func TestCollect_Defaults(t *testing.T) {
