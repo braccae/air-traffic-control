@@ -40,9 +40,54 @@ func TestNewTailscaleAPIClientDefaults(t *testing.T) {
 	if c.http == nil || c.http.Timeout <= 0 {
 		t.Fatalf("http client = %+v, want a bounded client", c.http)
 	}
+	if c.http.CheckRedirect == nil {
+		t.Fatal("http client has no CheckRedirect")
+	}
+	if err := c.http.CheckRedirect(nil, nil); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("CheckRedirect() = %v, want http.ErrUseLastResponse", err)
+	}
 
 	if c := newTailscaleAPIClient("k", " my-tailnet "); c.tailnet != "my-tailnet" {
 		t.Fatalf("tailnet = %q", c.tailnet)
+	}
+}
+
+func TestTailscaleAPIClientDoesNotFollowRedirect(t *testing.T) {
+	var mu sync.Mutex
+	var targetHits int
+	var targetAuth []string
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		targetHits++
+		targetAuth = append(targetAuth, r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/leaked", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	c := newTailscaleAPIClient("secret-key", "my-tailnet")
+	c.baseURL = redirector.URL
+
+	_, err := c.do(context.Background(), http.MethodGet, "/api/v2/tailnet/x/devices", nil)
+	if err == nil {
+		t.Fatal("do succeeded on a redirect response, want an HTTP 302 error")
+	}
+	if !strings.Contains(err.Error(), "HTTP 302") {
+		t.Fatalf("error = %q, want it to contain %q", err, "HTTP 302")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if targetHits != 0 {
+		t.Fatalf("redirect target was contacted %d time(s), want 0", targetHits)
+	}
+	if len(targetAuth) != 0 {
+		t.Fatalf("redirect target received Authorization headers: %q", targetAuth)
 	}
 }
 

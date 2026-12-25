@@ -45,7 +45,12 @@ func newTailscaleAPIClient(apiKey, tailnet string) *tailscaleAPIClient {
 		apiKey:  strings.TrimSpace(apiKey),
 		tailnet: tailnet,
 		baseURL: strings.TrimRight(tailscaleAPIBaseURL, "/"),
-		http:    &http.Client{Timeout: 20 * time.Second},
+		http: &http.Client{
+			Timeout: 20 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
 }
 
