@@ -55,6 +55,7 @@ import (
 	"air-traffic-control/backend/pkg/plugin/newapi"
 	"air-traffic-control/backend/pkg/plugin/settingsframework"
 	"air-traffic-control/backend/pkg/podman"
+	"air-traffic-control/backend/pkg/profiles"
 	"air-traffic-control/backend/pkg/proxmoxapi"
 	"air-traffic-control/backend/pkg/rcloneapi"
 	"air-traffic-control/backend/pkg/readonlyapi"
@@ -798,6 +799,17 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 		} else {
 			services.vmTemplates = vmTemplatesStore
 			vmtemplates.NewAPI(vmTemplatesStore).Register(mux)
+		}
+
+		// Host profiles share the cache database file but own their own tables.
+		// They are optional like alert history: a failure only disables the API
+		// and leaves the rest of the daemon running. The host cache is passed as
+		// the read-only CacheReader so compliance evaluation reads cached sections.
+		if profileStore, err := profiles.OpenStore(resolvedDB, nil); err != nil {
+			log.Printf("host profiles API disabled: %v", err)
+		} else {
+			services.profiles = profileStore
+			profiles.NewAPI(profileStore, store).Register(mux)
 		}
 
 		// API mutation audit log shares the cache database file but owns its
@@ -1582,6 +1594,8 @@ type daemonServices struct {
 	auditStore *auditapi.Store
 	// vmTemplates stores golden VM templates. Nil when the API is disabled.
 	vmTemplates *vmtemplates.Store
+	// profiles stores host profiles and assignments. Nil when the API is disabled.
+	profiles *profiles.Store
 }
 
 // cleanupStep is one bounded shutdown action.
@@ -1708,6 +1722,12 @@ func (d *daemonServices) closeStore(ctx context.Context) {
 		{"vm templates store", func() error {
 			if d.vmTemplates != nil {
 				return d.vmTemplates.Close()
+			}
+			return nil
+		}},
+		{"host profiles store", func() error {
+			if d.profiles != nil {
+				return d.profiles.Close()
 			}
 			return nil
 		}},
