@@ -30,7 +30,7 @@ func MaskVaultValue(name string) string {
 }
 
 var (
-	remoteNameRegex  = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+	remoteNameRegex  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	cleanIdentRegex  = regexp.MustCompile(`[^A-Za-z0-9_]`)
 	validPoliciesMap = map[string]bool{
 		"systemd-mount":     true,
@@ -187,7 +187,7 @@ func SanitizeRemoteName(name string) (string, error) {
 		return "", errors.New("Remote name cannot exceed 64 characters")
 	}
 	if !remoteNameRegex.MatchString(trimmed) {
-		return "", fmt.Errorf("Invalid remote name %q: use letters, digits, dash, underscore, dot", trimmed)
+		return "", fmt.Errorf("Invalid remote name %q: must start with a letter or digit and use letters, digits, dash, underscore, dot", trimmed)
 	}
 	return trimmed, nil
 }
@@ -201,7 +201,7 @@ func SanitizeMountTarget(target string) (string, error) {
 	if !strings.HasPrefix(trimmed, "/") {
 		return "", fmt.Errorf("Mount target must be an absolute path: %q", trimmed)
 	}
-	if strings.ContainsAny(trimmed, "\x00\r\n;`$&|<>\"") {
+	if strings.ContainsAny(trimmed, "\x00\r\n;`$&|<>\"'") {
 		return "", fmt.Errorf("Mount target contains invalid characters: %q", trimmed)
 	}
 	cleaned := filepath.Clean(trimmed)
@@ -273,9 +273,12 @@ func ToRemoteView(r hostcache.RcloneRemote) RemoteView {
 	}
 }
 
-// ObscureValue runs `rclone obscure <value>`.
+// ObscureValue runs `rclone obscure -- <value>`.
 func ObscureValue(ctx context.Context, plaintext string) (string, error) {
-	cmd := exec.CommandContext(ctx, "rclone", "obscure", plaintext)
+	if strings.ContainsRune(plaintext, '\x00') {
+		return "", errors.New("rclone obscure value contains invalid NUL byte")
+	}
+	cmd := exec.CommandContext(ctx, "rclone", "obscure", "--", plaintext)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -306,14 +309,23 @@ func BuildRcloneConfigSection(ctx context.Context, name, providerID string, fiel
 	lines := []string{fmt.Sprintf("[%s]", cleanName), fmt.Sprintf("type = %s", provider.Type)}
 	for _, f := range provider.Fields {
 		raw, ok := fields[f.Name]
-		if !ok || strings.TrimSpace(raw) == "" {
+		if !ok {
 			continue
 		}
+		if strings.ContainsAny(raw, "\r\n\x00") {
+			return "", fmt.Errorf("rclone config field %q contains invalid control characters", f.Name)
+		}
 		val := strings.TrimSpace(raw)
+		if val == "" {
+			continue
+		}
 		if f.Secret && f.Obscure {
 			obscured, err := ObscureValue(ctx, val)
 			if err != nil {
 				return "", err
+			}
+			if strings.ContainsAny(obscured, "\r\n\x00") {
+				return "", fmt.Errorf("rclone config field %q obscured value contains invalid control characters", f.Name)
 			}
 			lines = append(lines, fmt.Sprintf("%s = %s", f.Name, obscured))
 		} else {
@@ -332,7 +344,11 @@ type VerifyResult struct {
 
 // VerifyRemoteConfig verifies connectivity to remote using ephemeral rclone config.
 func VerifyRemoteConfig(ctx context.Context, name, providerID string, fields map[string]string) VerifyResult {
-	section, err := BuildRcloneConfigSection(ctx, name, providerID, fields)
+	cleanName, err := SanitizeRemoteName(name)
+	if err != nil {
+		return VerifyResult{OK: false, Output: "", Error: err.Error()}
+	}
+	section, err := BuildRcloneConfigSection(ctx, cleanName, providerID, fields)
 	if err != nil {
 		return VerifyResult{OK: false, Output: "", Error: err.Error()}
 	}
@@ -348,7 +364,7 @@ func VerifyRemoteConfig(ctx context.Context, name, providerID string, fields map
 		return VerifyResult{OK: false, Output: "", Error: err.Error()}
 	}
 
-	cmd := exec.CommandContext(ctx, "rclone", "--config", cfgPath, "lsd", fmt.Sprintf("%s:", name), "--timeout", "20s", "--contimeout", "15s")
+	cmd := exec.CommandContext(ctx, "rclone", "--config", cfgPath, "lsd", "--timeout", "20s", "--contimeout", "15s", "--", fmt.Sprintf("%s:", cleanName))
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

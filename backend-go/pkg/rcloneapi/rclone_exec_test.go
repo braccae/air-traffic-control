@@ -24,7 +24,7 @@ func TestObscureValue(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("success", func(t *testing.T) {
-		installFakeBinary(t, "rclone", `printf 'obscured-%s\n' "$2"`)
+		installFakeBinary(t, "rclone", `if [ "$2" != "--" ]; then echo "missing -- separator: $2" >&2; exit 2; fi; printf 'obscured-%s\n' "$3"`)
 		got, err := ObscureValue(ctx, "hunter2")
 		if err != nil || got != "obscured-hunter2" {
 			t.Fatalf("ObscureValue = %q, %v; want obscured-hunter2", got, err)
@@ -53,7 +53,7 @@ func TestObscureValue(t *testing.T) {
 
 func TestBuildRcloneConfigSection(t *testing.T) {
 	ctx := context.Background()
-	installFakeBinary(t, "rclone", `printf 'obscured-%s\n' "$2"`)
+	installFakeBinary(t, "rclone", `if [ "$2" != "--" ]; then echo "missing -- separator: $2" >&2; exit 2; fi; printf 'obscured-%s\n' "$3"`)
 
 	section, err := BuildRcloneConfigSection(ctx, " my-local ", "local", nil)
 	if err != nil || section != "[my-local]\ntype = local" {
