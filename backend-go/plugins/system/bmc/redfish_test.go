@@ -404,6 +404,95 @@ func TestRedfishTLSVerification(t *testing.T) {
 	}
 }
 
+func TestRedfishClientHardening(t *testing.T) {
+	for _, insecure := range []bool{false, true} {
+		t.Run(fmt.Sprintf("insecure=%v", insecure), func(t *testing.T) {
+			client := redfishClient(redfishConfig{insecure: insecure})
+			if client.Timeout != redfishRequestTimeout {
+				t.Errorf("Timeout = %v, want %v", client.Timeout, redfishRequestTimeout)
+			}
+			if client.CheckRedirect == nil {
+				t.Fatal("CheckRedirect is nil")
+			}
+			req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/next", nil)
+			if err := client.CheckRedirect(req, []*http.Request{req}); !errors.Is(err, http.ErrUseLastResponse) {
+				t.Errorf("CheckRedirect err = %v, want http.ErrUseLastResponse", err)
+			}
+			if !insecure {
+				if client.Transport != nil {
+					t.Errorf("secure Transport = %#v, want default (nil)", client.Transport)
+				}
+				return
+			}
+			transport, ok := client.Transport.(*http.Transport)
+			if !ok || transport.TLSClientConfig == nil || !transport.TLSClientConfig.InsecureSkipVerify {
+				t.Errorf("insecure Transport = %#v, want InsecureSkipVerify", client.Transport)
+			}
+		})
+	}
+}
+
+func TestRedfishDoesNotFollowRedirect(t *testing.T) {
+	const password = "hunter2-redirect"
+	var targetHits atomic.Int32
+	var targetAuth atomic.Bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		if _, _, ok := r.BasicAuth(); ok {
+			targetAuth.Store(true)
+		}
+		io.WriteString(w, `{}`)
+	}))
+	defer target.Close()
+
+	for _, path := range []string{"/redfish/v1", "/redfish/v1/Systems"} {
+		t.Run(path, func(t *testing.T) {
+			redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, target.URL+"/leak", http.StatusFound)
+			}))
+			defer redirector.Close()
+
+			cfg := redfishConfig{baseURL: redirector.URL, user: "admin", password: password}
+			var out map[string]any
+			err := getJSON(context.Background(), redfishClient(cfg), cfg, path, &out)
+			if err == nil || !strings.Contains(err.Error(), "HTTP 302") {
+				t.Fatalf("err = %v, want HTTP 302", err)
+			}
+			if strings.Contains(err.Error(), password) {
+				t.Errorf("error leaked the password: %q", err)
+			}
+			if targetHits.Load() != 0 {
+				t.Errorf("redirect target requests = %d, want 0", targetHits.Load())
+			}
+			if targetAuth.Load() {
+				t.Error("redirect target received Basic Auth")
+			}
+		})
+	}
+
+	// The plugin-level probe surfaces the 3xx as an error without contacting
+	// the redirect target.
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/leak", http.StatusFound)
+	}))
+	defer redirector.Close()
+	p := New()
+	p.getenv = func(string) string { return password }
+	det, err := p.Probe(context.Background(), probeRunnerFail(), redfishFacts(redirector.URL, map[string]string{
+		OverrideRedfishUser:        "admin",
+		OverrideRedfishPasswordEnv: "BMC_TEST_PASSWORD",
+	}))
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	if det.Detected || !strings.Contains(det.Error, "HTTP 302") {
+		t.Fatalf("detection = %+v, want HTTP 302", det)
+	}
+	if targetHits.Load() != 0 {
+		t.Errorf("redirect target requests = %d, want 0", targetHits.Load())
+	}
+}
+
 func TestRedfishInvalidURL(t *testing.T) {
 	const password = "hunter2-invalid"
 	var hits atomic.Int32
