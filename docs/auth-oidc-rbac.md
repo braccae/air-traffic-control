@@ -27,16 +27,22 @@ authoritative: a request is always re-checked server-side.
 
 ### Route policy (server-side)
 
-`RequiredRole(method, path)` in `pkg/auth/policy.go` decides every `/api`
-request:
+`Middleware` (`pkg/auth/http.go`) and `RequiredRole(method, path)` /
+`IsPublicRoute(method, path)` (`pkg/auth/policy.go`) canonicalize every request
+path with `path.Clean("/" + raw)` before route classification and policy
+evaluation so trailing slashes, duplicate slashes, and dot-segments (such as
+`POST /api/nodes/`, `GET //api/vault/variables`, `/api/./vault/decrypt`, or
+`//ws`) cannot bypass authorization checks:
 
 | Rule | Minimum role |
 | :--- | :--- |
 | `/api/health`, login/logout/session/OIDC callback endpoints | public |
-| Any other `GET`/`HEAD`/`OPTIONS` | `viewer` |
+| Any other `GET`/`HEAD`/`OPTIONS` (including `GET /api/agent/status`, `GET /api/agent/ca`, `GET /api/assistant/config`, `GET /api/alerts/settings`) | `viewer` |
 | Any other mutation | `operator` |
-| `/api/settings*`, `/api/vault*`, `/api/ansible/config*`, `/api/ansible/collections*` | `admin` |
+| `/api/settings*`, `/api/vault*`, `/api/webhooks*`, `/api/ansible/config*`, `/api/ansible/collections*` | `admin` |
 | `/api/auth/users*`, `/api/auth/tokens*` | `admin` |
+| `/api/sshca*`, `/api/tlsca*`, `/api/agent/enrollment-tokens*`, `/api/agent/revoke*` | `admin` |
+| Mutations (`PUT`/`POST`/`PATCH`/`DELETE`) to `/api/assistant/config*`, `/api/alerts/settings*` | `admin` |
 | `POST /api/nodes`, `PUT|PATCH|DELETE /api/nodes/:id` | `admin` |
 | `/api/nodes/:id/<capability>/...` mutations | `operator` |
 

@@ -42,11 +42,47 @@ func TestRequiredRoleMatrix(t *testing.T) {
 		{http.MethodDelete, "/api/auth/users/admin", RoleAdmin},
 		{http.MethodGet, "/api/webhooks", RoleAdmin},
 		{http.MethodPut, "/api/ansible/config", RoleAdmin},
+		{http.MethodGet, "/api/sshca", RoleAdmin},
+		{http.MethodPost, "/api/sshca/user-certificates", RoleAdmin},
+		{http.MethodGet, "/api/tlsca", RoleAdmin},
+		{http.MethodPost, "/api/tlsca/rotate", RoleAdmin},
+		{http.MethodGet, "/api/agent/enrollment-tokens", RoleAdmin},
+		{http.MethodPost, "/api/agent/enrollment-tokens", RoleAdmin},
+		{http.MethodPost, "/api/agent/revoke", RoleAdmin},
+		{http.MethodGet, "/api/agent/revoke", RoleAdmin},
+
+		// Admin-only mutations whose reads remain viewer-accessible.
+		{http.MethodGet, "/api/assistant/config", RoleViewer},
+		{http.MethodHead, "/api/assistant/config", RoleViewer},
+		{http.MethodPut, "/api/assistant/config", RoleAdmin},
+		{http.MethodPost, "/api/assistant/config", RoleAdmin},
+		{http.MethodGet, "/api/alerts/settings", RoleViewer},
+		{http.MethodOptions, "/api/alerts/settings", RoleViewer},
+		{http.MethodPut, "/api/alerts/settings", RoleAdmin},
+		{http.MethodPatch, "/api/alerts/settings", RoleAdmin},
+
+		// Public CA trust bundle and agent status remain readable by viewers.
+		{http.MethodGet, "/api/agent/status", RoleViewer},
+		{http.MethodGet, "/api/agent/ca", RoleViewer},
 
 		// Node lifecycle.
 		{http.MethodPost, "/api/nodes", RoleAdmin},
 		{http.MethodDelete, "/api/nodes/node-1", RoleAdmin},
 		{http.MethodPut, "/api/nodes/node-1", RoleAdmin},
+		{http.MethodPatch, "/api/nodes/node-1", RoleAdmin},
+
+		// Path canonicalization prevents trailing-slash, duplicate-slash, and dot-segment bypasses.
+		{http.MethodPost, "/api/nodes/", RoleAdmin},
+		{http.MethodPut, "/api/nodes/node-1/", RoleAdmin},
+		{http.MethodPatch, "/api/nodes/node-1/", RoleAdmin},
+		{http.MethodDelete, "/api/nodes/node-1/", RoleAdmin},
+		{http.MethodPost, "/api/nodes/node-1/packages/apply/", RoleOperator},
+		{http.MethodGet, "//api/vault/variables", RoleAdmin},
+		{http.MethodPost, "/api/./vault/decrypt", RoleAdmin},
+		{http.MethodGet, "/api/nodes/../vault/variables", RoleAdmin},
+		{http.MethodPost, "/api/nodes/../sshca/user-certificates", RoleAdmin},
+		{http.MethodPut, "/api/assistant/config/", RoleAdmin},
+		{http.MethodPut, "/api/./alerts/settings", RoleAdmin},
 
 		// Unknown routes still get a safe default.
 		{http.MethodGet, "/api/does-not-exist", RoleViewer},
@@ -63,10 +99,35 @@ func TestIsPublicRoute(t *testing.T) {
 	if !IsPublicRoute(http.MethodPost, "/api/auth/local/login") {
 		t.Fatal("local login must be public")
 	}
+	if !IsPublicRoute(http.MethodGet, "//api/health/") {
+		t.Fatal("canonicalized health route must be public")
+	}
 	if IsPublicRoute(http.MethodGet, "/api/nodes") {
 		t.Fatal("node listing must not be public")
 	}
 	if IsPublicRoute(http.MethodPost, "/api/auth/users") {
 		t.Fatal("user management must not be public")
+	}
+	if IsPublicRoute(http.MethodGet, "/api/health/../vault/variables") {
+		t.Fatal("dot-segment traversal out of health must not be public")
+	}
+}
+
+func TestCleanAPIPath(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"", "/"},
+		{"/api/nodes/", "/api/nodes"},
+		{"//api/vault/variables", "/api/vault/variables"},
+		{"/api/./vault/decrypt", "/api/vault/decrypt"},
+		{"/api/nodes/../vault/variables", "/api/vault/variables"},
+		{"//ws", "/ws"},
+	}
+	for _, tc := range cases {
+		if got := cleanAPIPath(tc.raw); got != tc.want {
+			t.Errorf("cleanAPIPath(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
 	}
 }

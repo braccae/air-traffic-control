@@ -38,9 +38,9 @@ func PrincipalFromContext(ctx context.Context) (Principal, bool) {
 // behaviour and requests run as a full local admin principal.
 func (a *API) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		path := r.URL.Path
-		isAPI := path == "/api" || strings.HasPrefix(path, "/api/")
-		isWS := path == "/ws"
+		cleanPath := cleanAPIPath(r.URL.Path)
+		isAPI := cleanPath == "/api" || strings.HasPrefix(cleanPath, "/api/")
+		isWS := cleanPath == "/ws"
 		if !isAPI && !isWS {
 			next.ServeHTTP(w, r)
 			return
@@ -66,7 +66,7 @@ func (a *API) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		if IsPublicRoute(r.Method, path) {
+		if IsPublicRoute(r.Method, cleanPath) {
 			if hasSession {
 				r = r.WithContext(WithPrincipal(r.Context(), sess.Principal))
 			}
@@ -90,7 +90,7 @@ func (a *API) Middleware(next http.Handler) http.Handler {
 			principal = p
 		}
 
-		minRole := RequiredRole(r.Method, path)
+		minRole := RequiredRole(r.Method, cleanPath)
 		if isWS {
 			minRole = RequiredWebSocketRole()
 		}

@@ -2,14 +2,22 @@ package auth
 
 import (
 	"net/http"
+	pathpkg "path"
 	"strings"
 )
+
+// cleanAPIPath canonicalizes a request path before policy evaluation so
+// trailing slashes, duplicate slashes, and dot-segments cannot bypass route
+// checks.
+func cleanAPIPath(raw string) string {
+	return pathpkg.Clean("/" + raw)
+}
 
 // publicRoute reports whether an /api route can be reached without a session.
 // Only the login surface and the unauthenticated health probe are public;
 // everything else fails closed.
 func publicRoute(method, path string) bool {
-	switch path {
+	switch cleanAPIPath(path) {
 	case "/api/health":
 		return method == http.MethodGet || method == http.MethodHead
 	case "/api/auth/config", "/api/auth/session":
@@ -37,28 +45,39 @@ var adminPrefixes = []string{
 	"/api/vault",
 	"/api/ansible/config",
 	"/api/ansible/collections",
+	"/api/sshca",
+	"/api/tlsca",
+	"/api/agent/enrollment-tokens",
+	"/api/agent/revoke",
+}
+
+// adminMutationPrefixes are route families whose reads stay available to
+// viewers (for masked/read-only UI state) while mutations stay admin-only.
+var adminMutationPrefixes = []string{
+	"/api/assistant/config",
+	"/api/alerts/settings",
 }
 
 // RequiredRole returns the minimum role for a /api request. An empty Role
 // means the route is public. Unknown routes get the safe default (viewer for
 // reads, operator for mutations) and are answered with 404 by the mux.
 func RequiredRole(method, path string) Role {
+	path = cleanAPIPath(path)
 	if publicRoute(method, path) {
 		return ""
 	}
-	path = "/" + strings.TrimPrefix(path, "/")
 
 	for _, prefix := range adminPrefixes {
 		if path == prefix || strings.HasPrefix(path, prefix+"/") {
-			// Plugin/settings listings are still readable by viewers so the UI
-			// can render, but any write or secret endpoint stays admin.
-			if prefix == "/api/settings" && isReadMethod(method) {
-				return RoleAdmin
-			}
-			if prefix == "/api/ansible/collections" && isReadMethod(method) {
-				return RoleAdmin
-			}
 			return RoleAdmin
+		}
+	}
+
+	if !isReadMethod(method) {
+		for _, prefix := range adminMutationPrefixes {
+			if path == prefix || strings.HasPrefix(path, prefix+"/") {
+				return RoleAdmin
+			}
 		}
 	}
 
