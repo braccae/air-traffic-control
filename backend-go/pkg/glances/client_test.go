@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -60,6 +61,39 @@ func TestFetchTelemetry_ParsesGlancesPayload(t *testing.T) {
 	}
 	if telem.NodeID != "node-150" || telem.CPUUsage != 14.5 || telem.MemoryUsedGiB != 32 || telem.MemoryTotalGiB != 64 {
 		t.Errorf("unexpected telemetry: %+v", telem)
+	}
+}
+
+func TestNewClient_DoesNotFollowRedirect(t *testing.T) {
+	installFakeGlances(t, "exit 1")
+
+	var targetHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		fmt.Fprint(w, validGlancesJSON)
+	}))
+	defer target.Close()
+
+	var firstHits atomic.Int32
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		firstHits.Add(1)
+		http.Redirect(w, r, target.URL, http.StatusFound)
+	}))
+	defer first.Close()
+
+	host, port := testServerHostPort(t, first)
+	telem, err := NewClient(host, port).FetchTelemetry("node-redirect")
+	if err == nil {
+		t.Fatalf("expected redirect to surface as an error, got telemetry %+v", telem)
+	}
+	if telem != nil {
+		t.Fatalf("telemetry = %+v, want nil", telem)
+	}
+	if hits := targetHits.Load(); hits != 0 {
+		t.Fatalf("redirect target received %d requests, want 0", hits)
+	}
+	if hits := firstHits.Load(); hits != 2 {
+		t.Fatalf("first server received %d requests, want 2 (/api/4/all and /api/3/all)", hits)
 	}
 }
 

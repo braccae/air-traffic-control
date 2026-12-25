@@ -103,7 +103,13 @@ func Collect(ctx context.Context, runner CommandRunner, opts CollectOptions) (*M
 	} else {
 		client := opts.HTTPClient
 		if client == nil {
-			client = &http.Client{}
+			// Refuse redirects on the default client so a Glances 3xx cannot
+			// forward the request to an unintended target (redirect-based SSRF).
+			client = &http.Client{
+				CheckRedirect: func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			}
 		}
 		resp, hErr := client.Do(req)
 		if hErr != nil {
