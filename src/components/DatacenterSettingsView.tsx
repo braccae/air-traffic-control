@@ -22,6 +22,7 @@ import { CronSchedulesPanel } from './CronSchedulesPanel.tsx';
 import { DatacenterTopologyCard } from './DatacenterTopologyCard.tsx';
 import { DatacenterVarsPage } from './DatacenterVarsPage.tsx';
 import { DatacenterPlaybooksPage } from './DatacenterPlaybooksPage.tsx';
+import { PlaybookLibraryPage } from './PlaybookLibraryPage.tsx';
 import { RcloneRemotesView } from './RcloneRemotesView.tsx';
 import { DatacenterTailscalePage } from './DatacenterTailscalePage.tsx';
 import { DatacenterClockPage } from './DatacenterClockPage.tsx';
@@ -2125,6 +2126,13 @@ export const DatacenterSettingsView: React.FC<DatacenterSettingsViewProps> = ({
   const meta = findDatacenterSettingPage(page);
   if (!meta) return null;
 
+  if (meta.id === 'playbook-library') {
+    return (
+      <SettingsPageFrame page={meta.id}>
+        <PlaybookLibraryPage />
+      </SettingsPageFrame>
+    );
+  }
   if (meta.category === 'playbooks') {
     return (
       <SettingsPageFrame page={meta.id}>
