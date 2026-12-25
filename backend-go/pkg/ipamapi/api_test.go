@@ -537,6 +537,80 @@ func TestIPAMExportServesSameSnapshotAsCSV(t *testing.T) {
 	}
 }
 
+func TestIPAMExportNeutralizesFormulaCells(t *testing.T) {
+	api, store := newTestAPI(t)
+
+	seedHost(t, store, `{"id":"node-a","name":"=HYPERLINK(\"http://x\")","shortName":"alpha","datacenter":"+cmd","ip":"10.0.0.5"}`)
+	if err := store.UpsertHostSection("node-a", "dhcpdns", json.RawMessage(
+		`{"leases":[
+			{"ip":"192.168.1.50","mac":"aa:bb:cc:dd:ee:01","hostname":"@SUM(A1)","expiresAt":"2999-01-01T00:00:00Z"},
+			{"ip":"192.168.1.51","mac":"aa:bb:cc:dd:ee:02","hostname":"printer","expiresAt":"2999-01-01T00:00:00Z"}
+		]}`,
+	)); err != nil {
+		t.Fatalf("seed dhcpdns: %v", err)
+	}
+
+	rec := getIPAMExport(t, api)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/ipam/export = %d: %s", rec.Code, rec.Body.String())
+	}
+	rows := readExportCSV(t, rec.Body.String())
+	if len(rows) != 4 {
+		t.Fatalf("export has %d rows, want header + 3: %v", len(rows), rows)
+	}
+	byIP := make(map[string][]string, len(rows)-1)
+	for _, row := range rows[1:] {
+		byIP[row[0]] = row
+	}
+
+	hostRow := byIP["10.0.0.5"]
+	wantHost := []string{
+		"10.0.0.5", "", "", `'=HYPERLINK("http://x")`, "host", "node-a",
+		`'=HYPERLINK("http://x")`, "'+cmd", "", "false",
+	}
+	if !slices.Equal(hostRow, wantHost) {
+		t.Fatalf("host row = %v, want %v", hostRow, wantHost)
+	}
+
+	triggerLease := byIP["192.168.1.50"]
+	wantTriggerLease := []string{
+		"192.168.1.50", "aa:bb:cc:dd:ee:01", "", "'@SUM(A1)", "lease",
+		"node-a", `'=HYPERLINK("http://x")`, "'+cmd", "", "false",
+	}
+	if !slices.Equal(triggerLease, wantTriggerLease) {
+		t.Fatalf("triggering lease row = %v, want %v", triggerLease, wantTriggerLease)
+	}
+
+	normalLease := byIP["192.168.1.51"]
+	wantNormalLease := []string{
+		"192.168.1.51", "aa:bb:cc:dd:ee:02", "", "printer", "lease",
+		"node-a", `'=HYPERLINK("http://x")`, "'+cmd", "", "false",
+	}
+	if !slices.Equal(normalLease, wantNormalLease) {
+		t.Fatalf("normal lease row = %v, want %v", normalLease, wantNormalLease)
+	}
+}
+
+func TestCsvSafeCell(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"", ""},
+		{"node-a", "node-a"},
+		{"10.0.0.1", "10.0.0.1"},
+		{"'=already", "'=already"},
+		{`=HYPERLINK("http://x")`, `'=HYPERLINK("http://x")`},
+		{"+cmd", "'+cmd"},
+		{"-1+1", "'-1+1"},
+		{"@SUM(A1)", "'@SUM(A1)"},
+		{"\tcmd", "'\tcmd"},
+		{"\rcmd", "'\rcmd"},
+	}
+	for _, tc := range cases {
+		if got := csvSafeCell(tc.in); got != tc.want {
+			t.Fatalf("csvSafeCell(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestIPAMExportEmptyStoreIsHeaderOnly(t *testing.T) {
 	api, _ := newTestAPI(t)
 

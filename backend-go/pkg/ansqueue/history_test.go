@@ -577,6 +577,84 @@ func TestAPIQueueHistoryExport(t *testing.T) {
 	})
 }
 
+func TestAPIQueueHistoryExportNeutralizesFormulaCells(t *testing.T) {
+	_, store, srv := newTestAPI(t, successExec())
+	records := []ExecutionRecord{
+		{
+			TaskID: "task-ok", Title: "Restart nginx", TargetNode: "node-a",
+			TargetHost: "10.0.0.5", Category: "system", Actor: "alice",
+			ActorRole: "operator", Success: true, Changed: false, Failed: false,
+			Error: "permission denied", DurationMs: 42, StartedAt: 1000, FinishedAt: 1042,
+		},
+		{
+			TaskID: `=HYPERLINK("http://x")`, Title: "+cmd", TargetNode: "-1+1",
+			TargetHost: "@SUM(A1)", Category: "\tcategory", Actor: "=actor",
+			ActorRole: "+role", Success: false, Changed: false, Failed: true,
+			Error: `=HYPERLINK("http://x")`, DurationMs: 7, StartedAt: 2000, FinishedAt: 2007,
+		},
+	}
+	for _, record := range records {
+		if _, err := store.RecordExecution(record); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries, err := store.ListExecutions(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("entries = %d, want 2", len(entries))
+	}
+
+	resp, raw := doRawRequest(t, srv, http.MethodGet, "/api/queue/history/export")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	rows, err := csv.NewReader(strings.NewReader(raw)).ReadAll()
+	if err != nil {
+		t.Fatalf("parse CSV: %v", err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("export has %d rows, want header + 2: %v", len(rows), rows)
+	}
+	wantTrigger := []string{
+		fmt.Sprintf("%d", entries[0].ID), `'=HYPERLINK("http://x")`, "'+cmd",
+		"'-1+1", "'@SUM(A1)", "'\tcategory", "'=actor", "'+role",
+		"false", "false", "true", `'=HYPERLINK("http://x")`, "7", "2000", "2007",
+	}
+	if !reflect.DeepEqual(rows[1], wantTrigger) {
+		t.Fatalf("triggering row = %v, want %v", rows[1], wantTrigger)
+	}
+	wantNormal := []string{
+		fmt.Sprintf("%d", entries[1].ID), "task-ok", "Restart nginx", "node-a",
+		"10.0.0.5", "system", "alice", "operator", "true", "false", "false",
+		"permission denied", "42", "1000", "1042",
+	}
+	if !reflect.DeepEqual(rows[2], wantNormal) {
+		t.Fatalf("normal row = %v, want %v", rows[2], wantNormal)
+	}
+}
+
+func TestCsvSafeCell(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"", ""},
+		{"node-a", "node-a"},
+		{"10.0.0.1", "10.0.0.1"},
+		{"'=already", "'=already"},
+		{`=HYPERLINK("http://x")`, `'=HYPERLINK("http://x")`},
+		{"+cmd", "'+cmd"},
+		{"-1+1", "'-1+1"},
+		{"@SUM(A1)", "'@SUM(A1)"},
+		{"\tcmd", "'\tcmd"},
+		{"\rcmd", "'\rcmd"},
+	}
+	for _, tc := range cases {
+		if got := csvSafeCell(tc.in); got != tc.want {
+			t.Fatalf("csvSafeCell(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
 func TestAPIExecuteAttributesActor(t *testing.T) {
 	store := newTestStore(t)
 	api, err := NewAPI(APIOptions{Store: store, RunOptions: Options{WorkDir: t.TempDir(), Exec: successExec()}})

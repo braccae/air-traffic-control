@@ -351,6 +351,20 @@ var alertHistoryExportColumns = []string{
 	"severity", "kind", "source", "message",
 }
 
+// csvSafeCell neutralizes spreadsheet formula triggers at the start of a CSV
+// cell by prefixing a single apostrophe, so spreadsheet apps treat the value
+// as text. Non-triggering values are returned unchanged.
+func csvSafeCell(s string) string {
+	if s == "" {
+		return s
+	}
+	switch s[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + s
+	}
+	return s
+}
+
 // handleAlertHistoryExport serves the same filtered history as
 // GET /api/alerts/history as a CSV attachment, with the limit bounded by the
 // retention window instead of the read endpoint's 500 so offline analysis can
@@ -386,15 +400,15 @@ func (a *API) handleAlertHistoryExport(w http.ResponseWriter, r *http.Request) {
 	for _, entry := range entries {
 		if err := writer.Write([]string{
 			strconv.FormatInt(entry.ID, 10),
-			entry.RecordedAt,
-			entry.Transition,
-			entry.HostID,
-			entry.Hostname,
-			entry.Datacenter,
-			entry.Severity,
-			entry.Kind,
-			entry.Source,
-			entry.Message,
+			csvSafeCell(entry.RecordedAt),
+			csvSafeCell(entry.Transition),
+			csvSafeCell(entry.HostID),
+			csvSafeCell(entry.Hostname),
+			csvSafeCell(entry.Datacenter),
+			csvSafeCell(entry.Severity),
+			csvSafeCell(entry.Kind),
+			csvSafeCell(entry.Source),
+			csvSafeCell(entry.Message),
 		}); err != nil {
 			// The status and headers are already on the wire, so a write
 			// error can only stop the stream.
