@@ -74,6 +74,7 @@ import (
 	"air-traffic-control/backend/pkg/updateplan"
 	"air-traffic-control/backend/pkg/upsapi"
 	"air-traffic-control/backend/pkg/vaultapi"
+	"air-traffic-control/backend/pkg/vmtemplates"
 	"air-traffic-control/backend/pkg/webhooks"
 	"air-traffic-control/backend/pkg/websocket"
 	_ "air-traffic-control/backend/plugins/all"
@@ -787,6 +788,16 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 		} else {
 			historyQuery = history
 			services.alertHistory = history
+		}
+
+		// VM templates share the cache database file but own their own table.
+		// They are optional like alert history: a failure only disables the
+		// API and leaves the rest of the daemon running.
+		if vmTemplatesStore, err := vmtemplates.OpenStore(resolvedDB, vmtemplates.StoreOptions{}); err != nil {
+			log.Printf("vm templates API disabled: %v", err)
+		} else {
+			services.vmTemplates = vmTemplatesStore
+			vmtemplates.NewAPI(vmTemplatesStore).Register(mux)
 		}
 
 		// API mutation audit log shares the cache database file but owns its
@@ -1569,6 +1580,8 @@ type daemonServices struct {
 	// auditStore records mutating API requests. Nil when the audit log is
 	// disabled; the middleware then passes through and /api/audit answers 503.
 	auditStore *auditapi.Store
+	// vmTemplates stores golden VM templates. Nil when the API is disabled.
+	vmTemplates *vmtemplates.Store
 }
 
 // cleanupStep is one bounded shutdown action.
@@ -1689,6 +1702,12 @@ func (d *daemonServices) closeStore(ctx context.Context) {
 		{"audit store", func() error {
 			if d.auditStore != nil {
 				return d.auditStore.Close()
+			}
+			return nil
+		}},
+		{"vm templates store", func() error {
+			if d.vmTemplates != nil {
+				return d.vmTemplates.Close()
 			}
 			return nil
 		}},

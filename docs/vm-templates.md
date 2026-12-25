@@ -1,10 +1,24 @@
 # VM Template Library Core
 
-`backend-go/pkg/vmtemplates` implements Item 307 Increment 1: a SQLite-backed
+`backend-go/pkg/vmtemplates` implements Item 307: a SQLite-backed
 golden VM template store, a cloud-init YAML generator, a staging-only Ansible
-provisioning compiler for `libvirt` and `proxmox`, and the HTTP API. Wiring the
-API into `backend-go/main.go` and adding the React UI are intentionally left to
-follow-up increments.
+provisioning compiler for `libvirt` and `proxmox`, and the HTTP API. The daemon
+wires the store and API in `backend-go/main.go`; the React UI remains a
+follow-up increment.
+
+## Daemon wiring
+
+`backend-go/main.go` opens the store inside the SQLite-backed API block using
+the shared resolved database path (`resolvedDB`, i.e. `data/hosts-cache.sqlite`
+by default, so the `vm_templates` table lives beside the host cache and works
+in `:memory:` mode) with `vmtemplates.OpenStore(resolvedDB, vmtemplates.StoreOptions{})`.
+On success it registers all `/api/vm-templates*` routes with
+`vmtemplates.NewAPI(store).Register(mux)`, keeps the store on `daemonServices`,
+and closes it during graceful shutdown via `closeStore`. If the store cannot be
+opened the daemon logs `vm templates API disabled: <error>` and continues
+without the routes. The routes inherit the daemon's global auth and audit
+middleware; no separate RBAC policy is added. The React UI for managing
+templates is a separate follow-up increment.
 
 ## Storage (`store.go`)
 
@@ -173,8 +187,6 @@ is likewise used.
 
 ## Follow-ups
 
-- Wire `vmtemplates.NewAPI(store).Register(mux)` into `backend-go/main.go` and
-  decide the production database path/lifecycle.
 - Add UI screens for managing golden templates, rendering cloud-init previews,
   and staging provisioning tasks in the Console queue.
 - Add agent/host execution coverage for the compiled `virt-install` and `qm`
