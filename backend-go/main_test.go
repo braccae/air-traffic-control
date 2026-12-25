@@ -105,6 +105,50 @@ func pinTailscaleDialer(t *testing.T) *recordingDialer {
 	return d
 }
 
+// TestServerMux_DriftRoutesAreMounted proves the read-only drift API is wired
+// into the daemon mux when the host cache is available: GET /api/drift answers
+// with a successful empty report and POST /api/drift/evaluate evaluates a
+// supplied baseline (and rejects malformed YAML).
+func TestServerMux_DriftRoutesAreMounted(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "hosts-cache.sqlite")
+	store, err := hostcache.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open host cache: %v", err)
+	}
+	mux := newTestServerMux(t, nil, nil, dbPath, store)
+
+	rec := serveTestMux(mux, http.MethodGet, "/api/drift")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/drift = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var getBody map[string]any
+	if err := json.NewDecoder(rec.Body).Decode(&getBody); err != nil {
+		t.Fatalf("decode GET /api/drift: %v", err)
+	}
+	if getBody["success"] != true {
+		t.Fatalf("GET /api/drift success = %v, want true", getBody["success"])
+	}
+
+	for _, tc := range []struct {
+		name string
+		body string
+		code int
+	}{
+		{name: "valid YAML", body: "defaults:\n  packages:\n    git: present\n", code: http.StatusOK},
+		{name: "invalid YAML", body: "defaults: [unterminated", code: http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/api/drift/evaluate", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/x-yaml")
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != tc.code {
+				t.Fatalf("POST /api/drift/evaluate = %d, want %d: %s", rec.Code, tc.code, rec.Body.String())
+			}
+		})
+	}
+}
+
 func TestPodmanProbeEndpoint_ReturnsUnprivilegedUsers(t *testing.T) {
 	mgr := podman.NewManager(&testSSHRunner{}, ssh.Config{Host: "192.168.1.150", Port: 22, User: "root"})
 	mux := newTestServerMux(t, nil, mgr, "", nil)
