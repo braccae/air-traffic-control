@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"regexp"
 	"strconv"
 	"strings"
@@ -21,9 +22,23 @@ var (
 		"public": true, "internal": true, "trusted": true, "dmz": true,
 		"drop": true, "block": true, "work": true, "home": true, "external": true,
 	}
-	reIfaceName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,14}$`)
-	reDigits    = regexp.MustCompile(`^\d+$`)
+	reIfaceName           = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,14}$`)
+	reDigits              = regexp.MustCompile(`^\d+$`)
+	reFirewallService     = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
+	validFirewallPolicies = map[string]bool{"ACCEPT": true, "DROP": true, "REJECT": true}
 )
+
+func validateIPAddress(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("IP address cannot be empty")
+	}
+	ip := net.ParseIP(trimmed)
+	if ip == nil {
+		return "", fmt.Errorf("Invalid IP address '%s'", trimmed)
+	}
+	return ip.String(), nil
+}
 
 type ValidationResult struct {
 	Valid      bool
@@ -422,6 +437,9 @@ func BuildFirewallAddCommand(rule FirewallRuleInput) (string, error) {
 	if policy == "" {
 		policy = "ACCEPT"
 	}
+	if !validFirewallPolicies[policy] {
+		return "", fmt.Errorf("Invalid firewall policy '%s'. Allowed: ACCEPT, DROP, REJECT", rule.Policy)
+	}
 	proto := "tcp"
 	if strings.TrimSpace(rule.Protocol) != "" {
 		pv := validateProtocol(rule.Protocol)
@@ -443,15 +461,21 @@ func BuildFirewallAddCommand(rule FirewallRuleInput) (string, error) {
 		}
 		spec := fmt.Sprintf("port=%s:proto=%s:toport=%s", portVal.Normalized, proto, toportVal.Normalized)
 		if strings.TrimSpace(rule.Toaddr) != "" {
-			spec += fmt.Sprintf(":toaddr=%s", strings.TrimSpace(rule.Toaddr))
+			toaddr, err := validateIPAddress(rule.Toaddr)
+			if err != nil {
+				return "", err
+			}
+			spec += fmt.Sprintf(":toaddr=%s", toaddr)
 		}
 		cmd := fmt.Sprintf("sudo firewall-cmd --permanent --zone=%s --add-forward-port=%s && sudo firewall-cmd --reload", zone, spec)
 		return cmd, nil
 	}
 
 	// Service rule
-	if strings.TrimSpace(rule.Service) != "" {
-		svc := regexp.MustCompile(`[^a-zA-Z0-9_-]`).ReplaceAllString(strings.TrimSpace(rule.Service), "")
+	if svc := strings.TrimSpace(rule.Service); svc != "" {
+		if !reFirewallService.MatchString(svc) {
+			return "", fmt.Errorf("Invalid firewall service '%s'", svc)
+		}
 		return fmt.Sprintf("sudo firewall-cmd --permanent --zone=%s --add-service=%s && sudo firewall-cmd --reload", zone, svc), nil
 	}
 
@@ -478,11 +502,10 @@ func BuildFirewallAddCommand(rule FirewallRuleInput) (string, error) {
 			parts = append(parts, `protocol value="icmp"`)
 		} else if strings.TrimSpace(rule.Port) != "" {
 			pv := validatePortOrRange(rule.Port)
-			p := pv.Normalized
-			if p == "" {
-				p = strings.TrimSpace(rule.Port)
+			if !pv.Valid {
+				return "", errors.New(pv.Error)
 			}
-			parts = append(parts, fmt.Sprintf(`port port="%s" protocol="%s"`, p, proto))
+			parts = append(parts, fmt.Sprintf(`port port="%s" protocol="%s"`, pv.Normalized, proto))
 		}
 		parts = append(parts, strings.ToLower(policy))
 
@@ -495,13 +518,13 @@ func BuildFirewallAddCommand(rule FirewallRuleInput) (string, error) {
 		return cmd, nil
 	}
 
-	portVal := validatePortOrRange(rule.Port)
-	p := portVal.Normalized
-	if p == "" {
-		p = strings.TrimSpace(rule.Port)
-	}
-	if p == "" {
-		p = "80"
+	p := "80"
+	if strings.TrimSpace(rule.Port) != "" {
+		portVal := validatePortOrRange(rule.Port)
+		if !portVal.Valid {
+			return "", errors.New(portVal.Error)
+		}
+		p = portVal.Normalized
 	}
 	cmd := fmt.Sprintf("sudo firewall-cmd --permanent --zone=%s --add-port=%s/%s", zone, p, proto)
 	if inIface != "any" {
@@ -524,33 +547,76 @@ func BuildFirewallDeleteCommand(rule FirewallDeleteInput) (string, error) {
 	zoneVal := validateZone(rule.Zone)
 	zone := zoneVal.Normalized
 
-	if strings.TrimSpace(rule.RawRule) != "" {
-		return fmt.Sprintf("sudo firewall-cmd --permanent --zone=%s --remove-rich-rule='%s' && sudo firewall-cmd --reload", zone, strings.TrimSpace(rule.RawRule)), nil
-	}
-
-	if strings.HasPrefix(rule.RuleID, "rich:") {
-		decoded, err := base64.StdEncoding.DecodeString(rule.RuleID[5:])
-		if err == nil {
-			return fmt.Sprintf("sudo firewall-cmd --permanent --zone=%s --remove-rich-rule='%s' && sudo firewall-cmd --reload", zone, strings.TrimSpace(string(decoded))), nil
+	if raw := strings.TrimSpace(rule.RawRule); raw != "" {
+		if strings.ContainsAny(raw, "\x00\r\n") {
+			return "", errors.New("Invalid firewall rich rule: contains control characters")
 		}
+		return fmt.Sprintf("sudo firewall-cmd --permanent --zone=%s --remove-rich-rule='%s' && sudo firewall-cmd --reload", zone, escapeShellSingleQuote(raw)), nil
 	}
 
-	if strings.HasPrefix(rule.RuleID, "svc:") {
-		svc := strings.TrimSpace(rule.RuleID[4:])
+	ruleID := strings.TrimSpace(rule.RuleID)
+	if strings.HasPrefix(ruleID, "rich:") {
+		decoded, err := base64.StdEncoding.DecodeString(ruleID[5:])
+		if err != nil {
+			return "", fmt.Errorf("Invalid base64 firewall rich rule: %w", err)
+		}
+		richRule := strings.TrimSpace(string(decoded))
+		if richRule == "" {
+			return "", errors.New("Decoded firewall rich rule cannot be empty")
+		}
+		if strings.ContainsAny(richRule, "\x00\r\n") {
+			return "", errors.New("Invalid firewall rich rule: contains control characters")
+		}
+		return fmt.Sprintf("sudo firewall-cmd --permanent --zone=%s --remove-rich-rule='%s' && sudo firewall-cmd --reload", zone, escapeShellSingleQuote(richRule)), nil
+	}
+
+	if strings.HasPrefix(ruleID, "svc:") {
+		svc := strings.TrimSpace(ruleID[4:])
+		if !reFirewallService.MatchString(svc) {
+			return "", fmt.Errorf("Invalid firewall service '%s'", svc)
+		}
 		return fmt.Sprintf("sudo firewall-cmd --permanent --zone=%s --remove-service=%s && sudo firewall-cmd --reload", zone, svc), nil
 	}
 
-	if strings.TrimSpace(rule.Service) != "" {
-		return fmt.Sprintf("sudo firewall-cmd --permanent --zone=%s --remove-service=%s && sudo firewall-cmd --reload", zone, strings.TrimSpace(rule.Service)), nil
+	if svc := strings.TrimSpace(rule.Service); svc != "" {
+		if !reFirewallService.MatchString(svc) {
+			return "", fmt.Errorf("Invalid firewall service '%s'", svc)
+		}
+		return fmt.Sprintf("sudo firewall-cmd --permanent --zone=%s --remove-service=%s && sudo firewall-cmd --reload", zone, svc), nil
 	}
 
-	portSpec := rule.Port
+	portSpec := strings.TrimSpace(rule.Port)
 	if portSpec == "" {
-		portSpec = rule.RuleID
+		portSpec = ruleID
 	}
-	portFormatted := portSpec
-	if !strings.Contains(portFormatted, "/") && strings.TrimSpace(rule.Protocol) != "" {
-		portFormatted = fmt.Sprintf("%s/%s", portFormatted, strings.TrimSpace(rule.Protocol))
+	if portSpec == "" {
+		return "", errors.New("Firewall rule port or ID is required")
+	}
+
+	parts := strings.Split(portSpec, "/")
+	if len(parts) > 2 {
+		return "", fmt.Errorf("Invalid firewall port specification '%s'", portSpec)
+	}
+	portVal := validatePortOrRange(parts[0])
+	if !portVal.Valid {
+		return "", errors.New(portVal.Error)
+	}
+
+	protoRaw := strings.TrimSpace(rule.Protocol)
+	if len(parts) == 2 {
+		if strings.TrimSpace(parts[1]) == "" {
+			return "", fmt.Errorf("Invalid firewall port specification '%s': protocol after '/' cannot be empty", portSpec)
+		}
+		protoRaw = strings.TrimSpace(parts[1])
+	}
+
+	portFormatted := portVal.Normalized
+	if protoRaw != "" {
+		protoVal := validateProtocol(protoRaw)
+		if !protoVal.Valid {
+			return "", errors.New(protoVal.Error)
+		}
+		portFormatted = fmt.Sprintf("%s/%s", portVal.Normalized, protoVal.Normalized)
 	}
 	return fmt.Sprintf("sudo firewall-cmd --permanent --zone=%s --remove-port=%s && sudo firewall-cmd --reload", zone, portFormatted), nil
 }
