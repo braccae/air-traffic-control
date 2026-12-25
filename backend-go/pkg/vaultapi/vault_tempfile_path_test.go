@@ -31,17 +31,16 @@ func deepPath(t *testing.T, n int) string {
 	return dir
 }
 
-func TestDecryptVaultStringPayloadWriteError(t *testing.T) {
+func TestDecryptVaultStringTempFileWriteError(t *testing.T) {
 	clearVaultEnv(t)
 	repo := t.TempDir()
 	installFakeAnsibleVault(t, `exit 0`)
 
-	// The password file path fits (4094 bytes), the slightly longer payload
-	// file path does not (4097 bytes).
-	t.Setenv("TMPDIR", deepPath(t, 4065))
+	// Any temp file name appended to this directory crosses PATH_MAX.
+	t.Setenv("TMPDIR", deepPath(t, 4090))
 
 	if _, err := DecryptVaultString(context.Background(), repo, "$ANSIBLE_VAULT;1.1;AES256\n31323334", DecryptOptions{Password: "pass"}); err == nil {
-		t.Fatal("expected the oversized payload temp path to fail")
+		t.Fatal("expected the oversized temp path to fail")
 	}
 }
 
