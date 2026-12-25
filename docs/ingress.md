@@ -217,11 +217,39 @@ Runs non-interactive ACME certificate renewal or a non-mutating dry-run check.
 | `caddy`    | `false`  | `["caddy", "reload", "--config", "/etc/caddy/Caddyfile"]`   |
 | `caddy`    | `true`   | `["caddy", "validate", "--config", "/etc/caddy/Caddyfile"]` |
 
+## UI staging controls
+
+`IngressView.tsx` renders a per-host **Ingress Management (staged)** section for
+every host present in the overview. The view fetches `GET /api/ingress` and
+`GET /api/nodes` in parallel; when `/api/nodes` fails or a host has no matching
+node record, the inventory still renders and every staging button stays
+disabled with a tooltip explaining that the host is not in the node list.
+
+Each host card provides:
+
+- **Proxy selector** (`caddy`, `nginx`, `traefik`) defaulting to the host's
+  first detected route proxy when recognized, otherwise `caddy`, with
+  **Validate config** and **Reload proxy** buttons.
+- **Certificate provider selector** (`certbot`, `caddy`, default `certbot`) with
+  **Renew cert (dry-run)** and **Renew cert** buttons.
+- **Per-host staging feedback** showing either the staged task title with a
+  reminder to confirm it in Global Tasks, or the daemon/queue error verbatim.
+
+`src/utils/ingressActions.ts` mirrors `src/utils/bmcPowerActions.ts`: it
+validates each request against the closed option allowlists (`proxy`, `provider`,
+boolean `dryRun`), compiles through
+`compileDaemonPluginMutation(node, 'network', 'ingress', action, options)`, and
+stages the resulting task with `stageTaskInQueue` (`POST /api/queue/task`). It
+never calls `/api/queue/execute` or any direct execution endpoint; execution
+always waits for operator confirmation in Global Tasks.
+
+Offline tests in `src/components/IngressView.test.tsx` cover strict enum and
+option validation for all three actions, compilation and staging payloads via a
+fake `fetch` (asserting `/api/queue/execute` is never called), and SSR
+rendering of enabled/disabled per-host controls and staging notices.
+
 ## Current limitations
 
-- Management actions are implemented on the backend `network/ingress` plugin
-  for staging into the Ansible mutation queue, but are not yet wired into
-  `IngressView.tsx` buttons/dialogs (tracked as the next follow-up).
 - No live proxy API queries (Caddy admin API, Traefik API, nginx status); only
   configuration files and certificate files are read.
 - No per-node custom plugin view; the collector appears through the standard
@@ -231,9 +259,6 @@ Runs non-interactive ACME certificate renewal or a non-mutating dry-run check.
 
 ## Follow-ups
 
-- UI wiring in `IngressView.tsx` to invoke and stage `validate_config`,
-  `reload_proxy`, and `renew_cert` through the Ansible mutation queue with
-  confirmation dialogs.
 - Optional live proxy API discovery when an operator exposes the admin API.
 - A dedicated per-node view and context-menu entries once the read-only
   inventory is in use.
