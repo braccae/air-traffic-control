@@ -359,6 +359,7 @@ export type DatacenterSettingCategoryId = 'playbooks' | 'automation' | 'variable
 
 export type DatacenterSettingPageId =
   | 'playbook-editor'
+  | 'playbook-library'
   | 'datacenter-vars'
   | 'rclone-remotes'
   | 'storage/mdraid'
@@ -428,6 +429,14 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'menu_book',
         description: 'List, create, edit and run playbooks from ansible/playbooks',
         slug: 'playbooks',
+      },
+      {
+        id: 'playbook-library',
+        category: 'playbooks',
+        title: 'Playbook Library',
+        icon: 'library_books',
+        description: 'Curated Ansible jobs with parameters, dry-run YAML preview and staging into the mutation queue',
+        slug: 'playbook-library',
       },
     ],
   },

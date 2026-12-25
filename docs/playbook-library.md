@@ -147,11 +147,44 @@ Hardening and status codes:
 - A nil stager returns `503` from `POST .../stage`.
 - A stager error returns `500` without leaking the underlying error text.
 
+## UI (Datacenter settings)
+
+The **Playbook Library** page lives under *Datacenter Settings → Playbooks*
+(`#/datacenter/settings/playbooks/playbook-library`, page id/slug
+`playbook-library`) and is rendered by `src/components/PlaybookLibraryPage.tsx`.
+
+- **Catalog:** on mount it calls `GET /api/playbook-library` and groups jobs by
+  category with category filter chips, a risk badge (`low` / `medium` / `high`),
+  check-mode support, and the job description, loading and retryable error
+  states, plus an honest empty state.
+- **Parameters:** selecting a job builds its parameter form from `params[]`
+  with schema defaults prefilled. Inputs cover `string`, `int`, `bool` and
+  `enum`; `src/utils/playbookLibrary.ts` coerces form input to the schema types
+  (base-10 integers with `min`/`max`, enum membership, trimmed strings with
+  pattern/string safety checks, booleans) and returns field-only validation
+  errors without echoing submitted values. Target hostnames are validated
+  against `^[A-Za-z0-9][A-Za-z0-9._-]*$` (1..253 characters).
+- **Dry-run preview:** the `checkMode` toggle defaults to on; **Preview dry-run
+  YAML** calls `POST /api/playbook-library/{id}/render` with
+  `{targetHost, checkMode, params}` and shows the returned YAML in an escaped
+  `<pre>` block (no `dangerouslySetInnerHTML`).
+- **Staging:** **Stage task** calls `POST /api/playbook-library/{id}/stage`
+  with the same payload. When `checkMode` is off an inline interruptive
+  confirmation step is required before the request is sent. Success shows the
+  stage receipt (including `taskId`), while errors are surfaced verbatim,
+  including HTTP `404` (backend not wired) and HTTP `503` (stager unavailable).
+  Actions are disabled while requests are in flight, stale responses are
+  ignored, and the page never calls `/api/queue/execute` directly.
+
+**Wiring note:** mounting `playbooklib.NewAPI(stager)` in `backend-go/main.go`
+with a concrete `QueueStager` remains a separate follow-up increment; until it
+lands the UI works standalone and degrades clearly on `404`/`503`.
+
 ## Follow-ups
 
 - Wire `playbooklib.NewAPI` into `backend-go/main.go` with a concrete
   `QueueStager` that stages into `pkg/ansqueue`.
-- Add UI for browsing the catalog, editing parameters, previewing the dry-run
-  YAML and staging tasks.
+- UI for browsing the catalog, editing parameters, previewing the dry-run
+  YAML and staging tasks is implemented (see *UI (Datacenter settings)*).
 - Authentication/RBAC integration for the new routes, matching the rest of the
   daemon HTTP surface.
