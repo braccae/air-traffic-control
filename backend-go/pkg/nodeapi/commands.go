@@ -885,13 +885,15 @@ if re.search(pattern, content):
 else:
     if content and not content.endswith('\n'): content += '\n'
     content += '\n' + new_block
-tmp_path = sys.argv[1] if len(sys.argv) > 1 else '/tmp/smb.conf.$$.tmp'
+if len(sys.argv) < 2 or not sys.argv[1]:
+    sys.exit('missing temp file path argument')
+tmp_path = sys.argv[1]
 with open(tmp_path, 'w') as f: f.write(content)`, string(jsonCleanName))
 
 	escapedPython := escapeShellSingleQuote(pythonScript)
 
 	commands := []string{
-		`TMP_FILE="/tmp/smb.conf.$$.tmp"`,
+		`TMP_FILE=$(mktemp /tmp/smb.conf.XXXXXX) || { echo 'Failed to create temporary smb.conf' >&2; exit 1; }`,
 		fmt.Sprintf("printf '%%s\\n' '%s' | python3 -c '%s' \"$TMP_FILE\"", escapedBlock, escapedPython),
 		"sudo cp /etc/samba/smb.conf /etc/samba/smb.conf.bak 2>/dev/null || true",
 		"sudo mv \"$TMP_FILE\" /etc/samba/smb.conf",
