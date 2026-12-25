@@ -118,6 +118,7 @@ func (m *Manifest) Validate() error {
 			if err := validateRuleSet(&rs); err != nil {
 				return err
 			}
+			scope[k] = rs
 		}
 	}
 	return nil

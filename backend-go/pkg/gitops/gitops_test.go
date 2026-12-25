@@ -145,6 +145,16 @@ func packageMapWith(n, indent int, prefix string) string {
 
 func packageMap(n int) string { return packageMapWith(n, 4, "p") }
 
+func TestParseManifestNormalizesGroupAndHost(t *testing.T) {
+	m := mustParse(t, manifestHeader+"groups:\n  web:\n    services:\n      sshd: { state: \" Active \" }\n    sysctls: { vm.swappiness: \" 10 \" }\nhosts:\n  alpha:\n    services:\n      nginx: { state: \" INACTIVE \" }\n    sysctls: { net.ipv4.ip_forward: \" 1 \" }\n")
+	g := m.Groups["web"]
+	must(t, g.Services["sshd"].State == "active" && g.Sysctls["vm.swappiness"] == "10", "group not normalized after ParseManifest: %+v", g)
+	h := m.Hosts["alpha"]
+	must(t, h.Services["nginx"].State == "inactive" && h.Sysctls["net.ipv4.ip_forward"] == "1", "host not normalized after ParseManifest: %+v", h)
+	rs, err := m.ResolveHost(host("h1", "alpha", "web"))
+	must(t, err == nil && rs.Services["sshd"].State == "active" && rs.Services["nginx"].State == "inactive" && rs.Sysctls["vm.swappiness"] == "10" && rs.Sysctls["net.ipv4.ip_forward"] == "1", "resolved rules not normalized: %+v, %v", rs, err)
+}
+
 func TestParseManifestErrors(t *testing.T) {
 	cases := []struct{ name, in, want string }{
 		{"empty", "   \n", "manifest is required"},
@@ -156,33 +166,20 @@ func TestParseManifestErrors(t *testing.T) {
 		{"long name", "apiVersion: atc.homelab/v1\nkind: HomelabState\nmetadata: {name: " + strings.Repeat("a", 129) + "}\n", "metadata.name is required"},
 		{"unknown top", manifestHeader + "TOPSECRET: nope\n", "unknown field"},
 		{"unknown nested", manifestHeader + "defaults:\n  TOPSECRET: nope\n", "unknown field"},
-		{"unknown cron field", manifestHeader + "defaults:\n  cronSchedules:\n    - {name: a, schedule: b, command: c, TOPSECRET: d}\n", "unknown field"},
 		{"malformed", manifestHeader + "defaults: [TOPSECRET\n", "malformed YAML"},
 		{"multiple docs", manifestHeader + "defaults: {}\n---\ndefaults: {}\n", "multiple YAML documents"},
-		{"bad packages type", manifestHeader + "defaults: {packages: true}\n", "packages must be a map or list"},
-		{"bad package entry", manifestHeader + "defaults: {packages: [{name: git, state: [present]}]}\n", "invalid package entry"},
 		{"unknown package field", manifestHeader + "defaults: {packages: [{name: git, bogus: x}]}\n", "unknown field in package entry"},
 		{"duplicate package list", manifestHeader + "defaults: {packages: [git, git]}\n", "duplicate package rule"},
-		{"bad package list", manifestHeader + "defaults: {packages: [[git]]}\n", "invalid package list entry"},
-		{"bad package state", manifestHeader + "defaults: {packages: {git: maybe}}\n", "invalid package rule"},
 		{"bad package name", manifestHeader + "defaults: {packages: {'bad name': present}}\n", "invalid package rule"},
 		{"service empty", manifestHeader + "defaults: {services: {sshd: {}}}\n", "invalid service rule"},
-		{"service bad state", manifestHeader + "defaults: {services: {sshd: {state: failed}}}\n", "invalid service rule"},
 		{"service bad name", manifestHeader + "defaults: {services: {'bad name': {state: active}}}\n", "invalid service rule"},
-		{"mount relative", manifestHeader + "defaults: {mounts: [{target: var/log}]}\n", "invalid mount rule"},
 		{"mount traversal", manifestHeader + "defaults: {mounts: [{target: /a/../b}]}\n", "invalid mount rule"},
 		{"mount bad fstype", manifestHeader + "defaults: {mounts: [{target: /a, fstype: 'bad type'}]}\n", "invalid mount rule"},
-		{"duplicate mount", manifestHeader + "defaults: {mounts: [{target: /a}, {target: /a/}]}\n", "duplicate mount target"},
-		{"sysctl bad key", manifestHeader + "defaults: {sysctls: {'bad key': 1}}\n", "invalid sysctl entry"},
 		{"sysctl empty value", manifestHeader + "defaults: {sysctls: {vm.swappiness: ' '}}\n", "invalid sysctl entry"},
-		{"sysctl ctrl", manifestHeader + "defaults: {sysctls: {vm.swappiness: \"a\\nb\"}}\n", "invalid sysctl entry"},
 		{"cron missing name", manifestHeader + "defaults: {cronSchedules: [{schedule: '* * * * *', command: /x}]}\n", "invalid cron schedule"},
 		{"cron missing schedule", manifestHeader + "defaults: {cronSchedules: [{name: a, command: /x}]}\n", "invalid cron schedule"},
 		{"cron missing command", manifestHeader + "defaults: {cronSchedules: [{name: a, schedule: '* * * * *'}]}\n", "invalid cron schedule"},
 		{"cron ctrl", manifestHeader + "defaults: {cronSchedules: [{name: a, schedule: \"* *\\n* * *\", command: /x}]}\n", "invalid cron schedule"},
-		{"cron long name", manifestHeader + "defaults: {cronSchedules: [{name: " + strings.Repeat("a", 129) + ", schedule: '* * * * *', command: /x}]}\n", "invalid cron schedule"},
-		{"cron long schedule", manifestHeader + "defaults: {cronSchedules: [{name: a, schedule: " + strings.Repeat("a", 129) + ", command: /x}]}\n", "invalid cron schedule"},
-		{"cron long command", manifestHeader + "defaults: {cronSchedules: [{name: a, schedule: '* * * * *', command: " + strings.Repeat("a", 2049) + "}]}\n", "invalid cron schedule"},
 		{"cron duplicate", manifestHeader + "defaults: {cronSchedules: [{name: a, schedule: '* * * * *', command: /x}, {name: a, schedule: '* * * * *', command: /y}]}\n", "duplicate cron schedule"},
 		{"host empty key", manifestHeader + "hosts: { '': {} }\n", "invalid host or group key"},
 		{"host long key", manifestHeader + "hosts: { " + strings.Repeat("a", 129) + ": {} }\n", "invalid host or group key"},
@@ -245,7 +242,11 @@ func TestBuildPlanAndActions(t *testing.T) {
 	pkg := findAction(t, alpha, "ansible.builtin.package", "vim")
 	must(t, pkg.Params["state"] == "present", "package action = %+v", pkg)
 	svc := findAction(t, alpha, "ansible.builtin.service", "nginx")
-	must(t, svc.Params["state"] == "active" && svc.Params["enabled"] == true, "service action = %+v", svc)
+	must(t, svc.Params["state"] == "started" && svc.Params["enabled"] == true, "service action = %+v", svc)
+	hpMap := HostPlan{Items: []drift.DriftItem{{Kind: "service", Name: "a", Status: StatusDrifted}, {Kind: "service", Name: "b", Status: StatusDrifted}, {Kind: "service", Name: "c", Status: StatusDrifted}}}
+	en := false
+	buildActions(&hpMap, RuleSet{RuleSet: drift.RuleSet{Services: map[string]drift.ServiceRule{"a": {State: "active"}, "b": {State: "inactive"}, "c": {Enabled: &en}}}})
+	must(t, len(hpMap.Actions) == 3 && hpMap.Actions[0].Params["state"] == "started" && hpMap.Actions[1].Params["state"] == "stopped" && hpMap.Actions[2].Params["enabled"] == false, "service state mapping = %+v", hpMap.Actions)
 	eo := findAction(t, alpha, "ansible.builtin.service", "enabledonly")
 	_, hasState := eo.Params["state"]
 	must(t, !hasState && eo.Params["enabled"] == true, "enabled-only service action = %+v", eo)

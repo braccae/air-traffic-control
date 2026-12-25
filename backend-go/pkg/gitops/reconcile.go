@@ -210,7 +210,7 @@ func buildActions(hp *HostPlan, rs RuleSet) {
 		case "service":
 			sr, params := rs.Services[it.Name], map[string]any{"name": it.Name}
 			if sr.State != "" {
-				params["state"] = sr.State
+				params["state"] = map[string]string{"active": "started", "inactive": "stopped"}[sr.State]
 			}
 			if sr.Enabled != nil {
 				params["enabled"] = *sr.Enabled

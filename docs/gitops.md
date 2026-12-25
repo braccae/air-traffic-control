@@ -31,7 +31,7 @@ Optional scopes: `defaults`, `groups.<name>` and `hosts.<name>`. Rules are merge
 
 - Packages are keyed by package name (`present` or `absent`). A list of names or
   `{name, state}` entries is also accepted.
-- Services are keyed by unit name with `state: active|inactive` and optional `enabled: true|false`.
+- Services are keyed by unit name with `state: active|inactive` and optional `enabled: true|false`. Staged `ansible.builtin.service` actions translate `active` to `started` and `inactive` to `stopped`; enabled-only rules omit `state`.
 - Mounts are a list of `{target: /absolute/path, fstype?: ext4}` entries (targets are cleaned
   and must not contain traversal; duplicate targets are rejected).
 - Sysctls are a `key: value` map.
@@ -111,7 +111,7 @@ Drifted items generate native declarative `plugin.TaskStep` actions only:
 | Drift kind | Ansible module | Parameters |
 | --- | --- | --- |
 | package | `ansible.builtin.package` | `name`, `state: present\|absent` |
-| service | `ansible.builtin.service` | `name`, `state`, optional `enabled` |
+| service | `ansible.builtin.service` | `name`, `state: started|stopped` (mapped from `active|inactive`), optional `enabled` |
 | mount | `ansible.posix.mount` | `path`, `state: mounted`, optional `fstype` |
 | sysctl | `ansible.posix.sysctl` | `name`, `value`, `state: present`, `reload: true` |
 
