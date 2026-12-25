@@ -23,6 +23,7 @@ import { DatacenterTopologyCard } from './DatacenterTopologyCard.tsx';
 import { DatacenterVarsPage } from './DatacenterVarsPage.tsx';
 import { DatacenterPlaybooksPage } from './DatacenterPlaybooksPage.tsx';
 import { PlaybookLibraryPage } from './PlaybookLibraryPage.tsx';
+import { ConfigDriftPage } from './ConfigDriftPage.tsx';
 import { RcloneRemotesView } from './RcloneRemotesView.tsx';
 import { DatacenterTailscalePage } from './DatacenterTailscalePage.tsx';
 import { DatacenterClockPage } from './DatacenterClockPage.tsx';
@@ -2130,6 +2131,13 @@ export const DatacenterSettingsView: React.FC<DatacenterSettingsViewProps> = ({
     return (
       <SettingsPageFrame page={meta.id}>
         <PlaybookLibraryPage />
+      </SettingsPageFrame>
+    );
+  }
+  if (meta.id === 'config-drift') {
+    return (
+      <SettingsPageFrame page={meta.id}>
+        <ConfigDriftPage />
       </SettingsPageFrame>
     );
   }

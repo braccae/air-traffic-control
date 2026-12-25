@@ -360,6 +360,7 @@ export type DatacenterSettingCategoryId = 'playbooks' | 'automation' | 'variable
 export type DatacenterSettingPageId =
   | 'playbook-editor'
   | 'playbook-library'
+  | 'config-drift'
   | 'datacenter-vars'
   | 'rclone-remotes'
   | 'storage/mdraid'
@@ -501,6 +502,14 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'schedule',
         description: 'Cron-scheduled playbooks and mutations owned by the in-process scheduler',
         slug: 'ansible-schedules',
+      },
+      {
+        id: 'config-drift',
+        category: 'automation',
+        title: 'Config Drift',
+        icon: 'compare_arrows',
+        description: 'Compare cached host state against a desired-state YAML baseline with the read-only drift evaluator',
+        slug: 'config-drift',
       },
     ],
   },

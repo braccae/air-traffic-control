@@ -9,7 +9,7 @@ snapshot computed from the host cache.
 Item 300 Increment 1 shipped the parser, evaluator and HTTP handler. Increment 2
 wires the handler into `backend-go/main.go` inside the existing `store != nil`
 block, so `GET /api/drift` and `POST /api/drift/evaluate` are served behind the
-global auth/audit middleware. The UI view remains a follow-up.
+global auth/audit middleware. Increment 3 adds the Datacenter settings UI.
 
 ## YAML baseline schema
 
@@ -160,11 +160,54 @@ Every store read is bounded by a 5 second request context
 `go/parser` and fails if any forbidden import appears, so drift detection can
 never execute commands or connect to hosts.
 
+## UI (Datacenter settings)
+
+Increment 3 adds the read-only **Config Drift** page under Datacenter
+Settings → Ansible Engine
+(`#/datacenter/settings/automation/config-drift`, implemented by
+`src/components/ConfigDriftPage.tsx` and `src/utils/configDrift.ts`).
+
+- **On mount / Refresh configured:** the page calls `GET /api/drift` to load
+  the report for the daemon's configured baseline. When the report has no
+  hosts (the default, since no configured baseline exists yet), it shows
+  "No configured baseline — paste a desired-state YAML baseline below." and
+  keeps the baseline editor visible. Loading, transport and API errors render
+  inline with retry and clear actions; a failed load does not pretend the
+  baseline is empty.
+- **Baseline editor:** a monospace YAML `<textarea>` with a client-side
+  non-empty check. **Evaluate baseline** sends the trimmed raw YAML as the
+  request body to `POST /api/drift/evaluate` with
+  `Content-Type: application/x-yaml` (never a JSON wrapper) and displays the
+  returned report. Invalid baselines (`400`), oversized payloads (`413`),
+  unavailable host cache (`503`), evaluation failures (`500`) and network
+  errors produce status messages (invalid baseline, too large, host cache
+  unavailable, drift evaluation failed) that never echo the submitted YAML;
+  the daemon's own non-echoing validation error is appended when present.
+  Error responses are parsed tolerantly and never throw on bad JSON.
+- **Report view:** summary cards for hosts, in sync, drifted and unknown
+  hosts plus matched, drifted and unknown items; a flattened warnings list;
+  and one section per host showing hostname, host ID, group, status badge and
+  item counts, a compact kind / name / desired / actual / status / detail
+  items table, and per-host warnings. Drifted and unknown hosts/items use
+  distinct badges from in-sync/matched ones. Every value is rendered as React
+  text (no `dangerouslySetInnerHTML`).
+- **Read-only and SSR-safe invariants:** the UI only issues `GET /api/drift`
+  and `POST /api/drift/evaluate`; it never calls an execute endpoint and never
+  reads browser globals (including `localStorage`) during render or module
+  load. Fetching is injectable (`fetcher` prop) and `initialState` allows
+  offline SSR rendering; effects and handlers track request sequence numbers
+  so stale responses are ignored, and both action buttons are disabled while a
+  request is in flight.
+
+A configured baseline remains optional. Without one, `GET /api/drift` returns
+an empty report and the UI guides the operator to paste YAML; to have the
+daemon evaluate a baseline automatically, pass `Options.BaselineYAML` (inline
+bytes) or `Options.LoadBaseline` (for example reading a file or environment
+variable on each request) in `main.go` as described above.
+
 ## Follow-ups
 
 - Supply a configured baseline file/loader to `drift.Options` when one is
   desired.
-- Add a frontend drift view consuming `GET /api/drift` and
-  `POST /api/drift/evaluate` (the UI remains a follow-up).
 - Extend cached section readers if additional desired-state categories are
   added.
