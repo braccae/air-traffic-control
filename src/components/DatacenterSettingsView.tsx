@@ -24,6 +24,7 @@ import { DatacenterVarsPage } from './DatacenterVarsPage.tsx';
 import { DatacenterPlaybooksPage } from './DatacenterPlaybooksPage.tsx';
 import { PlaybookLibraryPage } from './PlaybookLibraryPage.tsx';
 import { ConfigDriftPage } from './ConfigDriftPage.tsx';
+import { VmTemplatesPage } from './VmTemplatesPage.tsx';
 import { RcloneRemotesView } from './RcloneRemotesView.tsx';
 import { DatacenterTailscalePage } from './DatacenterTailscalePage.tsx';
 import { DatacenterClockPage } from './DatacenterClockPage.tsx';
@@ -2138,6 +2139,13 @@ export const DatacenterSettingsView: React.FC<DatacenterSettingsViewProps> = ({
     return (
       <SettingsPageFrame page={meta.id}>
         <ConfigDriftPage />
+      </SettingsPageFrame>
+    );
+  }
+  if (meta.id === 'vm-templates') {
+    return (
+      <SettingsPageFrame page={meta.id}>
+        <VmTemplatesPage />
       </SettingsPageFrame>
     );
   }

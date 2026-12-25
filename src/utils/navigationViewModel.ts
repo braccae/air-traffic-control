@@ -361,6 +361,7 @@ export type DatacenterSettingPageId =
   | 'playbook-editor'
   | 'playbook-library'
   | 'config-drift'
+  | 'vm-templates'
   | 'datacenter-vars'
   | 'rclone-remotes'
   | 'storage/mdraid'
@@ -510,6 +511,14 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'compare_arrows',
         description: 'Compare cached host state against a desired-state YAML baseline with the read-only drift evaluator',
         slug: 'config-drift',
+      },
+      {
+        id: 'vm-templates',
+        category: 'automation',
+        title: 'VM Templates',
+        icon: 'dns',
+        description: 'Manage golden VM templates, preview cloud-init and compile staging-only provisioning plans',
+        slug: 'vm-templates',
       },
     ],
   },
