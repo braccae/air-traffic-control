@@ -82,6 +82,39 @@ import (
 	"air-traffic-control/backend/webui"
 )
 
+// httpReadHeaderTimeout bounds how long a client may take to send request
+// headers, closing the slowloris / idle-connection exhaustion gap.
+const httpReadHeaderTimeout = 10 * time.Second
+
+// httpIdleTimeout bounds how long an idle keep-alive connection is retained.
+const httpIdleTimeout = 120 * time.Second
+
+// newHTTPServer builds the daemon's HTTP server with timeouts that bound slow
+// or idle connections. WriteTimeout and ReadTimeout are deliberately unset:
+// WriteTimeout would break hijacked websocket connections and a short
+// ReadTimeout would cut off legitimate long-running request bodies.
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: httpReadHeaderTimeout,
+		IdleTimeout:       httpIdleTimeout,
+	}
+}
+
+// withSecurityHeaders adds baseline security response headers to every
+// response. CSP and HSTS are intentionally omitted: they need a product
+// decision and TLS context respectively.
+func withSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "SAMEORIGIN")
+		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		next.ServeHTTP(w, r)
+	})
+}
+
 // defaultLocalExecTimeout bounds the localhost fallback command execution.
 // Without it a wedged podman/restic/docker child hangs the HTTP handler and its
 // goroutine forever.
@@ -1421,10 +1454,10 @@ func main() {
 		log.Printf("background cache manager disabled: no node resolver available")
 	}
 
-	srv := &http.Server{
-		Addr:    fmt.Sprintf(":%d", *port),
-		Handler: authAPI.Middleware(auditapi.Middleware(services.auditStore, httplimit.BodyLimit(mux, maxRequestBodyBytes))),
-	}
+	srv := newHTTPServer(
+		fmt.Sprintf(":%d", *port),
+		withSecurityHeaders(authAPI.Middleware(auditapi.Middleware(services.auditStore, httplimit.BodyLimit(mux, maxRequestBodyBytes)))),
+	)
 	if err := serveAndShutdown(shutdownCtx, srv, hub, services); err != nil {
 		log.Fatalf("Server stopped: %v", err)
 	}
@@ -1603,6 +1636,12 @@ func (d *daemonServices) closeStore(ctx context.Context) {
 		{"host cache", func() error {
 			if d.hostStore != nil {
 				return d.hostStore.Close()
+			}
+			return nil
+		}},
+		{"audit store", func() error {
+			if d.auditStore != nil {
+				return d.auditStore.Close()
 			}
 			return nil
 		}},

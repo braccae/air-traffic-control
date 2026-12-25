@@ -1187,6 +1187,101 @@ func TestRunCollectionUpdater_ReturnsOnContextCancel(t *testing.T) {
 	}
 }
 
+// TestNewHTTPServer_SetsTimeoutHardening proves the daemon server constructor
+// bounds header reads and idle connections while leaving WriteTimeout unset so
+// hijacked websocket connections are never cut off by the server.
+func TestNewHTTPServer_SetsTimeoutHardening(t *testing.T) {
+	handler := http.NewServeMux()
+	srv := newHTTPServer(":9191", handler)
+
+	if srv.Addr != ":9191" {
+		t.Fatalf("Addr = %q, want :9191", srv.Addr)
+	}
+	if srv.Handler != handler {
+		t.Fatalf("Handler was not the given handler")
+	}
+	if srv.ReadHeaderTimeout != 10*time.Second {
+		t.Errorf("ReadHeaderTimeout = %v, want 10s", srv.ReadHeaderTimeout)
+	}
+	if srv.IdleTimeout != 120*time.Second {
+		t.Errorf("IdleTimeout = %v, want 120s", srv.IdleTimeout)
+	}
+	if srv.WriteTimeout != 0 {
+		t.Errorf("WriteTimeout = %v, want 0 (unset) to preserve hijacked websockets", srv.WriteTimeout)
+	}
+	if srv.ReadTimeout != 0 {
+		t.Errorf("ReadTimeout = %v, want 0 (unset) to avoid breaking legitimate requests", srv.ReadTimeout)
+	}
+}
+
+// TestWithSecurityHeaders_SetsBaselineHeaders proves every response carries the
+// three baseline security headers and that inner handler headers are preserved.
+func TestWithSecurityHeaders_SetsBaselineHeaders(t *testing.T) {
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Custom", "kept")
+		w.WriteHeader(http.StatusCreated)
+	})
+
+	rec := httptest.NewRecorder()
+	withSecurityHeaders(inner).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/health", nil))
+
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201", rec.Code)
+	}
+	want := map[string]string{
+		"X-Content-Type-Options": "nosniff",
+		"X-Frame-Options":        "SAMEORIGIN",
+		"Referrer-Policy":        "strict-origin-when-cross-origin",
+		"Content-Type":           "application/json",
+		"X-Custom":               "kept",
+	}
+	for header, value := range want {
+		if got := rec.Header().Get(header); got != value {
+			t.Errorf("%s = %q, want %q", header, got, value)
+		}
+	}
+	if got := rec.Header().Get("Content-Security-Policy"); got != "" {
+		t.Errorf("Content-Security-Policy = %q, want unset in this change", got)
+	}
+	if got := rec.Header().Get("Strict-Transport-Security"); got != "" {
+		t.Errorf("Strict-Transport-Security = %q, want unset in this change", got)
+	}
+}
+
+// TestDaemonServicesCloseStore_ClosesAuditStore proves closeStore releases the
+// audit SQLite handle: after closeStore, an operation that needs the database
+// fails deterministically instead of silently succeeding on a leaked handle.
+func TestDaemonServicesCloseStore_ClosesAuditStore(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "hosts-cache.sqlite")
+	store, err := auditapi.OpenAuditStore(dbPath)
+	if err != nil {
+		t.Fatalf("open audit store: %v", err)
+	}
+
+	entry := auditapi.Entry{
+		Timestamp: time.Now().UTC().Format(time.RFC3339),
+		Actor:     "test",
+		Role:      "admin",
+		Method:    http.MethodPost,
+		Path:      "/api/test",
+		Status:    http.StatusOK,
+	}
+	if err := store.Record(entry); err != nil {
+		t.Fatalf("record before closeStore: %v", err)
+	}
+
+	services := &daemonServices{auditStore: store}
+	services.closeStore(context.Background())
+
+	if err := store.Record(entry); err == nil {
+		t.Fatal("audit store still accepts writes after closeStore; the store was not closed")
+	}
+	if _, err := store.List(auditapi.Query{}); err == nil {
+		t.Fatal("audit store still serves reads after closeStore; the store was not closed")
+	}
+}
+
 func TestParseSectionRefreshEnv(t *testing.T) {
 	tests := []struct {
 		name         string
