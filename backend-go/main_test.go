@@ -155,6 +155,63 @@ func TestServerMux_VMTemplateRoutesAreMounted(t *testing.T) {
 	}
 }
 
+// TestServerMux_ProfileRoutesAreMounted proves the host profiles API is wired
+// into the daemon mux when the host cache is available: empty listing, create,
+// compliance summary and invalid-body rejection all answer offline.
+func TestServerMux_ProfileRoutesAreMounted(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "hosts-cache.sqlite")
+	store, err := hostcache.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open host cache: %v", err)
+	}
+	mux := newTestServerMux(t, nil, nil, dbPath, store)
+
+	rec := serveTestMux(mux, http.MethodGet, "/api/profiles")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/profiles = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var list struct {
+		Profiles []json.RawMessage `json:"profiles"`
+		Count    int               `json:"count"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&list); err != nil {
+		t.Fatalf("decode GET /api/profiles: %v", err)
+	}
+	if list.Profiles == nil || len(list.Profiles) != 0 || list.Count != 0 {
+		t.Fatalf("GET /api/profiles = %+v, want profiles [] and count 0", list)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/profiles", strings.NewReader(`{"name":"web-baseline"}`))
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/profiles = %d, want 201: %s", rec.Code, rec.Body.String())
+	}
+
+	rec = serveTestMux(mux, http.MethodGet, "/api/profiles/compliance")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/profiles/compliance = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var report struct {
+		Summary struct {
+			Hosts int `json:"hosts"`
+		} `json:"summary"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&report); err != nil {
+		t.Fatalf("decode GET /api/profiles/compliance: %v", err)
+	}
+	if report.Summary.Hosts != 0 {
+		t.Fatalf("GET /api/profiles/compliance summary.hosts = %d, want 0", report.Summary.Hosts)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/profiles", strings.NewReader(`{"name":`))
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /api/profiles invalid body = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+}
+
 // TestServerMux_DriftRoutesAreMounted proves the read-only drift API is wired
 // into the daemon mux when the host cache is available: GET /api/drift answers
 // with a successful empty report and POST /api/drift/evaluate evaluates a

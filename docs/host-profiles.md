@@ -14,8 +14,8 @@ Ansible step compiler, and the HTTP API.
 | `backend-go/pkg/profiles/api.go` | HTTP handlers registered by `API.Register(mux)` |
 | `backend-go/pkg/profiles/profiles_test.go` | Offline tests, AST no-probe guard, HTTP matrix, race concurrency |
 
-Wiring into `backend-go/main.go` and the React UI is intentionally a follow-up
-(see [Follow-ups](#follow-ups)).
+The API is wired into `backend-go/main.go` (see [Daemon wiring](#daemon-wiring));
+the React UI remains a follow-up (see [Follow-ups](#follow-ups)).
 
 ## SQLite schema
 
@@ -223,12 +223,25 @@ sections, compiler module and parameter assertions, caller-profile immutability
 and concurrent `Compile` under the race detector, the AST import guard, the HTTP
 status matrix, and concurrent store/API access.
 
+## Daemon wiring
+
+`backend-go/main.go` mounts the profiles API inside the existing `store != nil`
+block of `newServerMux`, using the shared resolved database path:
+
+- `profiles.OpenStore(resolvedDB, nil)` opens the profile tables on the same
+  SQLite file as the host cache (WAL). On failure it logs
+  `host profiles API disabled: <error>` and the rest of the daemon keeps
+  running.
+- `profiles.NewAPI(profileStore, store).Register(mux)` mounts `/api/profiles*`
+  with the daemon's `*hostcache.Store` as the `CacheReader`, so
+  `GET /api/profiles/compliance` reads cached host sections.
+- The store is held on `daemonServices.profiles` and closed during graceful
+  shutdown by `closeStore` (`host profiles store` cleanup step).
+- Auth/RBAC and audit middleware are unchanged; the routes inherit the global
+  middleware like every other `/api` route.
+
 ## Follow-ups
 
-- **`backend-go/main.go` wiring:** construct `profiles.OpenStore` with the
-  deployment's profile database path, pass the daemon's `*hostcache.Store` as
-  the `CacheReader`, and call `profiles.NewAPI(store, hostCache).Register(mux)`.
-  This increment deliberately does not touch `main.go`.
 - **UI wiring:** add role-baseline editor, host assignment controls, compliance
   dashboard, and compiled-task preview in the React frontend. This increment
   deliberately does not touch frontend files.
