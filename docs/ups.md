@@ -193,13 +193,30 @@ Datacenter Settings → System & Clock → **UPS & Power**
 - a free-text filter and an "on battery only" toggle;
 - distinct loading, error, empty and no-match states.
 
-The view is strictly read-only, like the API behind it. It shows what the hosts last
-reported; a host that has never cached UPS state simply does not appear.
+The view shows what the hosts last reported; a host that has never cached UPS state
+simply does not appear.
+
+### Staging controls
+
+When a host reports `shutdownCapable: true` (with `shutdownActions`), its card shows
+staging-only controls wired to the Ansible mutation queue:
+
+- **configure_shutdown** - UPS name, min charge % (`5..95`), min runtime s (`60..7200`),
+  shutdown delay s (`0..300`) and mode (`poweroff` | `halt`) with a
+  **Stage shutdown config** button.
+- **graceful_shutdown** - delay (`now` | `1m` | `5m`), optional UPS name, and a
+  visually distinct **Stage graceful shutdown** button that opens an inline
+  confirmation panel before anything is staged.
+- Each action compiles through the daemon and posts to `POST /api/queue/task`;
+  nothing calls `/api/queue/execute` or runs a command directly. Staged tasks wait
+  for confirmation and execution in Global Tasks, and per-host success or error
+  feedback is shown on the card.
+- `/api/nodes` resolves each host id to its node record. If the node list fails to load
+  or a host is missing, the inventory still renders and staging buttons stay disabled
+  with a tooltip explaining why.
 
 ## Planned follow-ups
 
 - NUT server authentication for a protected remote `upsd` via `nutauth.conf`
   (`upsc -A`).
-- UI staging buttons in `UpsView.tsx` wired to `configure_shutdown` and
-  `graceful_shutdown` via the Ansible mutation queue.
 - Any UPS instant command action (outlet switching, self-test, …).

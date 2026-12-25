@@ -2,9 +2,22 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToString } from 'react-dom/server';
+import type { NodeItem } from '../types/index.ts';
+import {
+  UPS_GRACEFUL_SHUTDOWN_DELAYS,
+  UPS_SHUTDOWN_MODES,
+  isUpsGracefulShutdownDelay,
+  isUpsShutdownMode,
+  isValidUpsName,
+  stageUpsGracefulShutdown,
+  stageUpsShutdownConfig,
+  validateUpsGracefulShutdown,
+  validateUpsShutdownConfig,
+} from '../utils/upsShutdownActions.ts';
 import {
   EMPTY_UPS_DATA,
   UpsPowerOverview,
+  UpsShutdownControls,
   UpsView,
   computeUpsTotals,
   deviceSeverity,
@@ -39,8 +52,22 @@ const device = (overrides: Partial<UpsDevice> & Pick<UpsDevice, 'name'>): UpsDev
 const host = (overrides: Partial<UpsHost> & Pick<UpsHost, 'hostId' | 'hostname'>): UpsHost => ({
   devices: [],
   warnings: [],
+  shutdownCapable: false,
+  shutdownActions: [],
   ...overrides,
 });
+
+const makeNode = (overrides: Partial<NodeItem> = {}): NodeItem =>
+  ({
+    id: 'node-1',
+    name: 'alpha',
+    shortName: 'alpha',
+    ip: '10.0.0.5',
+    port: 22,
+    sshUser: 'core',
+    tailscaleHost: 'alpha.tailnet.ts.net',
+    ...overrides,
+  }) as NodeItem;
 
 const fullData: UpsData = {
   hosts: [
@@ -329,4 +356,194 @@ test('UpsView is SSR-safe: it renders the loading shell without touching window 
   const html = text(renderToString(<UpsView />));
   assert.ok(html.includes('data-testid="ups-view"'));
   assert.ok(html.includes('data-testid="ups-loading"'));
+});
+
+// --- shutdown capabilities & staging helpers --------------------------------
+test('parseUpsResponse normalizes shutdownCapable and shutdownActions tolerantly', () => {
+  const absent = parseUpsResponse({ hosts: [{ hostId: 'a', hostname: 'a' }] });
+  assert.equal(absent.hosts[0].shutdownCapable, false);
+  assert.deepEqual(absent.hosts[0].shutdownActions, []);
+  const present = parseUpsResponse({ hosts: [{ hostId: 'b', shutdownCapable: true, shutdownActions: [' configure_shutdown ', 'graceful_shutdown', '', 7, null, '  '] }] });
+  assert.equal(present.hosts[0].shutdownCapable, true);
+  assert.deepEqual(present.hosts[0].shutdownActions, ['configure_shutdown', 'graceful_shutdown']);
+  const malformed = parseUpsResponse({
+    hosts: [
+      { hostId: 'c', shutdownCapable: 'yes', shutdownActions: 'graceful_shutdown' },
+      { hostId: 'd', shutdownCapable: 1, shutdownActions: { 0: 'configure_shutdown' } },
+      { hostId: 'e', shutdownCapable: false, shutdownActions: [null, 42, ''] },
+    ],
+  });
+  for (const h of malformed.hosts) {
+    assert.equal(h.shutdownCapable, false);
+    assert.deepEqual(h.shutdownActions, []);
+  }
+});
+test('validateUpsShutdownConfig validates upsName, integer bounds and mode', () => {
+  const valid = { upsName: 'ups-1', minChargePct: 20, minRuntimeSec: 300, shutdownDelaySec: 30, mode: 'poweroff' as const };
+  const ok = validateUpsShutdownConfig({ ...valid, extra: 'ignored' });
+  assert.equal(ok.success, true);
+  assert.deepEqual(ok.options, valid);
+  assert.deepEqual(Object.keys(ok.options!), ['upsName', 'minChargePct', 'minRuntimeSec', 'shutdownDelaySec', 'mode']);
+  assert.equal(validateUpsShutdownConfig({ ...valid, minChargePct: 5, minRuntimeSec: 60, shutdownDelaySec: 0, mode: 'halt' }).success, true);
+  assert.equal(validateUpsShutdownConfig({ ...valid, minChargePct: 95, minRuntimeSec: 7200, shutdownDelaySec: 300 }).success, true);
+  assert.equal(isValidUpsName('UPS_1.a-b'), true); assert.equal(isValidUpsName('x'.repeat(64)), true);
+
+  for (const upsName of ['', ' ups', 'ups ', 'ups/1', 'ups;rm', 'x'.repeat(65), 42, null, undefined]) {
+    const res = validateUpsShutdownConfig({ ...valid, upsName });
+    assert.equal(res.success, false, `upsName ${JSON.stringify(upsName)} must be rejected`);
+    assert.equal(res.options, undefined);
+    assert.ok(res.error && !res.error.includes('ups;rm'));
+  }
+  const badInts: Array<Record<string, unknown>> = [
+    { minChargePct: 4 }, { minChargePct: 96 }, { minChargePct: 20.5 }, { minChargePct: NaN }, { minChargePct: Infinity }, { minChargePct: '20' },
+    { minRuntimeSec: 59 }, { minRuntimeSec: 7201 }, { minRuntimeSec: 120.5 }, { minRuntimeSec: NaN }, { minRuntimeSec: -1 },
+    { shutdownDelaySec: -1 }, { shutdownDelaySec: 301 }, { shutdownDelaySec: 1.5 }, { shutdownDelaySec: NaN }, { shutdownDelaySec: Infinity }, { shutdownDelaySec: '0' },
+  ];
+  for (const bad of badInts) {
+    const res = validateUpsShutdownConfig({ ...valid, ...bad });
+    assert.equal(res.success, false, `expected rejection for ${JSON.stringify(bad)}`);
+    assert.equal(res.options, undefined); assert.ok(res.error);
+  }
+  for (const mode of ['', 'OFF', 'poweroff ', 'reboot', null, 1]) assert.equal(validateUpsShutdownConfig({ ...valid, mode }).success, false);
+  assert.deepEqual([...UPS_SHUTDOWN_MODES], ['poweroff', 'halt']);
+  assert.equal(isUpsShutdownMode('poweroff'), true); assert.equal(isUpsShutdownMode('reboot'), false);
+});
+
+test('validateUpsGracefulShutdown validates delay and optional upsName', () => {
+  for (const delay of UPS_GRACEFUL_SHUTDOWN_DELAYS) {
+    const res = validateUpsGracefulShutdown({ delay });
+    assert.equal(res.success, true);
+    assert.deepEqual(res.options, { delay });
+    assert.deepEqual(Object.keys(res.options!), ['delay']);
+  }
+  const named = validateUpsGracefulShutdown({ delay: '1m', upsName: 'ups-1', extra: 'ignored' });
+  assert.equal(named.success, true);
+  assert.deepEqual(named.options, { delay: '1m', upsName: 'ups-1' });
+  assert.deepEqual(validateUpsGracefulShutdown({ delay: '5m', upsName: undefined }).options, { delay: '5m' });
+  for (const delay of ['', 'NOW', '10m', 'now ', null, undefined, 1]) {
+    const res = validateUpsGracefulShutdown({ delay });
+    assert.equal(res.success, false); assert.ok(res.error);
+  }
+  for (const upsName of ['', ' ups', 'ups/1', 'x'.repeat(65), 42, null]) {
+    const res = validateUpsGracefulShutdown({ delay: 'now', upsName });
+    assert.equal(res.success, false); assert.equal(res.options, undefined); assert.ok(res.error);
+  }
+  assert.deepEqual([...UPS_GRACEFUL_SHUTDOWN_DELAYS], ['now', '1m', '5m']);
+  assert.equal(isUpsGracefulShutdownDelay('now'), true); assert.equal(isUpsGracefulShutdownDelay('10m'), false);
+});
+
+test('staging helpers compile via daemon and only POST /api/queue/task (never /api/queue/execute)', async () => {
+  const originalFetch = globalThis.fetch;
+  const calls: Array<{ url: string; method: string; body: any }> = [];
+  try {
+    globalThis.fetch = (async (input: any, init?: RequestInit) => {
+      const url = String(input);
+      const body = init?.body ? JSON.parse(String(init.body)) : null;
+      calls.push({ url, method: init?.method || 'GET', body });
+      if (url.startsWith('/api/nodes/')) {
+        return { ok: true, status: 200, json: async () => ({ name: 'compiled', steps: [{ name: 'step', module: 'ansible.builtin.command', params: { argv: ['true'] } }] }) } as any;
+      }
+      if (url === '/api/queue/task') return { ok: true, status: 200, json: async () => ({ success: true, task: body }) } as any;
+      return { ok: false, status: 404, json: async () => ({}) } as any;
+    }) as any;
+
+    const config = { upsName: 'ups-1', minChargePct: 20, minRuntimeSec: 300, shutdownDelaySec: 30, mode: 'halt' as const };
+    const configRes = await stageUpsShutdownConfig(makeNode(), config);
+    assert.equal(configRes.success, true);
+    assert.equal(configRes.title, 'UPS shutdown config (ups-1) on alpha');
+    const gracefulRes = await stageUpsGracefulShutdown(makeNode(), { delay: '5m', upsName: 'ups-1' });
+    assert.equal(gracefulRes.success, true);
+    assert.equal(gracefulRes.title, 'UPS graceful shutdown (5m, ups-1) on alpha');
+    const gracefulNoName = await stageUpsGracefulShutdown(makeNode(), { delay: 'now' });
+    assert.equal(gracefulNoName.title, 'UPS graceful shutdown (now) on alpha');
+
+    assert.deepEqual(calls.map(c => c.url), [
+      '/api/nodes/node-1/plugins/system/ups/actions/configure_shutdown', '/api/queue/task',
+      '/api/nodes/node-1/plugins/system/ups/actions/graceful_shutdown', '/api/queue/task',
+      '/api/nodes/node-1/plugins/system/ups/actions/graceful_shutdown', '/api/queue/task',
+    ]);
+    assert.ok(calls.every(c => c.method === 'POST'));
+    assert.deepEqual(calls[0].body, { options: config });
+    assert.deepEqual(calls[2].body, { options: { delay: '5m', upsName: 'ups-1' } });
+    assert.deepEqual(calls[4].body, { options: { delay: 'now' } });
+    assert.deepEqual(Object.keys(calls[2].body.options), ['delay', 'upsName']);
+    assert.deepEqual(Object.keys(calls[4].body.options), ['delay']);
+    for (const queueCall of [calls[1], calls[3], calls[5]]) {
+      assert.equal(queueCall.body.status, 'staged'); assert.equal(queueCall.body.category, 'system');
+      assert.equal(queueCall.body.primaryModule, 'ansible.builtin.command'); assert.equal(queueCall.body.steps.length, 1);
+    }
+    assert.deepEqual(calls.filter((_, i) => i % 2 === 1).map(c => c.body.title), [configRes.title, gracefulRes.title, gracefulNoName.title]);
+    assert.ok(!calls.some(c => c.url.includes('/api/queue/execute')));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('staging helpers reject invalid input before fetch and surface daemon errors', async () => {
+  const originalFetch = globalThis.fetch;
+  let called = 0;
+  globalThis.fetch = (async () => {
+    called += 1;
+    return { ok: false, status: 500, json: async () => ({ error: 'daemon denied action' }) } as any;
+  }) as any;
+  try {
+    const invalid = await stageUpsShutdownConfig(makeNode(), { upsName: 'bad name', minChargePct: 20, minRuntimeSec: 300, shutdownDelaySec: 30, mode: 'poweroff' });
+    assert.equal(invalid.success, false);
+    assert.ok(invalid.error);
+    assert.equal(called, 0);
+    const denied = await stageUpsGracefulShutdown(makeNode(), { delay: 'now' });
+    assert.equal(denied.success, false);
+    assert.ok(denied.error?.includes('daemon denied action'));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('renders shutdown controls only on capable hosts, enabled only when the node resolves', () => {
+  const data: UpsData = {
+    hosts: [
+      host({ hostId: 'node-1', hostname: 'alpha', devices: [device({ name: 'ups-a' })], shutdownCapable: true, shutdownActions: ['configure_shutdown', 'graceful_shutdown'] }),
+      host({ hostId: 'node-missing', hostname: 'beta', devices: [device({ name: 'ups-b' })], shutdownCapable: true, shutdownActions: ['configure_shutdown', 'graceful_shutdown'] }),
+      host({ hostId: 'node-2', hostname: 'gamma', devices: [device({ name: 'ups-c' })] }),
+    ],
+    totals: { hosts: 3, hostsWithDevices: 3, devices: 3, onBattery: 0, lowBattery: 0, overloaded: 0 },
+    warnings: [],
+  };
+  const html = text(renderToString(
+    <UpsPowerOverview
+      data={data}
+      nodes={[makeNode({ id: 'node-1' })]}
+      initialNotices={{ 'node-1': { tone: 'ok', text: 'UPS shutdown config (ups-a) staged in Global Tasks.' } }}
+    />,
+  ));
+
+  const controls = html.match(/<div[^>]*data-testid="ups-shutdown-controls"[^>]*>/g) || [];
+  assert.equal(controls.length, 2);
+  assert.ok(controls[0].includes('data-host-id="node-1"') && controls[0].includes('data-node-resolved="true"'));
+  assert.ok(controls[1].includes('data-host-id="node-missing"') && controls[1].includes('data-node-resolved="false"'));
+  assert.ok(!controls.some(tag => tag.includes('data-host-id="node-2"')));
+
+  const buttonTags = (testId: string): string[] => (html.match(/<button[^>]*>/g) || []).filter(tag => tag.includes(`data-testid="${testId}"`));
+  const isDisabled = (tag: string): boolean => /\sdisabled(=|\s|>)/.test(tag);
+  for (const testId of ['ups-stage-configure-shutdown', 'ups-stage-graceful-shutdown']) {
+    const tags = buttonTags(testId);
+    assert.equal(tags.length, 2, `expected 2 ${testId} buttons`);
+    const enabled = tags.find(tag => tag.includes('data-host-id="node-1"'));
+    const disabled = tags.find(tag => tag.includes('data-host-id="node-missing"'));
+    assert.ok(enabled && !isDisabled(enabled), `expected ${testId} enabled for node-1`);
+    assert.ok(disabled && isDisabled(disabled), `expected ${testId} disabled for node-missing`);
+    assert.ok(disabled.includes('not in the node list'));
+    assert.ok(disabled.includes('cannot stage a UPS shutdown action'));
+    if (testId === 'ups-stage-graceful-shutdown') assert.ok(tags.every(tag => tag.includes('data-dangerous="true"')));
+    else assert.ok(tags.every(tag => !tag.includes('data-dangerous')));
+  }
+
+  assert.equal(count(html, 'data-testid="ups-shutdown-disabled-hint"'), 1);
+  assert.equal(count(html, 'data-testid="ups-configure-shutdown-form"'), 2);
+  assert.equal(count(html, 'data-testid="ups-graceful-shutdown-form"'), 2);
+  for (const marker of ['Stage shutdown config', 'Stage graceful shutdown', 'value="poweroff"', 'value="halt"', 'value="now"', 'value="1m"', 'value="5m"', 'data-testid="ups-shutdown-notice"', 'UPS shutdown config (ups-a) staged in Global Tasks.', 'never executes directly']) {
+    assert.ok(html.includes(marker), `missing marker ${marker}`);
+  }
+  assert.ok(!html.includes('undefined'));
+  assert.ok(!html.includes('NaN'));
 });
