@@ -1,0 +1,236 @@
+# Host Profiles and Golden Config Core (Item 302, Increment 1)
+
+This document describes the isolated host-profile core in `backend-go/pkg/profiles`:
+the SQLite profile store, the read-only compliance evaluator, the declarative
+Ansible step compiler, and the HTTP API.
+
+## Scope and files
+
+| File | Purpose |
+| --- | --- |
+| `backend-go/pkg/profiles/store.go` | SQLite WAL profile store, validation, CRUD, host assignments |
+| `backend-go/pkg/profiles/evaluator.go` | Read-only compliance evaluation against cached host state |
+| `backend-go/pkg/profiles/compiler.go` | Declarative native Ansible step compiler |
+| `backend-go/pkg/profiles/api.go` | HTTP handlers registered by `API.Register(mux)` |
+| `backend-go/pkg/profiles/profiles_test.go` | Offline tests, AST no-probe guard, HTTP matrix, race concurrency |
+
+Wiring into `backend-go/main.go` and the React UI is intentionally a follow-up
+(see [Follow-ups](#follow-ups)).
+
+## SQLite schema
+
+`OpenStore(dbPath string, now func() time.Time)` opens the database with
+`database/sql` and the already-present `modernc.org/sqlite` driver. On disk it:
+
+- sets the database file mode to `0600` when given a filesystem path;
+- runs `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`,
+  `PRAGMA busy_timeout=5000`, and `PRAGMA foreign_keys=ON`;
+- injects the clock through the `now` callback (defaults to `time.Now`);
+- uses a single pooled connection and exposes `Close() error`.
+
+### `host_profiles`
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `id` | TEXT PRIMARY KEY | Generated as `prof_<32 hex chars>` |
+| `name` | TEXT NOT NULL UNIQUE COLLATE NOCASE | Trimmed, 1–128 allowed characters |
+| `description` | TEXT NOT NULL DEFAULT `''` | Trimmed, up to 1024 characters |
+| `packages` | TEXT NOT NULL DEFAULT `'{}'` | JSON object `{"<package>":"present|absent"}` |
+| `services` | TEXT NOT NULL DEFAULT `'{}'` | JSON object `{"<unit>":{"state":"active|inactive","enabled":true|false}}` |
+| `mounts` | TEXT NOT NULL DEFAULT `'[]'` | JSON array `[{"target":"/path","fstype":"ext4"}]` |
+| `sysctls` | TEXT NOT NULL DEFAULT `'{}'` | JSON object `{"key":"value"}` |
+| `createdAt` | INTEGER NOT NULL | Unix nanoseconds (UTC) |
+| `updatedAt` | INTEGER NOT NULL | Unix nanoseconds (UTC) |
+
+### `host_profile_assignments`
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `profileID` | TEXT NOT NULL | References `host_profiles(id)` with `ON DELETE CASCADE` |
+| `hostID` | TEXT NOT NULL | Target host identifier |
+| `assignedAt` | INTEGER NOT NULL | Unix nanoseconds (UTC) |
+
+The primary key is `(profileID, hostID)`, so one host may carry multiple role
+profiles and a duplicate assignment is a conflict. Deleting a profile removes
+its assignments.
+
+### Validation
+
+Validation errors wrap `ErrValidation` and never echo rejected input.
+
+Identifier allowlists all require an alphanumeric start (`[A-Za-z0-9]`), so
+leading `-`, `@`, `.`, or `/` are rejected and option-like arguments can never
+be passed to Ansible modules or sysctl.
+
+- Profile name: required, trimmed, `^[A-Za-z0-9][A-Za-z0-9._+:@-]{0,127}$`.
+- Description: optional, trimmed, at most 1024 characters, no control characters.
+- Packages: names match `^[A-Za-z0-9][A-Za-z0-9._+:@-]{0,127}$` (no slash);
+  desired state must be exactly `present` or `absent`.
+- Services: unit names match `^[A-Za-z0-9][A-Za-z0-9._+:@-]{0,127}$` (no
+  slash); desired state must be exactly `active` or `inactive`; optional
+  `enabled` boolean is preserved.
+- Mounts: target must be an absolute path, at most 4096 characters, without
+  control characters or `..` traversal; target is cleaned with `path.Clean`;
+  optional `fstype` is lowercased and matches
+  `^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$`.
+- Sysctls: keys match `^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$` (internal `.` and
+  `/` are allowed after the alphanumeric start); value must be non-empty,
+  trimmed, at most 128 characters, without control characters.
+- Host IDs (assignment and compile) match
+  `^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$` (no slash).
+
+`normalize` copies the `Mounts` slice and `Sysctls` map before normalizing them,
+so `Create`, `Update`, and `Compile` never mutate caller-owned data and
+concurrent `Compile` calls on one `Profile` are race-free.
+
+Exported errors: `ErrValidation`, `ErrNotFound`, `ErrConflict`.
+
+### Store operations
+
+- `Create(ctx, Profile) (Profile, error)` — ignores caller-supplied ID/timestamps,
+  generates the ID and timestamps, returns the persisted row.
+- `Get(ctx, id) (Profile, error)` — returns `ErrNotFound` for blank or missing IDs.
+- `List(ctx) ([]Profile, error)` — ordered by `name COLLATE NOCASE`, then `id`.
+- `Update(ctx, id, Profile) (Profile, error)` — preserves `createdAt`, updates
+  `updatedAt`, returns `ErrNotFound` when the ID does not exist.
+- `Delete(ctx, id) error` — removes the profile and (via cascade) assignments;
+  returns `ErrNotFound` when missing.
+- `AssignHost(ctx, profileID, hostID) (Assignment, error)` — validates the host
+  ID, returns `ErrNotFound` if the profile does not exist, `ErrConflict` for a
+  duplicate `(profileID, hostID)` pair.
+- `UnassignHost(ctx, profileID, hostID) error` — returns `ErrNotFound` when no
+  assignment matched.
+- `ListAssignments(ctx) ([]Assignment, error)` — ordered by `profileID`, then
+  `hostID`.
+
+## Read-only compliance evaluation
+
+`CacheReader` is satisfied by `*hostcache.Store`:
+
+```go
+type CacheReader interface {
+    GetAllHosts() ([]hostcache.NodeRecord, error)
+    GetHostSection(hostID, section string) (hostcache.SectionEntry, bool, error)
+}
+```
+
+`EvaluateCompliance(ctx, store, cache, now)` reads each host-profile assignment,
+loads the cached sections, and evaluates them with the existing tolerant drift
+decoders (`backend-go/pkg/drift`). It never opens a network or SSH connection.
+
+### Cached section sources
+
+| Rule kind | `host_section_cache.section` | Accepted shapes |
+| --- | --- | --- |
+| Packages | `packages` | Bare package array, or object with `installed`/`packages`, plus partial update fields. Bare array elements may be strings or `{name}`. |
+| Services | `service` | Array of service objects (`unit`/`name`, `active`/`state`, `enabled`/`unitFileState`), or object with `services`. |
+| Mounts | `disks` | Array of disk/mount objects (`target`, `mountPoint`/`mountPoints`, `fstype`, nested `children`), or object with `disks`/`blockdevices`/`mounts`. |
+| Sysctls | `kernel` | Object with `sysctls` (object or entry list), object/array with `name`/`key` + `value`, or `tainted`. |
+
+Each section may also arrive wrapped in an envelope keyed by its section name
+(`{"packages": ...}`, `{"service": ...}`, `{"disks": ...}`,
+`{"kernel": ...}`) or `{"data": ...}`; bare arrays and bare objects are
+accepted as well.
+
+### Status and summary semantics
+
+- Item statuses are `compliant`, `drifted`, or `unknown`.
+- Missing, empty, malformed, offline, or partial sections produce a per-host
+  warning and mark the affected items `unknown`; they never fail the whole
+  report.
+- Host status is `drifted` if any item drifted, otherwise `unknown` if any item
+  is unknown or the host has warnings, otherwise `compliant`.
+- Each host entry includes `hostId`, `hostname` (from the cached host record's
+  `Name`, then `ShortName`, then `ID`), `group` (from the cached record),
+  `profileId`, `status`, items, and warnings. Only when no cached host record
+  exists does evaluation fall back to `hostcache.NodeRecord{ID: hostID, Name:
+  hostID}`.
+- Results are sorted deterministically by hostname, host ID, then profile ID.
+- `summary` contains `hosts`, `compliant`, `drifted`, and `unknown` totals.
+
+### Zero host probing invariant
+
+`backend-go/pkg/profiles` must never import `os/exec`, `net`,
+`air-traffic-control/backend/pkg/ssh`, or `golang.org/x/crypto/ssh`.
+`TestNeverProbesHosts` parses every non-test Go file in the package with
+`go/parser` and fails if any forbidden import appears.
+
+## Declarative Ansible step compiler
+
+`Compile(profile Profile, hostID string) (plugin.TaskSpec, error)` normalizes a
+private copy of the profile (copying `Mounts` and `Sysctls` before mutation),
+validates the host ID, and emits only native Ansible modules. Steps are emitted
+in deterministic order (sorted package names, sorted service names, mount order,
+sorted sysctl keys).
+
+| Profile rule | Ansible module | Parameters |
+| --- | --- | --- |
+| Package `name: present` | `ansible.builtin.package` | `name`, `state: present` |
+| Package `name: absent` | `ansible.builtin.package` | `name`, `state: absent` |
+| Service `name: active` | `ansible.builtin.service` | `name`, `state: started`, optional `enabled` |
+| Service `name: inactive` | `ansible.builtin.service` | `name`, `state: stopped`, optional `enabled` |
+| Mount `target` | `ansible.posix.mount` | `path`, `state: mounted`, `fstype` only when set |
+| Sysctl `key: value` | `ansible.posix.sysctl` | `name`, `value`, `state: present`, `sysctl_set: true` |
+
+The compiler never emits `ansible.builtin.shell`, `ansible.builtin.command`,
+`raw`, `script`, or `sh -c`. Invalid profile contents or host IDs return an
+`ErrValidation` error without echoing the input.
+
+## HTTP API
+
+`NewAPI(store *Store, cache CacheReader)` returns an `API` whose
+`Register(mux *http.ServeMux)` mounts the routes below. Method-specific
+`ServeMux` patterns (Go 1.22+) enforce `405 Method Not Allowed` with an `Allow`
+header.
+
+| Method and path | Behaviour | Success | Errors |
+| --- | --- | --- | --- |
+| `GET /api/profiles` | List profiles | `200` `{"profiles": [...], "count": N}` | `503` nil store |
+| `POST /api/profiles` | Create profile | `201` profile | `400` invalid JSON/validation, `409` duplicate name, `413` body > 16 KiB, `503` nil store |
+| `GET /api/profiles/{id}` | Get profile | `200` profile | `404` missing, `503` nil store |
+| `PUT /api/profiles/{id}` | Update profile | `200` profile | `400`, `404`, `409`, `413`, `503` |
+| `DELETE /api/profiles/{id}` | Delete profile and assignments | `200` `{"success":true}` | `404`, `503` |
+| `POST /api/profiles/{id}/hosts/{hostId}` | Assign host | `201` assignment | `400` invalid host ID, `404` missing profile, `409` duplicate assignment, `503` |
+| `DELETE /api/profiles/{id}/hosts/{hostId}` | Unassign host | `200` `{"success":true}` | `404` no assignment, `503` |
+| `GET /api/profiles/compliance` | Evaluate all assignments | `200` compliance report | `503` nil store/cache |
+| `POST /api/profiles/{id}/compile/{hostId}` | Compile profile for host | `200` `{"profileId":..., "hostId":..., "task": TaskSpec}` | `400` invalid host/profile rule, `404` missing profile, `503` |
+
+Request decoding is strict:
+
+- request bodies are capped at `16 KiB` via `http.MaxBytesReader` (`413` when exceeded);
+- unknown JSON fields are rejected with `json.Decoder.DisallowUnknownFields()` (`400`);
+- trailing JSON tokens after the first value are rejected (`400`);
+- empty or malformed bodies return `400`;
+- internal errors render as `500` with a generic message, never raw SQL/input.
+
+## Testing
+
+Run the package checks from `backend-go`:
+
+```bash
+gofmt -l pkg/profiles
+go vet ./...
+go build ./...
+go test -race -count=1 -cover ./pkg/profiles/...
+go test -race ./...
+```
+
+The offline suite covers store lifecycle and validation, identifier allowlists
+(leading `-`/`@`/`.`/path-like rejection), assignments, corrupted and closed
+store paths, compliance `compliant`/`drifted`/`unknown` outcomes, cached
+hostname/group resolution plus missing-cache fallback, envelope/bare/malformed
+sections, compiler module and parameter assertions, caller-profile immutability
+and concurrent `Compile` under the race detector, the AST import guard, the HTTP
+status matrix, and concurrent store/API access.
+
+## Follow-ups
+
+- **`backend-go/main.go` wiring:** construct `profiles.OpenStore` with the
+  deployment's profile database path, pass the daemon's `*hostcache.Store` as
+  the `CacheReader`, and call `profiles.NewAPI(store, hostCache).Register(mux)`.
+  This increment deliberately does not touch `main.go`.
+- **UI wiring:** add role-baseline editor, host assignment controls, compliance
+  dashboard, and compiled-task preview in the React frontend. This increment
+  deliberately does not touch frontend files.
+- **Queue integration:** staging compiled `TaskSpec` steps into the existing
+  Ansible mutation queue can consume `Compile` directly in a later increment.
