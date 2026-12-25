@@ -2,12 +2,13 @@ package main
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
+	"strconv"
 	"testing"
 
 	"air-traffic-control/backend/pkg/hostcache"
@@ -62,12 +63,15 @@ func TestServerMux_ResticSnapshotsDefaultsAndSuccess(t *testing.T) {
 	}
 }
 
-// TestServerMux_GlancesTelemetrySuccess covers the telemetry encode path. The
-// handler interpolates the host query into a fixed http://<host>:61208 URL, so
-// a host carrying a path lets the request land on an in-process httptest
-// server (port 0) instead of a real glances daemon on 61208.
+// TestServerMux_GlancesTelemetrySuccess covers the telemetry encode path using
+// the handler seam with an in-process httptest server on an ephemeral port.
+// The host query is a plain local host token; no path injection is involved.
 func TestServerMux_GlancesTelemetrySuccess(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/4/all" && r.URL.Path != "/api/3/all" {
+			http.NotFound(w, r)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
 			"cpu": {"total": 12.5, "cpucore": 8},
@@ -80,9 +84,18 @@ func TestServerMux_GlancesTelemetrySuccess(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	host := strings.TrimPrefix(srv.URL, "http://") + "/ignored?x="
-	mux := newTestServerMux(t, nil, nil, "", nil)
-	rec := serveTestMux(mux, http.MethodGet, "/api/glances/telemetry?host="+url.QueryEscape(host))
+	host, portStr, err := net.SplitHostPort(srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("split httptest address: %v", err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatalf("parse httptest port: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/glances/telemetry?host="+url.QueryEscape(host), nil)
+	rec := httptest.NewRecorder()
+	glancesTelemetryHandler(port).ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /api/glances/telemetry = %d, want 200: %s", rec.Code, rec.Body.String())
 	}
@@ -92,6 +105,42 @@ func TestServerMux_GlancesTelemetrySuccess(t *testing.T) {
 	}
 	if telemetry.CPUUsage != 12.5 || telemetry.VCPUs != 4 || telemetry.CPUModel != "Test CPU" {
 		t.Errorf("unexpected telemetry payload: %+v", telemetry)
+	}
+}
+
+// TestServerMux_GlancesTelemetryRejectsInvalidHost covers the SSRF/path
+// injection regression: a host carrying a path and query must be rejected
+// with 400 before any outbound request is built.
+func TestServerMux_GlancesTelemetryRejectsInvalidHost(t *testing.T) {
+	mux := newTestServerMux(t, nil, nil, "", nil)
+
+	for _, target := range []string{
+		"/api/glances/telemetry?host=127.0.0.1/evil%3Fx=",
+		"/api/glances/telemetry?host=foo%40bar",
+	} {
+		rec := serveTestMux(mux, http.MethodGet, target)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("GET %s = %d, want 400: %s", target, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+// TestServerMux_PodmanProbeRejectsInvalidHostOrUser covers host/user input
+// hardening on /api/podman/probe: injected host or user tokens must be
+// rejected with 400 and must never reach the SSH runner.
+func TestServerMux_PodmanProbeRejectsInvalidHostOrUser(t *testing.T) {
+	mux := newTestServerMux(t, nil, nil, "", nil)
+
+	for _, target := range []string{
+		"/api/podman/probe?host=bad/host&user=core",
+		"/api/podman/probe?host=localhost&user=bad%20user",
+		"/api/podman/probe?host=evil.com/%2f..&user=core",
+		"/api/podman/probe?host=localhost&user=root%20-oProxyCommand=evil",
+	} {
+		rec := serveTestMux(mux, http.MethodGet, target)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("GET %s = %d, want 400: %s", target, rec.Code, rec.Body.String())
+		}
 	}
 }
 

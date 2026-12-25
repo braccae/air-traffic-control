@@ -7,8 +7,30 @@ import (
 	"net/http/httptest"
 	"os/exec"
 	"strconv"
+	"strings"
 	"testing"
 )
+
+func TestFetchTelemetry_RejectsInvalidHost(t *testing.T) {
+	for _, host := range []string{
+		"",
+		"127.0.0.1/evil?x=",
+		"foo@bar",
+		"host name",
+		"host#fragment",
+		"host\\path",
+		strings.Repeat("a", 254),
+	} {
+		client := NewClient(host, 61208)
+		telem, err := client.FetchTelemetry("node-150")
+		if err == nil {
+			t.Errorf("FetchTelemetry(%q) expected error, got telemetry %+v", host, telem)
+		}
+		if telem != nil {
+			t.Errorf("FetchTelemetry(%q) returned telemetry on error: %+v", host, telem)
+		}
+	}
+}
 
 func TestFetchTelemetry_ParsesGlancesPayload(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

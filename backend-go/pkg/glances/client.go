@@ -4,13 +4,41 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
 	"air-traffic-control/backend/pkg/types"
 )
+
+// maxHostLength bounds a hostname or IP literal token.
+const maxHostLength = 253
+
+// ValidateHost rejects empty hosts, overlong hosts, and hosts containing any
+// rune outside the [A-Za-z0-9._:-] allowlist (so path, authority, query,
+// fragment, whitespace, and control characters can never enter a URL or
+// command).
+func ValidateHost(host string) error {
+	if host == "" {
+		return fmt.Errorf("invalid host: must be 1-%d characters of [A-Za-z0-9._:-]", maxHostLength)
+	}
+	if len(host) > maxHostLength {
+		return fmt.Errorf("invalid host: must be 1-%d characters of [A-Za-z0-9._:-]", maxHostLength)
+	}
+	for _, r := range host {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '.', r == '_', r == '-', r == ':':
+		default:
+			return fmt.Errorf("invalid host: must be 1-%d characters of [A-Za-z0-9._:-]", maxHostLength)
+		}
+	}
+	return nil
+}
 
 // Client interfaces with Glances REST API (typically on port 61208) or local CLI fallback
 type Client struct {
@@ -31,10 +59,15 @@ func NewClient(host string, port int) *Client {
 
 // FetchTelemetry queries the Glances API (or local CLI) for CPU, mem, sensors, and load
 func (c *Client) FetchTelemetry(nodeID string) (*types.Telemetry, error) {
+	if err := ValidateHost(c.host); err != nil {
+		return nil, err
+	}
+
+	authority := net.JoinHostPort(c.host, strconv.Itoa(c.port))
 	// Try REST API endpoints (/api/4/all then /api/3/all)
 	endpoints := []string{
-		fmt.Sprintf("http://%s:%d/api/4/all", c.host, c.port),
-		fmt.Sprintf("http://%s:%d/api/3/all", c.host, c.port),
+		(&url.URL{Scheme: "http", Host: authority, Path: "/api/4/all"}).String(),
+		(&url.URL{Scheme: "http", Host: authority, Path: "/api/3/all"}).String(),
 	}
 
 	for _, endpoint := range endpoints {
@@ -52,7 +85,7 @@ func (c *Client) FetchTelemetry(nodeID string) (*types.Telemetry, error) {
 	}
 
 	// If REST API fails or is unavailable, check if target is local to fall back to glances CLI
-	isLocal := c.host == "127.0.0.1" || c.host == "localhost" || c.host == "::1" || c.host == "" || strings.HasPrefix(c.host, "127.")
+	isLocal := c.host == "127.0.0.1" || c.host == "localhost" || c.host == "::1" || strings.HasPrefix(c.host, "127.")
 	if isLocal {
 		// 15s: under parallel `go test ./...` load across all packages, a real
 		// `glances --stdout-json` invocation on a busy host can take 8-12s.
