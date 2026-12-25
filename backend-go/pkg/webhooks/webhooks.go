@@ -14,6 +14,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -313,7 +314,7 @@ func (d *Dispatcher) post(ctx context.Context, sub Subscription, item delivery, 
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, sub.URL, bytes.NewReader(body))
 	if err != nil {
-		return false, err
+		return false, sanitizeURLError("webhook request could not be built", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-ATC-Event", item.event)
@@ -326,7 +327,7 @@ func (d *Dispatcher) post(ctx context.Context, sub Subscription, item delivery, 
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return true, err
+		return true, sanitizeURLError("webhook request failed", err)
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, responseLimit))
@@ -335,6 +336,17 @@ func (d *Dispatcher) post(ctx context.Context, sub Subscription, item delivery, 
 	}
 	err = fmt.Errorf("subscription returned %s", resp.Status)
 	return resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500, err
+}
+
+// sanitizeURLError strips the request URL from net/http errors. *url.Error
+// embeds the full URL - path and query string included - so a webhook token
+// must never reach the log through it.
+func sanitizeURLError(prefix string, err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return fmt.Errorf("%s: %w", prefix, urlErr.Err)
+	}
+	return fmt.Errorf("%s: %w", prefix, err)
 }
 
 // pause waits before the next retry, honouring an injected Wait and capping
