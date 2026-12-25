@@ -12,7 +12,7 @@ export interface VaultVariableView {
   maskedValue?: string;
 }
 
-interface VaultStatusResponse {
+export interface VaultStatusResponse {
   hasPasswordSource: boolean;
   source: 'file' | 'env' | 'ask_password' | string;
 }
@@ -40,16 +40,17 @@ const CLOSED_EDITOR: EditorState = {
   password: '',
 };
 
-function formatTimestamp(ms: number): string {
+export function formatTimestamp(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return '—';
   const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return '—';
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(
     d.getMinutes()
   )}`;
 }
 
-function sourceLabel(status: VaultStatusResponse | null): string {
+export function sourceLabel(status: VaultStatusResponse | null): string {
   if (!status) return 'unknown';
   if (!status.hasPasswordSource) return 'prompt per save';
   if (status.source === 'file') return 'vault_password_file';
