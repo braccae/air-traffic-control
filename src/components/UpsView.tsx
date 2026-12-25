@@ -1,5 +1,20 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import type { NodeItem } from '../types/index.ts';
 import { safeFetchJson } from '../utils/apiDefensive.ts';
+import {
+  UPS_GRACEFUL_SHUTDOWN_DELAYS,
+  UPS_GRACEFUL_SHUTDOWN_DELAY_LABELS,
+  UPS_SHUTDOWN_MODES,
+  UPS_SHUTDOWN_MODE_LABELS,
+  findNodeForUpsHost,
+  parseUpsNodeList,
+  stageUpsGracefulShutdown,
+  stageUpsShutdownConfig,
+  upsGracefulShutdownTitle,
+  upsShutdownConfigTitle,
+  type UpsGracefulShutdownDelay,
+  type UpsShutdownMode,
+} from '../utils/upsShutdownActions.ts';
 
 /**
  * UPS & power overview as returned by `GET /api/ups`.
@@ -40,6 +55,8 @@ export interface UpsHost {
   datacenter?: string;
   devices: UpsDevice[];
   warnings: string[];
+  shutdownCapable: boolean;
+  shutdownActions: string[];
 }
 
 export interface UpsTotals {
@@ -197,6 +214,12 @@ export function parseUpsHost(raw: unknown): UpsHost | null {
     ? obj.devices.map(parseUpsDevice).filter((d): d is UpsDevice => d !== null)
     : [];
   const warnings = toTextList(obj.warnings);
+  const shutdownActions = Array.isArray(obj.shutdownActions)
+    ? obj.shutdownActions
+        .filter((entry): entry is string => typeof entry === 'string')
+        .map(entry => entry.trim())
+        .filter(Boolean)
+    : [];
 
   return {
     hostId: hostId || hostname,
@@ -204,6 +227,8 @@ export function parseUpsHost(raw: unknown): UpsHost | null {
     datacenter: toText(obj.datacenter) || undefined,
     devices,
     warnings,
+    shutdownCapable: obj.shutdownCapable === true,
+    shutdownActions,
   };
 }
 
@@ -361,6 +386,192 @@ const Metric: React.FC<{ label: string; value: string; tone?: string }> = ({ lab
   </div>
 );
 
+export type UpsShutdownNoticeState = { tone: 'ok' | 'error'; text: string };
+
+/** Per-host staging result; pure and presentational so SSR tests can render it without a DOM. */
+export const UpsShutdownNotice: React.FC<{ notice?: UpsShutdownNoticeState | null }> = ({ notice }) => {
+  if (!notice) return null;
+  const isOk = notice.tone === 'ok';
+  return (
+    <div
+      data-testid="ups-shutdown-notice"
+      data-notice-tone={notice.tone}
+      role={isOk ? 'status' : 'alert'}
+      className={`text-[10px] font-mono rounded border px-2 py-1 flex items-center gap-1.5 ${
+        isOk ? 'text-[#8cd6cb] bg-[#1b2a38] border-[#8cd6cb]/30' : 'text-[#ffb4ab] bg-[#311c1c] border-[#ffb4ab]/30'
+      }`}
+    >
+      <span className="material-symbols-outlined text-[12px]">{isOk ? 'check_circle' : 'error'}</span>
+      <span>{notice.text}</span>
+    </div>
+  );
+};
+
+const UPS_HOST_MISSING_HINT = 'Host is not in the node list; cannot stage a UPS shutdown action';
+const shutdownFieldClass = 'bg-[#0a0d1f] border border-[#26293c] rounded px-2 py-1 text-[#dfe1fa] text-[10px] font-mono placeholder-[#575a68] focus:border-[#b0c9ff] outline-none w-full';
+const parseIntegerField = (raw: string): number => (/^-?\d+$/.test(raw.trim()) ? Number(raw.trim()) : NaN);
+
+function noticeFromResult(result: { success: boolean; title?: string; error?: string }, fallbackTitle: string, fallbackError: string): UpsShutdownNoticeState {
+  if (!result.success) return { tone: 'error', text: result.error || fallbackError };
+  return { tone: 'ok', text: `${result.title || fallbackTitle} staged in Global Tasks. Confirm and run it from the Global Tasks drawer.` };
+}
+
+/**
+ * Per-host staging controls for `system/ups` `configure_shutdown` and
+ * `graceful_shutdown`. Only compiles and stages tasks in Global Tasks; never
+ * executes anything directly. Hooks stay in this child so each capable host
+ * owns its own form/confirmation/notice state.
+ */
+const ShutdownField: React.FC<{ label: string; children: React.ReactNode }> = ({ label, children }) => (
+  <label className="flex flex-col gap-0.5 text-[9px] font-mono text-[#8d909b]">
+    {label}
+    {children}
+  </label>
+);
+
+export const UpsShutdownControls: React.FC<{
+  host: UpsHost;
+  node?: NodeItem;
+  initialNotice?: UpsShutdownNoticeState | null;
+}> = ({ host, node, initialNotice }) => {
+  const defaultUpsName = host.devices[0]?.name || 'ups';
+  const [upsName, setUpsName] = useState(defaultUpsName);
+  const [minChargePct, setMinChargePct] = useState('20');
+  const [minRuntimeSec, setMinRuntimeSec] = useState('120');
+  const [shutdownDelaySec, setShutdownDelaySec] = useState('30');
+  const [mode, setMode] = useState<UpsShutdownMode>('poweroff');
+  const [gracefulUpsName, setGracefulUpsName] = useState(defaultUpsName);
+  const [delay, setDelay] = useState<UpsGracefulShutdownDelay>('now');
+  const [confirmingShutdown, setConfirmingShutdown] = useState(false);
+  const [pending, setPending] = useState<'configure' | 'graceful' | null>(null);
+  const [notice, setNotice] = useState<UpsShutdownNoticeState | null>(initialNotice ?? null);
+
+  const unavailable = !node;
+  const busy = pending !== null;
+  const hostLabel = node ? node.shortName || node.name || node.id : host.hostname;
+  const stageHint = unavailable ? UPS_HOST_MISSING_HINT : `Stage a UPS shutdown action for ${hostLabel} in Global Tasks`;
+  const fail = (message: unknown, fallback: string) => {
+    const text = message instanceof Error ? message.message : '';
+    setNotice({ tone: 'error', text: text || fallback });
+  };
+
+  const handleStageConfig = async () => {
+    if (!node || busy) return;
+    setPending('configure');
+    try {
+      const result = await stageUpsShutdownConfig(node, {
+        upsName,
+        minChargePct: parseIntegerField(minChargePct),
+        minRuntimeSec: parseIntegerField(minRuntimeSec),
+        shutdownDelaySec: parseIntegerField(shutdownDelaySec),
+        mode,
+      });
+      setNotice(noticeFromResult(result, upsShutdownConfigTitle(upsName, hostLabel), 'Failed to stage UPS shutdown configuration'));
+    } catch (err: unknown) {
+      fail(err, 'Failed to stage UPS shutdown configuration');
+    } finally {
+      setPending(null);
+    }
+  };
+
+  const handleStageGraceful = async () => {
+    if (!node || busy) return;
+    setPending('graceful');
+    try {
+      const input = { delay, ...(gracefulUpsName !== '' ? { upsName: gracefulUpsName } : {}) };
+      const result = await stageUpsGracefulShutdown(node, input);
+      setConfirmingShutdown(false);
+      setNotice(noticeFromResult(result, upsGracefulShutdownTitle(delay, hostLabel, input.upsName), 'Failed to stage UPS graceful shutdown'));
+    } catch (err: unknown) {
+      fail(err, 'Failed to stage UPS graceful shutdown');
+    } finally {
+      setPending(null);
+    }
+  };
+
+  const btn = 'px-2.5 py-1.5 rounded text-[10px] font-mono border transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer';
+  const numericFields = [
+    { label: 'Min charge %', value: minChargePct, set: setMinChargePct, testId: 'ups-shutdown-min-charge' },
+    { label: 'Min runtime s', value: minRuntimeSec, set: setMinRuntimeSec, testId: 'ups-shutdown-min-runtime' },
+    { label: 'Shutdown delay s', value: shutdownDelaySec, set: setShutdownDelaySec, testId: 'ups-shutdown-delay-sec' },
+  ];
+
+  return (
+    <div data-testid="ups-shutdown-controls" data-host-id={host.hostId} data-node-resolved={node ? 'true' : 'false'} className="border-t border-[#26293c]/60 pt-2 flex flex-col gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
+          <span className="material-symbols-outlined text-[14px] text-[#ffb4ab]">power_settings_new</span>
+          <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-[#dfe1fa]">Graceful shutdown wiring</span>
+        </div>
+        <span className="text-[10px] font-mono text-[#8d909b]">Stages in Global Tasks • never executes directly</span>
+      </div>
+
+      {unavailable && <div data-testid="ups-shutdown-disabled-hint" className="text-[10px] font-mono text-[#ffd580]">{UPS_HOST_MISSING_HINT}</div>}
+
+      <div className="flex flex-col gap-1.5" data-testid="ups-configure-shutdown-form">
+        <span className="text-[10px] font-mono uppercase text-[#8d909b]">configure_shutdown</span>
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+          <ShutdownField label="UPS name">
+            <input type="text" value={upsName} onChange={e => setUpsName(e.target.value)} data-testid="ups-shutdown-ups-name" className={shutdownFieldClass} />
+          </ShutdownField>
+          {numericFields.map(field => (
+            <ShutdownField key={field.testId} label={field.label}>
+              <input type="text" inputMode="numeric" value={field.value} onChange={e => field.set(e.target.value)} data-testid={field.testId} className={shutdownFieldClass} />
+            </ShutdownField>
+          ))}
+          <ShutdownField label="Mode">
+            <select value={mode} onChange={e => setMode(e.target.value as UpsShutdownMode)} data-testid="ups-shutdown-mode" className={shutdownFieldClass}>
+              {UPS_SHUTDOWN_MODES.map(m => <option key={m} value={m}>{UPS_SHUTDOWN_MODE_LABELS[m]}</option>)}
+            </select>
+          </ShutdownField>
+        </div>
+        <button type="button" data-testid="ups-stage-configure-shutdown" data-host-id={host.hostId} disabled={unavailable || busy} title={stageHint}
+          onClick={() => { if (!unavailable && !busy) void handleStageConfig(); }} className={`${btn} self-start bg-[#1b2a38] text-[#8cd6cb] border-[#8cd6cb]/35 hover:bg-[#223444]`}>
+          {pending === 'configure' ? 'Staging…' : 'Stage shutdown config'}
+        </button>
+      </div>
+
+      <div className="flex flex-col gap-1.5" data-testid="ups-graceful-shutdown-form">
+        <span className="text-[10px] font-mono uppercase text-[#ffb4ab]">graceful_shutdown (interruptive)</span>
+        <div className="grid grid-cols-2 gap-2">
+          <ShutdownField label="Delay">
+            <select value={delay} onChange={e => setDelay(e.target.value as UpsGracefulShutdownDelay)} data-testid="ups-graceful-delay" className={shutdownFieldClass}>
+              {UPS_GRACEFUL_SHUTDOWN_DELAYS.map(d => <option key={d} value={d}>{UPS_GRACEFUL_SHUTDOWN_DELAY_LABELS[d]}</option>)}
+            </select>
+          </ShutdownField>
+          <ShutdownField label="UPS name (optional)">
+            <input type="text" value={gracefulUpsName} onChange={e => setGracefulUpsName(e.target.value)} data-testid="ups-graceful-ups-name" className={shutdownFieldClass} />
+          </ShutdownField>
+        </div>
+        <button type="button" data-testid="ups-stage-graceful-shutdown" data-host-id={host.hostId} data-dangerous="true" disabled={unavailable || busy} title={stageHint}
+          onClick={() => { if (!unavailable && !busy) setConfirmingShutdown(true); }} className={`${btn} self-start font-bold bg-[#311c1c] text-[#ffb4ab] border-[#ffb4ab]/40 hover:bg-[#3f2323]`}>
+          Stage graceful shutdown
+        </button>
+
+        {confirmingShutdown && (
+          <div data-testid="ups-graceful-shutdown-confirm" role="alert" className="rounded border border-[#ffb4ab]/40 bg-[#311c1c] px-2.5 py-2 flex flex-col gap-1.5 text-[10px] font-mono text-[#ffb4ab]">
+            <span>Stage a graceful shutdown on {host.hostname}? Running workloads will be stopped according to the selected delay once the queued task is executed.</span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button type="button" data-testid="ups-confirm-graceful-shutdown" disabled={busy} onClick={() => { if (!busy) void handleStageGraceful(); }}
+                className="px-2 py-1 rounded border bg-[#3a1618] text-[#ffb4ab] border-[#ffb4ab]/50 hover:bg-[#4a1c1e] disabled:opacity-50 cursor-pointer">
+                {pending === 'graceful' ? 'Staging…' : 'Confirm graceful shutdown'}
+              </button>
+              <button type="button" data-testid="ups-cancel-graceful-shutdown" disabled={busy} onClick={() => setConfirmingShutdown(false)}
+                className="px-2 py-1 rounded border bg-[#171a2d] text-[#c3c6d2] border-[#26293c] hover:text-[#dfe1fa] disabled:opacity-50 cursor-pointer">
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
+        <span className="text-[9px] font-mono text-[#8d909b]">A confirmation step is required before staging; nothing runs until the queued task is executed in Global Tasks.</span>
+      </div>
+
+      <UpsShutdownNotice notice={notice} />
+    </div>
+  );
+};
+
 /**
  * Presentational UPS overview. Takes already-parsed data plus loading/error
  * flags so it renders (and is asserted) without a DOM, fetch or effects.
@@ -369,7 +580,9 @@ export const UpsPowerOverview: React.FC<{
   data: UpsData;
   loading?: boolean;
   error?: string;
-}> = ({ data, loading = false, error = '' }) => {
+  nodes?: NodeItem[];
+  initialNotices?: Record<string, UpsShutdownNoticeState>;
+}> = ({ data, loading = false, error = '', nodes = [], initialNotices }) => {
   const [query, setQuery] = useState('');
   const [onBatteryOnly, setOnBatteryOnly] = useState(false);
 
@@ -395,7 +608,7 @@ export const UpsPowerOverview: React.FC<{
             <span className="material-symbols-outlined text-[18px] text-[#8cd6cb]">battery_alert</span>
             <h2 className="text-xs font-mono font-bold text-[#dfe1fa] uppercase tracking-wider">UPS &amp; Power</h2>
             <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase tracking-wider bg-[#1b2a38] text-[#8cd6cb] border border-[#8cd6cb]/30">
-              Read-only
+              Cached reads • Staged shutdown
             </span>
           </div>
           <span className="text-[10px] font-mono text-[#8d909b]">
@@ -504,6 +717,7 @@ export const UpsPowerOverview: React.FC<{
           <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
             {visible.map(host => {
               const severity = hostSeverity(host);
+              const hostNode = findNodeForUpsHost(nodes, host.hostId);
               return (
                 <div
                   key={host.hostId}
@@ -614,6 +828,14 @@ export const UpsPowerOverview: React.FC<{
                       ))}
                     </ul>
                   )}
+
+                  {host.shutdownCapable && (
+                    <UpsShutdownControls
+                      host={host}
+                      node={hostNode}
+                      initialNotice={initialNotices?.[host.hostId] ?? null}
+                    />
+                  )}
                 </div>
               );
             })}
@@ -624,7 +846,7 @@ export const UpsPowerOverview: React.FC<{
           <span>
             Showing {visible.length} of {data.hosts.length} host{data.hosts.length === 1 ? '' : 's'}
           </span>
-          <span>Read-only • gathered from cached host UPS state • no host is probed</span>
+          <span>Cached reads only (no host probed) • Shutdown actions stage in Global Tasks and never execute directly</span>
         </div>
       </div>
     </div>
@@ -638,6 +860,7 @@ export const UpsPowerOverview: React.FC<{
  */
 export const UpsView: React.FC = () => {
   const [data, setData] = useState<UpsData>(EMPTY_UPS_DATA);
+  const [nodes, setNodes] = useState<NodeItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
@@ -656,12 +879,19 @@ export const UpsView: React.FC = () => {
       setLoading(false);
     });
 
+    // A failed node fetch keeps the empty list: inventory still renders and
+    // shutdown controls stay disabled with their hint.
+    safeFetchJson<unknown>('/api/nodes', { timeoutMs: 15000 }).then(res => {
+      if (cancelled) return;
+      setNodes(res.success ? parseUpsNodeList(res.data) : []);
+    });
+
     return () => {
       cancelled = true;
     };
   }, []);
 
-  return <UpsPowerOverview data={data} loading={loading} error={error} />;
+  return <UpsPowerOverview data={data} loading={loading} error={error} nodes={nodes} />;
 };
 
 export default UpsView;
