@@ -105,6 +105,56 @@ func pinTailscaleDialer(t *testing.T) *recordingDialer {
 	return d
 }
 
+// TestServerMux_VMTemplateRoutesAreMounted proves the VM template API is
+// wired into the daemon mux when the host cache is available.
+func TestServerMux_VMTemplateRoutesAreMounted(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "hosts-cache.sqlite")
+	store, err := hostcache.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open host cache: %v", err)
+	}
+	mux := newTestServerMux(t, nil, nil, dbPath, store)
+
+	rec := serveTestMux(mux, http.MethodGet, "/api/vm-templates")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/vm-templates = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var list struct {
+		Templates []json.RawMessage `json:"templates"`
+		Count     int               `json:"count"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&list); err != nil {
+		t.Fatalf("decode GET /api/vm-templates: %v", err)
+	}
+	if list.Templates == nil || len(list.Templates) != 0 || list.Count != 0 {
+		t.Fatalf("GET /api/vm-templates = %+v, want templates [] and count 0", list)
+	}
+
+	body := `{"name":"ubuntu-base","osFamily":"ubuntu","hypervisor":"libvirt","imageRef":"images/ubuntu-24.04.qcow2","defaultVCPUs":2,"defaultRAMMiB":2048,"defaultDiskGiB":20,"defaultUser":"ubuntu"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/vm-templates", strings.NewReader(body))
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/vm-templates = %d, want 201: %s", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&created); err != nil {
+		t.Fatalf("decode POST /api/vm-templates: %v", err)
+	}
+	if !strings.HasPrefix(created.ID, "vmt_") {
+		t.Fatalf("POST /api/vm-templates id = %q, want vmt_ prefix", created.ID)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/vm-templates", strings.NewReader(`{"name":`))
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /api/vm-templates invalid body = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+}
+
 // TestServerMux_DriftRoutesAreMounted proves the read-only drift API is wired
 // into the daemon mux when the host cache is available: GET /api/drift answers
 // with a successful empty report and POST /api/drift/evaluate evaluates a
