@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -260,6 +261,76 @@ func TestPiHoleBlockingValueShapes(t *testing.T) {
 				t.Errorf("parseBlockingValue(%s) = %v, want %v", tc.raw, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestPiHoleDefaultClientDoesNotFollowRedirect(t *testing.T) {
+	var targetHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		writeJSON(w, http.StatusOK, `{"leases":[{"expires":1700000000,"name":"leaked","hwaddr":"aa:bb:cc:dd:ee:01","ip":"192.168.1.10"}]}`)
+	}))
+	t.Cleanup(target.Close)
+
+	cases := []struct {
+		name       string
+		httpClient func() *http.Client
+	}{
+		{name: "nil client uses hardened default", httpClient: func() *http.Client { return nil }},
+		{name: "newHTTPClient is hardened", httpClient: newHTTPClient},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var redirectHits atomic.Int32
+			redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/auth" {
+					authOK(w, r)
+					return
+				}
+				redirectHits.Add(1)
+				http.Redirect(w, r, target.URL+r.URL.Path, http.StatusFound)
+			}))
+			t.Cleanup(redirectSrv.Close)
+
+			client, err := newPiHoleClient(redirectSrv.URL, "test-token", tc.httpClient())
+			if err != nil {
+				t.Fatalf("newPiHoleClient: %v", err)
+			}
+
+			result := readPiHole(context.Background(), client)
+			if result.ok {
+				t.Fatalf("readPiHole succeeded via redirect: %+v", result)
+			}
+			if len(result.leases) != 0 {
+				t.Fatalf("leases = %+v, want none from redirect target", result.leases)
+			}
+			if len(result.errs) == 0 || !strings.Contains(strings.Join(result.errs, "; "), "HTTP 302") {
+				t.Fatalf("errors = %v, want the redirect HTTP 302 status", result.errs)
+			}
+			if hits := targetHits.Load(); hits != 0 {
+				t.Fatalf("redirect target received %d requests, want 0", hits)
+			}
+			if hits := redirectHits.Load(); hits == 0 {
+				t.Fatal("redirecting server was never contacted")
+			}
+		})
+	}
+}
+
+func TestNewPiHoleClientLeavesCustomHTTPClientUnchanged(t *testing.T) {
+	custom := &http.Client{Timeout: time.Second}
+	client, err := newPiHoleClient("http://pi.hole", "test-token", custom)
+	if err != nil {
+		t.Fatalf("newPiHoleClient: %v", err)
+	}
+	if client.http != custom {
+		t.Fatal("newPiHoleClient replaced the custom HTTP client")
+	}
+	if custom.Timeout != time.Second {
+		t.Errorf("custom client Timeout = %v, want 1s", custom.Timeout)
+	}
+	if custom.CheckRedirect != nil {
+		t.Error("custom client CheckRedirect was modified, want nil")
 	}
 }
 
