@@ -53,6 +53,8 @@ func NewProvider(id, baseURL, apiKey string, client *http.Client) (Provider, err
 
 // defaultHTTPClient has no overall timeout (streams are long-lived) but a
 // bounded dial so an unreachable provider fails fast with a clear error.
+// Redirects are never followed because provider requests carry API keys in
+// headers that would otherwise be forwarded to the redirect target.
 func defaultHTTPClient() *http.Client {
 	transport := &http.Transport{
 		Proxy:               http.ProxyFromEnvironment,
@@ -60,7 +62,12 @@ func defaultHTTPClient() *http.Client {
 		TLSHandshakeTimeout: 10 * time.Second,
 		IdleConnTimeout:     90 * time.Second,
 	}
-	return &http.Client{Transport: transport}
+	return &http.Client{
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 // providerHTTPError turns a non-2xx provider response into an actionable error
