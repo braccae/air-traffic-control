@@ -39,7 +39,7 @@ func TestCreateSnapshotAndIntegrityCheck(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !strings.Contains(out, "a492f1b0") || !strings.Contains(runner.lastCmd, "--tag gold") {
+	if !strings.Contains(out, "a492f1b0") || !strings.Contains(runner.lastCmd, "--tag 'gold'") {
 		t.Errorf("unexpected create snapshot result: cmd=%q out=%q", runner.lastCmd, out)
 	}
 

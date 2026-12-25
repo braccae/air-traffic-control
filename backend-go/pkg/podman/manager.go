@@ -32,7 +32,38 @@ func NewManager(sshMgr CommandRunner, cfg ssh.Config) *Manager {
 const (
 	// RootSocketPath is the standard system/rootful Podman API socket.
 	RootSocketPath = "/run/podman/podman.sock"
+	maxPodmanUID   = int64(4294967294)
 )
+
+var (
+	podmanNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
+	podmanUserPattern = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$`)
+	podmanActions     = map[string]bool{"start": true, "stop": true, "restart": true, "pause": true, "unpause": true, "inspect": true}
+)
+
+func validatePodmanName(name string) error {
+	if !podmanNamePattern.MatchString(name) {
+		return fmt.Errorf("invalid podman name %q", name)
+	}
+	return nil
+}
+
+func validatePodmanAction(action string) error {
+	if !podmanActions[action] {
+		return fmt.Errorf("invalid podman action %q", action)
+	}
+	return nil
+}
+
+func validatePodmanUser(user string, uid int) error {
+	if !podmanUserPattern.MatchString(user) {
+		return fmt.Errorf("invalid podman user %q", user)
+	}
+	if uid < 0 || int64(uid) > maxPodmanUID {
+		return fmt.Errorf("invalid podman uid %d", uid)
+	}
+	return nil
+}
 
 // RootlessSocketPath returns the rootless Podman API socket path for a given UID.
 func RootlessSocketPath(uid int) string {
@@ -296,7 +327,7 @@ func (m *Manager) ProbeUnprivilegedUsers() ([]types.UnprivilegedPodmanUser, erro
 				cand.HomeDir = pw.HomeDir
 			}
 		}
-		if cand.UID == 0 || cand.User == "root" {
+		if cand.UID == 0 || cand.User == "root" || validatePodmanUser(cand.User, cand.UID) != nil {
 			continue
 		}
 		cand.Linger = lingerUsers[username]
@@ -1011,6 +1042,9 @@ func parseMemStringToBytes(mem string) float64 {
 }
 
 func (m *Manager) listUserContainers(user string, uid int) ([]types.PodmanContainer, error) {
+	if err := validatePodmanUser(user, uid); err != nil {
+		return nil, err
+	}
 	cmd := UserSocketOrCLICommand(user, uid, "/v4.0.0/libpod/containers/json?all=true", "podman ps --format json")
 	out, err := m.sshMgr.RunCommand(m.cfg, cmd)
 	if err != nil {
@@ -1028,6 +1062,9 @@ func (m *Manager) listUserContainers(user string, uid int) ([]types.PodmanContai
 }
 
 func (m *Manager) listUserPods(user string, uid int) ([]types.PodmanPod, error) {
+	if err := validatePodmanUser(user, uid); err != nil {
+		return nil, err
+	}
 	cmd := UserSocketOrCLICommand(user, uid, "/v4.0.0/libpod/pods/json", "podman pod ps --format json")
 	out, err := m.sshMgr.RunCommand(m.cfg, cmd)
 	if err != nil {
@@ -1084,6 +1121,9 @@ func (m *Manager) listUserPods(user string, uid int) ([]types.PodmanPod, error) 
 // falling back to the `su` and direct `XDG_RUNTIME_DIR` CLI invocations the same
 // way listUserContainers does.
 func (m *Manager) listUserImages(user string, uid int) ([]types.PodmanImage, error) {
+	if err := validatePodmanUser(user, uid); err != nil {
+		return nil, err
+	}
 	cmd := UserSocketOrCLICommand(user, uid, "/v4.0.0/libpod/images/json", "podman images --format json")
 	out, err := m.sshMgr.RunCommand(m.cfg, cmd)
 	if err != nil {
@@ -1135,6 +1175,9 @@ func (m *Manager) ListImageHistoryFor(img types.PodmanImage) ([]types.PodmanImag
 // rootless store, with the same su and XDG_RUNTIME_DIR fallbacks listUserImages
 // uses.
 func (m *Manager) listUserImageHistory(user string, uid int, ref string) ([]types.PodmanImageLayer, error) {
+	if err := validatePodmanUser(user, uid); err != nil {
+		return nil, err
+	}
 	validated, err := validateImageRef(ref)
 	if err != nil {
 		return nil, err
@@ -1293,6 +1336,9 @@ func (m *Manager) ListPods() ([]types.PodmanPod, error) {
 
 // RestartPod restarts a pod (querying rootful socket/CLI first, then searching unprivileged users if not found in root)
 func (m *Manager) RestartPod(podName string) error {
+	if err := validatePodmanName(podName); err != nil {
+		return err
+	}
 	sockURL := fmt.Sprintf("http://d/v4.0.0/libpod/pods/%s/restart", podName)
 	cmd := fmt.Sprintf(
 		"run0 --background=no curl -s -f -X POST --unix-socket %s %q 2>/dev/null || "+
@@ -1318,6 +1364,9 @@ func (m *Manager) RestartPod(podName string) error {
 		for _, u := range unprivUsers {
 			for _, p := range u.Pods {
 				if p.Name == podName || p.ID == podName {
+					if userErr := validatePodmanUser(u.User, u.UID); userErr != nil {
+						return userErr
+					}
 					uSock := RootlessSocketPath(u.UID)
 					userCmd := fmt.Sprintf(
 						"run0 --background=no curl -s -f -X POST --unix-socket %s %q 2>/dev/null || "+
@@ -1350,6 +1399,12 @@ func (m *Manager) RestartPod(podName string) error {
 
 // ContainerAction performs start, stop, restart, or inspect via Podman socket first (escalating with run0 -> sudo -n -> doas -n -> none), falling back to CLI and unprivileged users if needed.
 func (m *Manager) ContainerAction(containerName, action string) error {
+	if err := validatePodmanName(containerName); err != nil {
+		return err
+	}
+	if err := validatePodmanAction(action); err != nil {
+		return err
+	}
 	sockURL := fmt.Sprintf("http://d/v4.0.0/libpod/containers/%s/%s", containerName, action)
 	cmd := fmt.Sprintf(
 		"run0 --background=no curl -s -f -X POST --unix-socket %s %q 2>/dev/null || "+
@@ -1378,6 +1433,9 @@ func (m *Manager) ContainerAction(containerName, action string) error {
 		for _, u := range unprivUsers {
 			for _, c := range u.Containers {
 				if c.Name == containerName || c.ID == containerName {
+					if userErr := validatePodmanUser(u.User, u.UID); userErr != nil {
+						return userErr
+					}
 					uSock := RootlessSocketPath(u.UID)
 					userCmd := fmt.Sprintf(
 						"run0 --background=no curl -s -f -X POST --unix-socket %s %q 2>/dev/null || "+
@@ -1410,6 +1468,12 @@ func (m *Manager) ContainerAction(containerName, action string) error {
 
 // GetContainerLogs returns recent logs (falling back to unprivileged user if needed)
 func (m *Manager) GetContainerLogs(containerName string, tail int) (string, error) {
+	if err := validatePodmanName(containerName); err != nil {
+		return "", err
+	}
+	if tail < 0 {
+		return "", fmt.Errorf("invalid log tail %d", tail)
+	}
 	cmd := fmt.Sprintf(
 		"run0 --background=no podman logs --tail %d %s 2>&1 || "+
 			"sudo -n podman logs --tail %d %s 2>&1 || "+
@@ -1426,6 +1490,9 @@ func (m *Manager) GetContainerLogs(containerName string, tail int) (string, erro
 		for _, u := range unprivUsers {
 			for _, c := range u.Containers {
 				if c.Name == containerName || c.ID == containerName {
+					if userErr := validatePodmanUser(u.User, u.UID); userErr != nil {
+						return "", userErr
+					}
 					userCmd := fmt.Sprintf(
 						"run0 --background=no --user %s podman logs --tail %d %s 2>&1 || "+
 							"sudo -n -u %s XDG_RUNTIME_DIR=/run/user/%d podman logs --tail %d %s 2>&1 || "+
