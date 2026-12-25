@@ -5,10 +5,12 @@ curated catalog of built-in Ansible jobs, strict parameter validation, a
 deterministic playbook YAML renderer with a dry-run (`checkMode`) mode, a
 staging-only queue seam, and the HTTP API.
 
-**Wiring status:** this increment provides the library only. Mounting
-`playbooklib.NewAPI(stager)` in `backend-go/main.go` (with a concrete
-`QueueStager` backed by `pkg/ansqueue`) and exposing the catalog in the UI are
-explicit follow-ups for Wave 2.
+**Wiring status:** the library is mounted in `backend-go/main.go` as
+`playbooklib.NewAPI(playbooklib.NewAnsQueueStager(qStore)).Register(mux)` inside
+the shared host-cache block, alongside the existing `ansqueue` API. The
+concrete stager stages tasks into `pkg/ansqueue` only (`StatusStaged`); it
+never executes tasks or invokes the runner. The Datacenter settings UI is
+already merged (see *UI (Datacenter settings)*).
 
 ## Built-in catalog
 
@@ -115,6 +117,27 @@ normalized parameters (defaults filled in) and the rendered YAML.
 echoed job/target metadata. A `nil` stager fails closed with HTTP `503` on the
 stage route; list, lookup and render remain available.
 
+### Concrete `ansqueue` stager
+
+`NewAnsQueueStager(store *ansqueue.Store)` implements the staging-only seam in
+`backend-go/pkg/playbooklib/ansqueue_stager.go`:
+
+- It validates the catalog job id and target host, parses the rendered YAML
+  into `[]ansqueue.Step` (module, parameters, `changed_when`/`failed_when`,
+  `check_mode`, and the other task-level metadata), and calls only
+  `ansqueue.Store.Enqueue`. It never calls `ExecuteNextTask`, the runner, or
+  any execution path.
+- The queued task is `ansqueue.StatusStaged` with category `playbook-library`,
+  `TargetNodeName`/`TargetHostRoute` set to the validated target host,
+  `PrimaryModule` from the first rendered step, `Become: true`, and every
+  rendered task reproduced as a step.
+- `checkMode` is mapped to the additive `ansqueue.Step.CheckMode` field, which
+  the playbook compiler emits as the Ansible task keyword `check_mode: true`
+  (never as a module parameter). `false`/nil omits the keyword.
+- Invalid job ids, targets, YAML, or step shapes fail closed with a
+  non-echoing error; submitted parameters, YAML, and target values never
+  appear in error text.
+
 ## HTTP API
 
 `playbooklib.NewAPI(stager).Register(mux)` mounts:
@@ -176,15 +199,7 @@ The **Playbook Library** page lives under *Datacenter Settings → Playbooks*
   Actions are disabled while requests are in flight, stale responses are
   ignored, and the page never calls `/api/queue/execute` directly.
 
-**Wiring note:** mounting `playbooklib.NewAPI(stager)` in `backend-go/main.go`
-with a concrete `QueueStager` remains a separate follow-up increment; until it
-lands the UI works standalone and degrades clearly on `404`/`503`.
-
 ## Follow-ups
 
-- Wire `playbooklib.NewAPI` into `backend-go/main.go` with a concrete
-  `QueueStager` that stages into `pkg/ansqueue`.
-- UI for browsing the catalog, editing parameters, previewing the dry-run
-  YAML and staging tasks is implemented (see *UI (Datacenter settings)*).
 - Authentication/RBAC integration for the new routes, matching the rest of the
   daemon HTTP surface.

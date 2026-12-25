@@ -212,6 +212,125 @@ func TestServerMux_ProfileRoutesAreMounted(t *testing.T) {
 	}
 }
 
+// TestServerMux_PlaybookLibraryRoutesAreMounted proves the Playbook Library API
+// is mounted with the staging-only ansqueue stager: list/render work without
+// queue writes, stage enqueues a staged task, invalid params are rejected, and
+// nothing executes.
+func TestServerMux_PlaybookLibraryRoutesAreMounted(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "hosts-cache.sqlite")
+	store, err := hostcache.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open host cache: %v", err)
+	}
+	mux := newTestServerMux(t, nil, nil, dbPath, store)
+	post := func(target, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := serveTestMux(mux, http.MethodGet, "/api/playbook-library")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/playbook-library = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var list struct {
+		Jobs  []json.RawMessage `json:"jobs"`
+		Count int               `json:"count"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&list); err != nil || list.Count != 6 || len(list.Jobs) != 6 {
+		t.Fatalf("playbook list = %+v, err=%v; want 6 jobs", list, err)
+	}
+
+	rec = post("/api/playbook-library/security-patching/render",
+		`{"targetHost":"node-01","checkMode":true,"params":{"manager":"dnf"}}`)
+	var rendered map[string]any
+	if err := json.NewDecoder(rec.Body).Decode(&rendered); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("POST render = %d, err=%v: %s", rec.Code, err, rec.Body.String())
+	}
+	renderedYAML, _ := rendered["yaml"].(string)
+	if rendered["id"] != "security-patching" || !strings.Contains(renderedYAML, "ansible.builtin.dnf") ||
+		!strings.Contains(renderedYAML, "check_mode: true") {
+		t.Fatalf("unexpected render result: %+v", rendered)
+	}
+
+	type queueTask struct {
+		ID              string `json:"id"`
+		Status          string `json:"status"`
+		Category        string `json:"category"`
+		TargetHostRoute string `json:"targetHostRoute"`
+		ExecutedAt      int64  `json:"executedAt"`
+		Steps           []struct {
+			Module     string         `json:"module"`
+			Parameters map[string]any `json:"parameters"`
+			CheckMode  *bool          `json:"checkMode"`
+		} `json:"steps"`
+	}
+	readQueue := func() []queueTask {
+		rec := serveTestMux(mux, http.MethodGet, "/api/queue")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/queue = %d: %s", rec.Code, rec.Body.String())
+		}
+		var payload struct {
+			IsRunning bool        `json:"isRunning"`
+			Tasks     []queueTask `json:"tasks"`
+		}
+		if err := json.NewDecoder(rec.Body).Decode(&payload); err != nil || payload.IsRunning {
+			t.Fatalf("decode queue: %+v, err=%v; isRunning must be false", payload, err)
+		}
+		return payload.Tasks
+	}
+
+	if tasks := readQueue(); len(tasks) != 0 {
+		t.Fatalf("render wrote to queue: %+v", tasks)
+	}
+
+	rec = post("/api/playbook-library/security-patching/stage",
+		`{"targetHost":"node-01","checkMode":true,"params":{"manager":"dnf","securityOnly":true}}`)
+	var receipt map[string]any
+	if err := json.NewDecoder(rec.Body).Decode(&receipt); err != nil ||
+		(rec.Code != http.StatusOK && rec.Code != http.StatusCreated) {
+		t.Fatalf("POST stage = %d, err=%v: %s", rec.Code, err, rec.Body.String())
+	}
+	if receipt["success"] != true || receipt["staged"] != true || receipt["taskId"] == "" ||
+		receipt["jobId"] != "security-patching" || receipt["targetHost"] != "node-01" || receipt["checkMode"] != true {
+		t.Fatalf("unexpected stage receipt: %+v", receipt)
+	}
+	taskID, _ := receipt["taskId"].(string)
+
+	tasks := readQueue()
+	if len(tasks) != 1 {
+		t.Fatalf("queue after stage = %+v, want one staged task", tasks)
+	}
+	task := tasks[0]
+	if task.ID != taskID || task.Status != "staged" || task.ExecutedAt != 0 ||
+		task.Category != "playbook-library" || task.TargetHostRoute != "node-01" {
+		t.Fatalf("staged task = %+v, want staged without execution", task)
+	}
+	if len(task.Steps) != 1 || task.Steps[0].Module != "ansible.builtin.dnf" ||
+		task.Steps[0].CheckMode == nil || !*task.Steps[0].CheckMode ||
+		task.Steps[0].Parameters["security"] != true {
+		t.Fatalf("staged task steps = %+v", task.Steps)
+	}
+
+	hrec := serveTestMux(mux, http.MethodGet, "/api/queue/history")
+	var history struct {
+		Entries []json.RawMessage `json:"entries"`
+	}
+	if err := json.NewDecoder(hrec.Body).Decode(&history); err != nil || hrec.Code != http.StatusOK || len(history.Entries) != 0 {
+		t.Fatalf("queue history = %+v, code=%d, err=%v; want no executions", history, hrec.Code, err)
+	}
+
+	rec = post("/api/playbook-library/security-patching/stage",
+		`{"targetHost":"node-01","params":{"manager":"@secret"}}`)
+	if rec.Code != http.StatusBadRequest || strings.Contains(rec.Body.String(), "@secret") {
+		t.Fatalf("invalid stage = %d body=%s, want 400 without echo", rec.Code, rec.Body.String())
+	}
+	if tasks := readQueue(); len(tasks) != 1 || tasks[0].Status != "staged" {
+		t.Fatalf("invalid stage mutated queue: %+v", tasks)
+	}
+}
+
 // TestServerMux_DriftRoutesAreMounted proves the read-only drift API is wired
 // into the daemon mux when the host cache is available: GET /api/drift answers
 // with a successful empty report and POST /api/drift/evaluate evaluates a

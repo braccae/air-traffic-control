@@ -72,6 +72,10 @@ type Step struct {
 	// FailedWhen overrides failure detection: a bool or an Ansible expression
 	// string.
 	FailedWhen any `json:"failedWhen,omitempty"`
+	// CheckMode runs the step in Ansible check mode. It is rendered as the
+	// task keyword check_mode, never as a module parameter. Nil (or false)
+	// omits the keyword.
+	CheckMode *bool `json:"checkMode,omitempty"`
 	// Become overrides the play-level privilege escalation for this step. It is
 	// rendered as the Ansible task keyword become, never as a module parameter.
 	// Nil means inherit the play setting.
