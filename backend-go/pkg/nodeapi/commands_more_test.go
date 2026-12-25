@@ -63,10 +63,9 @@ func TestBuildFirewallAddCommandBranches(t *testing.T) {
 		t.Errorf("icmp rich rule = %q, %v", cmd, err)
 	}
 
-	// A malformed port inside a rich rule falls back to the raw value.
-	cmd, err = BuildFirewallAddCommand(FirewallRuleInput{Source: "10.0.0.0/8", Port: "not-a-port"})
-	if err != nil || !strings.Contains(cmd, `port port="not-a-port"`) {
-		t.Errorf("rich rule with raw port = %q, %v", cmd, err)
+	// A malformed port inside a rich rule must be rejected.
+	if _, err = BuildFirewallAddCommand(FirewallRuleInput{Source: "10.0.0.0/8", Port: "not-a-port"}); err == nil {
+		t.Error("rich rule with invalid port must be rejected")
 	}
 
 	// Rich rule with an inbound interface appends an interface clause.
@@ -75,10 +74,9 @@ func TestBuildFirewallAddCommandBranches(t *testing.T) {
 		t.Errorf("rich rule with interface = %q, %v", cmd, err)
 	}
 
-	// Legacy rule with a malformed port keeps the raw value.
-	cmd, err = BuildFirewallAddCommand(FirewallRuleInput{Port: "not-a-port"})
-	if err != nil || !strings.Contains(cmd, "not-a-port/tcp") {
-		t.Errorf("legacy raw port = %q, %v", cmd, err)
+	// Legacy rule with a malformed port must be rejected.
+	if _, err = BuildFirewallAddCommand(FirewallRuleInput{Port: "not-a-port"}); err == nil {
+		t.Error("legacy rule with invalid port must be rejected")
 	}
 	// Empty port defaults to 80 and an interface is appended.
 	cmd, err = BuildFirewallAddCommand(FirewallRuleInput{InInterface: "eth0"})

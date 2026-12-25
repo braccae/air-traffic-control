@@ -337,8 +337,6 @@ func TestPackagesApplySkipsBlankPackageName(t *testing.T) {
 // ceiling: mutations.go:672 - ExecuteNextTask only errors from claimNext (queue
 // init error or a failed SQLite UPDATE); Enqueue already succeeded against the
 // same store, so no handler input can make the execute fail.
-// ceiling: mutations.go:790 - BuildFirewallDeleteCommand never returns a
-// non-nil error: every branch formats a command and returns nil.
 // ceiling: mutations.go:980 - the `!ok` body after plugin.Get("vm/hyperv"):
 // plugins/all registers vm/hyperv, so the lookup always succeeds in this
 // binary.
