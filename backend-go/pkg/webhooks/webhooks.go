@@ -40,6 +40,16 @@ const (
 	dropLogEvery       = 5 * time.Minute
 )
 
+// defaultHTTPClient is used when a Dispatcher has no Client of its own. It
+// refuses to follow redirects: following one would forward the signed request
+// headers (including X-ATC-Signature) to the redirect target, leaking the
+// delivery signature and allowing redirect-based SSRF bypass.
+var defaultHTTPClient = &http.Client{
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
 // Subscription is one named webhook endpoint. Secret is set only on the create
 // response; listings clear it.
 type Subscription struct {
@@ -312,7 +322,7 @@ func (d *Dispatcher) post(ctx context.Context, sub Subscription, item delivery, 
 	req.Header.Set("X-ATC-Signature", Sign(sub.Secret, item.timestamp, body))
 	client := d.Client
 	if client == nil {
-		client = http.DefaultClient
+		client = defaultHTTPClient
 	}
 	resp, err := client.Do(req)
 	if err != nil {
