@@ -114,6 +114,52 @@ var (
 // safeID normalises a task id for use in an ephemeral filename.
 func safeID(id string) string { return safeIDPattern.ReplaceAllString(id, "_") }
 
+// ValidateAnsibleArgValue validates a user-supplied value passed to an Ansible
+// CLI argument such as --limit, --tags or --extra-vars. It returns the trimmed
+// value. Leading '@' is rejected because Ansible interprets it as "read from
+// file", and empty values or control characters are rejected as well.
+func ValidateAnsibleArgValue(value string) (string, error) {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return "", errors.New("Invalid value: must not be empty")
+	}
+	if strings.HasPrefix(trimmed, "@") {
+		return "", errors.New("Invalid value: must not start with '@'")
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return "", errors.New("Invalid value: control characters are not allowed")
+		}
+	}
+	return trimmed, nil
+}
+
+// ValidatePlaybookRunArgs validates the user-controlled ansible-playbook
+// arguments of a queued PlaybookRun: target (--limit), tags (--tags) and
+// string extraVars (--extra-vars).
+func ValidatePlaybookRunArgs(run *PlaybookRun) error {
+	if run == nil {
+		return nil
+	}
+	target := strings.TrimSpace(run.Target)
+	if target != "" && target != "all" {
+		if _, err := ValidateAnsibleArgValue(target); err != nil {
+			return fmt.Errorf("Invalid target: %w", err)
+		}
+	}
+	if tags := strings.TrimSpace(run.Tags); tags != "" {
+		if _, err := ValidateAnsibleArgValue(tags); err != nil {
+			return fmt.Errorf("Invalid tags: %w", err)
+		}
+	}
+	if v, ok := run.ExtraVars.(string); ok {
+		if _, err := ValidateAnsibleArgValue(v); err != nil {
+			return fmt.Errorf("Invalid extraVars: %w", err)
+		}
+	}
+	return nil
+}
+
 func validateQueuePlaybookName(name string) (string, error) {
 	trimmed := strings.TrimSpace(name)
 	if trimmed == "" {
@@ -136,6 +182,20 @@ func validateQueuePlaybookName(name string) (string, error) {
 // parses the callback JSON and derives changed/failed/error.
 func ExecuteTaskOneByOne(ctx context.Context, task Task, opts Options) (ExecutionResult, error) {
 	startTime := time.Now()
+
+	if task.PlaybookRun != nil {
+		if err := ValidatePlaybookRunArgs(task.PlaybookRun); err != nil {
+			return ExecutionResult{
+				Success:    false,
+				TaskID:     task.ID,
+				Changed:    false,
+				Failed:     true,
+				JSONOutput: nil,
+				Error:      err.Error(),
+				DurationMs: time.Since(startTime).Milliseconds(),
+			}, nil
+		}
+	}
 
 	workdir := opts.WorkDir
 	if workdir == "" {
@@ -276,8 +336,8 @@ func ExecuteTaskOneByOne(ctx context.Context, task Task, opts Options) (Executio
 		if task.PlaybookRun.ExtraVars != nil {
 			switch v := task.PlaybookRun.ExtraVars.(type) {
 			case string:
-				if strings.TrimSpace(v) != "" {
-					args = append(args, "--extra-vars", v)
+				if trimmed := strings.TrimSpace(v); trimmed != "" {
+					args = append(args, "--extra-vars", trimmed)
 				}
 			default:
 				if b, err := json.Marshal(v); err == nil {
