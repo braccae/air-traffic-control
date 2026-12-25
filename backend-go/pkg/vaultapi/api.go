@@ -217,22 +217,22 @@ func (a *API) handleVariables(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-			// Record audit event for insert
-			a.recordVaultAuditEvent(hostcache.VaultAuditEvent{
-				ID:             generateEventID(),
-				Timestamp:      time.Now().UnixMilli(),
-				VariableName:   req.Name,
-				Actor:          a.defaultActor,
-				Host:           a.defaultHost,
-				Action:         "POST /api/vault/variables",
-				PasswordSource: "inline",
-			})
+		// Record audit event for insert
+		a.recordVaultAuditEvent(hostcache.VaultAuditEvent{
+			ID:             generateEventID(),
+			Timestamp:      time.Now().UnixMilli(),
+			VariableName:   req.Name,
+			Actor:          a.defaultActor,
+			Host:           a.defaultHost,
+			Action:         "POST /api/vault/variables",
+			PasswordSource: "inline",
+		})
 
-			stored, found, _ := a.store.GetVaultVariable(req.Name)
-			if !found {
-				stored = hostcache.VaultVariable{Name: req.Name, CreatedAt: time.Now().UnixMilli(), UpdatedAt: time.Now().UnixMilli()}
-			}
-			writeJSON(w, http.StatusCreated, map[string]any{"success": true, "variable": toVariableView(stored)})
+		stored, found, _ := a.store.GetVaultVariable(req.Name)
+		if !found {
+			stored = hostcache.VaultVariable{Name: req.Name, CreatedAt: time.Now().UnixMilli(), UpdatedAt: time.Now().UnixMilli()}
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{"success": true, "variable": toVariableView(stored)})
 
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"success": false, "error": "Method not allowed"})
@@ -452,6 +452,16 @@ func (a *API) handleDecrypt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	explicitVarName := strings.TrimSpace(req.VarName)
+	if explicitVarName != "" {
+		validated, err := ValidateVaultVarName(explicitVarName)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
+			return
+		}
+		explicitVarName = validated
+	}
+
 	plaintext, err := DecryptVaultString(r.Context(), a.repoRoot, req.VaultBlock, DecryptOptions{Password: req.Password})
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
@@ -464,12 +474,17 @@ func (a *API) handleDecrypt(w http.ResponseWriter, r *http.Request) {
 		if req.Password == "" {
 			passSource = ResolveVaultPasswordSource(a.repoRoot, ResolveOptions{}).Source
 		}
-		varName := strings.TrimSpace(req.VarName)
+		varName := explicitVarName
 		if varName == "" {
-			varName = ExtractVaultVariableName(req.VaultBlock)
-			if varName == "" {
-				varName = "unnamed"
+			fallback := ExtractVaultVariableName(req.VaultBlock)
+			if fallback == "" {
+				fallback = "unnamed"
 			}
+			validated, err := ValidateVaultVarName(fallback)
+			if err != nil {
+				validated = "unnamed"
+			}
+			varName = validated
 		}
 		actor := strings.TrimSpace(req.Actor)
 		if actor == "" {

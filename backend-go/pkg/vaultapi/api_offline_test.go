@@ -266,6 +266,13 @@ func TestHandleDecryptBranches(t *testing.T) {
 	assertStatus(t, jsonRequest(t, mux, http.MethodPost, "/api/vault/decrypt", "{}"), http.StatusBadRequest)
 	assertStatus(t, jsonRequest(t, mux, http.MethodPost, "/api/vault/decrypt", `{"vaultBlock":"no header","password":"p"}`), http.StatusBadRequest)
 	assertStatus(t, jsonRequest(t, mux, http.MethodPost, "/api/vault/decrypt", map[string]string{"vaultBlock": payload}), http.StatusBadRequest)
+	for _, badName := range []string{"@x", "-name", "foo bar", "a\nb"} {
+		body := map[string]string{"vaultBlock": payload, "password": "p", "varName": badName}
+		assertStatus(t, jsonRequest(t, mux, http.MethodPost, "/api/vault/decrypt", body), http.StatusBadRequest)
+	}
+	if events, err := store.GetVaultAuditEvents("", "", 10); err != nil || len(events) != 0 {
+		t.Fatalf("rejected decrypt requests should not write audit events: events=%d err=%v", len(events), err)
+	}
 
 	installFakeAnsibleVault(t, `last=""; for arg in "$@"; do last="$arg"; done; printf 'top-secret' > "$last"`)
 
@@ -292,5 +299,14 @@ func TestHandleDecryptBranches(t *testing.T) {
 	}
 	if ev := events[0]; ev.Actor != "explicit-actor" || ev.Action != "custom-action" || ev.PasswordSource != "env" {
 		t.Fatalf("unexpected audit event: %+v", ev)
+	}
+
+	// An extracted fallback name that fails validation is normalized to "unnamed".
+	installFakeAnsibleVault(t, `last=""; for arg in "$@"; do last="$arg"; done; printf 'top-secret' > "$last"`)
+	badPayload := "1bad: !vault |\n  $ANSIBLE_VAULT;1.1;AES256\n  31323334"
+	rec = jsonRequest(t, mux, http.MethodPost, "/api/vault/decrypt", map[string]string{"vaultBlock": badPayload, "password": "p"})
+	assertStatus(t, rec, http.StatusOK)
+	if events, err := store.GetVaultAuditEvents("unnamed", "", 10); err != nil || len(events) != 1 {
+		t.Fatalf("unnamed fallback audit events = %d, err = %v; want 1", len(events), err)
 	}
 }
