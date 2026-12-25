@@ -36,6 +36,47 @@ func TestClient_LoginTransportErrorIsWrapped(t *testing.T) {
 	}
 }
 
+func TestClientDoesNotFollowRedirect(t *testing.T) {
+	var bHits int
+	var bAuth string
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bHits++
+		if auth := r.Header.Get("Authorization"); auth != "" {
+			bAuth = auth
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srvB.Close()
+
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, srvB.URL+"/leak", http.StatusFound)
+	}))
+	defer srvA.Close()
+
+	c := proxmox.NewClient(proxmox.Config{
+		Host:        srvA.URL,
+		TokenID:     "root@pam!atc",
+		TokenSecret: "secret",
+		Insecure:    true,
+	})
+	_, err := c.Version(context.Background())
+	if err == nil {
+		t.Fatal("expected an error for the redirect response, got nil")
+	}
+	if !strings.Contains(err.Error(), "HTTP 302") {
+		t.Errorf("expected error to contain HTTP 302, got %v", err)
+	}
+	if strings.Contains(err.Error(), "secret") {
+		t.Errorf("expected error not to contain the token secret, got %v", err)
+	}
+	if bHits != 0 {
+		t.Errorf("expected redirect target to receive 0 requests, got %d", bHits)
+	}
+	if bAuth != "" {
+		t.Errorf("expected redirect target to receive no Authorization header, got %q", bAuth)
+	}
+}
+
 func TestClient_PasswordAuthPostSendsCSRF(t *testing.T) {
 	var gotCookie, gotCSRF string
 	mux := http.NewServeMux()
