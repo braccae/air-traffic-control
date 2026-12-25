@@ -51,6 +51,7 @@ import (
 	"air-traffic-control/backend/pkg/mdraidapi"
 	"air-traffic-control/backend/pkg/metrics"
 	"air-traffic-control/backend/pkg/nodeapi"
+	"air-traffic-control/backend/pkg/playbooklib"
 	"air-traffic-control/backend/pkg/plugin"
 	"air-traffic-control/backend/pkg/plugin/newapi"
 	"air-traffic-control/backend/pkg/plugin/settingsframework"
@@ -512,6 +513,11 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 		// queue store never closes it. It is created before the update plan API
 		// so an approved plan can stage tasks into the same queue.
 		qStore := ansqueue.New(store.SQLDB())
+
+		// Mount the Playbook Library API. It renders curated Ansible jobs and
+		// only stages them into the mutation queue through the concrete
+		// ansqueue stager (StatusStaged); it never executes a task itself.
+		playbooklib.NewAPI(playbooklib.NewAnsQueueStager(qStore)).Register(mux)
 
 		// Mount the read-only OS update plan API. It aggregates the cached
 		// per-host package and container data into a drain/update/reboot/verify

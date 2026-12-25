@@ -831,3 +831,42 @@ func TestStepBecomeDirectivesPrecedence(t *testing.T) {
 		t.Fatalf("delegated step must render exactly the forced become: false:\n%s", delegated)
 	}
 }
+
+// TestCompileOnTheFlyPlaybookStepCheckMode pins the additive CheckMode task
+// keyword: true renders check_mode: true, false and nil omit it, and a legacy
+// check_mode module parameter is never forwarded to the module.
+func TestCompileOnTheFlyPlaybookStepCheckMode(t *testing.T) {
+	yes, no := true, false
+	cases := []struct {
+		name string
+		step Step
+		want bool
+	}{
+		{"true renders keyword", Step{Name: "a", Module: "ansible.builtin.apt", CheckMode: &yes, Parameters: map[string]any{"upgrade": "dist"}}, true},
+		{"false omits keyword", Step{Name: "b", Module: "ansible.builtin.apt", CheckMode: &no, Parameters: map[string]any{"upgrade": "dist"}}, false},
+		{"nil omits keyword", Step{Name: "c", Module: "ansible.builtin.apt", Parameters: map[string]any{"upgrade": "dist"}}, false},
+		{"legacy parameter not forwarded", Step{Name: "d", Module: "ansible.builtin.apt", Parameters: map[string]any{"upgrade": "dist", "check_mode": true}}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := CompileOnTheFlyPlaybook(Task{Title: "cm", TargetHostRoute: "10.0.0.5", TargetSSHUser: "core", Become: &yes, Steps: []Step{tc.step}})
+			if got := strings.Contains(out, "      check_mode: true\n"); got != tc.want {
+				t.Fatalf("check_mode keyword = %v, want %v:\n%s", got, tc.want, out)
+			}
+			if strings.Contains(out[strings.Index(out, "ansible.builtin.apt:"):], "check_mode") {
+				t.Fatalf("check_mode leaked into module arguments:\n%s", out)
+			}
+		})
+	}
+	raw, err := json.Marshal(Step{Name: "n", Module: "m", Parameters: map[string]any{}, CheckMode: &yes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded Step
+	if err := json.Unmarshal(raw, &decoded); err != nil || decoded.CheckMode == nil || !*decoded.CheckMode {
+		t.Fatalf("CheckMode round-trip = %+v, %v", decoded.CheckMode, err)
+	}
+	if raw, _ := json.Marshal(Step{Name: "n", Module: "m", Parameters: map[string]any{}}); strings.Contains(string(raw), "checkMode") {
+		t.Fatalf("nil CheckMode emitted in JSON: %s", raw)
+	}
+}

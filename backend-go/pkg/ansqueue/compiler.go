@@ -668,6 +668,9 @@ func CompileOnTheFlyPlaybook(task Task) string {
 				lines = append(lines, "      become_method: "+jsonQuote(qualifyBecomeMethod(stepBecomeMethod)))
 			}
 		}
+		if step.CheckMode != nil && *step.CheckMode {
+			lines = append(lines, "      check_mode: true")
+		}
 		if step.NoLog {
 			lines = append(lines, "      no_log: true")
 		}
@@ -689,7 +692,7 @@ func CompileOnTheFlyPlaybook(task Task) string {
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			if becomeParamKeys[k] {
+			if becomeParamKeys[k] || k == "check_mode" {
 				// Hoisted to task level below/above; never a module argument.
 				continue
 			}
