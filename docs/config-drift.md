@@ -6,8 +6,10 @@ desired-state YAML baseline. It is strictly read-only: it never probes a host,
 opens an SSH connection, or runs a command, and every result is a fresh
 snapshot computed from the host cache.
 
-Item 300 Increment 1 ships the parser, evaluator and HTTP handler. Wiring the
-handler into `backend-go/main.go` and adding a UI view are follow-ups.
+Item 300 Increment 1 shipped the parser, evaluator and HTTP handler. Increment 2
+wires the handler into `backend-go/main.go` inside the existing `store != nil`
+block, so `GET /api/drift` and `POST /api/drift/evaluate` are served behind the
+global auth/audit middleware. The UI view remains a follow-up.
 
 ## YAML baseline schema
 
@@ -114,7 +116,18 @@ resolved rules is skipped.
 
 ## HTTP endpoints
 
-`NewAPI(Options).Register(mux)` mounts:
+`NewAPI(Options).Register(mux)` mounts the two routes below, and `main.go` calls
+`drift.NewAPI(drift.Options{Store: store}).Register(mux)` next to the other
+read-only API mounts when a host cache store is available (it is never mounted
+when the store is nil, so those requests fall through to the JSON 404
+catch-all).
+
+A configured baseline is absent in `main.go` today, so `GET /api/drift` returns
+an empty report until one is supplied. To configure one later without changing
+the handlers, pass `Options.BaselineYAML` (inline bytes) or
+`Options.LoadBaseline` (a `func(context.Context) ([]byte, error)`, for example
+reading a baseline file or environment variable on each request); loading
+errors surface as `500`.
 
 - `GET /api/drift`
   - Evaluates the configured baseline (`Options.BaselineYAML`, or
@@ -149,9 +162,9 @@ never execute commands or connect to hosts.
 
 ## Follow-ups
 
-- Register `drift.NewAPI(...)` in `backend-go/main.go` and supply the configured
-  baseline file/loader.
+- Supply a configured baseline file/loader to `drift.Options` when one is
+  desired.
 - Add a frontend drift view consuming `GET /api/drift` and
-  `POST /api/drift/evaluate`.
+  `POST /api/drift/evaluate` (the UI remains a follow-up).
 - Extend cached section readers if additional desired-state categories are
   added.

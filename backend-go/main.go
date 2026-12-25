@@ -35,6 +35,7 @@ import (
 	"air-traffic-control/backend/pkg/contextmenu"
 	"air-traffic-control/backend/pkg/cronapi"
 	"air-traffic-control/backend/pkg/digest"
+	"air-traffic-control/backend/pkg/drift"
 	"air-traffic-control/backend/pkg/forecast"
 	"air-traffic-control/backend/pkg/glances"
 	"air-traffic-control/backend/pkg/hardwareapi"
@@ -704,6 +705,11 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 		// Global search reads only cached hosts, containers, VMs and
 		// interfaces: no host is probed and nothing is mutated.
 		searchapi.NewAPI(searchapi.Options{Store: store}).Register(mux)
+
+		// Mount the read-only configuration drift API. It compares only cached
+		// host sections against a desired-state YAML baseline and never probes a
+		// host or runs a command.
+		drift.NewAPI(drift.Options{Store: store}).Register(mux)
 
 		// Mount the read-only UPS & power overview. It reads only the cached
 		// "ups" sections written by the system/ups plugin: no host is probed,
