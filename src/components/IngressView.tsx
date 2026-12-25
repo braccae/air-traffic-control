@@ -1,5 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import type { NodeItem } from '../types/index.ts';
 import { safeFetchJson } from '../utils/apiDefensive.ts';
+import {
+  DEFAULT_INGRESS_CERT_PROVIDER, INGRESS_CERT_PROVIDERS, INGRESS_PROXIES, detectIngressProxy,
+  findNodeForIngressHost, ingressActionTitle, isIngressCertProvider, isIngressProxy,
+  parseIngressNodeList, stageIngressAction, type IngressAction, type IngressCertProvider,
+  type IngressProxy,
+} from '../utils/ingressActions.ts';
 
 /**
  * Certificate and ingress overview as returned by `GET /api/ingress`.
@@ -273,20 +280,134 @@ function routeTarget(route: IngressRoute): React.ReactNode {
   return cellDash;
 }
 
+const HOST_MISSING_HINT = 'Host is not in the node list; cannot stage an ingress action';
+
+const ACTION_BUTTON_CLASS = 'px-2 py-0.5 rounded text-[10px] font-mono border transition-colors bg-[#1b2a38] text-[#8cd6cb] border-[#8cd6cb]/35 hover:bg-[#223444] disabled:opacity-50 disabled:cursor-not-allowed';
+
+const ACTION_BUTTON_WARN_CLASS = 'px-2 py-0.5 rounded text-[10px] font-mono border transition-colors bg-[#2d281b] text-[#ffd580] border-[#ffd580]/35 hover:bg-[#3a331f] disabled:opacity-50 disabled:cursor-not-allowed';
+
+export type IngressActionNoticeState = { tone: 'ok' | 'error'; text: string };
+
+/** Per-host result of staging an ingress action (pure, SSR-renderable). */
+export const IngressActionNotice: React.FC<{ notice?: IngressActionNoticeState | null }> = ({ notice }) => {
+  if (!notice) return null;
+  const isOk = notice.tone === 'ok';
+  return (
+    <div data-testid="ingress-action-notice" data-notice-tone={notice.tone} role={isOk ? 'status' : 'alert'}
+      className={`text-[10px] font-mono rounded border px-2 py-1 flex items-center gap-1.5 ${
+        isOk ? 'text-[#8cd6cb] bg-[#1b2a38] border-[#8cd6cb]/30' : 'text-[#ffb4ab] bg-[#311c1c] border-[#ffb4ab]/30'
+      }`}>
+      <span className="material-symbols-outlined text-[12px]">{isOk ? 'check_circle' : 'error'}</span>
+      <span>{notice.text}</span>
+    </div>
+  );
+};
+
+/** Staging-only management controls for one ingress host (never executes directly). */
+export const IngressHostActions: React.FC<{
+  host: IngressHostOverview;
+  node?: NodeItem;
+  stageAction?: typeof stageIngressAction;
+  initialNotice?: IngressActionNoticeState | null;
+}> = ({ host, node, stageAction = stageIngressAction, initialNotice }) => {
+  const detectedProxy = useMemo(() => detectIngressProxy(host.routes), [host.routes]);
+  const [proxy, setProxy] = useState<IngressProxy>(detectedProxy);
+  const [provider, setProvider] = useState<IngressCertProvider>(DEFAULT_INGRESS_CERT_PROVIDER);
+  const [pending, setPending] = useState(false);
+  const [notice, setNotice] = useState<IngressActionNoticeState | null>(initialNotice ?? null);
+  const hostLabel = node ? node.shortName || node.name || node.id : host.host;
+
+  const runStage = async (action: IngressAction, options: Record<string, unknown>) => {
+    if (!node || pending) return;
+    setPending(true);
+    try {
+      const result = await stageAction(node, action, options);
+      setNotice(result.success
+        ? { tone: 'ok', text: `${result.title || ingressActionTitle(action, options, hostLabel)} staged in Global Tasks. Confirm and run it from the Global Tasks drawer.` }
+        : { tone: 'error', text: result.error || 'Failed to stage ingress action' });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+      setNotice({ tone: 'error', text: message || 'Failed to stage ingress action' });
+    } finally {
+      setPending(false);
+    }
+  };
+
+  const hintFor = (action: IngressAction, options: Record<string, unknown>) =>
+    !node ? HOST_MISSING_HINT : `Stage ${ingressActionTitle(action, options, hostLabel)} in Global Tasks`;
+
+  return (
+    <div data-testid="ingress-host-actions" data-host-id={host.host}
+      className="rounded bg-[#171a2d] border border-[#26293c] p-3 flex flex-col gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs font-mono font-bold text-[#dfe1fa] truncate" title={host.host}>{host.host}</span>
+        <span className="text-[10px] font-mono text-[#8d909b]">Stages in Global Tasks</span>
+      </div>
+      <div className="flex flex-wrap items-center gap-2 pt-1.5 border-t border-[#26293c]/60">
+        <span className="text-[10px] font-mono uppercase tracking-wider text-[#8d909b]">Proxy</span>
+        <select data-testid="ingress-proxy-select" data-host-id={host.host} data-proxy={proxy}
+          aria-label={`Reverse proxy for ${host.host}`} value={proxy}
+          onChange={e => { if (isIngressProxy(e.target.value)) setProxy(e.target.value); }} className={filterInputClass}>
+          {INGRESS_PROXIES.map(option => <option key={option} value={option}>{option}</option>)}
+        </select>
+        <button type="button" data-testid="ingress-action-validate_config" data-host-id={host.host}
+          data-action="validate_config" disabled={!node || pending} title={hintFor('validate_config', { proxy })}
+          onClick={() => { if (node && !pending) void runStage('validate_config', { proxy }); }}
+          className={ACTION_BUTTON_CLASS}>Validate config</button>
+        <button type="button" data-testid="ingress-action-reload_proxy" data-host-id={host.host}
+          data-action="reload_proxy" disabled={!node || pending} title={hintFor('reload_proxy', { proxy })}
+          onClick={() => { if (node && !pending) void runStage('reload_proxy', { proxy }); }}
+          className={ACTION_BUTTON_CLASS}>Reload proxy</button>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-[10px] font-mono uppercase tracking-wider text-[#8d909b]">Certificate</span>
+        <select data-testid="ingress-provider-select" data-host-id={host.host} data-provider={provider}
+          aria-label={`Certificate provider for ${host.host}`} value={provider}
+          onChange={e => { if (isIngressCertProvider(e.target.value)) setProvider(e.target.value); }} className={filterInputClass}>
+          {INGRESS_CERT_PROVIDERS.map(option => <option key={option} value={option}>{option}</option>)}
+        </select>
+        <button type="button" data-testid="ingress-action-renew_cert_dry_run" data-host-id={host.host}
+          data-action="renew_cert" data-dry-run="true" disabled={!node || pending}
+          title={hintFor('renew_cert', { provider, dryRun: true })}
+          onClick={() => { if (node && !pending) void runStage('renew_cert', { provider, dryRun: true }); }}
+          className={ACTION_BUTTON_WARN_CLASS}>Renew cert (dry-run)</button>
+        <button type="button" data-testid="ingress-action-renew_cert" data-host-id={host.host}
+          data-action="renew_cert" data-dry-run="false" disabled={!node || pending}
+          title={hintFor('renew_cert', { provider })}
+          onClick={() => { if (node && !pending) void runStage('renew_cert', { provider }); }}
+          className={ACTION_BUTTON_WARN_CLASS}>Renew cert</button>
+      </div>
+      <IngressActionNotice notice={notice} />
+    </div>
+  );
+};
+
 /**
  * Presentational certificate and ingress overview. Takes already-parsed data
- * plus the loading/error flags so it renders (and is asserted) without a DOM,
- * fetch or effects.
+ * plus loading/error flags so it renders without a DOM, fetch or effects.
  */
 export const IngressOverviewPanel: React.FC<{
   data: IngressOverviewData;
   loading?: boolean;
   error?: string;
-}> = ({ data, loading = false, error = '' }) => {
+  nodes?: NodeItem[];
+  initialNotices?: Record<string, IngressActionNoticeState>;
+  stageAction?: typeof stageIngressAction;
+}> = ({ data, loading = false, error = '', nodes = [], initialNotices, stageAction = stageIngressAction }) => {
   const [node, setNode] = useState('all');
   const [status, setStatus] = useState('all');
 
-  const nodes = useMemo(() => listIngressNodes(data), [data]);
+  const nodeNames = useMemo(() => listIngressNodes(data), [data]);
+  const managementHosts = useMemo(() => {
+    const byHost = new Map<string, IngressHostOverview>();
+    for (const host of data.hosts) byHost.set(host.host, host);
+    for (const name of nodeNames) {
+      if (!byHost.has(name)) byHost.set(name, { host: name, certificates: [], routes: [], warnings: [] });
+    }
+    return Array.from(byHost.values())
+      .map(host => ({ ...host, routes: [...host.routes, ...data.routes.filter(route => route.node === host.host)] }))
+      .sort((a, b) => a.host.localeCompare(b.host));
+  }, [data.hosts, data.routes, nodeNames]);
   const certificates = useMemo(() => sortCertificatesByExpiry(data.certificates), [data.certificates]);
   const visibleCertificates = useMemo(
     () => filterCertificates(certificates, { node, status }),
@@ -309,7 +430,7 @@ export const IngressOverviewPanel: React.FC<{
               Certificate &amp; Ingress Inventory
             </h2>
             <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase tracking-wider bg-[#1b2a38] text-[#8cd6cb] border border-[#8cd6cb]/30">
-              Read-only
+              Cached reads • Staged actions
             </span>
           </div>
         </div>
@@ -344,7 +465,7 @@ export const IngressOverviewPanel: React.FC<{
             aria-label="Filter by node"
           >
             <option value="all">All nodes</option>
-            {nodes.map(n => (
+            {nodeNames.map(n => (
               <option key={n} value={n}>
                 {n}
               </option>
@@ -492,6 +613,37 @@ export const IngressOverviewPanel: React.FC<{
         )}
       </div>
 
+      {/* Staging-only management actions per host */}
+      {managementHosts.length > 0 && (
+        <div
+          data-testid="ingress-management"
+          className="rounded-lg bg-[#121528] border border-[#26293c] p-4 shadow-md flex flex-col gap-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="material-symbols-outlined text-[18px] text-[#8cd6cb]">build</span>
+              <h2 className="text-xs font-mono font-bold text-[#dfe1fa] uppercase tracking-wider">
+                Ingress Management (staged)
+              </h2>
+            </div>
+            <span className="text-[10px] font-mono text-[#8d909b]">
+              Stages in Global Tasks • never executes directly
+            </span>
+          </div>
+          <div className="flex flex-col gap-2">
+            {managementHosts.map(host => (
+              <IngressHostActions
+                key={host.host}
+                host={host}
+                node={findNodeForIngressHost(nodes, host.host)}
+                stageAction={stageAction}
+                initialNotice={initialNotices?.[host.host]}
+              />
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Warnings */}
       {data.warnings.length > 0 && (
         <div
@@ -524,7 +676,10 @@ export const IngressOverviewPanel: React.FC<{
         <span>
           {data.hosts.length} host{data.hosts.length === 1 ? '' : 's'} reported ingress state
         </span>
-        <span>Read-only • public certificate metadata only • private keys are never read</span>
+        <span>
+          Public certificate metadata only • private keys are never read • actions stage in Global Tasks and never
+          execute directly
+        </span>
       </div>
     </div>
   );
@@ -537,6 +692,7 @@ export const IngressOverviewPanel: React.FC<{
  */
 export const IngressView: React.FC = () => {
   const [data, setData] = useState<IngressOverviewData>(EMPTY_INGRESS_DATA);
+  const [nodes, setNodes] = useState<NodeItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
@@ -555,12 +711,19 @@ export const IngressView: React.FC = () => {
       setLoading(false);
     });
 
+    // A failed node fetch keeps the empty list: inventory still renders and
+    // staging buttons remain disabled with their hint.
+    safeFetchJson<unknown>('/api/nodes', { timeoutMs: 15000 }).then(res => {
+      if (cancelled) return;
+      setNodes(res.success ? parseIngressNodeList(res.data) : []);
+    });
+
     return () => {
       cancelled = true;
     };
   }, []);
 
-  return <IngressOverviewPanel data={data} loading={loading} error={error} />;
+  return <IngressOverviewPanel data={data} loading={loading} error={error} nodes={nodes} />;
 };
 
 export default IngressView;
