@@ -129,7 +129,14 @@ func newAPIClient(token, accountID string) *apiClient {
 		token:     strings.TrimSpace(token),
 		accountID: strings.TrimSpace(accountID),
 		baseURL:   strings.TrimRight(cloudflareAPIBaseURL, "/"),
-		http:      &http.Client{Timeout: apiTimeout},
+		http: &http.Client{
+			Timeout: apiTimeout,
+			// Never follow redirects: a 3xx could forward the bearer token or
+			// redirect the request to an attacker-controlled/internal host.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
 }
 

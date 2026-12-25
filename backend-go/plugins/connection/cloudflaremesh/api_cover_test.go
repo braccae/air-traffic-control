@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -186,6 +187,46 @@ func apiWrapperCalls(c *apiClient) []wrapperCall {
 			return err
 		}},
 		{"deleteHostnameRoute", false, func() error { return c.deleteHostnameRoute(ctx, "route-1") }},
+	}
+}
+
+func TestAPIClientDoesNotFollowRedirect(t *testing.T) {
+	const token = "redirect-secret-token"
+
+	var targetHits atomic.Int32
+	targetAuth := make(chan string, 1)
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		select {
+		case targetAuth <- r.Header.Get("Authorization"):
+		default:
+		}
+		io.WriteString(w, envelopeJSON(map[string]any{"id": "should-not-be-reached"}))
+	}))
+	defer srvB.Close()
+
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, srvB.URL+"/leak", http.StatusFound)
+	}))
+	defer srvA.Close()
+
+	c := newAPIClient(token, "acct-123")
+	c.baseURL = srvA.URL
+
+	_, err := c.do(context.Background(), http.MethodGet, "/zones", nil)
+	if err == nil || !strings.Contains(err.Error(), "HTTP 302") {
+		t.Fatalf("err = %v, want an HTTP 302 error", err)
+	}
+	if strings.Contains(err.Error(), token) {
+		t.Fatalf("error leaked the token: %v", err)
+	}
+	if got := targetHits.Load(); got != 0 {
+		t.Fatalf("redirect target was hit %d time(s), want 0", got)
+	}
+	select {
+	case auth := <-targetAuth:
+		t.Fatalf("redirect target received Authorization header %q", auth)
+	default:
 	}
 }
 
