@@ -80,6 +80,11 @@ func NewClient(cfg Config) *Client {
 			Transport: &http.Transport{
 				TLSClientConfig: &tls.Config{InsecureSkipVerify: cfg.Insecure}, //nolint:gosec // PVE self-signed certs
 			},
+			// Never follow redirects: a 302 from the endpoint could forward
+			// credentials (Authorization/Cookie/CSRF/login form) to another host.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		}
 	}
 	return &Client{cfg: cfg, hc: hc}
