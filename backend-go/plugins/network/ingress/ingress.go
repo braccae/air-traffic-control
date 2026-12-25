@@ -10,8 +10,10 @@
 // blocks are never parsed, logged or returned: only public certificate metadata,
 // route targets and the paths they came from leave the host.
 //
-// This is increment 1: read-only inventory. There are no renew/reload actions
-// and no live proxy API queries.
+// Read discovery remains read-only with no live proxy API queries. Management
+// actions in actions.go (`validate_config`, `reload_proxy`, `renew_cert`) only
+// compile declarative Ansible tasks for the operator to stage and confirm in
+// the mutation queue.
 package ingress
 
 import (
@@ -49,7 +51,9 @@ const maxDiscoveryDepth = 4
 var (
 	_ plugin.Plugin               = (*Plugin)(nil)
 	_ plugin.Reader               = (*Plugin)(nil)
+	_ plugin.Actor                = (*Plugin)(nil)
 	_ newapi.DataCollectionPlugin = (*Plugin)(nil)
+	_ newapi.ManagementPlugin     = (*Plugin)(nil)
 )
 
 func init() {
