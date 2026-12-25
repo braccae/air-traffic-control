@@ -178,6 +178,48 @@ func (r *sshWithLocalFallbackRunner) runLocal(command string) (string, error) {
 // openAuditStore is a test seam around auditapi.OpenAuditStore.
 var openAuditStore = auditapi.OpenAuditStore
 
+// validUnixUserToken reports whether user is a safe unix username token:
+// 1-32 characters of [A-Za-z0-9._-].
+func validUnixUserToken(user string) bool {
+	if len(user) < 1 || len(user) > 32 {
+		return false
+	}
+	for _, r := range user {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '.', r == '_', r == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// glancesTelemetryHandler serves GET /api/glances/telemetry. The host query
+// parameter is validated as a plain host token before any outbound request is
+// built; defaultPort is the Glances API port.
+func glancesTelemetryHandler(defaultPort int) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		host := r.URL.Query().Get("host")
+		if host == "" {
+			host = "127.0.0.1"
+		}
+		if err := glances.ValidateHost(host); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid host"})
+			return
+		}
+		client := glances.NewClient(host, defaultPort)
+		telem, err := client.FetchTelemetry(host)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(telem)
+	}
+}
+
 func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, store *hostcache.Store) (*http.ServeMux, *plugin.API, *daemonServices) {
 	mux := http.NewServeMux()
 	var pluginAPI *plugin.API
@@ -217,6 +259,18 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 		user := r.URL.Query().Get("user")
 		if user == "" {
 			user = "core"
+		}
+		if host != "" && host != "127.0.0.1" && host != "localhost" {
+			if err := glances.ValidateHost(host); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid host"})
+				return
+			}
+		}
+		if !validUnixUserToken(user) {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid user"})
+			return
 		}
 		if host != "" && host != "127.0.0.1" && host != "localhost" {
 			remoteMgr := podman.NewManager(runner, ssh.Config{Host: host, Port: 22, User: user})
@@ -433,20 +487,7 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 		json.NewEncoder(w).Encode(snaps)
 	})
 
-	mux.HandleFunc("/api/glances/telemetry", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		host := r.URL.Query().Get("host")
-		if host == "" {
-			host = "127.0.0.1"
-		}
-		client := glances.NewClient(host, 61208)
-		telem, err := client.FetchTelemetry(host)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadGateway)
-			return
-		}
-		json.NewEncoder(w).Encode(telem)
-	})
+	mux.HandleFunc("/api/glances/telemetry", glancesTelemetryHandler(61208))
 
 	// Mount the ported read-only routes. They share the same hosts-cache.sqlite
 	// store as the plugin API. Startup fails loudly if the resolver cannot be

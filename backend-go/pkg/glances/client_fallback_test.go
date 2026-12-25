@@ -166,7 +166,9 @@ func TestFetchTelemetry_NonLocalHostFailures(t *testing.T) {
 func TestFetchTelemetry_LocalHostCLIFallback(t *testing.T) {
 	installFakeGlances(t, `printf '%s' '{"cpu": {"total": 5.5}, "mem": {"used": 1073741824, "total": 2147483648}, "load": {"min1": 1.5, "min5": 2.5, "min15": 3.5}}'`)
 
-	for _, host := range []string{"127.0.0.1", "localhost", "::1", "", "127.0.0.5"} {
+	// Empty hosts are rejected by host validation before any URL is built;
+	// only valid local host tokens reach the CLI fallback.
+	for _, host := range []string{"127.0.0.1", "localhost", "::1", "127.0.0.5"} {
 		t.Run(fmt.Sprintf("host=%q", host), func(t *testing.T) {
 			client := &Client{host: host, port: 61208, httpClient: failingHTTPClient()}
 			telem, err := client.FetchTelemetry("dev-pc")
