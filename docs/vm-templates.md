@@ -3,8 +3,9 @@
 `backend-go/pkg/vmtemplates` implements Item 307: a SQLite-backed
 golden VM template store, a cloud-init YAML generator, a staging-only Ansible
 provisioning compiler for `libvirt` and `proxmox`, and the HTTP API. The daemon
-wires the store and API in `backend-go/main.go`; the React UI remains a
-follow-up increment.
+wires the store and API in `backend-go/main.go`, and the Datacenter settings UI
+manages templates, previews cloud-init and compiles staging-only provisioning
+plans.
 
 ## Daemon wiring
 
@@ -17,8 +18,9 @@ On success it registers all `/api/vm-templates*` routes with
 and closes it during graceful shutdown via `closeStore`. If the store cannot be
 opened the daemon logs `vm templates API disabled: <error>` and continues
 without the routes. The routes inherit the daemon's global auth and audit
-middleware; no separate RBAC policy is added. The React UI for managing
-templates is a separate follow-up increment.
+middleware; no separate RBAC policy is added. The React UI lives in
+`src/components/VmTemplatesPage.tsx` and is wired into Datacenter settings (see
+"UI (Datacenter settings)" below).
 
 ## Storage (`store.go`)
 
@@ -185,9 +187,42 @@ template's `defaultUser` is used. When `POST .../compile-provision` targets a
 `libvirt` template and omits `cloudInit.username`, the template's `defaultUser`
 is likewise used.
 
+## UI (Datacenter settings)
+
+**VM Templates** is a Datacenter settings page (`id`/`slug`: `vm-templates`,
+category `automation`, route
+`#/datacenter/settings/automation/vm-templates`) rendered by
+`VmTemplatesPage` and backed by `src/utils/vmTemplates.ts`. It is mounted
+directly against the `/api/vm-templates*` API and covers:
+
+- **Template CRUD:** lists every template with name, hypervisor, OS family,
+  default resources (vCPUs, RAM MiB, disk GiB), image reference and tags.
+  Create/edit forms cover the full template field set (tags comma/newline
+  separated; defaults `libvirt`, 2 vCPUs, 2048 MiB, 20 GiB, `ubuntu`). Delete
+  uses an inline confirmation step. Loading, empty, inline error/success and
+  busy states are surfaced without browser-global access during render.
+- **Cloud-init preview:** for the selected template, enter hostname (default
+  `web-01`), username (defaults to the template `defaultUser`), SSH public keys
+  (one per line), optional packages, and `dhcp` or `static` networking
+  (`cidr`, `gateway`, `dns`). **Preview cloud-init** calls
+  `POST /api/vm-templates/{id}/render-cloudinit` and displays the returned
+  `userData` and `networkConfig` in escaped `<pre>` blocks.
+- **Provisioning plan preview:** for the selected template, enter `vmName`,
+  `vmID`, `templateVMID`, optional `vcpus`/`ramMiB`/`diskGiB`, and (for
+  `libvirt`) reuse the cloud-init fields above. **Compile provisioning plan**
+  calls `POST /api/vm-templates/{id}/compile-provision` and renders the returned
+  task name plus each step's `module` and `params` JSON.
+
+**Staging-only invariant:** the page never calls any execute endpoint and never
+stages or runs a task in the mutation queue. It only reads and compiles
+declarative plans from the API, and every view is labelled as a preview that
+"does not execute". Client validation mirrors the backend bounds (vCPUs
+`1..128`, RAM `256..1048576` MiB, disk `1..16384` GiB, username
+`^[a-z_][a-z0-9_-]{0,31}$`, `vmID`/`templateVMID` distinct in
+`100..999999999`) and reports field-only messages without echoing input.
+
 ## Follow-ups
 
-- Add UI screens for managing golden templates, rendering cloud-init previews,
-  and staging provisioning tasks in the Console queue.
 - Add agent/host execution coverage for the compiled `virt-install` and `qm`
-  argv on real hosts; this increment is staging-only and verified offline.
+  argv on real hosts, and end-to-end testing of provisioning against a live
+  host; this increment is staging-only and verified offline.
