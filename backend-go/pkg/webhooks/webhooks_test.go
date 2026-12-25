@@ -534,3 +534,84 @@ func TestLogfAndNowDefaults(t *testing.T) {
 		t.Fatal("now() returned the zero time")
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
+}
+
+func TestDeliverRedactsWebhookURLOnErrors(t *testing.T) {
+	const (
+		pathSecret  = "PATHSECRET"
+		querySecret = "QUERYSECRET"
+		secretURL   = "https://127.0.0.1:1/services/T1/B2/" + pathSecret + "?token=" + querySecret
+		badURL      = "://127.0.0.1:1/services/T1/B2/" + pathSecret + "?token=" + querySecret
+	)
+	assertNoLeak := func(t *testing.T, label, text, rawURL string) {
+		t.Helper()
+		for _, secret := range []string{pathSecret, querySecret, rawURL} {
+			if strings.Contains(text, secret) {
+				t.Fatalf("%s leaked %q: %q", label, secret, text)
+			}
+		}
+	}
+
+	t.Run("transport error", func(t *testing.T) {
+		cause := errors.New("dial tcp: connection refused")
+		attempts := 0
+		client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			attempts++
+			return nil, cause
+		})}
+		logger, buf := logBuffer()
+		d := &Dispatcher{Client: client, Log: logger, Wait: func(context.Context, time.Duration) error { return nil }}
+		item := delivery{event: EventAlertFired, id: "d1", timestamp: 1, subs: []Subscription{testSub(secretURL)}}
+
+		retry, err := d.post(context.Background(), item.subs[0], item, []byte(`{}`))
+		if !retry || !errors.Is(err, cause) {
+			t.Fatalf("post() = (retry=%v, err=%v), want retry=true wrapping %v", retry, err, cause)
+		}
+		assertNoLeak(t, "post error", err.Error(), secretURL)
+
+		attempts = 0
+		d.deliver(context.Background(), item)
+		if attempts != maxAttempts {
+			t.Fatalf("attempts = %d, want %d", attempts, maxAttempts)
+		}
+		if !strings.Contains(buf.String(), cause.Error()) {
+			t.Fatalf("log = %q, want underlying cause %q", buf.String(), cause.Error())
+		}
+		assertNoLeak(t, "delivery log", buf.String(), secretURL)
+	})
+
+	t.Run("request build error", func(t *testing.T) {
+		logger, buf := logBuffer()
+		waits := 0
+		d := &Dispatcher{Log: logger, Wait: func(context.Context, time.Duration) error { waits++; return nil }}
+		item := delivery{event: EventAlertFired, id: "d1", timestamp: 1, subs: []Subscription{testSub(badURL)}}
+
+		retry, err := d.post(context.Background(), item.subs[0], item, []byte(`{}`))
+		if retry || err == nil || !strings.Contains(err.Error(), "webhook request could not be built") {
+			t.Fatalf("post() = (retry=%v, err=%v), want retry=false build error", retry, err)
+		}
+		assertNoLeak(t, "post error", err.Error(), badURL)
+
+		d.deliver(context.Background(), item)
+		if waits != 0 {
+			t.Fatalf("waits = %d, want 0", waits)
+		}
+		if !strings.Contains(buf.String(), "webhook request could not be built") {
+			t.Fatalf("log = %q, want build error prefix", buf.String())
+		}
+		assertNoLeak(t, "delivery log", buf.String(), badURL)
+	})
+
+	t.Run("non-url error fallback", func(t *testing.T) {
+		raw := errors.New("plain transport failure")
+		err := sanitizeURLError("webhook request failed", raw)
+		if !errors.Is(err, raw) || !strings.Contains(err.Error(), "webhook request failed") {
+			t.Fatalf("sanitizeURLError = %v, want wrapped %v", err, raw)
+		}
+	})
+}
