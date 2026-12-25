@@ -118,6 +118,22 @@ test('filters rows by initial outcome and by initial query', () => {
   assert.strictEqual(rowCount(everything), 2);
 });
 
+test('renders an Export CSV control pointing at the CSV export endpoint for the selected limit', () => {
+  const html = renderPanel({ entries: [], limit: 50 });
+  const text = textOf(html);
+
+  assert.ok(html.includes('data-testid="queue-history-export-csv"'));
+  assert.ok(html.includes('href="/api/queue/history/export?limit=50"'));
+  assert.ok(html.includes('download'));
+  assert.ok(text.includes('Export CSV'));
+  assert.ok(html.includes('data-testid="queue-history-empty"'), 'the control is present in the empty state');
+
+  const larger = renderPanel({ entries: [], limit: 100 });
+  assert.ok(larger.includes('data-testid="queue-history-export-csv"'));
+  assert.ok(larger.includes('href="/api/queue/history/export?limit=100"'));
+  assert.strictEqual(larger.includes('href="/api/queue/history/export?limit=50"'), false);
+});
+
 test('QueueHistoryTab starts loading and honours initialLimit in SSR', () => {
   const html = renderToString(<QueueHistoryTab pollIntervalMs={0} initialLimit={250} />);
 

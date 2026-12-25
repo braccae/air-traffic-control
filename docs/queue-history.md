@@ -46,6 +46,11 @@ Each entry uses camelCase JSON (`taskId`, `targetNode`, `actorRole`,
 `durationMs`, `startedAt`, `finishedAt`, ...). `actorRole` and `error` are
 omitted when empty.
 
+`GET /api/queue/history/export?limit=N` downloads the same history as a CSV
+attachment (same `limit` rules and newest-first order). The Queue History panel
+header has an **Export CSV** control that requests the currently selected
+limit.
+
 ## Attribution
 
 `handleExecute` reads `auth.PrincipalFromContext` and copies the username and
