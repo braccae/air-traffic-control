@@ -14,8 +14,15 @@ import (
 var galaxyAPIBase = "https://galaxy.ansible.com/api/v3/plugin/ansible/content/published/collections/index"
 
 // galaxyHTTPClient bounds every version lookup so an offline or slow Galaxy
-// never stalls the settings page.
-var galaxyHTTPClient = &http.Client{Timeout: 8 * time.Second}
+// never stalls the settings page. It refuses to follow redirects: following one
+// would send the request (and its headers/context) to an unintended target,
+// allowing redirect-based SSRF and request leakage.
+var galaxyHTTPClient = &http.Client{
+	Timeout: 8 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
 
 type galaxyVersionResponse struct {
 	Data []struct {
