@@ -135,6 +135,15 @@ var upgrader = websocket.Upgrader{
 	CheckOrigin: CheckOrigin,
 }
 
+const (
+	// wsMaxMessageBytes bounds inbound frames so a client cannot force
+	// unbounded allocation by sending an arbitrarily large message.
+	wsMaxMessageBytes = 1 << 20 // 1 MiB
+	// wsWriteWait bounds a single message write so a stalled peer cannot
+	// block writePump indefinitely.
+	wsWriteWait = 10 * time.Second
+)
+
 type Client struct {
 	hub         *Hub
 	conn        *websocket.Conn
@@ -620,6 +629,8 @@ func (c *Client) readPump() {
 		}
 		c.conn.Close()
 	}()
+
+	c.conn.SetReadLimit(wsMaxMessageBytes)
 
 	for {
 		_, message, err := c.conn.ReadMessage()
@@ -1269,6 +1280,11 @@ func (c *Client) writePump() {
 	}()
 
 	for message := range c.send {
+		if err := c.conn.SetWriteDeadline(time.Now().Add(wsWriteWait)); err != nil {
+			c.hub.metrics.ConnectionErrors.Add(1)
+			log.Printf("websocket write deadline error: %v", err)
+			return
+		}
 		w, err := c.conn.NextWriter(websocket.TextMessage)
 		if err != nil {
 			c.hub.metrics.ConnectionErrors.Add(1)
