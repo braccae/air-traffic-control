@@ -1,13 +1,17 @@
 # Certificates & Ingress Overview
 
-Read-only certificate-expiry and reverse-proxy inventory for the datacenter.
-The `network/ingress` host collector parses nginx, Caddy and Traefik
-configuration plus the certificates they reference, and the **Certificates &
-Ingress** page under *Datacenter Settings → Network & Addressing* renders the
-aggregate from cached host state.
+Certificate-expiry and reverse-proxy inventory plus staging-only management
+actions for the datacenter. The `network/ingress` host collector parses nginx,
+Caddy and Traefik configuration plus the certificates they reference, the
+**Certificates & Ingress** page under *Datacenter Settings → Network &
+Addressing* renders the aggregate from cached host state, and the plugin's
+`plugin.Actor` implementation compiles declarative Ansible tasks for the
+mutation queue.
 
-This is increment 1: visibility only. There are no renew, reload or mutation
-actions, and no live proxy API queries.
+Read discovery remains strictly read-only with no live proxy API queries. All
+management actions (`validate_config`, `reload_proxy`, `renew_cert`) are
+staging-only: the plugin compiles fixed-argv Ansible tasks for operator
+confirmation in the mutation queue and never executes mutations directly.
 
 ## Data sources and allowlist
 
@@ -55,8 +59,12 @@ the allowlist check did not see.
   validated, single-quoted path (`head -c <cap> -- '<path>'`,
   `readlink -f -- '<path>'`); there is no `sh -c` wrapper and no
   host-provided text in a command.
-- **No writes, no mutations.** The collector only reads; the API only reads the
-  host cache.
+- **Read-only discovery; staging-only mutations.** The collector and
+  `GET /api/ingress` only read configuration and cached host state. Management
+  actions only compile declarative Ansible tasks into the mutation queue using
+  fixed argv slices or `ansible.builtin.systemd` (never `ansible.builtin.shell`
+  and never shell interpolation), with strict option allowlists and
+  non-echoing validation errors.
 
 ## Hard caps
 
@@ -152,11 +160,68 @@ with their `node`. Every slice is sorted deterministically. A malformed cached
 entry becomes a warning (`<host>: malformed cached ingress entry`) rather than
 failing the whole overview.
 
-## What increment 1 does not do
+## Management actions (staging-only)
 
-- No management actions: no certificate renewal, proxy reload or rollback.
-  That half of the roadmap item needs a product decision on confirmation,
-  audit and rollback, and is a follow-up.
+`network/ingress` implements `plugin.Actor` (`Actions`, `Compile`) and
+`newapi.ManagementPlugin` (`ManagementActions`, `ValidateAction`). Every action
+compiles a declarative Ansible `TaskSpec` for staging in the mutation queue
+(`POST /api/nodes/:id/plugins/network/ingress/actions/:action`); the plugin
+never executes host mutations directly and never uses `ansible.builtin.shell`
+or shell string interpolation.
+
+Validation enforces closed option allowlists, required keys, exact enum values,
+and exact Go types (for example, string `"true"` is rejected for `dryRun`).
+Rejected action names, option keys, and values are never echoed in error
+messages.
+
+### `validate_config`
+
+Validates reverse-proxy configuration syntax without modifying host state.
+
+- **Allowed options:** `proxy` (required enum: `caddy`, `nginx`, `traefik`)
+- **Compiled step (`ansible.builtin.command`, fixed `argv`):**
+
+| `proxy`   | Fixed `argv`                                                  | Notes |
+| --------- | ------------------------------------------------------------- | ----- |
+| `caddy`   | `["caddy", "validate", "--config", "/etc/caddy/Caddyfile"]`   | Validates `/etc/caddy/Caddyfile` |
+| `nginx`   | `["nginx", "-t"]`                                             | Tests nginx configuration syntax |
+| `traefik` | `["traefik", "version"]`                                      | Traefik has no standalone static validate subcommand |
+
+### `reload_proxy`
+
+Validates configuration first when supported, then reloads the proxy's systemd
+service.
+
+- **Allowed options:** `proxy` (required enum: `caddy`, `nginx`, `traefik`)
+- **Compiled steps:**
+
+| `proxy`   | Step 1 (`ansible.builtin.command`)                            | Step 2 (`ansible.builtin.systemd`)                 |
+| --------- | ------------------------------------------------------------- | -------------------------------------------------- |
+| `caddy`   | `["caddy", "validate", "--config", "/etc/caddy/Caddyfile"]`   | `{"name": "caddy", "state": "reloaded"}`           |
+| `nginx`   | `["nginx", "-t"]`                                             | `{"name": "nginx", "state": "reloaded"}`           |
+| `traefik` | *(skipped — Traefik has no standalone static validate subcommand)* | `{"name": "traefik", "state": "reloaded"}`    |
+
+### `renew_cert`
+
+Runs non-interactive ACME certificate renewal or a non-mutating dry-run check.
+
+- **Allowed options:**
+  - `provider` (required enum: `certbot`, `caddy`)
+  - `dryRun` (optional Go `bool`, default `false`)
+- **Compiled step (`ansible.builtin.command`, fixed `argv`):**
+
+| `provider` | `dryRun` | Fixed `argv`                                                |
+| ---------- | -------- | ----------------------------------------------------------- |
+| `certbot`  | `false`  | `["certbot", "renew", "--non-interactive"]`                 |
+| `certbot`  | `true`   | `["certbot", "renew", "--non-interactive", "--dry-run"]`    |
+| `caddy`    | `false`  | `["caddy", "reload", "--config", "/etc/caddy/Caddyfile"]`   |
+| `caddy`    | `true`   | `["caddy", "validate", "--config", "/etc/caddy/Caddyfile"]` |
+
+## Current limitations
+
+- Management actions are implemented on the backend `network/ingress` plugin
+  for staging into the Ansible mutation queue, but are not yet wired into
+  `IngressView.tsx` buttons/dialogs (tracked as the next follow-up).
 - No live proxy API queries (Caddy admin API, Traefik API, nginx status); only
   configuration files and certificate files are read.
 - No per-node custom plugin view; the collector appears through the standard
@@ -166,8 +231,9 @@ failing the whole overview.
 
 ## Follow-ups
 
-- Management actions (renew, reload, stage to the Ansible queue) with
-  confirmation, audit and rollback.
+- UI wiring in `IngressView.tsx` to invoke and stage `validate_config`,
+  `reload_proxy`, and `renew_cert` through the Ansible mutation queue with
+  confirmation dialogs.
 - Optional live proxy API discovery when an operator exposes the admin API.
 - A dedicated per-node view and context-menu entries once the read-only
   inventory is in use.
