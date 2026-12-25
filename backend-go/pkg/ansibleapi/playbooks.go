@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"air-traffic-control/backend/pkg/ansqueue"
 	"air-traffic-control/backend/pkg/hostcache"
 	"gopkg.in/yaml.v3"
 )
@@ -58,19 +59,7 @@ var safePlaybookRegex = regexp.MustCompile(`^[a-zA-Z0-9_\-\.]+$`)
 // Leading '@' is rejected because Ansible interprets it as "read from file",
 // and empty values or control characters are rejected as well.
 func ValidateAnsibleArgValue(value string) (string, error) {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" {
-		return "", errors.New("Invalid value: must not be empty")
-	}
-	if strings.HasPrefix(trimmed, "@") {
-		return "", errors.New("Invalid value: must not start with '@'")
-	}
-	for _, r := range trimmed {
-		if r < 0x20 || r == 0x7f {
-			return "", errors.New("Invalid value: control characters are not allowed")
-		}
-	}
-	return trimmed, nil
+	return ansqueue.ValidateAnsibleArgValue(value)
 }
 
 // ValidatePlaybookName guards against path traversal and ensures .yml/.yaml.
@@ -403,6 +392,14 @@ func (r *PlaybookRunnerState) Run(ctx context.Context, req RunRequest) (string, 
 		return "", hostcache.Task{}, fmt.Errorf("Invalid target: %w", err)
 	}
 	req.Target = target
+
+	if tags := strings.TrimSpace(req.Tags); tags != "" {
+		validated, err := ValidateAnsibleArgValue(tags)
+		if err != nil {
+			return "", hostcache.Task{}, fmt.Errorf("Invalid tags: %w", err)
+		}
+		req.Tags = validated
+	}
 
 	var extraVarsArg string
 	if req.ExtraVars != nil {

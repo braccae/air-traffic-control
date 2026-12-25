@@ -880,6 +880,10 @@ func (a *API) handlePlaybookQueue(w http.ResponseWriter, r *http.Request, name s
 		Tags:      strings.TrimSpace(req.Tags),
 		ExtraVars: req.ExtraVars,
 	}
+	if err := ansqueue.ValidatePlaybookRunArgs(pbRun); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
+		return
+	}
 
 	become := false
 	qTask := ansqueue.Task{
@@ -979,6 +983,17 @@ func (a *API) handlePlaybookRun(w http.ResponseWriter, r *http.Request) {
 	// If mode == 'queue', stage into ansqueue
 	if req.Mode == "queue" && a.queueStore != nil {
 		tags := strings.TrimSpace(req.Tags)
+		pbRun := &ansqueue.PlaybookRun{
+			Playbook:  req.Playbook,
+			Target:    req.Target,
+			CheckMode: req.CheckMode,
+			Tags:      tags,
+			ExtraVars: req.ExtraVars,
+		}
+		if err := ansqueue.ValidatePlaybookRunArgs(pbRun); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"success": false, "error": err.Error()})
+			return
+		}
 		become := false
 		qTask := ansqueue.Task{
 			ID:              fmt.Sprintf("task-queue-%d", time.Now().UnixMilli()),
@@ -998,15 +1013,9 @@ func (a *API) handlePlaybookRun(w http.ResponseWriter, r *http.Request) {
 					},
 				},
 			},
-			PlaybookRun: &ansqueue.PlaybookRun{
-				Playbook:  req.Playbook,
-				Target:    req.Target,
-				CheckMode: req.CheckMode,
-				Tags:      tags,
-				ExtraVars: req.ExtraVars,
-			},
-			Become:    &become,
-			CreatedAt: time.Now().UnixMilli(),
+			PlaybookRun: pbRun,
+			Become:      &become,
+			CreatedAt:   time.Now().UnixMilli(),
 		}
 		enqueued, err := a.queueStore.Enqueue(qTask)
 		if err != nil {
