@@ -141,11 +141,12 @@ Hardening:
 
 ## 3. Out of scope / follow-ups
 
-- Wiring `solconsole.NewAPI(...)` and `solconsole.ExecStarter` into
-  `backend-go/main.go`.
+`solconsole.NewAPI(...)` (backed by `solconsole.ExecStarter`) is now wired into
+`backend-go/main.go` with `Shutdown()` invoked during `stopBackground`, and
+`pkg/auth` enforces admin-only access on both `/ws/bmc/sol` and `/api/bmc/sol`.
+
+Remaining follow-up:
+
 - Browser terminal UI in the frontend for selecting a host, collecting BMC
   credentials and rendering the SOL stream (including base64/reconnect as the
   UI requires).
-- Extending the daemon's auth middleware to attach principals to the dedicated
-  `/ws/bmc/sol` route; until then the SOL guard fails closed without a
-  principal.

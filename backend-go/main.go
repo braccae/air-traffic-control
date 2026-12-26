@@ -66,6 +66,7 @@ import (
 	"air-traffic-control/backend/pkg/secrets"
 	"air-traffic-control/backend/pkg/securityapi"
 	"air-traffic-control/backend/pkg/sensorsapi"
+	"air-traffic-control/backend/pkg/solconsole"
 	"air-traffic-control/backend/pkg/ssh"
 	"air-traffic-control/backend/pkg/sshca"
 	"air-traffic-control/backend/pkg/tailscale"
@@ -1043,6 +1044,12 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 	termAPI := terminal.NewAPI(nodeAPI, termRunner, store)
 	termAPI.Register(mux)
 
+	// Mount IPMI Serial-over-LAN (SOL) console API unconditionally. It has no
+	// store dependency and only spawns ipmitool when an admin opens /ws/bmc/sol.
+	solMgr := solconsole.NewManager(solconsole.ExecStarter{})
+	services.solConsole = solMgr
+	solconsole.NewAPI(solMgr).Register(mux)
+
 	// Credential connectivity test: resolves a vaultSecretId reference and runs
 	// an identity command on the real host (no fabricated success).
 	mux.HandleFunc("/api/ssh/test", nodeapi.NewSSHTestHandler(sshManager.Pool()))
@@ -1600,6 +1607,7 @@ type daemonServices struct {
 	digest      stopper
 	cache       stopper
 	agent       stopper
+	solConsole  *solconsole.Manager
 	sshPool     closer
 	collections context.CancelFunc
 	updater     stopper
@@ -1679,6 +1687,12 @@ func (d *daemonServices) stopBackground(ctx context.Context) {
 		{"agent transport", func() error {
 			if d.agent != nil {
 				d.agent.Stop()
+			}
+			return nil
+		}},
+		{"sol console manager", func() error {
+			if d.solConsole != nil {
+				return d.solConsole.Shutdown()
 			}
 			return nil
 		}},

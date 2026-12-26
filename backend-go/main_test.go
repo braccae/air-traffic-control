@@ -23,12 +23,14 @@ import (
 	gws "github.com/gorilla/websocket"
 
 	"air-traffic-control/backend/pkg/auditapi"
+	"air-traffic-control/backend/pkg/auth"
 	"air-traffic-control/backend/pkg/contextmenu"
 	"air-traffic-control/backend/pkg/hostcache"
 	"air-traffic-control/backend/pkg/nodeapi"
 	"air-traffic-control/backend/pkg/plugin"
 	"air-traffic-control/backend/pkg/plugin/settingsframework"
 	"air-traffic-control/backend/pkg/podman"
+	"air-traffic-control/backend/pkg/solconsole"
 	"air-traffic-control/backend/pkg/ssh"
 	"air-traffic-control/backend/pkg/taskapi"
 	"air-traffic-control/backend/pkg/types"
@@ -103,6 +105,59 @@ func pinTailscaleDialer(t *testing.T) *recordingDialer {
 	setter.SetDialer(d)
 	t.Cleanup(func() { setter.SetDialer(nil) })
 	return d
+}
+
+// TestServerMux_SOLConsoleRoutesAreMounted proves the IPMI SOL console API is
+// wired into the daemon mux unconditionally, fails closed without an admin
+// principal, and shuts down cleanly during stopBackground.
+func TestServerMux_SOLConsoleRoutesAreMounted(t *testing.T) {
+	mux, _, services := newServerMux(nil, nil, "", nil)
+	t.Cleanup(func() { services.Stop(context.Background()) })
+
+	if services.solConsole == nil {
+		t.Fatal("services.solConsole is nil")
+	}
+
+	// No principal in context must fail closed with 401.
+	rec := serveTestMux(mux, http.MethodGet, "/api/bmc/sol/sessions")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated GET /api/bmc/sol/sessions = %d, want 401: %s", rec.Code, rec.Body.String())
+	}
+
+	admin := auth.Principal{Username: "admin", Role: auth.RoleAdmin, Method: auth.MethodLocal}
+	serveAdmin := func(method, target string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, nil)
+		req = req.WithContext(auth.WithPrincipal(req.Context(), admin))
+		r := httptest.NewRecorder()
+		mux.ServeHTTP(r, req)
+		return r
+	}
+
+	rec = serveAdmin(http.MethodGet, "/api/bmc/sol/sessions")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin GET /api/bmc/sol/sessions = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, want := range []string{`"sessions":[]`, `"count":0`, `"limit":4`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("GET /api/bmc/sol/sessions body = %s, want %s", body, want)
+		}
+	}
+
+	rec = serveAdmin(http.MethodDelete, "/api/bmc/sol/sessions/missing")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("admin DELETE /api/bmc/sol/sessions/missing = %d, want 404: %s", rec.Code, rec.Body.String())
+	}
+
+	services.stopBackground(context.Background())
+	_, err := services.solConsole.Open(context.Background(), solconsole.Target{
+		Host:     "192.0.2.1",
+		Username: "admin",
+		Password: "secret",
+	}, "admin")
+	if !errors.Is(err, solconsole.ErrShutdown) {
+		t.Fatalf("Open after stopBackground = %v, want %v", err, solconsole.ErrShutdown)
+	}
 }
 
 // TestServerMux_VMTemplateRoutesAreMounted proves the VM template API is
