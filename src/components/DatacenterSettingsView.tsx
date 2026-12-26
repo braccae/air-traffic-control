@@ -25,6 +25,7 @@ import { DatacenterPlaybooksPage } from './DatacenterPlaybooksPage.tsx';
 import { PlaybookLibraryPage } from './PlaybookLibraryPage.tsx';
 import { ConfigDriftPage } from './ConfigDriftPage.tsx';
 import { VmTemplatesPage } from './VmTemplatesPage.tsx';
+import { HostProfilesPage } from './HostProfilesPage.tsx';
 import { RcloneRemotesView } from './RcloneRemotesView.tsx';
 import { DatacenterTailscalePage } from './DatacenterTailscalePage.tsx';
 import { DatacenterClockPage } from './DatacenterClockPage.tsx';
@@ -2146,6 +2147,13 @@ export const DatacenterSettingsView: React.FC<DatacenterSettingsViewProps> = ({
     return (
       <SettingsPageFrame page={meta.id}>
         <VmTemplatesPage />
+      </SettingsPageFrame>
+    );
+  }
+  if (meta.id === 'host-profiles') {
+    return (
+      <SettingsPageFrame page={meta.id}>
+        <HostProfilesPage />
       </SettingsPageFrame>
     );
   }
