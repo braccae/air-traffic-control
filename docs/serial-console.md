@@ -139,14 +139,41 @@ Hardening:
   bridge closes the transport, calls `Deactivate` and waits for the pump
   goroutine before returning, so no goroutines leak.
 
-## 3. Out of scope / follow-ups
+## 3. Browser UI
 
-`solconsole.NewAPI(...)` (backed by `solconsole.ExecStarter`) is now wired into
-`backend-go/main.go` with `Shutdown()` invoked during `stopBackground`, and
-`pkg/auth` enforces admin-only access on both `/ws/bmc/sol` and `/api/bmc/sol`.
+The frontend mounts `SolConsolePanel` (`src/components/SolConsolePanel.tsx`)
+inside `BmcOverview` (`src/components/BmcView.tsx`), backed by pure helpers in
+`src/utils/solConsole.ts`:
 
-Remaining follow-up:
+- **Admin-only gating:** when `useAuth().can('admin')` is false, the panel
+  renders a read-only notice and does not fetch `/api/bmc/sol/sessions` or
+  render the password form or connect controls.
+- **Query-string ban:** `buildSolWebSocketUrl` builds a bare same-origin
+  `ws://` or `wss://` URL pointing at `/ws/bmc/sol` with no query string or
+  credentials.
+- **Password handling:** the BMC password is sent once in the initial WebSocket
+  JSON `connect` frame (never in `localStorage` or the session list) and
+  cleared from React state immediately after send. Validation errors are
+  non-echoing.
+- **ANSI sanitization & bounded buffer:** `appendSolOutput` keeps the newest
+  tail output (default 128 KiB), and `sanitizeSolDisplayText` strips ANSI
+  escape sequences and unsafe control characters (NUL, BEL, etc.) while
+  normalizing CRLF to LF for plain-text `<pre>` rendering without
+  `dangerouslySetInnerHTML`.
+- **Active session management:** displays `count / limit`, lists metadata-only
+  sessions (stripping any unexpected fields), supports manual refresh with a
+  stale-fetch sequence guard, and provides inline two-step close confirmation
+  calling `DELETE /api/bmc/sol/sessions/{id}` after safe ID validation.
 
-- Browser terminal UI in the frontend for selecting a host, collecting BMC
-  credentials and rendering the SOL stream (including base64/reconnect as the
-  UI requires).
+## 4. Out of scope / follow-ups
+
+Increments 1 (`backend-go/pkg/solconsole`), 2 (`backend-go/main.go` mount and
+admin-only `pkg/auth` enforcement on `/ws/bmc/sol` and `/api/bmc/sol`), and 3
+(browser SOL console UI in BMC View) are complete.
+
+Possible future enhancements:
+
+- Full VT/xterm emulation (e.g., `ghostty-web`) if interactive full-screen BIOS
+  menus are needed over SOL.
+- Binary/base64 framing or automatic reconnect backoff if required by field
+  workflows.

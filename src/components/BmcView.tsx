@@ -11,6 +11,7 @@ import {
   stageBmcPowerAction,
   type BmcPowerAction,
 } from '../utils/bmcPowerActions.ts';
+import { SolConsolePanel } from './SolConsolePanel.tsx';
 
 /**
  * BMC & out-of-band overview as returned by `GET /api/bmc`.
@@ -632,6 +633,8 @@ export const BmcOverview: React.FC<{
           <span>Cached reads only (no host probed) • Power actions stage in Global Tasks and never execute directly</span>
         </div>
       </div>
+
+      <SolConsolePanel hosts={data.hosts} />
     </div>
   );
 };

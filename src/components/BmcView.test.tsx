@@ -401,6 +401,13 @@ test('header and footer describe cached reads and staging-only power controls ho
   assert.ok(html.includes('Cached reads'));
   assert.ok(html.includes('Stages in Global Tasks'));
   assert.ok(html.includes('never execute directly'));
+  assert.ok(html.includes('data-testid="sol-console-panel"'));
+});
+
+test('BmcOverview still renders SolConsolePanel when hosts list is empty', () => {
+  const html = text(renderToString(<BmcOverview data={EMPTY_BMC_DATA} />));
+  assert.ok(html.includes('data-testid="bmc-empty"'));
+  assert.ok(html.includes('data-testid="sol-console-panel"'));
 });
 
 test('BmcView SSR-safety holds when window and document are absent', () => {
