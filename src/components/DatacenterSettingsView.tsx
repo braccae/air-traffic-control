@@ -28,6 +28,7 @@ import { VmTemplatesPage } from './VmTemplatesPage.tsx';
 import { HostProfilesPage } from './HostProfilesPage.tsx';
 import { RcloneRemotesView } from './RcloneRemotesView.tsx';
 import { DatacenterTailscalePage } from './DatacenterTailscalePage.tsx';
+import { FederationPage } from './FederationPage.tsx';
 import { DatacenterClockPage } from './DatacenterClockPage.tsx';
 import { DatacenterTlsCaPage } from './DatacenterTlsCaPage.tsx';
 import { DatacenterSshCaPage } from './DatacenterSshCaPage.tsx';
@@ -2200,6 +2201,13 @@ export const DatacenterSettingsView: React.FC<DatacenterSettingsViewProps> = ({
           <DatacenterTailscalePage />
           <DatacenterTopologyCard nodes={nodes} onSelectNode={onSelectNode} />
         </div>
+      </SettingsPageFrame>
+    );
+  }
+  if (meta.id === 'federation') {
+    return (
+      <SettingsPageFrame page={meta.id}>
+        <FederationPage />
       </SettingsPageFrame>
     );
   }
