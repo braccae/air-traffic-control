@@ -53,6 +53,7 @@ import (
 	"air-traffic-control/backend/pkg/mdraidapi"
 	"air-traffic-control/backend/pkg/metrics"
 	"air-traffic-control/backend/pkg/nodeapi"
+	"air-traffic-control/backend/pkg/onboarding"
 	"air-traffic-control/backend/pkg/playbooklib"
 	"air-traffic-control/backend/pkg/plugin"
 	"air-traffic-control/backend/pkg/plugin/newapi"
@@ -1063,6 +1064,22 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 		}
 	}
 	federation.NewAPI(federation.APIOptions{Store: services.federation}).Register(mux)
+
+	// Mount the zero-touch onboarding API unconditionally so missing runner or
+	// registrar dependencies fail closed with 503 instead of 404. Guard
+	// interface assignments so typed-nil pointers are never passed through.
+	var onboardingRunner onboarding.CommandRunner
+	if sshManager != nil && sshManager.Pool() != nil {
+		onboardingRunner = onboarding.NewSSHCommandRunner(sshManager.Pool(), onboarding.SSHRunnerOptions{})
+	}
+	var onboardingRegistrar onboarding.NodeRegistrar
+	if store != nil {
+		onboardingRegistrar = onboarding.NewHostCacheRegistrar(store, onboarding.HostCacheRegistrarOptions{})
+	}
+	onboarding.NewAPI(onboarding.NewWorkflow(onboarding.WorkflowOptions{
+		Runner:    onboardingRunner,
+		Registrar: onboardingRegistrar,
+	})).Register(mux)
 
 	// Credential connectivity test: resolves a vaultSecretId reference and runs
 	// an identity command on the real host (no fabricated success).
