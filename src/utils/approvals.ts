@@ -159,8 +159,8 @@ const actorInfo = (a?: ApprovalActor | null): { username: string; role: Approval
 export const canCreateApproval = (actor?: ApprovalActor | null): boolean => { const { username, role } = actorInfo(actor); return username !== '' && (role === 'operator' || role === 'admin'); };
 export const canEditPolicy = (actor?: ApprovalActor | null): boolean => { const { username, role } = actorInfo(actor); return username !== '' && role === 'admin'; };
 export const isSelfApprovalBlocked = (req: ApprovalRequest, policy: ApprovalPolicy | null, actor?: ApprovalActor | null): boolean => {
-  const { username } = actorInfo(actor);
-  return req.status === 'pending' && Boolean(policy?.requireSecondApprover) && username !== '' && username === req.requestedBy;
+  const { username, role } = actorInfo(actor);
+  return req.status === 'pending' && Boolean(policy && policy.requireSecondApprover && username !== '' && role && policy.allowedApproverRoles.includes(role) && username === req.requestedBy);
 };
 export function canApproveRequest(req: ApprovalRequest, policy: ApprovalPolicy | null, actor?: ApprovalActor | null): boolean {
   const { username, role } = actorInfo(actor);

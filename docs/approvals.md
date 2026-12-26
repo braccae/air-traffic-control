@@ -94,25 +94,30 @@ the audit log are responsible for handling errors.
   `StoreOptions.OnEvent` callback. A nil recorder returns a safe no-op handler,
   and conversion or recorder errors are forwarded to `onError` when non-nil.
 
-### UI panel (standalone)
+### UI panel
 
-The standalone React frontend surface for the HTTP contract above lives in two
-files with zero overlap against shared navigation or `package.json`:
+The React frontend surface for the HTTP contract above is mounted as the
+`Approvals` console drawer tab (`'approvals'` in `ConsoleDrawerTab`):
 
 - `src/utils/approvals.ts`: constants, TypeScript wire types, tolerant parsers
   (`parseApprovalRequest`, `parseApprovalList`, `parseApprovalPolicy`),
   non-echoing validators/builders (`validateDecisionNote`,
   `buildCreateApprovalPayload`, `buildApprovalPolicyPayload`), RBAC helpers
   mirroring backend pairing rules (`canApproveRequest` including the
-  `requireSecondApprover` self-approval block, `canRejectRequest`,
-  `canCancelRequest`), `formatApprovalTime`, and injectable-fetcher API callers.
+  `requireSecondApprover` self-approval block, `isSelfApprovalBlocked` scoped
+  to allowed approver roles, `canRejectRequest`, `canCancelRequest`),
+  `formatApprovalTime`, and injectable-fetcher API callers.
 - `src/components/ApprovalsPanel.tsx`: SSR-safe presentational `ApprovalsPanel`
   and self-loading `ApprovalsTab` container (generation guards, filters,
   `404`/`503` unavailable banner, request creation form, row approve/reject/
   cancel controls with optional notes, and collapsible read-only/admin policy
   editor).
+- `src/components/GlobalTasksExecutionLog.tsx`: mounts `ApprovalsTab` behind
+  the `Approvals` tab button, deriving `actor` from `useAuth().session` and
+  passing `isAdmin={can('admin')}`.
 - `src/components/ApprovalsPanel.test.tsx`: offline `node:test` +
-  `react-dom/server` unit and SSR test suite.
+  `react-dom/server` unit and SSR test suite registered in `package.json`'s
+  `npm test` script.
 
 ## Remaining follow-ups
 
@@ -120,9 +125,6 @@ files with zero overlap against shared navigation or `package.json`:
   and `approval.NewAPI(store).Register(mux)` in `backend-go/main.go`.
 - Add the `/api/approvals` RBAC rule in `backend-go/pkg/auth/policy.go`.
 - Gate high-risk mutation queue items on approved workflow requests.
-- Mount `ApprovalsTab` in `src/components/GlobalTasksExecutionLog.tsx`, add
-  `'approvals'` to `ConsoleDrawerTab` in `src/utils/navigationViewModel.ts`,
-  and register `src/components/ApprovalsPanel.test.tsx` in `package.json`.
 
 ## RBAC pairing rules
 

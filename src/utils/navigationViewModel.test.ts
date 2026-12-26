@@ -639,6 +639,12 @@ test('ConsoleDrawerTab accepts the cross-host log search tab', () => {
   assert.equal(tab, 'log_search');
 });
 
+test('ConsoleDrawerTab accepts the approvals tab', () => {
+  const tab: ConsoleDrawerTab = 'approvals';
+
+  assert.equal(tab, 'approvals');
+});
+
 test('buildInventoryTree partitions nodes into Tailscale tag groups and Non-Tailscale standalone & folders matching operator sketch', async () => {
   const { buildInventoryTree } = await import('./navigationViewModel.ts');
 

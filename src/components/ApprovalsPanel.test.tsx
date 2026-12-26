@@ -172,6 +172,7 @@ test('RBAC helpers mirror backend pairing rules including second-approver self-a
   assert.equal(canEditPolicy(bobAdmin), true);
   assert.equal(canEditPolicy(aliceOp), false);
 
+  assert.equal(isSelfApprovalBlocked(baseReq, basePolicy, aliceOp), false);
   assert.equal(isSelfApprovalBlocked(baseReq, basePolicy, aliceAdmin), true);
   assert.equal(canApproveRequest(baseReq, basePolicy, aliceAdmin), false);
   assert.equal(canApproveRequest(baseReq, { ...basePolicy, requireSecondApprover: false }, aliceAdmin), true);
@@ -265,6 +266,9 @@ test('SSR renders loading, empty, unavailable, error, populated rows, self-appro
   assert.ok(isDisabled(tagFor(pop, 'approval-approve-apr_01')));
   assert.ok(!isDisabled(tagFor(pop, 'approval-reject-apr_01')));
   assert.ok(!isDisabled(tagFor(pop, 'approval-cancel-apr_01')));
+
+  const opPop = render({ requests: [baseReq], actor: { username: 'alice', role: 'operator' }, onDecide: () => {} });
+  assert.ok(!opPop.includes('approval-self-block-apr_01') && !opPop.includes('Second approver required'));
 
   const readOnlyPolicy = render({ showPolicy: true, isAdmin: false, onUpdatePolicy: () => {} });
   assert.ok(readOnlyPolicy.includes('Read-only') && isDisabled(tagFor(readOnlyPolicy, 'policy-ttl')));

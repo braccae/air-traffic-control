@@ -8,6 +8,7 @@ import { CrossHostLogSearch } from './CrossHostLogSearch.tsx';
 import { VaultAuditPanel } from './VaultAuditPanel.tsx';
 import { QueueHistoryTab } from './QueueHistoryPanel.tsx';
 import { ApiAuditTab } from './ApiAuditPanel.tsx';
+import { ApprovalsTab } from './ApprovalsPanel.tsx';
 import { TaskStdoutModal } from './modals/TaskStdoutModal.tsx';
 import { useAuth } from '../hooks/useAuth.tsx';
 
@@ -47,7 +48,10 @@ export const GlobalTasksExecutionLog: React.FC<GlobalTasksExecutionLogProps> = (
   onMinimizeWindow,
   onCloseWindow,
 }) => {
-  const { can } = useAuth();
+  const { can, session } = useAuth();
+  const approvalActor = session.authenticated && session.user
+    ? { username: session.user.username, role: session.user.role }
+    : null;
   const [activeTab, setActiveTab] = useState<ConsoleDrawerTab>(activeDrawerTab || 'active');
   const [isExpanded, setIsExpanded] = useState(false);
   const [isCollapsed, setIsCollapsed] = useState(false);
@@ -385,6 +389,17 @@ export const GlobalTasksExecutionLog: React.FC<GlobalTasksExecutionLogProps> = (
             >
               API Audit
             </button>
+            <button
+              type="button"
+              onClick={() => handleSelectTab('approvals')}
+              className={`px-2 h-full font-mono text-xs transition-colors cursor-pointer shrink-0 ${
+                activeTab === 'approvals'
+                  ? 'text-[#b0c9ff] bg-[#313447]'
+                  : 'text-[#c3c6d2] hover:text-[#dfe1fa]'
+              }`}
+            >
+              Approvals
+            </button>
           </div>
         </div>
 
@@ -645,6 +660,8 @@ export const GlobalTasksExecutionLog: React.FC<GlobalTasksExecutionLogProps> = (
           {activeTab === 'queue_history' && <QueueHistoryTab />}
 
           {activeTab === API_AUDIT_TAB && <ApiAuditTab />}
+
+          {activeTab === 'approvals' && <ApprovalsTab actor={approvalActor} isAdmin={can('admin')} />}
         </div>
       )}
 
