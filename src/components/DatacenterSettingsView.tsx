@@ -24,6 +24,7 @@ import { DatacenterVarsPage } from './DatacenterVarsPage.tsx';
 import { DatacenterPlaybooksPage } from './DatacenterPlaybooksPage.tsx';
 import { PlaybookLibraryPage } from './PlaybookLibraryPage.tsx';
 import { ConfigDriftPage } from './ConfigDriftPage.tsx';
+import { GitOpsPage } from './GitOpsPage.tsx';
 import { VmTemplatesPage } from './VmTemplatesPage.tsx';
 import { HostProfilesPage } from './HostProfilesPage.tsx';
 import { RcloneRemotesView } from './RcloneRemotesView.tsx';
@@ -2148,6 +2149,13 @@ export const DatacenterSettingsView: React.FC<DatacenterSettingsViewProps> = ({
     return (
       <SettingsPageFrame page={meta.id}>
         <VmTemplatesPage />
+      </SettingsPageFrame>
+    );
+  }
+  if (meta.id === 'gitops') {
+    return (
+      <SettingsPageFrame page={meta.id}>
+        <GitOpsPage />
       </SettingsPageFrame>
     );
   }
