@@ -361,3 +361,91 @@ func TestMiddlewareHardenedRBACAndPathNormalization(t *testing.T) {
 		})
 	}
 }
+
+func TestMiddlewareSOLConsoleAdminOnly(t *testing.T) {
+	api, store := newLocalTestAPI(t)
+	seedUser(t, store, "admin", RoleAdmin)
+
+	now := api.now()
+	seedSession(t, api, "viewer-token", Principal{Username: "v", Role: RoleViewer, Method: MethodLocal}, now.Add(time.Hour))
+	seedSession(t, api, "operator-token", Principal{Username: "o", Role: RoleOperator, Method: MethodLocal}, now.Add(time.Hour))
+	seedSession(t, api, "admin-token", Principal{Username: "a", Role: RoleAdmin, Method: MethodLocal}, now.Add(time.Hour))
+
+	var seen Principal
+	var seenOK bool
+	var nextCalled bool
+	handler := api.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		nextCalled = true
+		seen, seenOK = PrincipalFromContext(r.Context())
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	newReq := func(method, rawPath, token string) *http.Request {
+		r := httptest.NewRequest(method, "http://example.com"+rawPath, nil)
+		if token != "" {
+			r.AddCookie(&http.Cookie{Name: SessionCookieName, Value: token})
+		}
+		return r
+	}
+
+	routes := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/ws/bmc/sol"},
+		{http.MethodGet, "//ws/bmc/sol"},
+		{http.MethodGet, "/ws/bmc/./sol"},
+		{http.MethodGet, "/api/bmc/sol/sessions"},
+		{http.MethodDelete, "/api/bmc/sol/sessions/sol-1"},
+	}
+
+	roles := []struct {
+		name  string
+		token string
+		want  int
+	}{
+		{"anonymous", "", http.StatusUnauthorized},
+		{"viewer", "viewer-token", http.StatusForbidden},
+		{"operator", "operator-token", http.StatusForbidden},
+		{"admin", "admin-token", http.StatusOK},
+	}
+
+	for _, rt := range routes {
+		for _, rl := range roles {
+			t.Run(rl.name+"_"+rt.method+"_"+rt.path, func(t *testing.T) {
+				nextCalled, seenOK, seen = false, false, Principal{}
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, newReq(rt.method, rt.path, rl.token))
+				if rec.Code != rl.want {
+					t.Fatalf("%s %s %s = %d, want %d (%s)", rl.name, rt.method, rt.path, rec.Code, rl.want, rec.Body.String())
+				}
+				if rl.want == http.StatusOK {
+					if !nextCalled || !seenOK || seen.Role != RoleAdmin {
+						t.Fatalf("%s %s %s nextCalled=%v seenOK=%v principal=%+v", rl.name, rt.method, rt.path, nextCalled, seenOK, seen)
+					}
+				} else if nextCalled {
+					t.Fatalf("%s %s %s bypassed auth/RBAC", rl.name, rt.method, rt.path)
+				}
+			})
+		}
+	}
+}
+
+func TestMiddlewareSOLConsoleOpenMode(t *testing.T) {
+	api, _ := newLocalTestAPI(t)
+	var seen Principal
+	var seenOK bool
+	handler := api.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen, seenOK = PrincipalFromContext(r.Context())
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ws/bmc/sol", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("open mode GET /ws/bmc/sol = %d, want 200", rec.Code)
+	}
+	if !seenOK || seen.Username != "local" || seen.Role != RoleAdmin || seen.Method != MethodOpen {
+		t.Fatalf("open mode principal = %+v (ok=%v), want local admin", seen, seenOK)
+	}
+}

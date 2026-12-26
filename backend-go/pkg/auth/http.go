@@ -40,7 +40,7 @@ func (a *API) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cleanPath := cleanAPIPath(r.URL.Path)
 		isAPI := cleanPath == "/api" || strings.HasPrefix(cleanPath, "/api/")
-		isWS := cleanPath == "/ws"
+		isWS := cleanPath == "/ws" || cleanPath == "/ws/bmc/sol"
 		if !isAPI && !isWS {
 			next.ServeHTTP(w, r)
 			return
@@ -93,6 +93,9 @@ func (a *API) Middleware(next http.Handler) http.Handler {
 		minRole := RequiredRole(r.Method, cleanPath)
 		if isWS {
 			minRole = RequiredWebSocketRole()
+			if cleanPath == "/ws/bmc/sol" {
+				minRole = RoleAdmin
+			}
 		}
 		if !principal.Role.AtLeast(minRole) {
 			if isWS {
