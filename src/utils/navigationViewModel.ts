@@ -975,7 +975,7 @@ export const TOP_SUB_NAV_TABS: TopSubNavTab[] = [
   { id: 'task_queue', label: 'Ansible Task Queue' },
 ];
 
-export type ConsoleDrawerTab = 'active' | 'task_queue' | 'ansible' | 'syslog' | 'vault' | 'queue_history' | 'api_audit' | 'log_search';
+export type ConsoleDrawerTab = 'active' | 'task_queue' | 'ansible' | 'syslog' | 'vault' | 'queue_history' | 'api_audit' | 'log_search' | 'approvals';
 
 export function formatTaskQueueTabLabel(stagedCount: number): string {
   return `Task Queue (${stagedCount})`;

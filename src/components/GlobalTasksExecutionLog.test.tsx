@@ -138,6 +138,7 @@ test('renders the empty console drawer on the default active tab', () => {
   assert.ok(text.includes('Log Search'));
   assert.ok(text.includes('Vault Audit'));
   assert.ok(text.includes('Queue History'));
+  assert.ok(text.includes('Approvals'));
   assert.ok(text.includes('Autorefresh 3s'));
   assert.ok(html.includes('title="Expand log view"'));
   assert.ok(html.includes('title="Collapse log panel"'));
@@ -399,12 +400,20 @@ test('renders the cross-host log search tab with its form', () => {
   assert.strictEqual(selectedTabCount(html), 1, 'Log Search tab is the selected one');
 });
 
+test('renders the approvals tab with its loading panel', () => {
+  const html = render({ activeDrawerTab: 'approvals' });
+
+  assert.ok(html.includes('data-testid="approvals-panel"'));
+  assert.ok(html.includes('data-testid="approvals-loading"'));
+  assert.strictEqual(selectedTabCount(html), 1, 'Approvals tab is the selected one');
+});
+
 // ---------------------------------------------------------------------------
 // Every drawer tab selects exactly one header button
 // ---------------------------------------------------------------------------
 
 test('each drawer tab selection highlights only its own header button', () => {
-  const tabs = ['active', 'task_queue', 'ansible', 'syslog', 'vault', 'queue_history', 'log_search'] as const;
+  const tabs = ['active', 'task_queue', 'ansible', 'syslog', 'vault', 'queue_history', 'log_search', 'approvals'] as const;
 
   for (const tab of tabs) {
     const html = render({ activeDrawerTab: tab });
