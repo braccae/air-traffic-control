@@ -1,4 +1,4 @@
-# GitOps Desired-State Mode (Item 309, Increments 1 & 3)
+# GitOps Desired-State Mode (Item 309, Increments 1, 3 & 4)
 
 The `backend-go/pkg/gitops` package implements the desired-state core for Air Traffic Control:
 strict YAML manifest parsing, a SQLite revision/run store, a read-only drift reconciler
@@ -9,7 +9,16 @@ steps are only **staged** into the shared mutation queue as `StatusStaged` tasks
 In `backend-go/main.go`, when the host cache store is available, the daemon opens
 `gitops.OpenStore(resolvedDB, gitops.StoreOptions{})`, mounts `gitops.NewAPI` with
 `gitops.NewAnsQueueStager(qStore)` under the global auth/audit middleware, and closes the
-store in `daemonServices.closeStore`. A GitOps UI remains a follow-up outside this increment.
+store in `daemonServices.closeStore`.
+
+The Datacenter settings UI is registered at `#/datacenter/settings/automation/gitops`
+(`src/components/GitOpsPage.tsx` and `src/utils/gitops.ts`). Operators can inspect current
+status and the latest run, validate and save `atc.homelab/v1` manifest revisions (with a
+256 KiB UTF-8 byte counter and non-echoing client validation), browse immutable revision
+history and load any revision back into the editor without auto-saving, preview a read-only
+plan, run dry-run reconciliation (default), or explicitly trigger staging-only apply
+(`apply: true`) behind an inline confirmation dialog stating that it only stages
+`StatusStaged` tasks and never executes Ansible.
 
 ## Manifest schema (`atc.homelab/v1`)
 

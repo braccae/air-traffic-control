@@ -361,6 +361,7 @@ export type DatacenterSettingPageId =
   | 'playbook-editor'
   | 'playbook-library'
   | 'config-drift'
+  | 'gitops'
   | 'vm-templates'
   | 'host-profiles'
   | 'datacenter-vars'
@@ -513,6 +514,14 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'compare_arrows',
         description: 'Compare cached host state against a desired-state YAML baseline with the read-only drift evaluator',
         slug: 'config-drift',
+      },
+      {
+        id: 'gitops',
+        category: 'automation',
+        title: 'GitOps Mode',
+        icon: 'fact_check',
+        description: 'Manage the atc.homelab/v1 desired-state manifest, inspect revisions and run dry-run or staging-only reconciliation',
+        slug: 'gitops',
       },
       {
         id: 'vm-templates',
