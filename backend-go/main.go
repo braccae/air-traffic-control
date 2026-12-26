@@ -36,6 +36,7 @@ import (
 	"air-traffic-control/backend/pkg/cronapi"
 	"air-traffic-control/backend/pkg/digest"
 	"air-traffic-control/backend/pkg/drift"
+	"air-traffic-control/backend/pkg/federation"
 	"air-traffic-control/backend/pkg/forecast"
 	"air-traffic-control/backend/pkg/gitops"
 	"air-traffic-control/backend/pkg/glances"
@@ -1050,6 +1051,19 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 	services.solConsole = solMgr
 	solconsole.NewAPI(solMgr).Register(mux)
 
+	// Mount the multi-instance federation API. It shares the cache database
+	// file with its own federation_peers table and defaults to HTTPS-only
+	// (AllowInsecureHTTP: false). Always register the routes so a missing or
+	// failing store fails closed with 503 instead of 404.
+	if store != nil {
+		if fedStore, err := federation.OpenStore(resolvedDB, federation.StoreOptions{}); err != nil {
+			log.Printf("federation API disabled: %v", err)
+		} else {
+			services.federation = fedStore
+		}
+	}
+	federation.NewAPI(federation.APIOptions{Store: services.federation}).Register(mux)
+
 	// Credential connectivity test: resolves a vaultSecretId reference and runs
 	// an identity command on the real host (no fabricated success).
 	mux.HandleFunc("/api/ssh/test", nodeapi.NewSSHTestHandler(sshManager.Pool()))
@@ -1627,6 +1641,8 @@ type daemonServices struct {
 	profiles *profiles.Store
 	// gitops stores desired-state manifest revisions and reconciliation runs. Nil when disabled.
 	gitops *gitops.Store
+	// federation stores peer registrations and outbound tokens. Nil when disabled.
+	federation *federation.Store
 }
 
 // cleanupStep is one bounded shutdown action.
@@ -1771,6 +1787,12 @@ func (d *daemonServices) closeStore(ctx context.Context) {
 		{"gitops store", func() error {
 			if d.gitops != nil {
 				return d.gitops.Close()
+			}
+			return nil
+		}},
+		{"federation store", func() error {
+			if d.federation != nil {
+				return d.federation.Close()
 			}
 			return nil
 		}},

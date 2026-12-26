@@ -449,3 +449,78 @@ func TestMiddlewareSOLConsoleOpenMode(t *testing.T) {
 		t.Fatalf("open mode principal = %+v (ok=%v), want local admin", seen, seenOK)
 	}
 }
+
+func TestMiddlewareFederationAdminOnly(t *testing.T) {
+	api, store := newLocalTestAPI(t)
+	seedUser(t, store, "admin", RoleAdmin)
+	now := api.now()
+	seedSession(t, api, "viewer-token", Principal{Username: "v", Role: RoleViewer, Method: MethodLocal}, now.Add(time.Hour))
+	seedSession(t, api, "operator-token", Principal{Username: "o", Role: RoleOperator, Method: MethodLocal}, now.Add(time.Hour))
+	seedSession(t, api, "admin-token", Principal{Username: "a", Role: RoleAdmin, Method: MethodLocal}, now.Add(time.Hour))
+
+	var seen Principal
+	var seenOK, nextCalled bool
+	handler := api.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		nextCalled = true
+		seen, seenOK = PrincipalFromContext(r.Context())
+		w.WriteHeader(http.StatusOK)
+	}))
+	routes := []struct{ method, path string }{
+		{http.MethodGet, "/api/federation/peers"},
+		{http.MethodPost, "/api/federation/peers"},
+		{http.MethodGet, "/api/federation/peers/peer-1"},
+		{http.MethodPut, "/api/federation/peers/peer-1"},
+		{http.MethodDelete, "/api/federation/peers/peer-1"},
+		{http.MethodGet, "/api/federation/overview"},
+		{http.MethodGet, "//api/federation/peers"},
+		{http.MethodGet, "/api/federation/./overview"},
+	}
+	roles := []struct {
+		name, token string
+		want        int
+	}{
+		{"anonymous", "", http.StatusUnauthorized},
+		{"viewer", "viewer-token", http.StatusForbidden},
+		{"operator", "operator-token", http.StatusForbidden},
+		{"admin", "admin-token", http.StatusOK},
+	}
+	for _, rt := range routes {
+		for _, rl := range roles {
+			t.Run(rl.name+"_"+rt.method+"_"+rt.path, func(t *testing.T) {
+				nextCalled, seenOK, seen = false, false, Principal{}
+				req := httptest.NewRequest(rt.method, "http://example.com"+rt.path, nil)
+				if rl.token != "" {
+					req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: rl.token})
+				}
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				if rec.Code != rl.want {
+					t.Fatalf("%s %s %s = %d, want %d (%s)", rl.name, rt.method, rt.path, rec.Code, rl.want, rec.Body.String())
+				}
+				if rl.want == http.StatusOK && (!nextCalled || !seenOK || seen.Role != RoleAdmin) {
+					t.Fatalf("%s %s %s nextCalled=%v seenOK=%v principal=%+v", rl.name, rt.method, rt.path, nextCalled, seenOK, seen)
+				} else if rl.want != http.StatusOK && nextCalled {
+					t.Fatalf("%s %s %s bypassed auth/RBAC", rl.name, rt.method, rt.path)
+				}
+			})
+		}
+	}
+}
+
+func TestMiddlewareFederationOpenMode(t *testing.T) {
+	api, _ := newLocalTestAPI(t)
+	var seen Principal
+	var seenOK bool
+	handler := api.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen, seenOK = PrincipalFromContext(r.Context())
+		w.WriteHeader(http.StatusOK)
+	}))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/federation/peers", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("open mode GET /api/federation/peers = %d, want 200", rec.Code)
+	}
+	if !seenOK || seen.Username != "local" || seen.Role != RoleAdmin || seen.Method != MethodOpen {
+		t.Fatalf("open mode principal = %+v (ok=%v), want local admin", seen, seenOK)
+	}
+}

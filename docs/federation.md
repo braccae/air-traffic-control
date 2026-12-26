@@ -1,10 +1,12 @@
-# Multi-Instance Federation (Increment 1)
+# Multi-Instance Federation
 
-Item 312 introduces the federation core in `backend-go/pkg/federation`: a SQLite
-peer registry, a hardened read-only outbound peer client, an overview aggregator,
-and an HTTP API. `backend-go/main.go` and the UI are intentionally **not** wired
-in this increment; a follow-up will mount `API.Register` on the daemon mux and
-add the operator views.
+Item 312 implements multi-instance federation across `backend-go/pkg/federation`
+(SQLite peer registry, hardened read-only outbound peer client, overview
+aggregator, HTTP API), `backend-go/main.go` daemon wiring (sharing `resolvedDB`
+with its own `federation_peers` table, `AllowInsecureHTTP: false` by default,
+failing closed with `503` when the store is unavailable, and clean `Close()` in
+`closeStore`), `backend-go/pkg/auth/policy.go` (admin-only RBAC for all
+`/api/federation` routes), and the Datacenter settings UI.
 
 ## Peer storage (`store.go`)
 
@@ -124,15 +126,12 @@ Increment 2 adds the **Federation** Datacenter settings page under
   omitted from `PUT`); checking **Clear stored token** (mutually exclusive with
   typing a new token, shown only when `hasToken` is true) sends `authToken: ""`
   to remove it. Validation errors never echo supplied URLs or tokens.
-- **Graceful unmounted state:** While `backend-go/main.go` wiring and RBAC
-  policy are pending, `404`/`503` responses surface cleanly as inline error
+- **Graceful unavailable state:** If the federation store cannot be opened or
+  no host store is configured, `503` responses surface cleanly as inline error
   banners with retry actions.
 
 ## Follow-ups
 
-- Wire `federation.OpenStore` / `federation.NewAPI` into `backend-go/main.go` and
-  configure the store path and allow-insecure option (separate backend
-  increment).
-- Add RBAC / auth policy entries for `/api/federation/*` routes (separate
-  backend increment).
 - Add periodic overview refresh and cross-instance alert/node drill-down.
+- Add optional config flags for a custom federation store path or allowing
+  insecure HTTP peers if ever needed.

@@ -50,6 +50,7 @@ var adminPrefixes = []string{
 	"/api/agent/enrollment-tokens",
 	"/api/agent/revoke",
 	"/api/bmc/sol",
+	"/api/federation",
 }
 
 // adminMutationPrefixes are route families whose reads stay available to
