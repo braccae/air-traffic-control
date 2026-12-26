@@ -143,6 +143,8 @@ type Task struct {
 	CreatedAt    int64  `json:"createdAt"`
 	Error        string `json:"error,omitempty"`
 	ExecutedAt   int64  `json:"executedAt,omitempty"`
+	RiskLevel    string `json:"riskLevel,omitempty"`
+	ApprovalID   string `json:"approvalId,omitempty"`
 
 	// Extra carries JSON keys this struct does not model (for example the
 	// `playbookRun` block the TS coordinator stores in task_json). The table is
@@ -158,7 +160,7 @@ var taskKnownKeys = []string{
 	"id", "title", "targetNodeId", "targetNodeName", "targetHostRoute",
 	"targetSshUser", "targetSshPort", "connection", "category", "primaryModule",
 	"steps", "secretsMasked", "become", "becomeMethod", "status", "createdAt",
-	"error", "executedAt",
+	"error", "executedAt", "riskLevel", "approvalId",
 }
 
 // UnmarshalJSON decodes the modelled fields and keeps every unmodelled key in

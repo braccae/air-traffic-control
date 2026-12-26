@@ -45,6 +45,16 @@ type TaskRecorder interface {
 	SaveTask(t hostcache.Task) error
 }
 
+// ErrApprovalRequired is returned when a staged task is blocked by an
+// ApprovalChecker before execution begins.
+var ErrApprovalRequired = errors.New("ansqueue: approval required")
+
+// ApprovalChecker decides whether a claimed staged task is cleared to execute.
+// Returning a non-nil error fails closed: the task stays staged and execution halts.
+type ApprovalChecker interface {
+	CheckTaskApproval(ctx context.Context, task Task) error
+}
+
 // Options configures one playbook run or one ExecuteNextTask call.
 type Options struct {
 	// AnsibleBinary is the ansible-playbook executable (default: PATH lookup).
@@ -79,6 +89,9 @@ type Options struct {
 	// whose target host is drained. A read error degrades to no drain, so a
 	// settings failure never blocks the queue.
 	Maintenance maintenance.Settings
+	// ApprovalChecker optionally gates claimed staged tasks before execution.
+	// Nil disables the gate; explicit TaskID never bypasses it.
+	ApprovalChecker ApprovalChecker
 }
 
 // DefaultTimeout bounds a single playbook run.
@@ -756,13 +769,18 @@ func ParseAnsibleJSONStdout(stdout string) (any, error) {
 // holds a staged task attributable to a drained host: it is skipped, left
 // staged. An explicit taskID is the manual override and ignores the hold.
 func (s *Store) claimNext(taskID string, drained map[string]bool) (Task, bool, error) {
+	task, _, ok, err := s.claimNextTask(taskID, drained)
+	return task, ok, err
+}
+
+func (s *Store) claimNextTask(taskID string, drained map[string]bool) (Task, int64, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.initErr != nil {
-		return Task{}, false, s.initErr
+		return Task{}, 0, false, s.initErr
 	}
 	if s.isRunning {
-		return Task{}, false, nil
+		return Task{}, 0, false, nil
 	}
 
 	idx := -1
@@ -783,15 +801,16 @@ func (s *Store) claimNext(taskID string, drained map[string]bool) (Task, bool, e
 		}
 	}
 	if idx < 0 {
-		return Task{}, false, nil
+		return Task{}, 0, false, nil
 	}
 
 	task := s.tasks[idx]
+	origExecutedAt := task.ExecutedAt
 	task.Status = StatusRunning
 	task.ExecutedAt = time.Now().UnixMilli()
 	blob, err := MarshalTaskJSON(task)
 	if err != nil {
-		return Task{}, false, fmt.Errorf("ansqueue: encode task: %w", err)
+		return Task{}, 0, false, fmt.Errorf("ansqueue: encode task: %w", err)
 	}
 	if _, err := s.db.Exec(`
 		UPDATE ansible_queue_tasks
@@ -799,11 +818,48 @@ func (s *Store) claimNext(taskID string, drained map[string]bool) (Task, bool, e
 		 WHERE id = ?`,
 		string(StatusRunning), string(blob), time.Now().UnixMilli(), task.ID,
 	); err != nil {
-		return Task{}, false, fmt.Errorf("ansqueue: mark task %s running: %w", task.ID, err)
+		return Task{}, 0, false, fmt.Errorf("ansqueue: mark task %s running: %w", task.ID, err)
 	}
 	s.tasks[idx] = task
 	s.isRunning = true
-	return task, true, nil
+	return task, origExecutedAt, true, nil
+}
+
+// releaseUnapproved restores a claimed task back to staged with its original
+// ExecutedAt timestamp and always clears the run flag.
+func (s *Store) releaseUnapproved(id string, origExecutedAt int64) error {
+	s.mu.Lock()
+	defer func() {
+		s.isRunning = false
+		s.mu.Unlock()
+	}()
+	idx := -1
+	for i := range s.tasks {
+		if s.tasks[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return nil
+	}
+	task := s.tasks[idx]
+	task.Status = StatusStaged
+	task.ExecutedAt = origExecutedAt
+	blob, err := MarshalTaskJSON(task)
+	if err != nil {
+		return fmt.Errorf("ansqueue: encode task: %w", err)
+	}
+	if _, err := s.db.Exec(`
+		UPDATE ansible_queue_tasks
+		   SET status = ?, task_json = ?, updated_at = ?
+		 WHERE id = ?`,
+		string(StatusStaged), string(blob), time.Now().UnixMilli(), task.ID,
+	); err != nil {
+		return fmt.Errorf("ansqueue: restore task %s staged: %w", task.ID, err)
+	}
+	s.tasks[idx] = task
+	return nil
 }
 
 // taskDrained reports whether any non-empty identity field of t names a host
@@ -843,12 +899,20 @@ func (s *Store) ExecuteNextTask(ctx context.Context, opts Options) (Outcome, err
 			}
 		}
 	}
-	task, ok, err := s.claimNext(opts.TaskID, drained)
+	task, origExecutedAt, ok, err := s.claimNextTask(opts.TaskID, drained)
 	if err != nil {
 		return Outcome{}, err
 	}
 	if !ok {
 		return Outcome{RemainingCount: s.StagedCount(), HaltedOnError: false}, nil
+	}
+	if opts.ApprovalChecker != nil {
+		if err := opts.ApprovalChecker.CheckTaskApproval(ctx, task); err != nil {
+			if relErr := s.releaseUnapproved(task.ID, origExecutedAt); relErr != nil {
+				err = errors.Join(err, relErr)
+			}
+			return Outcome{RemainingCount: s.StagedCount(), HaltedOnError: true}, err
+		}
 	}
 
 	var outcome Outcome
