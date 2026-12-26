@@ -375,6 +375,7 @@ export type DatacenterSettingPageId =
   | 'ansible-schedules'
   | 'quick-commands'
   | 'connection/tailscale'
+  | 'federation'
   | 'ipam'
   | 'ingress'
   | 'topology'
@@ -608,6 +609,14 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'hub',
         description: "Auth key for ATC's own Tailscale node and the local host-socket fallback toggle",
         slug: 'tailscale',
+      },
+      {
+        id: 'federation',
+        category: 'connection',
+        title: 'Federation',
+        icon: 'hub',
+        description: 'Manage federated ATC peers and view the aggregated cross-instance health, node and alert overview',
+        slug: 'federation',
       },
     ],
   },

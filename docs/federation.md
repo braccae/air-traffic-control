@@ -101,10 +101,38 @@ Request validation:
 - Every JSON response sets `Cache-Control: no-store`. Peer responses never include
   `authToken`, only `hasToken`.
 
+## UI (Datacenter settings)
+
+Increment 2 adds the **Federation** Datacenter settings page under
+**Connection & Mesh** (`#/datacenter/settings/connection/federation`):
+
+- **Source files:** `src/utils/federation.ts` (parsers, validation, API callers)
+  and `src/components/FederationPage.tsx` (SSR-safe page wired in
+  `DatacenterSettingsView.tsx`).
+- **Aggregated overview dashboard:** Calls `GET /api/federation/overview` via
+  the **Refresh overview** button, shows `checkedAt`, 7 summary cards (`Total
+  Peers`, `Online`, `Degraded`, `Offline`, `Total Nodes`, `Online Nodes`, `Open
+  Alerts`), and a per-peer status table (name, base URL, tags, status badge,
+  online/total nodes, open alerts, latency, and sanitized error message).
+- **Peer registry & CRUD:** Lists peers with enabled/disabled and `Token set` /
+  `No token` badges derived strictly from `hasToken`. Supports create, edit, and
+  inline-confirmed delete via `/api/federation/peers*`, refreshing both peers
+  and overview after mutations.
+- **Write-only token behavior:** The auth token field is always
+  `type="password"` with `autoComplete="new-password"` and is cleared whenever
+  the edit form opens. Leaving it blank preserves the stored token (`authToken`
+  omitted from `PUT`); checking **Clear stored token** (mutually exclusive with
+  typing a new token, shown only when `hasToken` is true) sends `authToken: ""`
+  to remove it. Validation errors never echo supplied URLs or tokens.
+- **Graceful unmounted state:** While `backend-go/main.go` wiring and RBAC
+  policy are pending, `404`/`503` responses surface cleanly as inline error
+  banners with retry actions.
+
 ## Follow-ups
 
 - Wire `federation.OpenStore` / `federation.NewAPI` into `backend-go/main.go` and
-  configure the store path and allow-insecure option.
-- Add the frontend views for managing peers and displaying the aggregated
-  overview, plus auth policy entries for the new routes.
+  configure the store path and allow-insecure option (separate backend
+  increment).
+- Add RBAC / auth policy entries for `/api/federation/*` routes (separate
+  backend increment).
 - Add periodic overview refresh and cross-instance alert/node drill-down.
