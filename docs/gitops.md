@@ -1,14 +1,15 @@
-# GitOps Desired-State Mode (Item 309, Increment 1)
+# GitOps Desired-State Mode (Item 309, Increments 1 & 3)
 
 The `backend-go/pkg/gitops` package implements the desired-state core for Air Traffic Control:
 strict YAML manifest parsing, a SQLite revision/run store, a read-only drift reconciler
-with dry-run-by-default planning, and an HTTP API. It never probes hosts and never executes
-Ansible; when `apply: true` is requested, generated declarative steps are only **staged**
-through an injected `QueueStager`.
+with dry-run-by-default planning, a staging-only `ansqueue` adapter, and an HTTP API. It never
+probes hosts and never executes Ansible; when `apply: true` is requested, generated declarative
+steps are only **staged** into the shared mutation queue as `StatusStaged` tasks.
 
-Wiring `gitops.API` into `backend-go/main.go` and a GitOps UI are follow-ups outside this
-increment. The package is intentionally isolated so those can be added without touching the
-schema, store, or reconciler.
+In `backend-go/main.go`, when the host cache store is available, the daemon opens
+`gitops.OpenStore(resolvedDB, gitops.StoreOptions{})`, mounts `gitops.NewAPI` with
+`gitops.NewAnsQueueStager(qStore)` under the global auth/audit middleware, and closes the
+store in `daemonServices.closeStore`. A GitOps UI remains a follow-up outside this increment.
 
 ## Manifest schema (`atc.homelab/v1`)
 
@@ -124,8 +125,12 @@ action. The package imports no `os/exec`, `net`, or `pkg/ssh` (enforced by an AS
 - `apply == true`: requires a non-nil `QueueStager` (otherwise `ErrStagerUnavailable` / HTTP 503),
   calls `Stage(ctx, StageRequest{HostID, Hostname, RevisionID, Steps})` once per host that has
   generated actions, records the returned task ID on the host plan, and returns `mode: "staged"`.
-  The stager contract is staging-only; gitops never executes the tasks. An adapter that enqueues
-  these steps into `pkg/ansqueue` can be wired in a later increment.
+  The stager contract is staging-only; gitops never executes the tasks.
+  `gitops.NewAnsQueueStager(qStore)` adapts `*ansqueue.Store` by converting native
+  `plugin.TaskStep` actions into `ansqueue.Step` entries and calling only `Enqueue` with a
+  `StatusStaged` task (`Category: "gitops"`, `Become: true`, target host metadata, and
+  revision-prefixed title). It rejects empty host/hostname/steps, control characters, and
+  `shell`/`command`/`raw` modules without echoing input.
 
 ```go
 type QueueStager interface {
@@ -169,15 +174,18 @@ All handlers set `Cache-Control: no-store`.
 
 ## Verification
 
-Offline tests live in `backend-go/pkg/gitops/gitops_test.go` and cover schema validation and
-caps, merge precedence, drift planning across all categories, dry-run vs staged apply, the SQLite
-store, the HTTP status matrix, concurrency under `-race`, and the AST import guard.
+Offline tests live in `backend-go/pkg/gitops/gitops_test.go`,
+`backend-go/pkg/gitops/ansqueue_stager_test.go`, and `TestServerMux_GitOpsRoutesAreMounted` in
+`backend-go/main_test.go`. They cover schema validation and caps, merge precedence, drift
+planning across all categories, dry-run vs staged apply through the concrete `ansqueue` stager
+(verifying `StatusStaged` and zero executions), the SQLite store, daemon mux wiring, the HTTP
+status matrix, concurrency under `-race`, and the AST import guard.
 
 ```bash
 cd backend-go
-gofmt -l pkg/gitops
+gofmt -l main.go main_test.go pkg/gitops
 go vet ./...
 go build ./...
 go test -race -count=1 -cover ./pkg/gitops/...
-go test -race ./...
+go test -race -count=1 ./...
 ```

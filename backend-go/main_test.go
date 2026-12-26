@@ -212,6 +212,128 @@ func TestServerMux_ProfileRoutesAreMounted(t *testing.T) {
 	}
 }
 
+// TestServerMux_GitOpsRoutesAreMounted proves the GitOps API is wired into the
+// daemon mux with its revision/run store and staging-only ansqueue stager.
+func TestServerMux_GitOpsRoutesAreMounted(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "hosts-cache.sqlite")
+	store, err := hostcache.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open host cache: %v", err)
+	}
+	if err := store.UpsertHost(hostcache.NodeRecord{
+		ID:        "node-gitops-1",
+		Name:      "alpha",
+		ShortName: "alpha",
+		Group:     "web",
+		Status:    "online",
+		NodeJSON:  json.RawMessage(`{"id":"node-gitops-1","name":"alpha","shortName":"alpha","group":"web","status":"online"}`),
+	}); err != nil {
+		t.Fatalf("seed host: %v", err)
+	}
+	if err := store.UpsertHostSection("node-gitops-1", "packages", json.RawMessage(`{"installed":[]}`)); err != nil {
+		t.Fatalf("seed packages section: %v", err)
+	}
+	mux := newTestServerMux(t, nil, nil, dbPath, store)
+	send := func(method, target, ct, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		if ct != "" {
+			req.Header.Set("Content-Type", ct)
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := serveTestMux(mux, http.MethodGet, "/api/gitops/status")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"configured":false`) {
+		t.Fatalf("GET /api/gitops/status = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	manifest := "apiVersion: atc.homelab/v1\nkind: HomelabState\nmetadata:\n  name: lab\nhosts:\n  alpha:\n    packages:\n      git: present\n"
+	rec = send(http.MethodPut, "/api/gitops/manifest", "application/x-yaml", manifest)
+	var putResp struct {
+		Success  bool `json:"success"`
+		Revision struct {
+			ID string `json:"id"`
+		} `json:"revision"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&putResp); err != nil || rec.Code != http.StatusOK || !putResp.Success || !strings.HasPrefix(putResp.Revision.ID, "rev_") {
+		t.Fatalf("PUT /api/gitops/manifest = %d, err=%v, resp=%+v", rec.Code, err, putResp)
+	}
+
+	rec = send(http.MethodPost, "/api/gitops/plan", "", "")
+	var planResp struct {
+		Success  bool `json:"success"`
+		ReadOnly bool `json:"readOnly"`
+		Summary  struct {
+			Drifted int `json:"drifted"`
+			Actions int `json:"actions"`
+		} `json:"summary"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&planResp); err != nil || rec.Code != http.StatusOK || !planResp.Success || !planResp.ReadOnly || planResp.Summary.Drifted != 1 || planResp.Summary.Actions != 1 {
+		t.Fatalf("POST /api/gitops/plan = %d, err=%v, resp=%+v", rec.Code, err, planResp)
+	}
+
+	rec = send(http.MethodPost, "/api/gitops/reconcile", "application/json", `{"apply":false}`)
+	var dryResp struct {
+		Success     bool   `json:"success"`
+		Mode        string `json:"mode"`
+		StagedTasks int    `json:"stagedTasks"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&dryResp); err != nil || rec.Code != http.StatusOK || !dryResp.Success || dryResp.Mode != "dry_run" || dryResp.StagedTasks != 0 {
+		t.Fatalf("POST /api/gitops/reconcile dry_run = %d, err=%v, resp=%+v", rec.Code, err, dryResp)
+	}
+
+	type queuePayload struct {
+		IsRunning bool `json:"isRunning"`
+		Tasks     []struct {
+			ID         string `json:"id"`
+			Status     string `json:"status"`
+			Category   string `json:"category"`
+			ExecutedAt int64  `json:"executedAt"`
+		} `json:"tasks"`
+	}
+	readQueue := func() queuePayload {
+		qrec := serveTestMux(mux, http.MethodGet, "/api/queue")
+		var q queuePayload
+		if err := json.NewDecoder(qrec.Body).Decode(&q); err != nil || qrec.Code != http.StatusOK || q.IsRunning {
+			t.Fatalf("GET /api/queue = %d, err=%v, q=%+v", qrec.Code, err, q)
+		}
+		return q
+	}
+	if q := readQueue(); len(q.Tasks) != 0 {
+		t.Fatalf("dry_run wrote to queue: %+v", q.Tasks)
+	}
+
+	rec = send(http.MethodPost, "/api/gitops/reconcile", "application/json", `{"apply":true}`)
+	var applyResp struct {
+		Success     bool   `json:"success"`
+		Mode        string `json:"mode"`
+		StagedTasks int    `json:"stagedTasks"`
+		Plan        struct {
+			Hosts []struct {
+				StagedTaskID string `json:"stagedTaskId"`
+			} `json:"hosts"`
+		} `json:"plan"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&applyResp); err != nil || rec.Code != http.StatusOK || !applyResp.Success || applyResp.Mode != "staged" || applyResp.StagedTasks != 1 || len(applyResp.Plan.Hosts) != 1 || applyResp.Plan.Hosts[0].StagedTaskID == "" {
+		t.Fatalf("POST /api/gitops/reconcile apply = %d, err=%v, resp=%+v", rec.Code, err, applyResp)
+	}
+
+	q := readQueue()
+	if len(q.Tasks) != 1 || q.Tasks[0].ID != applyResp.Plan.Hosts[0].StagedTaskID || q.Tasks[0].Status != "staged" || q.Tasks[0].Category != "gitops" || q.Tasks[0].ExecutedAt != 0 {
+		t.Fatalf("queue after apply = %+v", q.Tasks)
+	}
+
+	hrec := serveTestMux(mux, http.MethodGet, "/api/queue/history")
+	var history struct {
+		Entries []json.RawMessage `json:"entries"`
+	}
+	if err := json.NewDecoder(hrec.Body).Decode(&history); err != nil || hrec.Code != http.StatusOK || len(history.Entries) != 0 {
+		t.Fatalf("queue history = %+v, code=%d, err=%v; want no executions", history, hrec.Code, err)
+	}
+}
+
 // TestServerMux_PlaybookLibraryRoutesAreMounted proves the Playbook Library API
 // is mounted with the staging-only ansqueue stager: list/render work without
 // queue writes, stage enqueues a staged task, invalid params are rejected, and
