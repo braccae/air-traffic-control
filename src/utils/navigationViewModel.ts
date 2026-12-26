@@ -377,6 +377,7 @@ export type DatacenterSettingPageId =
   | 'quick-commands'
   | 'connection/tailscale'
   | 'federation'
+  | 'host-onboarding'
   | 'ipam'
   | 'ingress'
   | 'topology'
@@ -626,6 +627,14 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'hub',
         description: 'Manage federated ATC peers and view the aggregated cross-instance health, node and alert overview',
         slug: 'federation',
+      },
+      {
+        id: 'host-onboarding',
+        category: 'connection',
+        title: 'Host Onboarding',
+        icon: 'person_add',
+        description: 'Validate target details, deploy an SSH public key, preview missing prerequisites, and register a new host',
+        slug: 'host-onboarding',
       },
     ],
   },
