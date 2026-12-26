@@ -1,11 +1,12 @@
-# Zero-Touch Host Onboarding Core
+# Zero-Touch Host Onboarding
 
 `backend-go/pkg/onboarding` implements the Item 304 onboarding orchestrator:
 strict input and SSH public key validation, an offline-testable multi-step
 workflow with injected seams, staging-only prerequisite compilation, an HTTP
 API, and concrete production adapters (`SSHCommandRunner` and
-`HostCacheRegistrar`). Wiring into `backend-go/main.go` and the add-host UI
-wizard is intentionally left to follow-up increments.
+`HostCacheRegistrar`). All four increments are shipped: core workflow and API
+(PR #598), concrete adapters (PR #612), the browser UI wizard (PR #619), and
+unconditional daemon wiring with admin-only RBAC (PR #622).
 
 ## Validation (`types.go`)
 
@@ -126,6 +127,28 @@ Status codes:
 `NewAPI(nil)` and the zero-value `API` register all routes and fail closed with
 `503` for seam-dependent routes while `plan` remains available.
 
+### Daemon wiring & RBAC
+
+- **Unconditional mounting (`backend-go/main.go`):** `onboarding.NewAPI` is
+  mounted unconditionally on the daemon `ServeMux` with
+  `onboarding.NewSSHCommandRunner(sshManager.Pool(), ...)` (when
+  `sshManager != nil && sshManager.Pool() != nil`) and
+  `onboarding.NewHostCacheRegistrar(store, ...)` (when `store != nil`).
+  Both `onboarding.CommandRunner` and `onboarding.NodeRegistrar` variables stay
+  `nil` otherwise so typed-nil pointers are never passed through and missing
+  dependencies fail closed with HTTP `503` instead of `404`.
+- **Admin-only RBAC (`backend-go/pkg/auth/policy.go`):** `"/api/onboarding"`
+  is listed in `adminPrefixes`. Every method under `/api/onboarding` and
+  `/api/onboarding/*`—including canonicalized path variants such as
+  `//api/onboarding/plan` and `/api/onboarding/./register` (normalized by
+  `cleanAPIPath` via `path.Clean`)—requires `auth.RoleAdmin`, returning `401`
+  for anonymous requests and `403` for `viewer` or `operator` sessions. In open
+  mode (no local users configured), requests run with the standard synthetic
+  `local` `RoleAdmin` principal (`MethodOpen`).
+- **Regression tests:** `TestServerMux_OnboardingRoutesAreMounted`
+  (`backend-go/main_test.go`), `TestMiddlewareOnboardingAdminOnly`, and
+  `TestMiddlewareOnboardingOpenMode` (`backend-go/pkg/auth/middleware_test.go`).
+
 ## Concrete adapters (`ssh_runner.go`, `node_registrar.go`)
 
 Increment 2 provides production implementations of both workflow seams inside
@@ -212,8 +235,7 @@ backed by `src/utils/onboarding.ts`):
 
 ## Follow-ups
 
-Concrete `SSHCommandRunner` and `HostCacheRegistrar` adapters and the browser
-UI wizard are now implemented. Remaining follow-up:
-
-- Wire `onboarding.NewAPI(...)` into `backend-go/main.go` using
-  `NewSSHCommandRunner` and `NewHostCacheRegistrar`.
+All planned Item 304 increments are complete: core workflow and HTTP API
+(PR #598), concrete `SSHCommandRunner` and `HostCacheRegistrar` adapters
+(PR #612), the browser UI wizard (PR #619), and `backend-go/main.go` daemon
+wiring with admin-only RBAC (PR #622). No wiring follow-ups remain.
