@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +23,7 @@ import (
 	"time"
 
 	gws "github.com/gorilla/websocket"
+	gossh "golang.org/x/crypto/ssh"
 
 	"air-traffic-control/backend/pkg/auditapi"
 	"air-traffic-control/backend/pkg/auth"
@@ -235,6 +238,107 @@ func TestServerMux_FederationRoutesAreMounted(t *testing.T) {
 	t.Cleanup(func() { nilServices.Stop(context.Background()) })
 	if rec := serveTestMux(nilMux, http.MethodGet, "/api/federation/peers"); rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("nil-store GET /api/federation/peers = %d, want 503: %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestServerMux_OnboardingRoutesAreMounted proves the onboarding API is wired
+// into the daemon mux behind admin-only auth middleware and fails closed with
+// 503 when no host store is configured.
+func TestServerMux_OnboardingRoutesAreMounted(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "hosts-cache.sqlite")
+	store, err := hostcache.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open host cache: %v", err)
+	}
+	mux, _, services := newServerMux(nil, nil, dbPath, store)
+	t.Cleanup(func() { services.Stop(context.Background()) })
+
+	mem, now := auth.NewMemoryStore(), time.Unix(1_800_000_000, 0)
+	authAPI, err := auth.New(auth.Options{
+		Settings: settingsframework.NewStoreAdapter(settingsframework.NewMemoryStore()),
+		Now:      func() time.Time { return now },
+		Sessions: mem, Users: mem,
+		HashPassword:  func(pw string) (string, error) { return "hash:" + pw, nil },
+		CheckPassword: func(hash, pw string) bool { return hash == "hash:"+pw },
+	})
+	if err != nil {
+		t.Fatalf("auth.New: %v", err)
+	}
+	if err := mem.UpsertUser(context.Background(), auth.LocalUser{
+		Username: "admin", PasswordHash: "hash:pw", Role: auth.RoleAdmin,
+		DisplayName: "admin", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("seed admin user: %v", err)
+	}
+	if err := mem.CreateSession(context.Background(), auth.Session{
+		TokenHash: auth.HashToken("admin-token"),
+		Principal: auth.Principal{Username: "admin", Role: auth.RoleAdmin, Method: auth.MethodLocal},
+		CreatedAt: now, ExpiresAt: now.Add(time.Hour), LastSeenAt: now,
+	}); err != nil {
+		t.Fatalf("seed admin session: %v", err)
+	}
+
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ed25519 key: %v", err)
+	}
+	sshPub, err := gossh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatalf("NewPublicKey: %v", err)
+	}
+	validBody, err := json.Marshal(map[string]any{
+		"hostname": "new-host", "address": "192.0.2.10", "port": 22, "sshUser": "core",
+		"publicKey": strings.TrimSpace(string(gossh.MarshalAuthorizedKey(sshPub))),
+	})
+	if err != nil {
+		t.Fatalf("marshal valid body: %v", err)
+	}
+	handler := authAPI.Middleware(mux)
+	serve := func(h http.Handler, path string, body []byte, token string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: token})
+		}
+		r := httptest.NewRecorder()
+		h.ServeHTTP(r, req)
+		return r
+	}
+	if rec := serve(handler, "/api/onboarding/plan", validBody, ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth POST /api/onboarding/plan = %d, want 401: %s", rec.Code, rec.Body.String())
+	}
+	rec := serve(handler, "/api/onboarding/plan", validBody, "admin-token")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin POST /api/onboarding/plan = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var planResp struct {
+		Success bool
+		Steps   []struct{ ID string }
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &planResp); err != nil {
+		t.Fatalf("decode plan response: %v", err)
+	}
+	wantSteps := []string{"validate", "deploy_ssh_key", "check_prerequisites", "register_host", "verify_visibility"}
+	if !planResp.Success || len(planResp.Steps) != len(wantSteps) {
+		t.Fatalf("unexpected plan response: %s", rec.Body.String())
+	}
+	for i, want := range wantSteps {
+		if planResp.Steps[i].ID != want {
+			t.Fatalf("plan step[%d] = %q, want %q", i, planResp.Steps[i].ID, want)
+		}
+	}
+	for _, path := range []string{"/api/onboarding/ssh-key", "/api/onboarding/prerequisites", "/api/onboarding/register"} {
+		if rec := serve(handler, path, []byte(`{}`), "admin-token"); rec.Code != http.StatusBadRequest {
+			t.Fatalf("admin POST %s with {} = %d, want 400: %s", path, rec.Code, rec.Body.String())
+		}
+	}
+	nilMux, _, nilServices := newServerMux(nil, nil, "", nil)
+	t.Cleanup(func() { nilServices.Stop(context.Background()) })
+	if rec := serve(nilMux, "/api/onboarding/register", validBody, ""); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("nil-store POST /api/onboarding/register = %d, want 503: %s", rec.Code, rec.Body.String())
+	}
+	if rec := serve(nilMux, "/api/onboarding/plan", validBody, ""); rec.Code != http.StatusOK {
+		t.Fatalf("nil-store POST /api/onboarding/plan = %d, want 200: %s", rec.Code, rec.Body.String())
 	}
 }
 
