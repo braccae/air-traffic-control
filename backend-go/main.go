@@ -25,6 +25,7 @@ import (
 	"air-traffic-control/backend/pkg/alertsapi"
 	"air-traffic-control/backend/pkg/ansibleapi"
 	"air-traffic-control/backend/pkg/ansqueue"
+	"air-traffic-control/backend/pkg/approval"
 	"air-traffic-control/backend/pkg/assistant"
 	"air-traffic-control/backend/pkg/auditapi"
 	"air-traffic-control/backend/pkg/auth"
@@ -551,6 +552,30 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 		pluginAPI = plugin.NewAPI(plugin.APIOptions{Store: store, DBPath: dbPath})
 		mux.HandleFunc("/api/plugins", pluginAPI.HandleListPlugins)
 
+		// Open the API mutation audit log before the approval store so approval
+		// events can be recorded into the same audit_log table.
+		if audit, err := openAuditStore(resolvedDB); err != nil {
+			log.Printf("API audit log disabled: %v", err)
+		} else {
+			services.auditStore = audit
+		}
+		auditapi.NewAPI(services.auditStore).Register(mux)
+
+		// Guard interface conversion so a nil *auditapi.Store never becomes a typed-nil recorder.
+		var approvalRecorder approval.AuditRecorder
+		if services.auditStore != nil {
+			approvalRecorder = services.auditStore
+		}
+		if apStore, err := approval.OpenStore(resolvedDB, approval.StoreOptions{
+			OnEvent: approval.NewAuditEventHandler(approvalRecorder, func(err error) {
+				log.Printf("approval audit event failed: %v", err)
+			}),
+		}); err != nil {
+			log.Printf("approval workflow API disabled: %v", err)
+		} else {
+			services.approvalStore = apStore
+		}
+
 		// Mount the Ansible mutation queue (staging, execution, halting).
 		var queueBroadcast func(event map[string]any)
 		if hub != nil {
@@ -559,11 +584,12 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 		if qAPI, err := ansqueue.NewAPI(ansqueue.APIOptions{
 			Store: qStore,
 			RunOptions: ansqueue.Options{
-				WorkDir:     ansqueue.ResolveWorkDir(),
-				Invalidator: ansqueue.NewCacheInvalidator(store),
-				TaskStore:   store,
-				Broadcast:   queueBroadcast,
-				Maintenance: pluginAPI.SettingsStore(),
+				WorkDir:         ansqueue.ResolveWorkDir(),
+				Invalidator:     ansqueue.NewCacheInvalidator(store),
+				TaskStore:       store,
+				Broadcast:       queueBroadcast,
+				Maintenance:     pluginAPI.SettingsStore(),
+				ApprovalChecker: approval.NewQueueGate(services.approvalStore),
 			},
 			Broadcast: queueBroadcast,
 		}); err != nil {
@@ -836,18 +862,6 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 			profiles.NewAPI(profileStore, store).Register(mux)
 		}
 
-		// API mutation audit log shares the cache database file but owns its
-		// own table. It is optional like alert history: a failure only
-		// disables recording, and the read route then answers 503.
-		if audit, err := openAuditStore(resolvedDB); err != nil {
-			log.Printf("API audit log disabled: %v", err)
-		} else {
-			services.auditStore = audit
-		}
-		// Register the read API even without a store: it accepts nil and
-		// answers 503 instead of 404, as documented in docs/audit.md.
-		auditapi.NewAPI(services.auditStore).Register(mux)
-
 		// Mount the read-only alert evaluation engine. It evaluates only the
 		// cached storage/ups sections of every host: no host is probed, no
 		// command runs and nothing is mutated or delivered.
@@ -1080,6 +1094,10 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 		Runner:    onboardingRunner,
 		Registrar: onboardingRegistrar,
 	})).Register(mux)
+
+	// Mount the approval workflow API unconditionally so a missing or failing
+	// store fails closed with 503 instead of 404.
+	approval.NewAPI(services.approvalStore).Register(mux)
 
 	// Credential connectivity test: resolves a vaultSecretId reference and runs
 	// an identity command on the real host (no fabricated success).
@@ -1649,6 +1667,8 @@ type daemonServices struct {
 	hostStore   closer
 	// alertHistory persists alert transitions. Nil when history is disabled.
 	alertHistory *alertsapi.HistoryStore
+	// approvalStore persists high-risk change approvals and policy. Nil when disabled.
+	approvalStore *approval.Store
 	// auditStore records mutating API requests. Nil when the audit log is
 	// disabled; the middleware then passes through and /api/audit answers 503.
 	auditStore *auditapi.Store
@@ -1780,6 +1800,12 @@ func (d *daemonServices) closeStore(ctx context.Context) {
 		{"host cache", func() error {
 			if d.hostStore != nil {
 				return d.hostStore.Close()
+			}
+			return nil
+		}},
+		{"approval store", func() error {
+			if d.approvalStore != nil {
+				return d.approvalStore.Close()
 			}
 			return nil
 		}},

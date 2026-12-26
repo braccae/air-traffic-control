@@ -598,3 +598,57 @@ func TestMiddlewareOnboardingOpenMode(t *testing.T) {
 		t.Fatalf("open mode principal = %+v (ok=%v), want local admin", seen, seenOK)
 	}
 }
+
+func TestMiddlewareApprovalsPolicyAdminMutationOnly(t *testing.T) {
+	api, store := newLocalTestAPI(t)
+	seedUser(t, store, "admin", RoleAdmin)
+	now := api.now()
+	seedSession(t, api, "viewer-token", Principal{Username: "v", Role: RoleViewer, Method: MethodLocal}, now.Add(time.Hour))
+	seedSession(t, api, "operator-token", Principal{Username: "o", Role: RoleOperator, Method: MethodLocal}, now.Add(time.Hour))
+	seedSession(t, api, "admin-token", Principal{Username: "a", Role: RoleAdmin, Method: MethodLocal}, now.Add(time.Hour))
+
+	var nextCalled bool
+	handler := api.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		nextCalled = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	cases := []struct {
+		method, path, token string
+		want                int
+	}{
+		{http.MethodGet, "/api/approvals/policy", "viewer-token", http.StatusOK},
+		{http.MethodGet, "/api/approvals/policy", "operator-token", http.StatusOK},
+		{http.MethodGet, "/api/approvals/policy", "admin-token", http.StatusOK},
+		{http.MethodPut, "/api/approvals/policy", "", http.StatusUnauthorized},
+		{http.MethodPut, "/api/approvals/policy", "viewer-token", http.StatusForbidden},
+		{http.MethodPut, "/api/approvals/policy", "operator-token", http.StatusForbidden},
+		{http.MethodPut, "/api/approvals/policy", "admin-token", http.StatusOK},
+		{http.MethodPut, "//api/approvals/policy", "", http.StatusUnauthorized},
+		{http.MethodPut, "//api/approvals/policy", "viewer-token", http.StatusForbidden},
+		{http.MethodPut, "//api/approvals/policy", "operator-token", http.StatusForbidden},
+		{http.MethodPut, "//api/approvals/policy", "admin-token", http.StatusOK},
+		{http.MethodPut, "/api/approvals/./policy", "", http.StatusUnauthorized},
+		{http.MethodPut, "/api/approvals/./policy", "viewer-token", http.StatusForbidden},
+		{http.MethodPut, "/api/approvals/./policy", "operator-token", http.StatusForbidden},
+		{http.MethodPut, "/api/approvals/./policy", "admin-token", http.StatusOK},
+		{http.MethodGet, "/api/approvals", "viewer-token", http.StatusOK},
+		{http.MethodPost, "/api/approvals", "viewer-token", http.StatusForbidden},
+		{http.MethodPost, "/api/approvals", "operator-token", http.StatusOK},
+		{http.MethodPost, "/api/approvals", "admin-token", http.StatusOK},
+	}
+	for _, tc := range cases {
+		nextCalled = false
+		req := httptest.NewRequest(tc.method, "http://example.com"+tc.path, nil)
+		if tc.token != "" {
+			req.AddCookie(&http.Cookie{Name: SessionCookieName, Value: tc.token})
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Fatalf("%s %s token=%q = %d, want %d (%s)", tc.method, tc.path, tc.token, rec.Code, tc.want, rec.Body.String())
+		}
+		if (tc.want == http.StatusOK) != nextCalled {
+			t.Fatalf("%s %s token=%q nextCalled=%v, want %v", tc.method, tc.path, tc.token, nextCalled, tc.want == http.StatusOK)
+		}
+	}
+}

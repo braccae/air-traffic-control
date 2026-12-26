@@ -1,10 +1,9 @@
 # Approval Workflow Core
 
 `backend-go/pkg/approval` implements the SQLite-backed approval workflow for
-high-risk changes, paired with the RBAC principals in `backend-go/pkg/auth`.
-It is the core store, policy, and HTTP API added for Item 297 Increment 6.
-Wiring into `backend-go/main.go` and the React UI is intentionally left to a
-follow-up increment.
+high-risk changes, paired with the RBAC principals in `backend-go/pkg/auth`,
+wired into `backend-go/main.go`, gated in `backend-go/pkg/ansqueue`, and
+surfaced in the React `Approvals` console drawer tab.
 
 ## Storage (`Store`)
 
@@ -119,12 +118,25 @@ The React frontend surface for the HTTP contract above is mounted as the
   `react-dom/server` unit and SSR test suite registered in `package.json`'s
   `npm test` script.
 
-## Remaining follow-ups
+## Daemon wiring & RBAC
 
-- Mount `approval.OpenStore` (wired with `NewAuditEventHandler(auditStore, ...)`)
-  and `approval.NewAPI(store).Register(mux)` in `backend-go/main.go`.
-- Add the `/api/approvals` RBAC rule in `backend-go/pkg/auth/policy.go`.
-- Gate high-risk mutation queue items on approved workflow requests.
+- `backend-go/main.go` opens `services.auditStore` before `services.approvalStore`
+  and wires `approval.OpenStore` with `approval.NewAuditEventHandler` using a
+  nil-guarded `approval.AuditRecorder` so a missing audit store never causes a
+  typed-nil panic.
+- `ansqueue.Options.ApprovalChecker` is always set to
+  `approval.NewQueueGate(services.approvalStore)` so high-risk tasks and tasks
+  carrying an `approvalId` fail closed (`409 Conflict`) when approval is
+  missing or the approval store is unavailable.
+- `approval.NewAPI(services.approvalStore).Register(mux)` is registered
+  unconditionally, returning `503 Service Unavailable` instead of `404` when
+  the store is unavailable.
+- `daemonServices.closeStore` closes `approvalStore` before `auditStore` so no
+  late event handler can touch a closed audit store.
+- `backend-go/pkg/auth/policy.go` places `"/api/approvals/policy"` in
+  `adminMutationPrefixes` (not `adminPrefixes`): reads stay available to
+  viewers, policy mutations require `admin` (including canonicalized path
+  variants), and per-action pairing rules remain enforced in `approval.Store`.
 
 ## RBAC pairing rules
 

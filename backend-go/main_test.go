@@ -342,6 +342,159 @@ func TestServerMux_OnboardingRoutesAreMounted(t *testing.T) {
 	}
 }
 
+// TestServerMux_ApprovalRoutesAreMounted proves the approval workflow API is
+// wired into the daemon mux with RBAC, audit event recording, queue gating,
+// clean shutdown, typed-nil safety, and fail-closed 503 behavior without a store.
+func TestServerMux_ApprovalRoutesAreMounted(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "hosts-cache.sqlite")
+	store, err := hostcache.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open host cache: %v", err)
+	}
+	mux, _, services := newServerMux(nil, nil, dbPath, store)
+	t.Cleanup(func() { services.Stop(context.Background()) })
+	if services.approvalStore == nil || services.auditStore == nil {
+		t.Fatalf("expected approvalStore and auditStore to be open (approval=%v audit=%v)", services.approvalStore, services.auditStore)
+	}
+
+	mem, now := auth.NewMemoryStore(), time.Unix(1_800_000_000, 0)
+	authAPI, err := auth.New(auth.Options{
+		Settings: settingsframework.NewStoreAdapter(settingsframework.NewMemoryStore()),
+		Now:      func() time.Time { return now },
+		Sessions: mem, Users: mem,
+		HashPassword:  func(pw string) (string, error) { return "hash:" + pw, nil },
+		CheckPassword: func(hash, pw string) bool { return hash == "hash:"+pw },
+	})
+	if err != nil {
+		t.Fatalf("auth.New: %v", err)
+	}
+	if err := mem.UpsertUser(context.Background(), auth.LocalUser{
+		Username: "admin", PasswordHash: "hash:pw", Role: auth.RoleAdmin,
+		DisplayName: "admin", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("seed admin user: %v", err)
+	}
+	for _, s := range []struct {
+		token, user string
+		role        auth.Role
+	}{
+		{"viewer-token", "viewer", auth.RoleViewer},
+		{"operator-token", "operator", auth.RoleOperator},
+		{"admin-token", "admin", auth.RoleAdmin},
+	} {
+		if err := mem.CreateSession(context.Background(), auth.Session{
+			TokenHash: auth.HashToken(s.token),
+			Principal: auth.Principal{Username: s.user, Role: s.role, Method: auth.MethodLocal},
+			CreatedAt: now, ExpiresAt: now.Add(time.Hour), LastSeenAt: now,
+		}); err != nil {
+			t.Fatalf("seed %s session: %v", s.user, err)
+		}
+	}
+
+	handler := authAPI.Middleware(mux)
+	serve := func(h http.Handler, method, path, token, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if token != "" {
+			req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: token})
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := serve(handler, http.MethodGet, "/api/approvals", "", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth GET /api/approvals = %d, want 401", rec.Code)
+	}
+	if rec := serve(handler, http.MethodGet, "/api/approvals", "viewer-token", ""); rec.Code != http.StatusOK {
+		t.Fatalf("viewer GET /api/approvals = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if rec := serve(handler, http.MethodGet, "/api/approvals/policy", "viewer-token", ""); rec.Code != http.StatusOK {
+		t.Fatalf("viewer GET /api/approvals/policy = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	polBody := `{"requireApprovalForHighRisk":true,"requireSecondApprover":true,"defaultTTLSeconds":3600,"allowedApproverRoles":["admin"]}`
+	for _, tok := range []string{"viewer-token", "operator-token"} {
+		if rec := serve(handler, http.MethodPut, "/api/approvals/policy", tok, polBody); rec.Code != http.StatusForbidden {
+			t.Fatalf("%s PUT /api/approvals/policy = %d, want 403", tok, rec.Code)
+		}
+	}
+	createBody := `{"kind":"playbook","title":"Reboot node","targetHost":"node-1","action":"reboot","riskLevel":"high"}`
+	rec := serve(handler, http.MethodPost, "/api/approvals", "operator-token", createBody)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("operator POST /api/approvals = %d, want 201: %s", rec.Code, rec.Body.String())
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil || created.ID == "" {
+		t.Fatalf("decode created approval: id=%q err=%v body=%s", created.ID, err, rec.Body.String())
+	}
+
+	entries, err := services.auditStore.List(auditapi.Query{Method: http.MethodPost})
+	if err != nil {
+		t.Fatalf("auditStore.List: %v", err)
+	}
+	var foundAudit bool
+	for _, e := range entries {
+		if e.Path == "/api/approvals" && e.Actor == "operator" && e.Status == http.StatusCreated {
+			foundAudit = true
+			break
+		}
+	}
+	if !foundAudit {
+		t.Fatalf("expected audit row for operator POST /api/approvals (201), got %+v", entries)
+	}
+
+	if rec := serve(handler, http.MethodPut, "/api/approvals/policy", "admin-token", polBody); rec.Code != http.StatusOK {
+		t.Fatalf("admin PUT /api/approvals/policy = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if rec := serve(handler, http.MethodPost, "/api/approvals/"+created.ID+"/approve", "operator-token", `{}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("operator self-approve = %d, want 403: %s", rec.Code, rec.Body.String())
+	}
+	if rec := serve(handler, http.MethodPost, "/api/approvals/"+created.ID+"/approve", "admin-token", `{}`); rec.Code != http.StatusOK {
+		t.Fatalf("admin approve = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+
+	// Verify QueueGate is wired into ansqueue and blocks an unapproved high-risk task with 409.
+	stageBody := `{"title":"High-risk change","targetNodeId":"node-1","targetHostRoute":"127.0.0.1","riskLevel":"high","steps":[{"name":"noop","module":"ansible.builtin.debug","parameters":{"msg":"hi"}}]}`
+	if rec := serve(handler, http.MethodPost, "/api/queue/task", "operator-token", stageBody); rec.Code != http.StatusCreated && rec.Code != http.StatusOK {
+		t.Fatalf("stage high-risk task = %d, want 200/201: %s", rec.Code, rec.Body.String())
+	}
+	if rec := serve(handler, http.MethodPost, "/api/queue/execute", "operator-token", `{}`); rec.Code != http.StatusConflict {
+		t.Fatalf("execute unapproved high-risk task = %d, want 409: %s", rec.Code, rec.Body.String())
+	}
+
+	// Clean shutdown closes approvalStore.
+	services.Stop(context.Background())
+	if _, err := services.approvalStore.GetPolicy(context.Background()); err == nil {
+		t.Fatal("approvalStore still serves reads after Stop; store was not closed")
+	}
+
+	// Missing host store fails closed with 503 rather than 404.
+	nilMux, _, nilServices := newServerMux(nil, nil, "", nil)
+	t.Cleanup(func() { nilServices.Stop(context.Background()) })
+	if rec := serveTestMux(nilMux, http.MethodGet, "/api/approvals"); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("nil-store GET /api/approvals = %d, want 503: %s", rec.Code, rec.Body.String())
+	}
+
+	// Audit store open failure must not leave a typed-nil AuditRecorder that panics.
+	origAudit := openAuditStore
+	t.Cleanup(func() { openAuditStore = origAudit })
+	openAuditStore = func(string) (*auditapi.Store, error) { return nil, errors.New("audit unavailable") }
+	noAuditDB := filepath.Join(t.TempDir(), "no-audit.sqlite")
+	noAuditCache, err := hostcache.Open(noAuditDB)
+	if err != nil {
+		t.Fatalf("open no-audit host cache: %v", err)
+	}
+	noAuditMux, _, noAuditSvc := newServerMux(nil, nil, noAuditDB, noAuditCache)
+	t.Cleanup(func() { noAuditSvc.Stop(context.Background()) })
+	if rec := serve(authAPI.Middleware(noAuditMux), http.MethodPost, "/api/approvals", "operator-token", createBody); rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/approvals without auditStore = %d, want 201: %s", rec.Code, rec.Body.String())
+	}
+}
+
 // TestServerMux_VMTemplateRoutesAreMounted proves the VM template API is
 // wired into the daemon mux when the host cache is available.
 func TestServerMux_VMTemplateRoutesAreMounted(t *testing.T) {
