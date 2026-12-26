@@ -1,10 +1,11 @@
 # Zero-Touch Host Onboarding Core
 
-`backend-go/pkg/onboarding` implements the Item 304 Increment 1 onboarding
-orchestrator: strict input and SSH public key validation, an offline-testable
-multi-step workflow with injected seams, staging-only prerequisite compilation,
-and an HTTP API. Wiring into `backend-go/main.go` and the add-host UI wizard is
-intentionally left to follow-up increments.
+`backend-go/pkg/onboarding` implements the Item 304 onboarding orchestrator:
+strict input and SSH public key validation, an offline-testable multi-step
+workflow with injected seams, staging-only prerequisite compilation, an HTTP
+API, and concrete production adapters (`SSHCommandRunner` and
+`HostCacheRegistrar`). Wiring into `backend-go/main.go` and the add-host UI
+wizard is intentionally left to follow-up increments.
 
 ## Validation (`types.go`)
 
@@ -125,9 +126,63 @@ Status codes:
 `NewAPI(nil)` and the zero-value `API` register all routes and fail closed with
 `503` for seam-dependent routes while `plan` remains available.
 
+## Concrete adapters (`ssh_runner.go`, `node_registrar.go`)
+
+Increment 2 provides production implementations of both workflow seams inside
+`backend-go/pkg/onboarding`:
+
+### `SSHCommandRunner` (`ssh_runner.go`)
+
+Implements `CommandRunner` over a narrow `SSHPool` interface satisfied directly
+by `*pkg/ssh.ClientPool`:
+
+- **Fail closed:** a nil receiver or nil `SSHPool` returns `ErrUnavailable`.
+- **Host key policy resolution:** honors an explicit `SSHRunnerOptions.HostKeyPolicy`
+  override when set; otherwise resolves the datacenter-wide `connection/ssh`
+  `hostKeyPolicy` setting via `settingsframework.NewStoreAdapter(nil)` (injectable
+  via `ResolveHostKeyPolicy`). Only `accept-new`, `strict`, and `ignore` are
+  accepted; any unknown value falls back to `accept-new`. `KnownHostsFile`
+  defaults to `~/.ssh/known_hosts` (injectable via `DefaultKnownHostsFile`).
+- **Bounded timeout:** derives `ssh.Config.Timeout` from the remaining context
+  deadline when shorter than `SSHRunnerOptions.Timeout` (default 30s).
+- **Exit-code translation:** when `SSHPool.RunCommand` wraps a remote
+  `*golang.org/x/crypto/ssh.ExitError`, `Run` returns
+  `CommandResult{Stdout, ExitCode: exitErr.ExitStatus()}, nil`. This lets
+  `CheckAndStagePrerequisites` treat exit `1` from `command -v <bin>` as
+  "absent" instead of aborting the probe, while `DeploySSHKey` continues to
+  reject any non-zero exit code with `ErrCommandFailed`. Transport errors
+  (dial/auth failures, `*ssh.ExitMissingError`, canceled contexts) are returned
+  as errors without echoing secrets or raw command text.
+
+### `HostCacheRegistrar` (`node_registrar.go`)
+
+Implements `NodeRegistrar` over a narrow `HostStore` interface satisfied
+directly by `*hostcache.Store`:
+
+- **Fail closed:** a nil receiver or nil `HostStore` returns `ErrUnavailable`.
+- **Idempotent host lookup and update:** queries `GetAllHosts()` for an existing
+  node matching by IP or case-insensitive name. When found, reuses its `ID`,
+  updates `Name`, `ShortName` (first whitespace-separated token of `Name`), `IP`,
+  `Port`, and `SSHUser`, preserves existing metadata (`Group`, `Folder`,
+  `VaultSecretID`, `TailscaleIP`, `TailscaleHost`, `Status`), and merges the
+  updated fields into `NodeJSON` so extra keys (`specs`, `tags`,
+  `osDescription`, etc.) are retained without `hostcache.UpsertHost`
+  overwriting updated columns from stale JSON. Empty or invalid `NodeJSON`
+  resets to `nil` so `hostcache` writes canonical JSON.
+- **New host defaults:** generates IDs as `node-<unix-ms>` (injectable via
+  `NewID`/`Now`), sets initial `Status` to `"unmonitored"` (zero-mock
+  invariant), and populates `TailscaleIP` only when the address is an IPv4
+  CGNAT address in `100.64.0.0/10`.
+- **Post-persist hook:** invokes optional `OnNodeAdded(rec)` only after
+  `UpsertHost` succeeds.
+
 ## Tests
 
-All tests are offline and inject fakes for `CommandRunner` and `NodeRegistrar`:
+All tests are offline and make zero network calls or real SSH dials. Core
+workflow tests inject fakes for `CommandRunner` and `NodeRegistrar`; adapter
+tests cover `SSHCommandRunner` (including in-memory `net.Pipe` `*ssh.ExitError`
+translation) and `HostCacheRegistrar` against a real temporary SQLite
+`*hostcache.Store`:
 
 ```bash
 cd backend-go
@@ -136,6 +191,10 @@ go test -race -count=1 -cover ./pkg/onboarding/...
 
 ## Follow-ups
 
-- Wire `onboarding.NewAPI(...)` into `backend-go/main.go` with real
-  `CommandRunner` (SSH client pool) and `NodeRegistrar` (node/host cache store).
-- Build the UI wizard driving the four HTTP routes and the five-step plan.
+Concrete `SSHCommandRunner` and `HostCacheRegistrar` adapters are now
+implemented in `backend-go/pkg/onboarding`. Remaining follow-ups:
+
+- Wire `onboarding.NewAPI(...)` into `backend-go/main.go` using
+  `NewSSHCommandRunner` and `NewHostCacheRegistrar`.
+- Build the add-host UI wizard driving the four HTTP routes and the five-step
+  plan.
