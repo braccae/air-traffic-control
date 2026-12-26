@@ -160,6 +160,84 @@ func TestServerMux_SOLConsoleRoutesAreMounted(t *testing.T) {
 	}
 }
 
+// TestServerMux_FederationRoutesAreMounted proves the federation API is wired
+// into the daemon mux behind admin-only auth middleware, serves empty peers and
+// overview offline, fails closed with 503 without a host store, and closes cleanly.
+func TestServerMux_FederationRoutesAreMounted(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "hosts-cache.sqlite")
+	store, err := hostcache.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open host cache: %v", err)
+	}
+	mux, _, services := newServerMux(nil, nil, dbPath, store)
+	if services.federation == nil {
+		t.Fatal("services.federation is nil")
+	}
+
+	mem, now := auth.NewMemoryStore(), time.Unix(1_800_000_000, 0)
+	authAPI, err := auth.New(auth.Options{
+		Settings:      settingsframework.NewStoreAdapter(settingsframework.NewMemoryStore()),
+		Now:           func() time.Time { return now },
+		Sessions:      mem,
+		Users:         mem,
+		HashPassword:  func(pw string) (string, error) { return "hash:" + pw, nil },
+		CheckPassword: func(hash, pw string) bool { return hash == "hash:"+pw },
+	})
+	if err != nil {
+		t.Fatalf("auth.New: %v", err)
+	}
+	if err := mem.UpsertUser(context.Background(), auth.LocalUser{
+		Username: "admin", PasswordHash: "hash:pw", Role: auth.RoleAdmin,
+		DisplayName: "admin", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("seed admin user: %v", err)
+	}
+	if err := mem.CreateSession(context.Background(), auth.Session{
+		TokenHash: auth.HashToken("admin-token"),
+		Principal: auth.Principal{Username: "admin", Role: auth.RoleAdmin, Method: auth.MethodLocal},
+		CreatedAt: now, ExpiresAt: now.Add(time.Hour), LastSeenAt: now,
+	}); err != nil {
+		t.Fatalf("seed admin session: %v", err)
+	}
+
+	handler := authAPI.Middleware(mux)
+	serve := func(method, target, token string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, nil)
+		if token != "" {
+			req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: token})
+		}
+		r := httptest.NewRecorder()
+		handler.ServeHTTP(r, req)
+		return r
+	}
+
+	if rec := serve(http.MethodGet, "/api/federation/peers", ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth GET /api/federation/peers = %d, want 401: %s", rec.Code, rec.Body.String())
+	}
+	rec := serve(http.MethodGet, "/api/federation/peers", "admin-token")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"peers":[]`) || !strings.Contains(rec.Body.String(), `"count":0`) {
+		t.Fatalf("admin GET /api/federation/peers = %d %s", rec.Code, rec.Body.String())
+	}
+	rec = serve(http.MethodGet, "/api/federation/overview", "admin-token")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"totalPeers":0`) || !strings.Contains(rec.Body.String(), `"peers":[]`) {
+		t.Fatalf("admin GET /api/federation/overview = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := serve(http.MethodDelete, "/api/federation/peers/missing", "admin-token"); rec.Code != http.StatusNotFound {
+		t.Fatalf("admin DELETE /api/federation/peers/missing = %d, want 404: %s", rec.Code, rec.Body.String())
+	}
+
+	services.Stop(context.Background())
+	if _, err := services.federation.List(context.Background()); err == nil {
+		t.Fatal("federation store still serves reads after Stop; store was not closed")
+	}
+
+	nilMux, _, nilServices := newServerMux(nil, nil, "", nil)
+	t.Cleanup(func() { nilServices.Stop(context.Background()) })
+	if rec := serveTestMux(nilMux, http.MethodGet, "/api/federation/peers"); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("nil-store GET /api/federation/peers = %d, want 503: %s", rec.Code, rec.Body.String())
+	}
+}
+
 // TestServerMux_VMTemplateRoutesAreMounted proves the VM template API is
 // wired into the daemon mux when the host cache is available.
 func TestServerMux_VMTemplateRoutesAreMounted(t *testing.T) {
