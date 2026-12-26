@@ -1,0 +1,218 @@
+name: Release
+
+# Cross-compiles air-traffic-control-daemon (with embedded Vite frontend and
+# ghostty-vt.wasm) and atc-agent for Linux and Windows on amd64 and arm64,
+# generates SHA-256 checksums, and attaches archives + standalone agent binaries
+# to a GitHub Release on version tags (v*).
+#
+# Manual runs via workflow_dispatch build and upload workflow artifacts without
+# creating a GitHub Release unless create_release is explicitly set to true.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version label for artifact filenames (defaults to ref name)
+        required: false
+        type: string
+      create_release:
+        description: Create/update a GitHub Release for this run
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  frontend:
+    name: Build embedded frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Determine release version
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          if [[ -n "$INPUT_VERSION" ]]; then
+            ver="$INPUT_VERSION"
+          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            ver="$REF_NAME"
+          else
+            ver="${REF_NAME//\//-}-${SHORT_SHA::7}"
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "Release version: $ver"
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          # Matches ci.yml: README requires Node 20+; Vite 8 needs >=20.19 or >=22.12.
+          node-version: '22'
+          cache: npm
+
+      - name: Install npm dependencies
+        # --legacy-peer-deps matches ci.yml (root esbuild@^0.25 vs Vite 8 peer range).
+        run: npm ci --no-audit --no-fund --legacy-peer-deps
+
+      - name: Build frontend and stage ghostty-vt.wasm
+        run: |
+          npm run build
+          test -f node_modules/ghostty-web/ghostty-vt.wasm
+          cp node_modules/ghostty-web/ghostty-vt.wasm dist/ghostty-vt.wasm
+
+      - name: Upload built frontend
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: webui-dist
+          path: dist/
+          retention-days: 1
+          if-no-files-found: error
+
+  build:
+    name: Build (${{ matrix.goos }}/${{ matrix.goarch }})
+    needs: frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            ext: ''
+            archive: tar.gz
+          - goos: linux
+            goarch: arm64
+            ext: ''
+            archive: tar.gz
+          - goos: windows
+            goarch: amd64
+            ext: '.exe'
+            archive: zip
+          - goos: windows
+            goarch: arm64
+            ext: '.exe'
+            archive: zip
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: backend-go/go.mod
+          cache-dependency-path: backend-go/go.sum
+
+      - name: Download built frontend into backend-go/webui/dist
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: webui-dist
+          path: backend-go/webui/dist
+
+      - name: Build daemon and atc-agent
+        working-directory: backend-go
+        env:
+          CGO_ENABLED: '0'
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          EXT: ${{ matrix.ext }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          # Neither main.go nor cmd/atc-agent currently defines mutable -X version
+          # variables (see /api/health and cmd/atc-agent/main.go); strip debug info only.
+          go build -trimpath -ldflags "-s -w" \
+            -o "$RUNNER_TEMP/out/air-traffic-control-daemon${EXT}" .
+          go build -trimpath -ldflags "-s -w" \
+            -o "$RUNNER_TEMP/out/atc-agent${EXT}" ./cmd/atc-agent
+
+      - name: Package release archive and standalone agent binary
+        env:
+          VERSION: ${{ needs.frontend.outputs.version }}
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          EXT: ${{ matrix.ext }}
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          set -euo pipefail
+          pkg_name="air-traffic-control-${VERSION}-${GOOS}-${GOARCH}"
+          stage="$RUNNER_TEMP/stage/${pkg_name}"
+          dist="$RUNNER_TEMP/dist"
+          mkdir -p "$stage/scripts" "$dist"
+
+          cp "$RUNNER_TEMP/out/air-traffic-control-daemon${EXT}" "$stage/"
+          cp "$RUNNER_TEMP/out/atc-agent${EXT}" "$stage/"
+          cp -R ansible "$stage/ansible"
+          cp -R inventory "$stage/inventory"
+          cp scripts/playbook_yaml_bridge.py "$stage/scripts/playbook_yaml_bridge.py"
+          cp README.md "$stage/README.md"
+
+          agent_asset="atc-agent-${VERSION}-${GOOS}-${GOARCH}${EXT}"
+          cp "$RUNNER_TEMP/out/atc-agent${EXT}" "$dist/${agent_asset}"
+
+          if [[ "$ARCHIVE" == "tar.gz" ]]; then
+            tar -C "$RUNNER_TEMP/stage" -czf "$dist/${pkg_name}.tar.gz" "${pkg_name}"
+          else
+            (cd "$RUNNER_TEMP/stage" && zip -r -q "$dist/${pkg_name}.zip" "${pkg_name}")
+          fi
+
+          (cd "$dist" && sha256sum "${pkg_name}.${ARCHIVE}" "${agent_asset}")
+
+      - name: Upload target artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: ${{ runner.temp }}/dist/*
+          retention-days: 7
+          if-no-files-found: error
+
+  release:
+    name: Checksums and GitHub Release
+    needs:
+      - frontend
+      - build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_release)
+    permissions:
+      contents: write
+    steps:
+      - name: Download built release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          path: dist-release
+          merge-multiple: true
+
+      - name: Generate and verify SHA256SUMS.txt
+        working-directory: dist-release
+        run: |
+          set -euo pipefail
+          rm -f SHA256SUMS.txt
+          LC_ALL=C find . -maxdepth 1 -type f -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          tag_name: ${{ needs.frontend.outputs.version }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: dist-release/*
