@@ -310,6 +310,16 @@ func (a *API) handleExecute(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err != nil {
+		if errors.Is(err, ErrApprovalRequired) {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"success":        false,
+				"result":         nil,
+				"remainingCount": outcome.RemainingCount,
+				"haltedOnError":  true,
+				"error":          RedactSecrets(err.Error()),
+			})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{
 			"success":        false,
 			"result":         nil,
