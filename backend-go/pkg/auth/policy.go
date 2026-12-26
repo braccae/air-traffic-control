@@ -59,6 +59,7 @@ var adminPrefixes = []string{
 var adminMutationPrefixes = []string{
 	"/api/assistant/config",
 	"/api/alerts/settings",
+	"/api/approvals/policy",
 }
 
 // RequiredRole returns the minimum role for a /api request. An empty Role
