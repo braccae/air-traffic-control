@@ -66,6 +66,42 @@ and policy updates. `Event` is one of `created`, `approved`, `rejected`,
 best-effort: the store does not persist events itself, and callers wiring it to
 the audit log are responsible for handling errors.
 
+### Audit log adapter
+
+`backend-go/pkg/approval/audit_adapter.go` bridges `StoreOptions.OnEvent` to
+`*auditapi.Store` without modifying `backend-go/main.go` or `pkg/auditapi`:
+
+- `AuditRecorder` is the narrow interface (`Record(entry auditapi.Entry) error`),
+  verified at compile time to be satisfied by `*auditapi.Store`.
+- `AuditEntryFromEvent(ev AuditEvent) (auditapi.Entry, error)` converts each
+  known event to the matching `/api/approvals` HTTP contract:
+  - `created` -> `POST /api/approvals` (`201`)
+  - `approved` -> `POST /api/approvals/<id>/approve` (`200`)
+  - `rejected` -> `POST /api/approvals/<id>/reject` (`200`)
+  - `cancelled` -> `POST /api/approvals/<id>/cancel` (`200`)
+  - `policy_updated` -> `PUT /api/approvals/policy` (`200`)
+- Unknown events fail with a static error (never echoing `ev.Event`) and are not
+  written to `audit_log`.
+- Timestamps are formatted as UTC `time.RFC3339Nano`, falling back to
+  `time.Now().UTC()` when `ev.Timestamp` is zero.
+- **Privacy invariant:** `ev.Note` and request payloads are never copied into
+  `auditapi.Entry`.
+- **Request ID sanitization:** for `approved`, `rejected`, and `cancelled`,
+  `ev.RequestID` must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` and must not
+  contain `..`. Empty or invalid IDs are not interpolated into the path; they
+  fall back to `/api/approvals` so the audit row is still recorded safely.
+- `NewAuditEventHandler(recorder AuditRecorder, onError func(error))` returns a
+  `StoreOptions.OnEvent` callback. A nil recorder returns a safe no-op handler,
+  and conversion or recorder errors are forwarded to `onError` when non-nil.
+
+## Remaining follow-ups
+
+- Mount `approval.OpenStore` (wired with `NewAuditEventHandler(auditStore, ...)`)
+  and `approval.NewAPI(store).Register(mux)` in `backend-go/main.go`.
+- Add the `/api/approvals` RBAC rule in `backend-go/pkg/auth/policy.go`.
+- Gate high-risk mutation queue items on approved workflow requests.
+- Add the Approvals UI panel in the React frontend.
+
 ## RBAC pairing rules
 
 All checks use `auth.PrincipalFromContext(r.Context())` at the HTTP layer and
