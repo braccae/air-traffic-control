@@ -30,6 +30,7 @@ import { HostProfilesPage } from './HostProfilesPage.tsx';
 import { RcloneRemotesView } from './RcloneRemotesView.tsx';
 import { DatacenterTailscalePage } from './DatacenterTailscalePage.tsx';
 import { FederationPage } from './FederationPage.tsx';
+import { HostOnboardingPage } from './HostOnboardingPage.tsx';
 import { DatacenterClockPage } from './DatacenterClockPage.tsx';
 import { DatacenterTlsCaPage } from './DatacenterTlsCaPage.tsx';
 import { DatacenterSshCaPage } from './DatacenterSshCaPage.tsx';
@@ -2216,6 +2217,13 @@ export const DatacenterSettingsView: React.FC<DatacenterSettingsViewProps> = ({
     return (
       <SettingsPageFrame page={meta.id}>
         <FederationPage />
+      </SettingsPageFrame>
+    );
+  }
+  if (meta.id === 'host-onboarding') {
+    return (
+      <SettingsPageFrame page={meta.id}>
+        <HostOnboardingPage />
       </SettingsPageFrame>
     );
   }

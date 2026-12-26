@@ -189,12 +189,31 @@ cd backend-go
 go test -race -count=1 -cover ./pkg/onboarding/...
 ```
 
+## Browser UI Wizard (`HostOnboardingPage.tsx`)
+
+Increment 3 adds a Datacenter Settings wizard at
+`#/datacenter/settings/connection/host-onboarding` (`src/components/HostOnboardingPage.tsx`
+backed by `src/utils/onboarding.ts`):
+
+- **5-step flow:** drives `POST /api/onboarding/plan`,
+  `POST /api/onboarding/ssh-key`, `POST /api/onboarding/prerequisites`, and
+  `POST /api/onboarding/register`, mapping `validate`, `deploy_ssh_key`,
+  `check_prerequisites`, `register_host`, and `verify_visibility` to live status
+  badges (`Pending`, `Completed`, `Action needed`, `Failed`).
+- **Staging-only prerequisite preview:** displays probed `python3`, `elevation`,
+  and `packageManager` capabilities, `missing` badges, and native Ansible
+  `TaskStep` previews explicitly labeled **"Staging-only preview — not
+  auto-executed"**.
+- **Key safety & non-echoing errors:** disables browser autocomplete/spellcheck
+  on the public key textarea, validates shape and the 16 KiB limit client-side
+  without echoing raw key text, redacts echoed key material from error banners,
+  shows only the SHA256 fingerprint in results, and surfaces a dedicated banner
+  on HTTP `404`/`503` when the backend route or adapter is unmounted.
+
 ## Follow-ups
 
-Concrete `SSHCommandRunner` and `HostCacheRegistrar` adapters are now
-implemented in `backend-go/pkg/onboarding`. Remaining follow-ups:
+Concrete `SSHCommandRunner` and `HostCacheRegistrar` adapters and the browser
+UI wizard are now implemented. Remaining follow-up:
 
 - Wire `onboarding.NewAPI(...)` into `backend-go/main.go` using
   `NewSSHCommandRunner` and `NewHostCacheRegistrar`.
-- Build the add-host UI wizard driving the four HTTP routes and the five-step
-  plan.
