@@ -37,6 +37,7 @@ import (
 	"air-traffic-control/backend/pkg/digest"
 	"air-traffic-control/backend/pkg/drift"
 	"air-traffic-control/backend/pkg/forecast"
+	"air-traffic-control/backend/pkg/gitops"
 	"air-traffic-control/backend/pkg/glances"
 	"air-traffic-control/backend/pkg/hardwareapi"
 	"air-traffic-control/backend/pkg/hostcache"
@@ -518,6 +519,20 @@ func newServerMux(hub *websocket.Hub, podmanMgr *podman.Manager, dbPath string, 
 		// only stages them into the mutation queue through the concrete
 		// ansqueue stager (StatusStaged); it never executes a task itself.
 		playbooklib.NewAPI(playbooklib.NewAnsQueueStager(qStore)).Register(mux)
+
+		// Mount the GitOps desired-state API. Its revision/run store shares
+		// the cache database file with its own tables, and apply only stages
+		// declarative tasks into the mutation queue (StatusStaged).
+		if gitopsStore, err := gitops.OpenStore(resolvedDB, gitops.StoreOptions{}); err != nil {
+			log.Printf("gitops API disabled: %v", err)
+		} else {
+			services.gitops = gitopsStore
+			gitops.NewAPI(gitops.APIOptions{
+				Store:  gitopsStore,
+				Cache:  store,
+				Stager: gitops.NewAnsQueueStager(qStore),
+			}).Register(mux)
+		}
 
 		// Mount the read-only OS update plan API. It aggregates the cached
 		// per-host package and container data into a drain/update/reboot/verify
@@ -1602,6 +1617,8 @@ type daemonServices struct {
 	vmTemplates *vmtemplates.Store
 	// profiles stores host profiles and assignments. Nil when the API is disabled.
 	profiles *profiles.Store
+	// gitops stores desired-state manifest revisions and reconciliation runs. Nil when disabled.
+	gitops *gitops.Store
 }
 
 // cleanupStep is one bounded shutdown action.
@@ -1734,6 +1751,12 @@ func (d *daemonServices) closeStore(ctx context.Context) {
 		{"host profiles store", func() error {
 			if d.profiles != nil {
 				return d.profiles.Close()
+			}
+			return nil
+		}},
+		{"gitops store", func() error {
+			if d.gitops != nil {
+				return d.gitops.Close()
 			}
 			return nil
 		}},
