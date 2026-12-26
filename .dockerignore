@@ -1,0 +1,46 @@
+# Version control and tooling
+.git
+.github
+.orca
+.vscode
+.aistudio
+.agents
+.agent
+.superpowers
+
+# Frontend dependencies and build artifacts (rebuilt inside Containerfile)
+node_modules
+dist
+coverage
+test-results
+e2e-results
+
+# Local runtime state and secrets — never bake into images
+data
+backend-go/data
+backend-go/daemon
+backend-go/pkg/hostcache/data
+backend-go/webui/dist/*
+!backend-go/webui/dist/.gitkeep
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.log
+.env*
+!.env.example
+scripts/hwtest-fleet/fleet-secrets.env
+.evidence-terminal-working.png
+.verify-terminal.mjs
+
+# Python bytecode
+**/__pycache__
+**/*.pyc
+
+# Documentation and tests not needed at build/runtime
+docs
+tests
+*.md
+playwright.config.ts
+Dockerfile.playwright-tests
+Containerfile
+.dockerignore
