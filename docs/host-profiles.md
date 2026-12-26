@@ -14,8 +14,9 @@ Ansible step compiler, and the HTTP API.
 | `backend-go/pkg/profiles/api.go` | HTTP handlers registered by `API.Register(mux)` |
 | `backend-go/pkg/profiles/profiles_test.go` | Offline tests, AST no-probe guard, HTTP matrix, race concurrency |
 
-The API is wired into `backend-go/main.go` (see [Daemon wiring](#daemon-wiring));
-the React UI remains a follow-up (see [Follow-ups](#follow-ups)).
+The API is wired into `backend-go/main.go` (see [Daemon wiring](#daemon-wiring)),
+and the Datacenter settings UI is wired against it (see
+[UI (Datacenter settings)](#ui-datacenter-settings)).
 
 ## SQLite schema
 
@@ -240,10 +241,51 @@ block of `newServerMux`, using the shared resolved database path:
 - Auth/RBAC and audit middleware are unchanged; the routes inherit the global
   middleware like every other `/api` route.
 
+## UI (Datacenter settings)
+
+**Host Profiles** is a Datacenter settings page (`id`/`slug`: `host-profiles`,
+category `automation`, route
+`#/datacenter/settings/automation/host-profiles`) rendered by
+`HostProfilesPage` (`src/components/HostProfilesPage.tsx`) and backed by
+`src/utils/hostProfiles.ts`. It talks directly to the mounted `/api/profiles*`
+endpoints and covers:
+
+- **Profile list and CRUD:** shows each profile's name, ID, description, and
+  resource counts (packages, services, mounts, sysctls). Create and edit forms
+  use line-oriented textareas (blank lines and `#` comments are ignored):
+  - **Packages:** `name: present|absent` (also accepts `name=present|absent`).
+  - **Services:** `name: active|inactive [enabled=true|false]`.
+  - **Mounts:** `/path [fstype]` (absolute path without `..`, cleaned with
+    `path.Clean`, optional lowercased `fstype`).
+  - **Sysctls:** `key=value` (trimmed non-empty key/value, no control chars).
+  Client validation mirrors backend allowlists and length bounds (name 1–128
+  chars, description max 1024 chars, sysctl values max 128 chars, mount targets
+  max 4096 chars) and reports field-only errors without echoing rejected input.
+  Delete uses an inline confirmation step; confirmation and form controls are
+  disabled while a request is in flight, and deleting the profile open in the
+  edit form closes that form.
+- **Host assignments:** for the selected profile, enter a `hostId` and click
+  **Assign host** (`POST /api/profiles/{id}/hosts/{hostId}`). Current
+  assignments are derived from `GET /api/profiles/compliance` (the API has no
+  separate list-assignments route) and rendered with status badges and an
+  **Unassign** action (`DELETE /api/profiles/{id}/hosts/{hostId}`). Both
+  mutations refresh the profile list and compliance report.
+- **Compliance dashboard:** calls `GET /api/profiles/compliance` with summary
+  cards (`hosts`, `compliant`, `drifted`, `unknown`) and per-host cards showing
+  hostname, host ID, group, profile ID, overall status, item counts, an inline
+  items table (`kind`, `name`, `desired`, `actual`, `status`, `detail`), and
+  any evaluation warnings. API/503 errors surface inline with retry.
+- **Compiled task preview:** enter a `hostId` and click **Preview compiled
+  task** to call `POST /api/profiles/{id}/compile/{hostId}` and render the
+  returned task name and steps (`module` and formatted `params` JSON in an
+  escaped `<pre>` block).
+
+**Preview-only invariant:** the UI never calls any execute or queue endpoint.
+Compiled tasks are rendered strictly as read-only previews and are never
+executed or staged from this page; applying host-profile changes still goes
+through the Ansible mutation queue.
+
 ## Follow-ups
 
-- **UI wiring:** add role-baseline editor, host assignment controls, compliance
-  dashboard, and compiled-task preview in the React frontend. This increment
-  deliberately does not touch frontend files.
 - **Queue integration:** staging compiled `TaskSpec` steps into the existing
   Ansible mutation queue can consume `Compile` directly in a later increment.

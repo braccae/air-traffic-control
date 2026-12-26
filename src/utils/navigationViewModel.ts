@@ -362,6 +362,7 @@ export type DatacenterSettingPageId =
   | 'playbook-library'
   | 'config-drift'
   | 'vm-templates'
+  | 'host-profiles'
   | 'datacenter-vars'
   | 'rclone-remotes'
   | 'storage/mdraid'
@@ -519,6 +520,14 @@ const DATACENTER_SETTING_CATEGORIES: DatacenterSettingCategory[] = [
         icon: 'dns',
         description: 'Manage golden VM templates, preview cloud-init and compile staging-only provisioning plans',
         slug: 'vm-templates',
+      },
+      {
+        id: 'host-profiles',
+        category: 'automation',
+        title: 'Host Profiles',
+        icon: 'badge',
+        description: 'Manage role baselines, assign hosts, check continuous compliance and preview compiled Ansible tasks',
+        slug: 'host-profiles',
       },
     ],
   },
