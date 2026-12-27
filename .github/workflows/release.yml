@@ -205,7 +205,9 @@ jobs:
         run: |
           set -euo pipefail
           rm -f SHA256SUMS.txt
-          LC_ALL=C find . -maxdepth 1 -type f -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS.txt
+          tmp_sums="$RUNNER_TEMP/SHA256SUMS.txt"
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | LC_ALL=C sort | xargs -r sha256sum > "$tmp_sums"
+          mv "$tmp_sums" SHA256SUMS.txt
           cat SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
 
